@@ -59,7 +59,7 @@ ready again. It is written only if the effect was refused and the log shows that
   refusal says whether there is such a request and until when, as `approval.status` does for every
   agent, and whether the nonce, the digest and the text of the vote belong to it. None of these answers
   tells where the log ends (`meta.anchor` is `Unknown`, and the position of a session that begins or
-  ends counts only what an agent of that name sees) or where it is damaged. A person is refused too under a program that opens a terminal of its own, such as `sudo`
+  ends counts only what an agent of that name sees) or where it is damaged. A person who votes gets one number of the whole log, the position of their vote (`witness_seq`). A person is refused too under a program that opens a terminal of its own, such as `sudo`
   with `use_pty`, and where the system hides the processes of other users (`hidepid`).
 - What that does not prove: every process of one user can open both sockets and read that user's
   files. An agent that wants to deceive can detach a process from its own terminal, open another one
@@ -92,6 +92,12 @@ ready again. It is written only if the effect was refused and the log shows that
     after. The effect names at most 50 files and says how many it left out. Its digest covers all of
     them. The effect also names each lease of another agent that `force` overrides. All of this is
     compared once more when the promotion has read the files.
+  - `workspace.undo`: `force`, the edits to be undone (at most 50 named with `path`, `agent`, and
+    `edit`, the count of omitted edits, and a digest of all), and each live lease of another agent
+    that `force` overrides. Without `force`, a live lease of another agent on any target path
+    refuses the effect with `LEASE_CONFLICT`. `force` also undoes a file that was changed outside
+    of the plane after its edit, which is refused with `EXTERNAL_MODIFICATION_CONFLICT` otherwise.
+    The effect does not name such a file.
   - `workspace.discard`: `branch`, `agent`, `base_tree_digest`, and `fork_id` (a BLAKE3 digest of the
     branch, agent, base tree digest, and fork operation ID — no raw Witness sequence number, so the
     proposer, operator, and execution share one exact effect text).
@@ -99,13 +105,19 @@ ready again. It is written only if the effect was refused and the log shows that
   - `config.rollback`: the revision, the head of the settings, and each key that would change.
   - `service.stop`, `service.fault`, `service.restart` and `service.token`: the region and the
     generation of the running instance.
-  - `lease.revoke`: `path`, `lease_id`, `fence_token` and `holder` of the live lease, omitting the
-    lease's `reason` (`fos-rf41`). If the lease has ended or another lease stands on `path` by the
-    time of the call, the call is refused and the approval ends nothing. A renewal of that same
-    lease between the vote and the call does not save it, because `lease_id` and `fence_token` stay
-    the same.
+  - `lease.revoke`: `path`, `lease_id`, `fence_token` and `holder` of the live lease in `details`,
+    omitting the lease's `reason` (`fos-rf41`), with the server-generated `lease_id` as `target` so
+    free-text paths chosen by the holder never stand bare outside `details.path`. If the lease has
+    ended or another lease stands on `path` by the time of the call, the call is refused and the
+    approval ends nothing. A renewal of that same lease between the vote and the call does not save
+    it, because `lease_id` and `fence_token` stay the same.
+  - `workspace.budget.carve`: `agent`, `amount`, `cleanup_reserve`, and `final_turn_reserve`. An
+    agent carves for itself without approval; carving for any other principal requires a person's
+    approval bound to all four fields. The name `operator` on an agent socket grants no exception.
   - `secret.issue-ref`: its arguments, who sends them, and the session that the client has now
     (`fos-zckc7.19`). Another agent that gets the client's name later gets no reference.
+  - `crash.seal-core`: the crash, the digest of its record and its component, who sends the call, and which sealed records it
+    costs ([crash-reporting.md](crash-reporting.md)).
   - Other methods: their arguments and who sends them. A secret is replaced by `not shown`, so the
     approval does not bind its value.
 - A caller cannot state the identity or the summary of an effect. A challenge in a log from before
@@ -118,8 +130,8 @@ ready again. It is written only if the effect was refused and the log shows that
   before the method runs. A request without the approval it needs gets `APPROVAL_REQUIRED`. Nothing
   has happened then, and the reply has the method and the arguments to ask with.
   - `approval(always)`: every call needs one. These are the changes to identities, settings and
-    secrets, `crash.unlock-vault`, `workspace.epoch.advance` and `workspace.idem.compact`. Locking
-    the crash vault needs none, because it only protects.
+    secrets, `crash.seal-core`, `crash.unlock-vault`, `workspace.epoch.advance` and
+    `workspace.idem.compact`. Locking the crash vault needs none, because it only protects.
   - `approval(others)`: a call on what the caller owns needs none. An agent may promote, discard and
     undo its own work, revoke its own live lease, stop a service or judge a trial that it started,
     and read the live token of such a service. Revoking another agent's lease requires a person's

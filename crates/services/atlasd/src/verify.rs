@@ -512,6 +512,9 @@ struct OuterGroup<'a> {
 }
 
 pub fn check_verifiable(select: &SelectStatement) -> Result<(), VerifiabilityError> {
+    query::check_select_depth(select).map_err(|max| {
+        VerifiabilityError::NonDeterministic(format!("SQL nesting depth exceeds maximum of {max}"))
+    })?;
     let top = Enclosing {
         has_from: false,
         from_names: &[],
@@ -2258,6 +2261,13 @@ fn receipt_unknown(scope: Option<&Scope>) -> JsonValue {
 }
 
 pub fn command(args: &[String]) -> JsonValue {
+    query::on_deep_stack(|| judge(args)).unwrap_or_else(|error| {
+        let meta = verify_meta(reply::ERROR_SCHEMA, None);
+        reply::refusal(meta, error.code(), &error.to_string(), error.evidence())
+    })
+}
+
+fn judge(args: &[String]) -> JsonValue {
     let req = match VerifyRequest::parse(args) {
         Ok(req) => req,
         Err(err) => {
@@ -2284,10 +2294,15 @@ pub fn command(args: &[String]) -> JsonValue {
     let jail = match query::open_profile_jail(&req.profile) {
         Ok(jail) => jail,
         Err(err) => {
+            let msg = if scope.is_some() {
+                err.scoped_message()
+            } else {
+                err.to_string()
+            };
             return reply::refusal(
                 verify_meta(reply::ERROR_SCHEMA, scope),
                 err.code(),
-                &err.to_string(),
+                &msg,
                 err.evidence(),
             );
         }
@@ -2496,11 +2511,42 @@ pub fn command(args: &[String]) -> JsonValue {
                     if scope.is_some() {
                         return receipt_unknown(scope);
                     }
-                    let total_visible = query::project_records(&records)
-                        .ok()
-                        .and_then(|full| hosted::assemble_scoped(&full, rscope, None).ok())
-                        .and_then(|s| s.scoped_position().ok())
-                        .unwrap_or(0) as usize;
+                    let full = match query::project_records(&records) {
+                        Ok(full) => full,
+                        Err(err) => {
+                            return verdict_refusal(
+                                scope,
+                                "unknown",
+                                "witness_chain_tampered",
+                                err.code(),
+                                &err.to_string(),
+                            );
+                        }
+                    };
+                    let scoped_all = match hosted::assemble_scoped(&full, rscope, None) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            return verdict_refusal(
+                                scope,
+                                "unknown",
+                                "projection_failed",
+                                "INVARIANT_VIOLATION",
+                                &format!("failed to assemble scoped state: {err:?}"),
+                            );
+                        }
+                    };
+                    let total_visible = match scoped_all.scoped_position() {
+                        Ok(pos) => pos as usize,
+                        Err(err) => {
+                            return verdict_refusal(
+                                scope,
+                                "unknown",
+                                "projection_failed",
+                                "INVARIANT_VIOLATION",
+                                &format!("failed to read scoped position: {err}"),
+                            );
+                        }
+                    };
                     if total_visible >= expected_pos {
                         return verdict_refusal(
                             scope,
@@ -2608,13 +2654,12 @@ pub fn command(args: &[String]) -> JsonValue {
     let answer = match query::answer_with_params(&mut store, &req.sql, &req.params, limits) {
         Ok(ans) => ans,
         Err(err) => {
-            return verdict_refusal(
-                scope,
-                "unknown",
-                "query_execution_failed",
-                err.code(),
-                &err.to_string(),
-            );
+            let msg = if scope.is_some() {
+                err.scoped_message()
+            } else {
+                err.to_string()
+            };
+            return verdict_refusal(scope, "unknown", "query_execution_failed", err.code(), &msg);
         }
     };
 

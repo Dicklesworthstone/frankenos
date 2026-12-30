@@ -12,8 +12,9 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const BLOCK_SIZE: usize = 4096;
@@ -272,6 +273,12 @@ impl InodeDisk {
         let links_count = get_u16(buf, 0x1A);
         let blocks_512 = get_u32(buf, 0x1C);
         let flags = get_u32(buf, 0x20);
+        let file_acl = get_u32(buf, 0x68);
+        if file_acl != 0 {
+            return Err(format!(
+                "unsupported ext4 external extended attribute block (i_file_acl_lo={file_acl})"
+            ));
+        }
 
         let mode_type = mode & 0xF000;
         let is_reg = mode_type == EXT4_S_IFREG;
@@ -336,6 +343,17 @@ impl InodeDisk {
                     phys_start,
                 });
             }
+            for i in 0..extents.len() {
+                let a_start = extents[i].phys_start;
+                let a_end = a_start + u32::from(extents[i].len);
+                for ext_b in &extents[i + 1..] {
+                    let b_start = ext_b.phys_start;
+                    let b_end = b_start + u32::from(ext_b.len);
+                    if a_start < b_end && b_start < a_end {
+                        return Err("ext4 extents overlap physically".into());
+                    }
+                }
+            }
         }
         Ok(Self {
             mode,
@@ -356,10 +374,12 @@ impl InodeDisk {
 }
 
 /// Map a typed ext4 image refusal prefix to its plan Appendix D.2 exit code
-/// (`IMAGE_BUSY` / `IMAGE_STALE` = 4 conflict, `IMAGE_UNCLEAN` = 14 integrity).
+/// (`IMAGE_BUSY` / `IMAGE_STALE` = 4 conflict, `OUTCOME_UNKNOWN` = 11, `IMAGE_UNCLEAN` = 14
+/// integrity).
 pub fn ext4_error_exit_code(err: &str) -> Option<i32> {
     match err.split(':').next().unwrap_or_default().trim() {
         "IMAGE_BUSY" | "IMAGE_STALE" => Some(4),
+        "OUTCOME_UNKNOWN" => Some(11),
         "IMAGE_UNCLEAN" => Some(14),
         _ => None,
     }
@@ -400,6 +420,41 @@ impl Drop for LockedImage {
         // If this fails, closing the file is what is left.
         drop(self.0.unlock());
     }
+}
+
+#[cfg(unix)]
+fn open_nonblock_flag() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0004 // O_NONBLOCK
+    }
+    #[cfg(target_os = "linux")]
+    {
+        0x0800 // O_NONBLOCK
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0
+    }
+}
+
+fn open_image_file_nonblock(path: &Path, writable: bool) -> Result<File, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if writable {
+        opts.write(true);
+    }
+    #[cfg(unix)]
+    opts.custom_flags(open_nonblock_flag());
+    let file = opts.open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "ext4 image {} is not a regular file",
+            path.display()
+        ));
+    }
+    Ok(file)
 }
 
 fn acquire_exclusive_lock(file: &File, path: &Path) -> Result<(), String> {
@@ -577,11 +632,7 @@ impl Ext4ImageSession {
         path: &Path,
         #[cfg(test)] before_lock: Option<&mut dyn FnMut()>,
     ) -> Result<(Arc<Self>, Ext4Volume), String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
+        let file = open_image_file_nonblock(path, true)?;
         #[cfg(test)]
         if let Some(hook) = before_lock {
             hook();
@@ -636,7 +687,57 @@ impl Ext4ImageSession {
             None,
             #[cfg(test)]
             None,
+            #[cfg(test)]
+            None,
         )
+    }
+
+    /// A new file of this call in `dir`, for an image that has no name yet. A process that died
+    /// may have left such a file there, and in a container the next one often has the same process
+    /// number. So a name that is taken means the next one, and that file is left alone.
+    fn create_unnamed(dir: &Path) -> Result<(PathBuf, File), String> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        const TRIES: usize = 1000;
+        for _ in 0..TRIES {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".fos-image.tmp.{}.{n}", std::process::id()));
+            let mut new = OpenOptions::new();
+            match new.read(true).write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((path, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err(format!(
+            "{TRIES} files `.fos-image.tmp.*` of earlier processes are in the way in {}",
+            dir.display()
+        ))
+    }
+
+    fn write_initial_blocks(
+        file: &mut File,
+        blocks: &[[u8; BLOCK_SIZE]],
+        #[cfg(test)] disk_ops: Option<&Arc<Mutex<Vec<DiskWriteOp>>>>,
+    ) -> Result<(), std::io::Error> {
+        for (idx, blk) in blocks.iter().enumerate() {
+            file.write_all(blk)?;
+            #[cfg(test)]
+            if let Some(log) = disk_ops {
+                log.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(block_write_op(idx as u32, blk));
+            }
+            #[cfg(not(test))]
+            let _ = idx;
+        }
+        file.sync_all()?;
+        #[cfg(test)]
+        if let Some(log) = disk_ops {
+            log.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(DiskWriteOp::SyncAll);
+        }
+        Ok(())
     }
 
     fn create_new_impl(
@@ -644,8 +745,15 @@ impl Ext4ImageSession {
         block_count: u32,
         volume_name: &str,
         #[cfg(test)] disk_ops: Option<Arc<Mutex<Vec<DiskWriteOp>>>>,
-        #[cfg(test)] before_lock: Option<&mut dyn FnMut()>,
+        #[cfg(test)] before_publish: Option<&mut dyn FnMut()>,
+        #[cfg(test)] fail_hard_link: Option<std::io::ErrorKind>,
     ) -> Result<(Arc<Self>, Ext4Volume), CreateFileError> {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(CreateFileError::AlreadyExists(format!(
+                "ext4 image {} already exists",
+                path.display()
+            )));
+        }
         let mut vol =
             Ext4Volume::format_memory(block_count, volume_name).map_err(CreateFileError::Other)?;
         // Carry a cleared `EXT4_VALID_FS` from the first byte written to disk until all blocks
@@ -655,53 +763,138 @@ impl Ext4ImageSession {
             let cleared = get_u16(sb, EXT4_SB_STATE_OFFSET) & !EXT4_VALID_FS;
             put_u16(sb, EXT4_SB_STATE_OFFSET, cleared);
         }
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    CreateFileError::AlreadyExists(format!(
-                        "ext4 image {} already exists",
-                        path.display()
-                    ))
-                } else {
-                    CreateFileError::Other(e.to_string())
-                }
-            })?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let (tmp_path, f) = Self::create_unnamed(parent).map_err(CreateFileError::Other)?;
+        let mut f = match LockedImage::exclusive(f, &tmp_path) {
+            Ok(locked) => locked,
+            Err(e) => {
+                drop(std::fs::remove_file(&tmp_path));
+                return Err(CreateFileError::Other(e));
+            }
+        };
+        #[cfg(unix)]
+        let mut dev_ino = file_dev_ino(&f);
+        let write_res = Self::write_initial_blocks(
+            &mut f,
+            &vol.blocks,
+            #[cfg(test)]
+            disk_ops.as_ref(),
+        );
+        if let Err(e) = write_res {
+            drop(std::fs::remove_file(&tmp_path));
+            return Err(CreateFileError::Other(e.to_string()));
+        }
         #[cfg(test)]
-        if let Some(hook) = before_lock {
+        if let Some(hook) = before_publish {
             hook();
         }
-        let mut f = LockedImage::exclusive(f, path).map_err(CreateFileError::Other)?;
-        #[cfg(unix)]
-        let dev_ino = file_dev_ino(&f);
-        check_path_matches_dev_ino(
-            path,
-            #[cfg(unix)]
-            dev_ino,
-        )
-        .map_err(CreateFileError::Other)?;
-        for (idx, blk) in vol.blocks.iter().enumerate() {
-            f.write_all(blk)
-                .map_err(|e| CreateFileError::Other(e.to_string()))?;
+        // Publish atomically and exclusively while keeping the exclusive file lock held on the
+        // exact same inode so concurrent openers never observe a 0-byte or unlocked image.
+        let link_res = {
             #[cfg(test)]
-            if let Some(log) = &disk_ops {
-                log.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .push(block_write_op(idx as u32, blk));
-            }
+            let injected =
+                fail_hard_link.map(|k| std::io::Error::new(k, "injected hard_link refusal"));
             #[cfg(not(test))]
-            let _ = idx;
+            let injected: Option<std::io::Error> = None;
+            match injected {
+                Some(err) => Err(err),
+                None => std::fs::hard_link(&tmp_path, path),
+            }
+        };
+        drop(std::fs::remove_file(&tmp_path));
+        match link_res {
+            Ok(()) => {
+                check_path_matches_dev_ino(
+                    path,
+                    #[cfg(unix)]
+                    dev_ino,
+                )
+                .map_err(CreateFileError::Other)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(CreateFileError::AlreadyExists(format!(
+                    "ext4 image {} already exists",
+                    path.display()
+                )));
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                // Filesystems without hard links (such as exFAT or VM shared folders) fall back
+                // to creating the target directly under its exclusive lock without ever replacing
+                // an existing file.
+                drop(f);
+                let direct = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map_err(|err| {
+                        if err.kind() == std::io::ErrorKind::AlreadyExists {
+                            CreateFileError::AlreadyExists(format!(
+                                "ext4 image {} already exists",
+                                path.display()
+                            ))
+                        } else {
+                            CreateFileError::Other(err.to_string())
+                        }
+                    })?;
+                #[cfg(unix)]
+                let direct_dev_ino = file_dev_ino(&direct);
+                let mut direct = match LockedImage::exclusive(direct, path) {
+                    Ok(locked) => locked,
+                    Err(err) => {
+                        if check_path_matches_dev_ino(
+                            path,
+                            #[cfg(unix)]
+                            direct_dev_ino,
+                        )
+                        .is_ok()
+                        {
+                            drop(std::fs::remove_file(path));
+                        }
+                        return Err(CreateFileError::Other(err));
+                    }
+                };
+                check_path_matches_dev_ino(
+                    path,
+                    #[cfg(unix)]
+                    direct_dev_ino,
+                )
+                .map_err(CreateFileError::Other)?;
+                if let Err(err) = Self::write_initial_blocks(
+                    &mut direct,
+                    &vol.blocks,
+                    #[cfg(test)]
+                    disk_ops.as_ref(),
+                ) {
+                    if check_path_matches_dev_ino(
+                        path,
+                        #[cfg(unix)]
+                        direct_dev_ino,
+                    )
+                    .is_ok()
+                    {
+                        drop(std::fs::remove_file(path));
+                    }
+                    return Err(CreateFileError::Other(err.to_string()));
+                }
+                f = direct;
+                #[cfg(unix)]
+                {
+                    dev_ino = direct_dev_ino;
+                }
+            }
+            Err(e) => return Err(CreateFileError::Other(e.to_string())),
         }
-        f.sync_all()
-            .map_err(|e| CreateFileError::Other(e.to_string()))?;
-        #[cfg(test)]
-        if let Some(log) = &disk_ops {
-            log.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(DiskWriteOp::SyncAll);
+        if let Ok(dir) = File::open(parent) {
+            drop(dir.sync_all());
         }
         let session = Arc::new(Self {
             inner: Mutex::new(Ext4SessionInner {
@@ -799,6 +992,15 @@ impl Ext4ImageSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .write_failed = true;
+    }
+
+    /// Mark that this session finished recovering an unclean image so clean `Drop` restores
+    /// `EXT4_VALID_FS` even when recovery required zero additional block writes.
+    pub(crate) fn mark_needs_clean_close(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .dirty_marked = true;
     }
 
     /// Update the recorded mount path after a same-file remount has succeeded completely.
@@ -920,6 +1122,9 @@ impl Ext4ImageSession {
     /// `EXT4_VALID_FS` stays cleared from before Phase 1 until clean session drop. Any error
     /// once changes exist in memory — including `path_matches_session`, `seek`, or `read_exact`
     /// before the first byte hits disk — ends the session until the image is reopened.
+    ///
+    /// Before Phase 2 nothing on disk refers to the change, so an error means that it did not
+    /// happen. An error from then on is `OUTCOME_UNKNOWN`.
     fn write_dirty_blocks(
         &self,
         blocks: &mut [[u8; BLOCK_SIZE]],
@@ -927,6 +1132,30 @@ impl Ext4ImageSession {
         dirty_meta: &BTreeSet<u32>,
         freed_to_zero: &BTreeSet<u32>,
         expected_gen: u64,
+    ) -> Result<u64, String> {
+        let mut may_be_there = false;
+        self.write_in_phases(
+            blocks,
+            [dirty_data, dirty_meta, freed_to_zero],
+            expected_gen,
+            &mut may_be_there,
+        )
+        .map_err(|e| {
+            if may_be_there {
+                format!("OUTCOME_UNKNOWN: the change may be on the image: {e}")
+            } else {
+                e
+            }
+        })
+    }
+
+    /// Sets `may_be_there` before the first write that the change needs to be seen.
+    fn write_in_phases(
+        &self,
+        blocks: &mut [[u8; BLOCK_SIZE]],
+        [dirty_data, dirty_meta, freed_to_zero]: [&BTreeSet<u32>; 3],
+        expected_gen: u64,
+        may_be_there: &mut bool,
     ) -> Result<u64, String> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Self::ensure_not_failed(&inner)?;
@@ -1023,6 +1252,7 @@ impl Ext4ImageSession {
 
         // Phase 2: write metadata in ascending block order (SB 0, BGDT 1, block bitmap 2,
         // inode bitmap 3, inode table, modified directories) and sync before touching freed blocks.
+        *may_be_there = true;
         if !dirty_meta.is_empty() {
             for &blk_idx in dirty_meta {
                 #[cfg(test)]
@@ -1241,7 +1471,7 @@ impl Ext4Volume {
         path: &Path,
         #[cfg(test)] before_lock: Option<&mut dyn FnMut()>,
     ) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| e.to_string())?;
+        let file = open_image_file_nonblock(path, false)?;
         #[cfg(test)]
         if let Some(hook) = before_lock {
             hook();
@@ -1343,6 +1573,12 @@ impl Ext4Volume {
             let blk = (INODE_TABLE_START_BLOCK as usize) + bit / per_blk;
             let off = (bit % per_blk) * inode_size;
             let inode_slice = &blocks[blk][off..off + inode_size];
+            let file_acl = get_u32(inode_slice, 0x68);
+            if file_acl != 0 {
+                return Err(format!(
+                    "unsupported ext4 external extended attribute block (i_file_acl_lo={file_acl}) in inode {ino}"
+                ));
+            }
             if (get_u32(inode_slice, 0x20) & EXT4_EXTENTS_FL) != 0
                 && get_u16(inode_slice, 0x28) == EXT4_EXTENT_MAGIC
             {
@@ -1739,7 +1975,7 @@ impl Ext4Volume {
         Ok((blk, off))
     }
 
-    fn read_inode(&self, ino: u32) -> Result<InodeDisk, String> {
+    fn read_inode_raw(&self, ino: u32) -> Result<InodeDisk, String> {
         // Bounds-check `ino` BEFORE indexing the inode bitmap so corrupt directory entries
         // with `ino == 0` or `ino > inode_count` fail closed instead of panicking.
         let (blk, off) = self.inode_location(ino)?;
@@ -1759,6 +1995,33 @@ impl Ext4Volume {
                     ext.phys_start, self.block_count
                 ));
             }
+        }
+        Ok(inode)
+    }
+
+    fn read_inode(&self, ino: u32) -> Result<InodeDisk, String> {
+        let inode = self.read_inode_raw(ino)?;
+        let valid_type = matches!(
+            inode.mode & 0xF000,
+            EXT4_S_IFREG
+                | EXT4_S_IFDIR
+                | EXT4_S_IFLNK
+                | EXT4_S_IFCHR
+                | EXT4_S_IFBLK
+                | EXT4_S_IFIFO
+                | EXT4_S_IFSOCK
+        );
+        if !valid_type {
+            return Err(format!(
+                "inode {ino} has invalid file type mode 0x{:04x}",
+                inode.mode
+            ));
+        }
+        if inode.dtime != 0 {
+            return Err(format!("inode {ino} is deleted (i_dtime={})", inode.dtime));
+        }
+        if inode.links_count == 0 {
+            return Err(format!("inode {ino} has zero link count"));
         }
         Ok(inode)
     }
@@ -1791,6 +2054,14 @@ impl Ext4Volume {
 
     fn read_raw_dir_entries_from_inode(&self, dir_ino: u32) -> Result<Vec<RawDirEntry>, String> {
         let inode = self.read_inode(dir_ino)?;
+        self.read_raw_dir_entries_from_inode_disk(dir_ino, &inode)
+    }
+
+    fn read_raw_dir_entries_from_inode_disk(
+        &self,
+        dir_ino: u32,
+        inode: &InodeDisk,
+    ) -> Result<Vec<RawDirEntry>, String> {
         if !inode.is_dir() {
             return Err(format!("inode {dir_ino} is not a directory"));
         }
@@ -2108,6 +2379,13 @@ impl Ext4Volume {
         if self.lookup_in_dir(parent_ino, name)?.is_some() {
             return Err(format!("path already exists: {path}"));
         }
+        let parent_before = self.read_inode(parent_ino)?;
+        let Some(next_parent_links) = parent_before.links_count.checked_add(1) else {
+            return Err(format!(
+                "EMLINK: parent directory link count overflow for `{path}` (max {})",
+                u16::MAX
+            ));
+        };
         let prev_dirty_meta = self.dirty_meta_blocks.clone();
         let new_ino = self.alloc_inode()?;
         let data_extents = match self.alloc_blocks(1) {
@@ -2143,7 +2421,7 @@ impl Ext4Volume {
             return Err(err);
         }
         let mut parent = self.read_inode(parent_ino)?;
-        parent.links_count = parent.links_count.saturating_add(1);
+        parent.links_count = next_parent_links;
         parent.mtime = self.clock;
         parent.ctime = self.clock;
         self.write_inode(parent_ino, &parent)?;
@@ -2518,6 +2796,17 @@ impl Ext4Volume {
         } else {
             None
         };
+        let next_dst_parent_links = if dotdot_loc.is_some() {
+            let dst_p = self.read_inode(dst_parent)?;
+            Some(dst_p.links_count.checked_add(1).ok_or_else(|| {
+                format!(
+                    "EMLINK: destination directory link count overflow for `{dst}` (max {})",
+                    u16::MAX
+                )
+            })?)
+        } else {
+            None
+        };
         let replaced_dst = if let Some(existing_dst) = self.lookup_in_dir(dst_parent, dst_name)? {
             if existing_dst.ino == src_entry.ino {
                 // POSIX rename(2): if old and new refer to the same inode, do nothing.
@@ -2578,7 +2867,7 @@ impl Ext4Volume {
             old_p.links_count = old_p.links_count.saturating_sub(1);
             self.write_inode(src_parent, &old_p)?;
             let mut new_p = self.read_inode(dst_parent)?;
-            new_p.links_count = new_p.links_count.saturating_add(1);
+            new_p.links_count = next_dst_parent_links.unwrap_or(new_p.links_count);
             self.write_inode(dst_parent, &new_p)?;
         }
         self.sync_counters(0);
@@ -2692,7 +2981,7 @@ impl Ext4Volume {
             }
             reachable_dirs = reachable_dirs.saturating_add(1);
             claimed_inodes.insert(dir_ino);
-            let inode = match self.read_inode(dir_ino) {
+            let inode = match self.read_inode_raw(dir_ino) {
                 Ok(inode) => inode,
                 Err(err) => {
                     findings.push(err);
@@ -2797,7 +3086,7 @@ impl Ext4Volume {
                     findings.push(format!("double-allocated block {blk}"));
                 }
             }
-            let entries = match self.read_raw_dir_entries_from_inode(dir_ino) {
+            let entries = match self.read_raw_dir_entries_from_inode_disk(dir_ino, &inode) {
                 Ok(entries) => entries,
                 Err(err) => {
                     findings.push(err);
@@ -2849,6 +3138,13 @@ impl Ext4Volume {
                     *count = count.saturating_add(1);
                     match e.kind {
                         EntryKind::Directory => {
+                            if e.ino != EXT4_ROOT_INO && e.ino < EXT4_GOOD_OLD_FIRST_INO {
+                                findings.push(format!(
+                                    "directory entry `{}` references reserved inode {}",
+                                    e.name, e.ino
+                                ));
+                                continue;
+                            }
                             if queued_dirs.insert(e.ino) {
                                 stack.push((e.ino, dir_ino));
                             } else if reported_dir_cycles.insert(e.ino) {
@@ -2874,7 +3170,7 @@ impl Ext4Volume {
                                 continue;
                             }
                             let newly_claimed = claimed_inodes.insert(e.ino);
-                            let einode = match self.read_inode(e.ino) {
+                            let einode = match self.read_inode_raw(e.ino) {
                                 Ok(einode) => einode,
                                 Err(err) => {
                                     if err.contains(&format!("inode {}", e.ino)) {
@@ -3106,7 +3402,7 @@ impl Ext4Volume {
             }
         }
         for (&ino, &exp_links) in &expected_links {
-            match self.read_inode(ino) {
+            match self.read_inode_raw(ino) {
                 Ok(inode) => {
                     if u64::from(inode.links_count) != exp_links {
                         findings.push(format!(
@@ -3255,6 +3551,8 @@ mod tests {
                 // Keep unknown flag bits set alongside `EXT4_EXTENTS_FL`.
                 let flags = get_u32(&before, 0x20) | EXT4_EXTENTS_FL;
                 put_u32(&mut before, 0x20, flags);
+                // External extended attribute blocks (`i_file_acl_lo`) are refused on decode.
+                put_u32(&mut before, 0x68, 0);
                 if !is_dir {
                     // Regular files require `i_size_high == 0`; directories keep `i_dir_acl` non-zero.
                     put_u32(&mut before, 0x6C, 0);
@@ -3757,6 +4055,7 @@ mod tests {
                 "order",
                 Some(Arc::clone(&create_log)),
                 None,
+                None,
             )
             .expect("create with log");
             assert_eq!(
@@ -4238,7 +4537,9 @@ mod tests {
         assert_eq!(ro_opened.read_file("/which.txt").unwrap(), b"ro-new");
         drop(ro_opened);
 
-        // 3. `Ext4ImageSession::create_new_impl`
+        // 3. `Ext4ImageSession::create_new_impl`: if another writer creates `create_img` before
+        //    atomic hard-link publication, `create_new_impl` returns `AlreadyExists`, removes its
+        //    temporary staging file, and leaves the winner's image untouched.
         let create_img = base.join("create_a.ext4");
         let create_repl = base.join("create_b.ext4");
         {
@@ -4246,52 +4547,41 @@ mod tests {
             v.write_file("/which.txt", b"cr-new").expect("write cr new");
         }
         let repl_bytes = std::fs::read(&create_repl).expect("snapshot create repl");
-        let create_ops = Arc::new(Mutex::new(Vec::new()));
-        let orig_create_fd: Arc<Mutex<Option<File>>> = Arc::new(Mutex::new(None));
-        let orig_create_fd_hook = Arc::clone(&orig_create_fd);
-        let mut replace_create = || {
-            let fd = File::open(&create_img).expect("open newly created inode before replace");
-            *orig_create_fd_hook.lock().unwrap() = Some(fd);
-            std::fs::rename(&create_repl, &create_img).expect("atomic replace during create_new");
+        let mut publish_race = || {
+            assert!(
+                !create_img.exists(),
+                "create_new must not expose a 0-byte file at destination before publish"
+            );
+            std::fs::rename(&create_repl, &create_img).expect("atomic place during create_new");
         };
-        let cr_err = match Ext4ImageSession::create_new_impl(
+        match Ext4ImageSession::create_new_impl(
             &create_img,
             64,
             "crold",
-            Some(Arc::clone(&create_ops)),
-            Some(&mut replace_create),
+            None,
+            Some(&mut publish_race),
+            None,
         ) {
-            Ok(_) => panic!("create_new must fail when path is replaced before lock"),
-            Err(CreateFileError::Other(msg)) => msg,
-            Err(CreateFileError::AlreadyExists(msg)) => {
-                panic!("expected replacement error, got AlreadyExists: {msg}")
+            Err(CreateFileError::AlreadyExists(_)) => {}
+            Ok(_) => panic!("create_new must return AlreadyExists on publish race"),
+            Err(CreateFileError::Other(msg)) => {
+                panic!("expected AlreadyExists on publish race, got Other: {msg}")
             }
-        };
-        assert!(
-            cr_err.contains("was replaced on disk"),
-            "unexpected create_new race error: {cr_err:?}"
-        );
-        assert!(
-            create_ops.lock().unwrap().is_empty(),
-            "create_new must fail before writing any block on replacement race: {:?}",
-            create_ops.lock().unwrap()
-        );
+        }
         assert_eq!(
-            orig_create_fd
-                .lock()
-                .unwrap()
-                .as_ref()
-                .expect("captured orig fd")
-                .metadata()
-                .expect("orig metadata")
-                .len(),
-            0,
-            "create_new must write zero bytes to the unlinked inode on replacement race"
-        );
-        assert_eq!(
-            std::fs::read(&create_img).expect("read replacement after create_new refusal"),
+            std::fs::read(&create_img).expect("read winner after create_new race"),
             repl_bytes,
-            "create_new replacement refusal must leave replacement bytes untouched"
+            "create_new publish race must leave winner bytes untouched"
+        );
+        let leftover_tmps: Vec<String> = std::fs::read_dir(&base)
+            .expect("read base")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "create_new publish race must clean up its temp file: {leftover_tmps:?}"
         );
 
         drop(std::fs::remove_dir_all(&base));
@@ -6297,5 +6587,82 @@ mod tests {
         assert!(vol.dirty_data_blocks.is_empty());
         assert!(vol.dirty_meta_blocks.is_empty());
         assert!(vol.freed_blocks_to_zero.is_empty());
+    }
+
+    #[test]
+    fn create_new_falls_back_when_hard_link_is_unsupported_or_denied() {
+        let base =
+            std::env::temp_dir().join(format!("fos-ext4-hardlink-fallback-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&base));
+        std::fs::create_dir_all(&base).expect("mkdir base");
+
+        for (label, kind) in [
+            ("unsupported", std::io::ErrorKind::Unsupported),
+            ("denied", std::io::ErrorKind::PermissionDenied),
+        ] {
+            // 1. Fresh path: fallback creates a clean, readable ext4 image and leaves no temp file.
+            let fresh = base.join(format!("fresh-{label}.ext4"));
+            {
+                let (_sess, mut vol) = Ext4ImageSession::create_new_impl(
+                    &fresh,
+                    64,
+                    "fallback",
+                    None,
+                    None,
+                    Some(kind),
+                )
+                .unwrap_or_else(|e| panic!("{label}: fallback create_new failed: {e:?}"));
+                vol.write_file("/hello.txt", b"fallback-ok")
+                    .expect("write through fallback session");
+            }
+            let reopened = Ext4Volume::open_file_read_only(&fresh).expect("reopen fallback image");
+            assert!(reopened.is_marked_clean());
+            assert_eq!(reopened.read_file("/hello.txt").unwrap(), b"fallback-ok");
+            assert!(reopened.fsck_validate().expect("fsck fallback").valid);
+            drop(reopened);
+
+            // 2. Existing target raced in before publish: fallback returns AlreadyExists and
+            //    never replaces or removes the existing target.
+            let raced = base.join(format!("raced-{label}.ext4"));
+            let staged_winner = base.join(format!("winner-{label}.ext4"));
+            {
+                let mut w =
+                    Ext4Volume::create_file(&staged_winner, 64, "winner").expect("create winner");
+                w.write_file("/keep.txt", b"winner-bytes")
+                    .expect("write winner");
+            }
+            let winner_bytes = std::fs::read(&staged_winner).expect("read winner");
+            let mut place_winner = || {
+                std::fs::rename(&staged_winner, &raced).expect("place winner before publish");
+            };
+            match Ext4ImageSession::create_new_impl(
+                &raced,
+                64,
+                "loser",
+                None,
+                Some(&mut place_winner),
+                Some(kind),
+            ) {
+                Err(CreateFileError::AlreadyExists(_)) => {}
+                Err(other) => panic!("{label}: expected AlreadyExists, got {other:?}"),
+                Ok(_) => panic!("{label}: expected AlreadyExists, got a new volume"),
+            }
+            assert_eq!(
+                std::fs::read(&raced).expect("read preserved winner"),
+                winner_bytes,
+                "{label}: fallback must never modify an existing target"
+            );
+        }
+
+        let leftovers: Vec<String> = std::fs::read_dir(&base)
+            .expect("read_dir")
+            .flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.contains(".tmp.").then_some(n)
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        drop(std::fs::remove_dir_all(&base));
     }
 }

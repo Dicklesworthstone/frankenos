@@ -5,15 +5,15 @@
 //! dry-run/idempotency routing, and output-stream verifier (`§23.4`, `§D.1–D.9`).
 #![forbid(unsafe_code)]
 
-use crate::ast::{EffectClass, InterfaceDef, MethodDef, RecordDef, ServiceDef, TypeExpr};
+use crate::ast::{EffectClass, InterfaceDef, MethodDef, ServiceDef, TypeExpr};
 use crate::codegen::{
     MAX_SCALAR_ABS, WireTypeCatalog, cli_commands, has_replay_wrapper, is_non_empty_clean_str,
     is_valid_duration_str, is_valid_nerve_name, is_valid_scalar_int, record_declares_field,
     validate_replay_fields, validate_wire_type_value,
 };
 use crate::contract_kit::{
-    EpistemicValue, advises_resend_value, class_exit, exit_class, is_foreign_text_wrapper,
-    is_warning, reply_exit, unknown_field, valid_disposition, validate_agent_envelope,
+    EpistemicValue, advises_resend_value, class_exit, exit_class, is_warning, reply_exit,
+    unknown_field, valid_disposition, validate_agent_envelope,
 };
 use crate::hosted::{
     LabFault, LabTransport, SAMPLE_PRINCIPAL, exchange_lease, request_digest, start_lease_sample,
@@ -23,7 +23,8 @@ use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::parser::{BUILTIN_TYPES, parse_and_validate};
 use crate::plane_session::{
     Deadline, Next, PlaneSession, SESSION_STORE_REFUSED_CODE, check_unix_socket_path,
-    refuse_operator_socket, session_store_refused, socket_path_too_long, unique,
+    connect_agent_socket, refuse_operator_socket, session_store_refused, socket_path_too_long,
+    unique,
 };
 use crate::secret_input;
 use crate::sha256::sha256_hex;
@@ -374,116 +375,6 @@ fn peer_anchor_from_meta(meta: Option<&JsonValue>) -> JsonValue {
         }
     }
     unknown_anchor("peer_anchor_missing")
-}
-
-fn type_has_checked_wrapper(
-    ty: &TypeExpr,
-    records: &BTreeMap<&str, &RecordDef>,
-    seen: &mut BTreeSet<String>,
-) -> bool {
-    match ty {
-        TypeExpr::Untrusted(_) | TypeExpr::Epistemic(_) => true,
-        TypeExpr::Option(inner)
-        | TypeExpr::Page(inner)
-        | TypeExpr::List(inner)
-        | TypeExpr::Map(inner) => type_has_checked_wrapper(inner, records, seen),
-        TypeExpr::Named(name) => {
-            if !seen.insert(name.clone()) {
-                return false;
-            }
-            let has = records.get(name.as_str()).is_some_and(|rec| {
-                rec.fields
-                    .iter()
-                    .any(|f| type_has_checked_wrapper(&f.ty, records, seen))
-            });
-            seen.remove(name);
-            has
-        }
-    }
-}
-
-/// Verify that every present field whose interface type carries `Untrusted<...>` or
-/// `Epistemic<...>` obeys the Appendix D.3/D.4 wire forms (never bare text for foreign text
-/// or `Epistemic<...>`, and never `Stale { value: null, .. }` for a non-optional inner type).
-fn check_reply_checked_fields(
-    val: &JsonValue,
-    ty: &TypeExpr,
-    records: &BTreeMap<&str, &RecordDef>,
-    catalog: &WireTypeCatalog,
-    seen: &mut BTreeSet<String>,
-) -> bool {
-    if !type_has_checked_wrapper(ty, records, seen) {
-        return true;
-    }
-    match ty {
-        TypeExpr::Untrusted(_) => is_foreign_text_wrapper(val),
-        TypeExpr::Epistemic(inner) => match EpistemicValue::from_json(val) {
-            Ok(EpistemicValue::Known(v) | EpistemicValue::Stale { value: v, .. }) => {
-                if matches!(v, JsonValue::Null) && !inner.is_optional() {
-                    return false;
-                }
-                if type_has_checked_wrapper(inner, records, seen) {
-                    check_reply_checked_fields(&v, inner, records, catalog, seen)
-                } else {
-                    validate_wire_type_value("value", inner, inner.is_optional(), &v, catalog)
-                        .is_ok()
-                }
-            }
-            Ok(
-                EpistemicValue::Pending { .. }
-                | EpistemicValue::Unknown { .. }
-                | EpistemicValue::Withheld { .. }
-                | EpistemicValue::Absent,
-            ) => true,
-            Err(_) => false,
-        },
-        TypeExpr::Option(inner) => {
-            matches!(val, JsonValue::Null)
-                || check_reply_checked_fields(val, inner, records, catalog, seen)
-        }
-        TypeExpr::List(inner) => match val {
-            JsonValue::Array(items) => items
-                .iter()
-                .all(|item| check_reply_checked_fields(item, inner, records, catalog, seen)),
-            _ => false,
-        },
-        TypeExpr::Page(inner) => match val {
-            JsonValue::Array(items) => items
-                .iter()
-                .all(|item| check_reply_checked_fields(item, inner, records, catalog, seen)),
-            JsonValue::Object(map) => match map.get("items").or_else(|| map.get("leases")) {
-                Some(JsonValue::Array(items)) => items
-                    .iter()
-                    .all(|item| check_reply_checked_fields(item, inner, records, catalog, seen)),
-                Some(_) => false,
-                None => true,
-            },
-            _ => false,
-        },
-        TypeExpr::Map(inner) => match val {
-            JsonValue::Object(map) => map
-                .values()
-                .all(|v| check_reply_checked_fields(v, inner, records, catalog, seen)),
-            _ => false,
-        },
-        TypeExpr::Named(name) => {
-            let Some(rec) = records.get(name.as_str()) else {
-                return true;
-            };
-            let Some(map) = val.as_object() else {
-                return false;
-            };
-            if !seen.insert(name.clone()) {
-                return true;
-            }
-            let ok = rec.fields.iter().all(|field| match map.get(&field.name) {
-                Some(fval) => check_reply_checked_fields(fval, &field.ty, records, catalog, seen),
-                None => true,
-            });
-            seen.remove(name);
-            ok
-        }
-    }
 }
 
 /// Parse signed causal anchor `a_<gen>_<seq>`.
@@ -1231,6 +1122,7 @@ const MAX_DYNAMIC_REPLY_BYTES: u64 = 1_048_576;
 /// Tell the plane whose secret this is, and whether the session can only read.
 fn introduce(
     sock: &Path,
+    expected_target: Option<&Path>,
     principal: &str,
     secret: &str,
     read_only: bool,
@@ -1248,7 +1140,7 @@ fn introduce(
         ("session", jstr(secret)),
         ("args", jobj(limit.into_iter().collect())),
     ]);
-    let mut stream = UnixStream::connect(sock)?;
+    let mut stream = connect_agent_socket(sock, expected_target)?;
     stream.set_read_timeout(Some(deadline.patience()))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(format!("{}\n", frame.to_canonical_string()).as_bytes())?;
@@ -2357,7 +2249,21 @@ impl FosRuntime {
                     };
                     if pdef.ty.is_secret() {
                         // The option says that there is one. Whatever follows is not repeated.
-                        let global = ["--format", "--meta", "--embedding", "--dry-run"];
+                        let global = [
+                            "--format",
+                            "--meta",
+                            "--embedding",
+                            "--dry-run",
+                            "--idempotency-key",
+                            "--socket",
+                            "--plane-socket",
+                            "--deadline",
+                            "--principal",
+                            "--stale-authority",
+                            "--session",
+                            "--epoch",
+                            "--session-mac-file",
+                        ];
                         let next = args.get(j + 1).map(String::as_str);
                         let option = |word: &str| {
                             global.contains(&word) || spec.flags.iter().any(|f| f == word)
@@ -2714,14 +2620,29 @@ impl FosRuntime {
             wire_line.push('\n');
 
             // Without a time limit a peer that never answers would hold this command for ever.
-            let connected = UnixStream::connect(connect_sock).and_then(|s| {
-                s.set_read_timeout(Some(deadline.patience()))?;
-                s.set_write_timeout(Some(Duration::from_secs(5)))?;
-                Ok(s)
-            });
+            let connected =
+                connect_agent_socket(connect_sock, resolved_sock.as_deref()).and_then(|s| {
+                    s.set_read_timeout(Some(deadline.patience()))?;
+                    s.set_write_timeout(Some(Duration::from_secs(5)))?;
+                    Ok(s)
+                });
             let mut stream = match connected {
                 Ok(s) => s,
                 Err(e) => {
+                    if let Some(too_long) = socket_path_too_long(&e) {
+                        return self.err_reply(
+                            2,
+                            "SOCKET_PATH_TOO_LONG",
+                            "usage",
+                            &too_long.to_string(),
+                            &spec.interface,
+                            "none",
+                            false,
+                            "fos robot-docs guide",
+                            format,
+                            meta_full,
+                        );
+                    }
                     return self.err_reply(
                         7,
                         "TRANSPORT_UNAVAILABLE",
@@ -2878,6 +2799,7 @@ impl FosRuntime {
             let introduced = match own_session.as_mut().map(|own| (own.after(refusal), own)) {
                 Some((Ok(Next::Introduce), own)) => introduce(
                     connect_sock,
+                    resolved_sock.as_deref(),
                     eff_principal,
                     own.secret().unwrap_or_default(),
                     own.read_only(),
@@ -2962,62 +2884,108 @@ impl FosRuntime {
                     );
                     return unsure.with_warnings(warned);
                 }
-                let records: BTreeMap<&str, &RecordDef> =
-                    iface.records.iter().map(|r| (r.name.as_str(), r)).collect();
                 let catalog = WireTypeCatalog::from_interface(&iface);
-                let reply_error: Option<String> = if dry_run
-                    && catalog.records.contains_key("PreviewReport")
-                    && (raw_data.get("effect").is_some()
-                        || !record_declares_field(&method_def.ret, "dry_run", &catalog))
-                {
-                    validate_wire_type_value(
-                        "data",
-                        &TypeExpr::Named("PreviewReport".to_string()),
-                        false,
-                        &raw_data,
-                        &catalog,
-                    )
-                    .err()
-                    .map(|why| format!("peer preview reply violated PreviewReport: {why}"))
-                } else if has_replay_wrapper(&raw_data, &method_def.ret, &catalog) {
-                    let map = raw_data.as_object().expect("replay wrapper is object");
-                    if let Err(why) = validate_replay_fields(map, &catalog) {
-                        Some(format!("peer replay reply violated ReplayFields: {why}"))
-                    } else if let Some(receipt) = map.get("receipt")
-                        && (!check_reply_checked_fields(
-                            receipt,
-                            &method_def.ret,
-                            &records,
-                            &catalog,
-                            &mut BTreeSet::new(),
-                        ) || !check_reply_checked_fields(
-                            &raw_data,
-                            &method_def.ret,
-                            &records,
-                            &catalog,
-                            &mut BTreeSet::new(),
-                        ))
+                let reply_error: Option<String> = if dry_run {
+                    if catalog.records.contains_key("PreviewReport")
+                        && !record_declares_field(&method_def.ret, "dry_run", &catalog)
                     {
-                        Some(
-                            "peer replay reply contained invalid epistemic or unwrapped foreign text"
-                                .to_string(),
-                        )
+                        match validate_wire_type_value(
+                            "data",
+                            &TypeExpr::Named("PreviewReport".to_string()),
+                            false,
+                            &raw_data,
+                            &catalog,
+                        ) {
+                            Err(why) => {
+                                Some(format!("peer preview reply violated PreviewReport: {why}"))
+                            }
+                            Ok(()) => {
+                                let got_method = raw_data
+                                    .get("effect")
+                                    .and_then(|e| e.get("method"))
+                                    .and_then(JsonValue::as_str);
+                                if got_method != Some(wire_method.as_str()) {
+                                    Some(format!(
+                                        "peer preview reply effect.method {got_method:?} did not match `{wire_method}`"
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
                     } else {
-                        None
+                        validate_wire_type_value(
+                            "data",
+                            &method_def.ret,
+                            false,
+                            &raw_data,
+                            &catalog,
+                        )
+                        .err()
+                        .map(|why| format!("peer self-preview reply violated return type: {why}"))
                     }
-                } else if !check_reply_checked_fields(
-                    &raw_data,
-                    &method_def.ret,
-                    &records,
-                    &catalog,
-                    &mut BTreeSet::new(),
-                ) {
-                    Some(
-                        "peer reply contained invalid epistemic or unwrapped foreign text"
-                            .to_string(),
-                    )
+                } else if has_replay_wrapper(&raw_data, &method_def.ret, &catalog) {
+                    if !method_def.idempotency_key {
+                        Some("non-keyed method returned replay wrapper fields".to_string())
+                    } else {
+                        let map = raw_data.as_object().expect("replay wrapper is object");
+                        if let Err(why) = validate_replay_fields(map, &catalog) {
+                            Some(format!("peer replay reply violated ReplayFields: {why}"))
+                        } else if map.get("execution_count").and_then(JsonValue::as_str)
+                            == Some("0")
+                        {
+                            Some(
+                                "peer replay reply violated ReplayFields: execution_count must be >= 1"
+                                    .to_string(),
+                            )
+                        } else if let Some(receipt) = map.get("receipt") {
+                            let replay_names: BTreeSet<&str> = catalog
+                                .records
+                                .get("ReplayFields")
+                                .map(|fs| fs.iter().map(|f| f.name.as_str()).collect())
+                                .unwrap_or_default();
+                            let ret_fields: BTreeSet<&str> = match &method_def.ret {
+                                TypeExpr::Named(name) => catalog
+                                    .records
+                                    .get(name.as_str())
+                                    .map(|fs| fs.iter().map(|f| f.name.as_str()).collect())
+                                    .unwrap_or_default(),
+                                _ => BTreeSet::new(),
+                            };
+                            let stripped: BTreeMap<String, JsonValue> = map
+                                .iter()
+                                .filter(|(k, _)| {
+                                    !replay_names.contains(k.as_str())
+                                        || ret_fields.contains(k.as_str())
+                                })
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
+                            validate_wire_type_value(
+                                "data.receipt",
+                                &method_def.ret,
+                                false,
+                                receipt,
+                                &catalog,
+                            )
+                            .and_then(|()| {
+                                validate_wire_type_value(
+                                    "data",
+                                    &method_def.ret,
+                                    false,
+                                    &JsonValue::Object(stripped),
+                                    &catalog,
+                                )
+                            })
+                            .err()
+                            .map(|why| format!("peer replay reply violated return type: {why}"))
+                        } else {
+                            Some("peer replay reply missing `receipt`".to_string())
+                        }
+                    }
                 } else {
-                    None
+                    validate_wire_type_value("data", &method_def.ret, false, &raw_data, &catalog)
+                        .err()
+                        .map(|why| format!("peer reply violated declared schema: {why}"))
                 };
                 if let Some(why) = reply_error {
                     if is_live_mutation {
@@ -3726,19 +3694,36 @@ impl FosRuntime {
                     meta_full,
                 ));
             }
-            let Ok(stream) = UnixStream::connect(path) else {
-                return Err(self.err_reply(
-                    7,
-                    "HOSTED_TRANSPORT_ERROR",
-                    "unavailable",
-                    "could not connect to the selected lease service",
-                    method,
-                    "none",
-                    true,
-                    "fos capabilities",
-                    format,
-                    meta_full,
-                ));
+            let stream = match connect_agent_socket(Path::new(path), None) {
+                Ok(stream) => stream,
+                Err(e) => {
+                    if let Some(too_long) = socket_path_too_long(&e) {
+                        return Err(self.err_reply(
+                            2,
+                            "SOCKET_PATH_TOO_LONG",
+                            "usage",
+                            &too_long.to_string(),
+                            method,
+                            "none",
+                            false,
+                            "fos robot-docs guide",
+                            format,
+                            meta_full,
+                        ));
+                    }
+                    return Err(self.err_reply(
+                        7,
+                        "HOSTED_TRANSPORT_ERROR",
+                        "unavailable",
+                        &format!("could not connect to the selected lease service: {e}"),
+                        method,
+                        "none",
+                        true,
+                        "fos capabilities",
+                        format,
+                        meta_full,
+                    ));
+                }
             };
             self.embedding = "Hosted";
             exchange_lease(stream, &request)
@@ -4188,19 +4173,36 @@ impl FosRuntime {
                     meta_full,
                 );
             }
-            let Ok(stream) = UnixStream::connect(socket) else {
-                return self.err_reply(
-                    7,
-                    "HOSTED_TRANSPORT_ERROR",
-                    "unavailable",
-                    "could not connect before sending the request",
-                    method,
-                    "none",
-                    true,
-                    "fos capabilities",
-                    format,
-                    meta_full,
-                );
+            let stream = match connect_agent_socket(Path::new(socket), None) {
+                Ok(stream) => stream,
+                Err(e) => {
+                    if let Some(too_long) = socket_path_too_long(&e) {
+                        return self.err_reply(
+                            2,
+                            "SOCKET_PATH_TOO_LONG",
+                            "usage",
+                            &too_long.to_string(),
+                            method,
+                            "none",
+                            false,
+                            "fos robot-docs guide",
+                            format,
+                            meta_full,
+                        );
+                    }
+                    return self.err_reply(
+                        7,
+                        "HOSTED_TRANSPORT_ERROR",
+                        "unavailable",
+                        &format!("could not connect before sending the request: {e}"),
+                        method,
+                        "none",
+                        true,
+                        "fos capabilities",
+                        format,
+                        meta_full,
+                    );
+                }
             };
             self.embedding = "Hosted";
             exchange_lease(stream, &request)
@@ -4681,19 +4683,36 @@ impl FosRuntime {
                     meta_full,
                 );
             }
-            let Ok(stream) = UnixStream::connect(sock) else {
-                return self.err_reply(
-                    7,
-                    "HOSTED_TRANSPORT_ERROR",
-                    "unavailable",
-                    "could not connect before sending the revoke request",
-                    "lease.revoke",
-                    "none",
-                    true,
-                    "fos capabilities",
-                    format,
-                    meta_full,
-                );
+            let stream = match connect_agent_socket(Path::new(sock), None) {
+                Ok(stream) => stream,
+                Err(e) => {
+                    if let Some(too_long) = socket_path_too_long(&e) {
+                        return self.err_reply(
+                            2,
+                            "SOCKET_PATH_TOO_LONG",
+                            "usage",
+                            &too_long.to_string(),
+                            "lease.revoke",
+                            "none",
+                            false,
+                            "fos robot-docs guide",
+                            format,
+                            meta_full,
+                        );
+                    }
+                    return self.err_reply(
+                        7,
+                        "HOSTED_TRANSPORT_ERROR",
+                        "unavailable",
+                        &format!("could not connect before sending the revoke request: {e}"),
+                        "lease.revoke",
+                        "none",
+                        true,
+                        "fos capabilities",
+                        format,
+                        meta_full,
+                    );
+                }
             };
             self.embedding = "Hosted";
             exchange_lease(stream, &request)
@@ -4865,6 +4884,75 @@ impl FosRuntime {
 // Independent Renderers: TOON, JSON, Human (three projections of ONE value)
 // ---------------------------------------------------------------------------
 
+/// Characters that move the cursor, hide text, or alter visual reading order in a terminal.
+fn hides_terminal_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}')
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        )
+        || c >= '\u{e0000}'
+}
+
+/// Escape control, bidi, and invisible characters for human-readable terminal output.
+fn visible_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hides_terminal_char(c) {
+            out.push_str(&c.escape_unicode().to_string());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Escape control, C1, bidi, and invisible characters inside already-serialized JSON string
+/// literals as RFC 8259 `\uXXXX` (and UTF-16 surrogate pairs for non-BMP scalars) so JSON
+/// and quoted TOON scalars round-trip identically without emitting raw terminal controls.
+fn escape_json_controls(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    for c in json.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+                if hides_terminal_char(c) {
+                    let mut buf = [0u16; 2];
+                    for unit in c.encode_utf16(&mut buf) {
+                        out.push_str(&format!("\\u{unit:04x}"));
+                    }
+                } else {
+                    out.push(c);
+                }
+            } else if c == '\\' {
+                escaped = true;
+                out.push(c);
+            } else if c == '"' {
+                in_str = false;
+                out.push(c);
+            } else if hides_terminal_char(c) {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            } else {
+                out.push(c);
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if hides_terminal_char(c) {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn toon_scalar(v: &JsonValue) -> String {
     match v {
         JsonValue::Null => "null".to_string(),
@@ -4873,27 +4961,32 @@ fn toon_scalar(v: &JsonValue) -> String {
         JsonValue::Str(s) => {
             let needs_quote = s.is_empty()
                 || s.trim() != s
-                || s.chars().any(char::is_control)
+                || s.chars().any(hides_terminal_char)
                 || matches!(s.as_str(), "true" | "false" | "null")
                 || s.starts_with('-')
                 || s.contains([':', ',', '"', '\\', '[', ']', '{', '}'])
                 || s.parse::<f64>().is_ok();
             if needs_quote {
-                JsonValue::Str(s.clone()).to_canonical_string()
+                escape_json_controls(&JsonValue::Str(s.clone()).to_canonical_string())
             } else {
                 s.clone()
             }
         }
-        other => other.to_canonical_string(),
+        other => escape_json_controls(&other.to_canonical_string()),
     }
 }
 
 fn render_toon_obj(map: &BTreeMap<String, JsonValue>, indent: usize, out: &mut String) {
     let pad = " ".repeat(indent);
     for (k, v) in map {
+        let key_out = if k.chars().any(hides_terminal_char) {
+            escape_json_controls(&JsonValue::Str(k.clone()).to_canonical_string())
+        } else {
+            k.clone()
+        };
         match v {
             JsonValue::Object(sub) => {
-                out.push_str(&format!("{pad}{k}:\n"));
+                out.push_str(&format!("{pad}{key_out}:\n"));
                 render_toon_obj(sub, indent + 2, out);
             }
             JsonValue::Array(items) => {
@@ -4985,16 +5078,16 @@ fn render_toon_obj(map: &BTreeMap<String, JsonValue>, indent: usize, out: &mut S
                         out.push_str(&format!("  {code},{message},{}\n", cell("field")));
                     }
                 } else if items.is_empty() {
-                    out.push_str(&format!("{pad}{k}[0]:\n"));
+                    out.push_str(&format!("{pad}{key_out}[0]:\n"));
                 } else {
-                    out.push_str(&format!("{pad}{k}[{}]:\n", items.len()));
+                    out.push_str(&format!("{pad}{key_out}[{}]:\n", items.len()));
                     for item in items {
                         out.push_str(&format!("{pad}  - {}\n", toon_scalar(item)));
                     }
                 }
             }
             scalar => {
-                out.push_str(&format!("{pad}{k}: {}\n", toon_scalar(scalar)));
+                out.push_str(&format!("{pad}{key_out}: {}\n", toon_scalar(scalar)));
             }
         }
     }
@@ -5017,7 +5110,12 @@ pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
         .filter_map(|&name| Some((name, env.get(name)?)));
     match format {
         OutputFormat::Json => {
-            let fields = fields.map(|(name, v)| format!("\"{name}\":{}", v.to_canonical_string()));
+            let fields = fields.map(|(name, v)| {
+                format!(
+                    "\"{name}\":{}",
+                    escape_json_controls(&v.to_canonical_string())
+                )
+            });
             format!("{{{}}}", fields.collect::<Vec<_>>().join(","))
         }
         OutputFormat::Toon => {
@@ -5031,11 +5129,12 @@ pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
         OutputFormat::Human => {
             let mut out = String::new();
             let ok = env.get("ok").and_then(JsonValue::as_bool).unwrap_or(false);
-            let schema = env
-                .get("meta")
-                .and_then(|m| m.get("schema"))
-                .and_then(JsonValue::as_str)
-                .unwrap_or("unknown");
+            let schema = visible_terminal_text(
+                env.get("meta")
+                    .and_then(|m| m.get("schema"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("unknown"),
+            );
             out.push_str(&format!(
                 "STATUS: {} ({schema})\n",
                 if ok { "OK" } else { "ERROR" }
@@ -5047,44 +5146,61 @@ pub fn render_envelope(env: &JsonValue, format: OutputFormat) -> String {
             {
                 out.push_str("ID       | TARGET | HOLDER          | TOKEN | EXPIRES\n");
                 for row in leases {
-                    let id = row.get("id").and_then(JsonValue::as_str).unwrap_or("-");
-                    let target = row.get("target").and_then(JsonValue::as_str).unwrap_or("-");
-                    let h = row
-                        .get("holder")
-                        .and_then(|h| {
-                            if h.get("state").and_then(JsonValue::as_str) == Some("Known") {
-                                h.get("value").and_then(JsonValue::as_str)
-                            } else {
-                                h.get("state").and_then(JsonValue::as_str)
-                            }
-                        })
-                        .unwrap_or("Unknown");
-                    let tok = row.get("token").and_then(JsonValue::as_str).unwrap_or("-");
-                    let exp = row
-                        .get("expires")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("-");
+                    let id = visible_terminal_text(
+                        row.get("id").and_then(JsonValue::as_str).unwrap_or("-"),
+                    );
+                    let target = visible_terminal_text(
+                        row.get("target").and_then(JsonValue::as_str).unwrap_or("-"),
+                    );
+                    let h = visible_terminal_text(
+                        row.get("holder")
+                            .and_then(|h| {
+                                if h.get("state").and_then(JsonValue::as_str) == Some("Known") {
+                                    h.get("value").and_then(JsonValue::as_str)
+                                } else {
+                                    h.get("state").and_then(JsonValue::as_str)
+                                }
+                            })
+                            .unwrap_or("Unknown"),
+                    );
+                    let tok = visible_terminal_text(
+                        row.get("token").and_then(JsonValue::as_str).unwrap_or("-"),
+                    );
+                    let exp = visible_terminal_text(
+                        row.get("expires")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("-"),
+                    );
                     out.push_str(&format!(
                         "{id:<8} | {target:<6} | {h:<15} | {tok:<5} | {exp}\n"
                     ));
                     for name in ["path", "reason"] {
                         if let Some(value) = row.get(name) {
-                            out.push_str(&format!("  {name} = {}\n", value.to_canonical_string()));
+                            out.push_str(&format!(
+                                "  {name} = {}\n",
+                                escape_json_controls(&value.to_canonical_string())
+                            ));
                         }
                     }
                 }
             } else if let Some(err) = env.get("error") {
-                let code = err
-                    .get("code")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("ERROR");
-                let msg = err.get("message").and_then(JsonValue::as_str).unwrap_or("");
+                let code = visible_terminal_text(
+                    err.get("code")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("ERROR"),
+                );
+                let msg = visible_terminal_text(
+                    err.get("message").and_then(JsonValue::as_str).unwrap_or(""),
+                );
                 out.push_str(&format!("ERROR {code}: {msg}\n"));
                 for command in repair_commands(err).unwrap_or_default() {
-                    out.push_str(&format!("FIX: {command}\n"));
+                    out.push_str(&format!("FIX: {}\n", visible_terminal_text(command)));
                 }
             } else if let Some(data) = env.get("data") {
-                out.push_str(&format!("{}\n", data.to_canonical_string()));
+                out.push_str(&format!(
+                    "{}\n",
+                    escape_json_controls(&data.to_canonical_string())
+                ));
             }
             let warnings = env.get("warnings").and_then(JsonValue::as_array);
             for warning in warnings.unwrap_or_default() {
@@ -5175,8 +5291,13 @@ pub fn verify_cli_stream_with_options(
             "FOREIGN_EXIT_CODE: exit code {exit_code} is outside Appendix D.2"
         ));
     }
-    if matches!(format, OutputFormat::Json | OutputFormat::Toon) && stdout.contains('\x1b') {
-        return Err("ANSI_DECORATION_IN_ROBOT_MODE: ANSI escape found in robot stdout".to_string());
+    if matches!(format, OutputFormat::Json | OutputFormat::Toon)
+        && stdout.chars().any(|c| c != '\n' && hides_terminal_char(c))
+    {
+        return Err(
+            "ANSI_DECORATION_IN_ROBOT_MODE: control or invisible character found in robot stdout"
+                .to_string(),
+        );
     }
     match format {
         OutputFormat::Json => {

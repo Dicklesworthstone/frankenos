@@ -646,6 +646,79 @@ impl Type {
 }
 
 #[cfg(test)]
+impl Contract {
+    /// Where the `data` of a reply is not what the definition says, as a client that checks
+    /// it would see it.
+    pub(crate) fn misfit(&self, data: &JsonValue) -> Option<String> {
+        self.data
+            .misfit(&self.data_carried(data.clone(), Way::Out), "data")
+    }
+}
+
+#[cfg(test)]
+impl Type {
+    fn misfit(&self, value: &JsonValue, at: &str) -> Option<String> {
+        let text = value.as_str();
+        let fits = match self {
+            Self::Bool => value.as_bool().is_some(),
+            Self::U32 => value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
+            Self::U64 => text.is_some_and(|text| canonical(text).is_some()),
+            Self::Text | Self::Secret => text.is_some(),
+            Self::Name | Self::Hash => text.is_some_and(|text| !text.is_empty() && is_name(text)),
+            Self::RelPath | Self::Handle => text.is_some_and(|text| !text.is_empty()),
+            Self::Scalar => !matches!(value, JsonValue::Array(_) | JsonValue::Object(_)),
+            Self::Payload => true,
+            Self::List(item) => {
+                let Some(items) = value.as_array() else {
+                    return Some(format!("{at} is no list"));
+                };
+                let mut each = items.iter().enumerate();
+                return each.find_map(|(n, value)| item.misfit(value, &format!("{at}[{n}]")));
+            }
+            Self::Map(item) => {
+                let Some(named) = value.as_object() else {
+                    return Some(format!("{at} is no map"));
+                };
+                let mut each = named.iter();
+                return each.find_map(|(key, value)| item.misfit(value, &format!("{at}.{key}")));
+            }
+            Self::Record(params) => {
+                let Some(fields) = value.as_object() else {
+                    return Some(format!("{at} is no record"));
+                };
+                let more = |key: &&String| params.iter().all(|param| param.name != key.as_str());
+                if let Some(key) = fields.keys().find(more) {
+                    return Some(format!("{at}.{key} is not defined"));
+                }
+                return params.iter().find_map(|param| {
+                    let at = format!("{at}.{}", param.name);
+                    match fields.get(param.name) {
+                        None | Some(JsonValue::Null) => {
+                            param.required.then(|| format!("{at} is missing"))
+                        }
+                        Some(value) => param.ty.misfit(value, &at),
+                    }
+                });
+            }
+            // A text of somebody else is defined as such a value, and its mark is around it.
+            Self::Epistemic(of) => {
+                let Some(state) = value.get("state").and_then(JsonValue::as_str) else {
+                    return Some(format!("{at} does not say what is known"));
+                };
+                let known = value.get("value");
+                let inner = known.and_then(|v| v.get("untrusted")).or(known);
+                return match (state, inner) {
+                    ("Known", None) => Some(format!("{at} is known without a value")),
+                    (_, None) => None,
+                    (_, Some(inner)) => of.misfit(inner, at),
+                };
+            }
+        };
+        (!fits).then(|| format!("{at} is no {self:?}"))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::json::parse_json;

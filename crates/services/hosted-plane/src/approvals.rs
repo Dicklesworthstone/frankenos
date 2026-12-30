@@ -189,12 +189,13 @@ pub fn receipt_of_request(rec: &WitnessRecord) -> Option<JsonValue> {
 }
 
 /// The canonical Warden effect for revoking a live lease (`fos-lvb12`).
-/// Binds the exact `lease_id` and `fence_token` and shows `path` and `holder`,
-/// omitting the lease's `reason` (`fos-rf41`).
+/// Binds the exact `lease_id` and `fence_token` and shows `path` and `holder` in `details`,
+/// omitting the lease's `reason` (`fos-rf41`). Uses server-generated `lease_id` as `target`
+/// so free-text paths chosen by the holder never stand bare outside `details.path`.
 pub fn lease_revoke_effect(path: &str, lease_id: &str, fence_token: u64, holder: &str) -> Effect {
     Effect {
         method: LEASE_REVOKE.into(),
-        target: path.to_owned(),
+        target: lease_id.to_owned(),
         details: JsonValue::obj(vec![
             ("path", JsonValue::str_val(path)),
             ("lease_id", JsonValue::str_val(lease_id)),
@@ -512,7 +513,7 @@ impl ApprovalBroker {
         if spend.op_id != rec.op_id
             || spend.principal != rec.principal
             || spend.method != LEASE_REVOKE
-            || spend.target != path
+            || (spend.target != lease_id && spend.target != path)
         {
             return Err(damaged(format!(
                 "spent approval `{aid}` does not match this lease.revoke operation"
@@ -540,7 +541,12 @@ impl ApprovalBroker {
             )));
         }
         let expected = lease_revoke_effect(&path, &lease_id, fence_token, &holder);
-        if ch.effect.as_ref() != Some(&expected) {
+        let legacy_expected = Effect {
+            method: LEASE_REVOKE.into(),
+            target: path.clone(),
+            details: expected.details.clone(),
+        };
+        if ch.effect.as_ref() != Some(&expected) && ch.effect.as_ref() != Some(&legacy_expected) {
             return Err(damaged(format!(
                 "approval `{aid}` does not bind this exact lease, fence token, path, and holder"
             )));

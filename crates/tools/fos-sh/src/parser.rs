@@ -691,8 +691,9 @@ fn lex_brace_param(
     Err(ParseError::UnterminatedBraceVar { pos: start })
 }
 
-/// Scan `$(...)` balancing nested `$(...)`, `( ... )`, `'...'`, `"..."`, and `\` escapes.
-/// Ensures quoted `)` or `|` inside `'...'` or `"..."` NEVER prematurely terminates `$(...)`!
+/// Scan `$(...)` balancing nested `$(...)`, `${...}`, `( ... )`, `'...'`, `"..."`, and `\` escapes.
+/// Ensures quoted `)` or `|` inside `'...'`, `"..."`, `${...}`, or `#` comments NEVER prematurely
+/// terminates `$(...)`!
 fn scan_cmd_subst(
     input: &str,
     dollar_pos: usize,
@@ -708,6 +709,7 @@ fn scan_cmd_subst(
     let content_start = dollar_pos + 2;
     let mut i = content_start;
     let mut paren_depth: usize = 1;
+    let mut at_word_start = true;
 
     while i < bytes.len() {
         match bytes[i] {
@@ -722,10 +724,12 @@ fn scan_cmd_subst(
                     return Err(ParseError::UnterminatedSingleQuote { pos: sq_start });
                 }
                 i += 1;
+                at_word_start = false;
             }
             b'"' => {
-                // Double-quoted string inside substitution — may itself contain nested $(...)!
+                // Double-quoted string inside substitution — may itself contain nested $(...) or ${...}!
                 i = skip_double_quoted_in_subst(input, i, depth + paren_depth)?;
+                at_word_start = false;
             }
             b'\\' => {
                 if i + 1 < bytes.len() {
@@ -734,13 +738,21 @@ fn scan_cmd_subst(
                 } else {
                     i += 1;
                 }
+                at_word_start = false;
             }
-            b'#' if i == content_start
-                || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b';' | b'(') =>
-            {
+            b'#' if at_word_start => {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                let (_, next_i) = scan_cmd_subst(input, i, depth + paren_depth)?;
+                i = next_i;
+                at_word_start = false;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = skip_brace_param_in_subst(input, i, false, depth + paren_depth)?;
+                at_word_start = false;
             }
             b'(' => {
                 paren_depth += 1;
@@ -751,6 +763,7 @@ fn scan_cmd_subst(
                     });
                 }
                 i += 1;
+                at_word_start = true;
             }
             b')' => {
                 paren_depth -= 1;
@@ -758,9 +771,15 @@ fn scan_cmd_subst(
                     return Ok((input[content_start..i].to_string(), i + 1));
                 }
                 i += 1;
+                at_word_start = true;
+            }
+            b if is_word_delimiter(b) => {
+                i += 1;
+                at_word_start = true;
             }
             _ => {
                 i += 1;
+                at_word_start = false;
             }
         }
     }
@@ -783,10 +802,9 @@ fn skip_double_quoted_in_subst(
     while i < bytes.len() {
         match bytes[i] {
             b'"' => return Ok(i + 1),
-            b'\\' => {
-                if i + 1 < bytes.len() {
-                    let ch = input[i + 1..].chars().next().unwrap_or('\0');
-                    i += 1 + ch.len_utf8();
+            b'\\' if i + 1 < bytes.len() => {
+                if matches!(bytes[i + 1], b'"' | b'\\' | b'$' | b'`' | b'\n') {
+                    i += 2;
                 } else {
                     i += 1;
                 }
@@ -795,12 +813,74 @@ fn skip_double_quoted_in_subst(
                 let (_, next_i) = scan_cmd_subst(input, i, depth + 1)?;
                 i = next_i;
             }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
+                i = skip_brace_param_in_subst(input, i, true, depth + 1)?;
+            }
             _ => {
                 i += 1;
             }
         }
     }
     Err(ParseError::UnterminatedDoubleQuote { pos: quote_pos })
+}
+
+fn skip_brace_param_in_subst(
+    input: &str,
+    dollar_pos: usize,
+    in_double_quotes: bool,
+    depth: usize,
+) -> Result<usize, ParseError> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(ParseError::UnexpectedToken {
+            expected: "bounded parameter expansion nesting".into(),
+            found: format!("nesting depth > {MAX_PARSE_DEPTH}"),
+        });
+    }
+    let bytes = input.as_bytes();
+    let mut i = dollar_pos + 2;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'}' => return Ok(i + 1),
+            b'\'' if !in_double_quotes => {
+                let sq_start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(ParseError::UnterminatedSingleQuote { pos: sq_start });
+                }
+                i += 1;
+            }
+            b'"' => {
+                i = skip_double_quoted_in_subst(input, i, depth + 1)?;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                let next = bytes[i + 1];
+                if next == b'\n' {
+                    i += 2;
+                } else if !in_double_quotes {
+                    let ch = input[i + 1..].chars().next().unwrap_or('\0');
+                    i += 1 + ch.len_utf8();
+                } else if matches!(next, b'"' | b'\\' | b'$' | b'`' | b'}') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
+                let (_, next_i) = scan_cmd_subst(input, i, depth + 1)?;
+                i = next_i;
+            }
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
+                i = skip_brace_param_in_subst(input, i, in_double_quotes, depth + 1)?;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Err(ParseError::UnterminatedBraceVar { pos: dollar_pos })
 }
 
 struct Parser {

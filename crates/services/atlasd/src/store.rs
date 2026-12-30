@@ -289,11 +289,16 @@ impl Store {
     /// Moves what a copy in a file has in its log into the database, and makes it last.
     pub fn checkpoint(&self) -> Result<(), StoreError> {
         let rows = self.query("PRAGMA wal_checkpoint(PASSIVE)")?;
-        // Busy, frames in the log, frames moved.
+        // Busy, frames in the log, frames moved; non-WAL DBs report `[-1, -1]`.
         match rows.as_slice() {
-            [row] if row.len() == 3 && row[0] == SqliteValue::Integer(0) && row[1] == row[2] => {
-                Ok(())
-            }
+            [row] => match row.as_slice() {
+                [
+                    SqliteValue::Integer(0),
+                    SqliteValue::Integer(log),
+                    SqliteValue::Integer(moved),
+                ] if *log >= 0 && *log == *moved => Ok(()),
+                _ => Err(StoreError::Unusable(format!("a checkpoint said {rows:?}"))),
+            },
             other => Err(StoreError::Unusable(format!("a checkpoint said {other:?}"))),
         }
     }
@@ -586,6 +591,9 @@ impl Store {
         time: Duration,
         take: impl FnMut(Row) -> bool,
     ) -> Result<Vec<String>, StoreError> {
+        if let Some(why) = &self.broken {
+            return Err(StoreError::Unusable(why.clone()));
+        }
         let name = "query_only";
         self.run("PRAGMA query_only = ON", &[])?;
         let held = self.query("PRAGMA query_only");
@@ -611,6 +619,9 @@ impl Store {
         time: Duration,
         mut take: impl FnMut(Row) -> bool,
     ) -> Result<Vec<String>, StoreError> {
+        if time.is_zero() {
+            return Err(StoreError::Cancelled);
+        }
         let db = self.db.as_async();
         let (cx, relay) = db.root_cx().create_child_with_local_cancel_relay();
         let _bound = db.bind_operation_cx(&cx);
@@ -874,6 +885,29 @@ mod tests {
                 .unwrap_err()
                 .kind(),
             "gap"
+        );
+    }
+
+    #[test]
+    fn select_params_refuses_broken_store_without_running_pragmas() {
+        let mut store = Store::new(&FIXTURE).unwrap();
+        // Simulate a store previously marked broken after `PRAGMA query_only = OFF` failed.
+        store.run("PRAGMA query_only = ON", &[]).unwrap();
+        store.broken = Some("it stays read-only: prior failure".to_owned());
+
+        let err = store
+            .select("SELECT 1", Duration::from_secs(1), |_| true)
+            .expect_err("broken store must refuse select");
+        assert!(
+            matches!(err, StoreError::Unusable(ref why) if why == "it stays read-only: prior failure"),
+            "expected Unusable with prior broken reason, got {err:?}"
+        );
+        // `select_params` must return before touching `PRAGMA query_only`, leaving it ON (1).
+        let rows = block_on(store.db.as_async().query("PRAGMA query_only")).unwrap();
+        assert_eq!(
+            rows[0].values(),
+            &[SqliteValue::Integer(1)],
+            "select_params on a broken store must not toggle PRAGMA query_only"
         );
     }
 }

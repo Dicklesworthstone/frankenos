@@ -17,10 +17,6 @@ use fsqlite_types::cx::LocalCancelRelay;
 use crate::query::{self, Limits};
 use crate::store::{Cut, Row, Schema, Step, Store, StoreError};
 
-/// The stack of a copy's thread, as large as that of a main thread. The engine overflows the
-/// 2 MiB that Rust gives to other threads.
-const STACK: usize = 8 << 20;
-
 /// Runs ahead of each statement of a batch and may cancel it.
 pub type Watch = Box<dyn FnMut(usize, &LocalCancelRelay) + Send>;
 
@@ -145,18 +141,23 @@ struct AliveGuard<'a> {
 
 impl Drop for AliveGuard<'_> {
     fn drop(&mut self) {
-        let mut copies = self
-            .pool
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let copy = &mut copies[self.id];
-        copy.alive = false;
-        copy.running = false;
-        copy.running_mutation = false;
-        // Drop any queued jobs so callers blocked on `done` observe `Disconnected` immediately.
-        copy.queue.clear();
-        self.pool.slot_changed.notify_all();
+        let dropped_jobs = {
+            let mut copies = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let copy = &mut copies[self.id];
+            copy.alive = false;
+            copy.running = false;
+            copy.running_mutation = false;
+            // Move queued jobs out before dropping so their `Watch` destructors never run
+            // while `pool.state` is held.
+            let jobs = std::mem::take(&mut copy.queue);
+            self.pool.slot_changed.notify_all();
+            jobs
+        };
+        drop(dropped_jobs);
     }
 }
 
@@ -411,7 +412,7 @@ impl Replica {
         let worker_pool = Arc::clone(&pool);
         let thread = thread::Builder::new()
             .name(format!("atlas-copy-{id}"))
-            .stack_size(STACK)
+            .stack_size(query::STACK)
             .spawn(move || serve(schema, id, &worker_pool, &ready))
             .map_err(|error| StoreError::Unusable(format!("no thread: {error}")))?;
         let copy = Self {

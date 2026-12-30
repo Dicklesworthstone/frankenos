@@ -971,6 +971,8 @@ fn verify_ffsd_unix_socket_backend() {
         let handle = thread::spawn(move || {
             let mut vol = Ext4Volume::open_file(&img).expect("open ext4");
             let mut durable_seq = 0u64;
+            let mut next_lease_id = 1u64;
+            let mut leases: BTreeMap<u64, (String, String)> = BTreeMap::new();
             let mut cancelled: BTreeSet<String> = BTreeSet::new();
             let mut seen_ops: BTreeMap<String, (String, String)> = BTreeMap::new();
             for conn in listener.incoming() {
@@ -1290,12 +1292,83 @@ fn verify_ffsd_unix_socket_backend() {
                                     ("durable_seq", JsonVal::Int(durable_seq as i64)),
                                 ]),
                             },
+                            "lease_acquire" => {
+                                let reason =
+                                    req.get("reason").and_then(JsonVal::as_str).unwrap_or("");
+                                let overlap = leases.values().any(|(_, lp)| {
+                                    lp == "/"
+                                        || path == "/"
+                                        || lp == path
+                                        || lp.starts_with(&format!("{path}/"))
+                                        || path.starts_with(&format!("{lp}/"))
+                                });
+                                if overlap {
+                                    JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(false)),
+                                        ("code", JsonVal::s("LEASE_CONFLICT")),
+                                        ("message", JsonVal::s("overlapping active lease")),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ])
+                                } else {
+                                    let lid = next_lease_id;
+                                    next_lease_id += 1;
+                                    leases.insert(lid, (client_id.to_string(), path.to_string()));
+                                    JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(true)),
+                                        ("op", JsonVal::s("lease_acquire")),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                        ("lease_id", JsonVal::Int(lid as i64)),
+                                        ("token", JsonVal::s(&format!("e1:g{mount_gen}:s{lid}"))),
+                                        ("holder", JsonVal::s(client_id)),
+                                        ("path", JsonVal::s(path)),
+                                        ("reason", JsonVal::s(reason)),
+                                        ("live", JsonVal::Bool(true)),
+                                        ("replayed", JsonVal::Bool(false)),
+                                    ])
+                                }
+                            }
+                            "lease_release" => {
+                                let lid = req
+                                    .get("lease_id")
+                                    .and_then(JsonVal::as_i64)
+                                    .map(|v| v as u64);
+                                match lid.and_then(|id| leases.get(&id).map(|(h, _)| (id, h))) {
+                                    None => JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(false)),
+                                        ("code", JsonVal::s("LEASE_NOT_FOUND")),
+                                        ("message", JsonVal::s("lease not found")),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ]),
+                                    Some((_, holder)) if holder != client_id => JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(false)),
+                                        ("code", JsonVal::s("PERMISSION_DENIED")),
+                                        ("message", JsonVal::s("lease owned by another client")),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ]),
+                                    Some((id, _)) => {
+                                        leases.remove(&id);
+                                        JsonVal::obj(vec![
+                                            ("ok", JsonVal::Bool(true)),
+                                            ("op", JsonVal::s("lease_release")),
+                                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                            ("lease_id", JsonVal::Int(id as i64)),
+                                            ("released", JsonVal::Bool(true)),
+                                        ])
+                                    }
+                                }
+                            }
                             "cancel_client" => {
                                 let tgt = req
                                     .get("target_client")
                                     .and_then(JsonVal::as_str)
                                     .unwrap_or(client_id);
                                 cancelled.insert(tgt.to_string());
+                                leases.retain(|_, (holder, _)| holder != tgt);
                                 JsonVal::obj(vec![
                                     ("ok", JsonVal::Bool(true)),
                                     ("op", JsonVal::s("cancel_client")),
@@ -5141,6 +5214,46 @@ fn fos_all_leaves_three_case_contract_table() {
             "[baseline-ok] `{}` failed: out={:?} err={:?}",
             case.cmd, ok_res.stdout, ok_res.stderr
         );
+        const READ_ONLY_LEAF_CMDS: &[&str] = &[
+            "fos service list",
+            "fos service status svc",
+            "fos service token svc",
+            "fos service ping svc",
+            "echo tok | fos service check-auth svc",
+            "fos image list",
+            "fos op status operator op-1",
+            "fos atlas query",
+            "fos lease list",
+            "fos compare",
+            "fos doctor",
+            "fos approval status op1",
+            "fos secret list",
+            "fos secret export-raw s1",
+            "fos confinement",
+            "fos config get",
+            "fos config views",
+            "fos config import-view hosts data",
+            "fos audit checkpoint",
+            "fos audit use-cert alice",
+            "fos audit non-use-cert alice /sec",
+            "fos crash list",
+            "fos crash view c1",
+            "fos crash open-harvest c1",
+            "fos graph query n1 --scope public",
+            "fos identity password-login root",
+            "fos identity may-approve k1",
+            "fos anchor as-of 1",
+            "fos anchor verify a1",
+            "fos anchor export-verify",
+            "fos exposure status",
+            "fos capsule",
+        ];
+        let is_read_only = READ_ONLY_LEAF_CMDS.contains(&case.cmd);
+        let (exp_exit, exp_code, exp_class, exp_wrote) = if is_read_only {
+            (14, "MALFORMED_REPLY", "integrity", "none")
+        } else {
+            (11, "OUTCOME_UNKNOWN", "unknown_outcome", "unknown")
+        };
         for field in case.required {
             let mut dropped = case.data.clone();
             remove_json_path(&mut dropped, field);
@@ -5148,15 +5261,15 @@ fn fos_all_leaves_three_case_contract_table() {
             let bad_txt = on.eval_script(case.cmd).expect("eval missing field txt");
             assert_eq!(
                 (bad_txt.exit_code, bad_txt.stdout.as_str()),
-                (14, ""),
-                "[missing {field}] `{}` must exit 14 with empty stdout, got err={:?}",
+                (exp_exit, ""),
+                "[missing {field}] `{}` must exit {exp_exit} with empty stdout, got err={:?}",
                 case.cmd,
                 bad_txt.stderr
             );
             let leaf_name = field.rsplit('.').next().unwrap_or(field);
             assert!(
-                bad_txt.stderr.contains("MALFORMED_REPLY") && bad_txt.stderr.contains(leaf_name),
-                "[missing {field}] `{}` stderr must name MALFORMED_REPLY and `{leaf_name}`: {:?}",
+                bad_txt.stderr.contains(exp_code) && bad_txt.stderr.contains(leaf_name),
+                "[missing {field}] `{}` stderr must name {exp_code} and `{leaf_name}`: {:?}",
                 case.cmd,
                 bad_txt.stderr
             );
@@ -5164,8 +5277,8 @@ fn fos_all_leaves_three_case_contract_table() {
                 .eval_script(&format!("{} --json", case.cmd))
                 .expect("eval missing field json");
             assert_eq!(
-                bad_json.exit_code, 14,
-                "[missing {field} --json] `{}` must exit 14, got out={:?} err={:?}",
+                bad_json.exit_code, exp_exit,
+                "[missing {field} --json] `{}` must exit {exp_exit}, got out={:?} err={:?}",
                 case.cmd, bad_json.stdout, bad_json.stderr
             );
             let env = parse_json(bad_json.stdout.trim()).expect("parse refusal json");
@@ -5173,6 +5286,42 @@ fn fos_all_leaves_three_case_contract_table() {
                 env.get("ok"),
                 Some(&JsonVal::Bool(false)),
                 "[missing {field} --json] `{}` must emit ok:false: {}",
+                case.cmd,
+                bad_json.stdout
+            );
+            assert_eq!(
+                env.get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(JsonVal::as_str),
+                Some(exp_code),
+                "[missing {field} --json] `{}` wrong error.code: {}",
+                case.cmd,
+                bad_json.stdout
+            );
+            assert_eq!(
+                env.get("error")
+                    .and_then(|e| e.get("class"))
+                    .and_then(JsonVal::as_str),
+                Some(exp_class),
+                "[missing {field} --json] `{}` wrong error.class: {}",
+                case.cmd,
+                bad_json.stdout
+            );
+            assert_eq!(
+                env.get("error")
+                    .and_then(|e| e.get("wrote"))
+                    .and_then(JsonVal::as_str),
+                Some(exp_wrote),
+                "[missing {field} --json] `{}` wrong error.wrote: {}",
+                case.cmd,
+                bad_json.stdout
+            );
+            assert_eq!(
+                env.get("error")
+                    .and_then(|e| e.get("retryable"))
+                    .and_then(JsonVal::as_bool),
+                Some(false),
+                "[missing {field} --json] `{}` wrong error.retryable: {}",
                 case.cmd,
                 bad_json.stdout
             );
@@ -6685,13 +6834,17 @@ os.close(m)
             .expect("crash_id from service.fault")
             .to_string()
     };
-    verify_fos_method(
-        "crash.seal-core",
-        &format!("echo ykkdu-core-key | fos crash seal-core {crash_id}"),
-        &format!("echo ykkdu-core-key | fos crash seal-core {crash_id} --json"),
-        &[],
-        false,
-    );
+    {
+        let base = format!("echo ykkdu-core-key | fos crash seal-core {crash_id}");
+        let ap = approve_cmd(&base);
+        verify_fos_method(
+            "crash.seal-core",
+            &format!("{base} --require-approval {ap}"),
+            &format!("{base} --require-approval {ap} --json"),
+            &[],
+            false,
+        );
+    }
     verify_fos_method(
         "crash.harvest",
         "fos crash harvest --slot slot-a",
@@ -6946,13 +7099,17 @@ os.close(m)
 
     // 12. Workspace subsystem (budget.carve, lease.acquire, edit, undo, lease.release,
     //     fork, fork.edit, promote, discard, swarm.run)
-    verify_fos_method(
-        "workspace.budget.carve",
-        "fos budget carve alice 40",
-        "fos budget carve alice 40 --json",
-        &[],
-        false,
-    );
+    {
+        let base = "fos budget carve alice 40";
+        let ap = approve_cmd(base);
+        verify_fos_method(
+            "workspace.budget.carve",
+            &format!("{base} --require-approval {ap}"),
+            &format!("{base} --require-approval {ap} --json"),
+            &[],
+            false,
+        );
+    }
     verify_fos_method(
         "workspace.lease.acquire",
         "fos lease acquire alice src/a.txt",
@@ -8408,6 +8565,7 @@ fn fos_ykkdu_point1_command_table_rejects_bogus_dry_run_and_approval() {
     sh.set_nerve_socket(server.sock.clone());
 
     let mut bogus_refused = 0usize;
+    let mut bogus_unnamed = 0usize;
     let mut dry_run_supported = 0usize;
     let mut dry_run_refused = 0usize;
     let mut approval_refused = 0usize;
@@ -8417,7 +8575,8 @@ fn fos_ykkdu_point1_command_table_rejects_bogus_dry_run_and_approval() {
         let (tmpl, uses_ph) = sample_for(spec);
         let name = spec.display_name();
 
-        // (a) Unknown option `--bogus` must exit 2, name `--bogus`, print usage, send 0 requests.
+        // (a) Unknown option `--bogus` must exit 2, print usage, send 0 requests. The refusal names
+        //     it, except for a command that takes a secret: there the word could be one.
         let before = req_count.load(Ordering::SeqCst);
         let r_bogus = sh
             .eval_script(&with_flag(&tmpl, uses_ph, "--bogus"))
@@ -8427,11 +8586,15 @@ fn fos_ykkdu_point1_command_table_rejects_bogus_dry_run_and_approval() {
             "{name} --bogus must exit 2, got {} out={:?} err={:?}",
             r_bogus.exit_code, r_bogus.stdout, r_bogus.stderr
         );
+        let takes_secret = spec.secret_positional_guard.is_some();
         assert!(
-            r_bogus.stderr.contains("--bogus") && r_bogus.stderr.contains("usage:"),
-            "{name} --bogus must name --bogus and print usage: {:?}",
+            r_bogus.stderr.contains("--bogus") != takes_secret
+                && (!takes_secret || r_bogus.stderr.contains(": unknown option\n"))
+                && r_bogus.stderr.contains("usage:"),
+            "{name} --bogus must print usage, and name --bogus unless it takes a secret: {:?}",
             r_bogus.stderr
         );
+        bogus_unnamed += usize::from(takes_secret);
         assert_eq!(
             req_count.load(Ordering::SeqCst),
             before,
@@ -8597,9 +8760,10 @@ fn fos_ykkdu_point1_command_table_rejects_bogus_dry_run_and_approval() {
     }
 
     assert_eq!(bogus_refused, FOS_COMMANDS.len());
+    assert_eq!(bogus_unnamed, 8);
     assert_eq!(dry_run_supported + dry_run_refused, FOS_COMMANDS.len());
-    assert_eq!(dry_run_supported, 23);
-    assert_eq!(approval_refused, 78);
+    assert_eq!(dry_run_supported, 25);
+    assert_eq!(approval_refused, 76);
     assert!(forgotten_values > 40, "{forgotten_values}");
 
     // 3. `fos secret rotate --dry-run` without `--expected-version` sends `secret.list` WITHOUT
@@ -8907,7 +9071,7 @@ fn fos_ykkdu_point2_negative_and_contradictory_booleans_refuse() {
         );
     }
 
-    // 3. `fos crash unlock-vault` returning `vault_unlocked: false` and `lock-vault` returning `true` => exit 14
+    // 3. `fos crash unlock-vault` returning `vault_unlocked: false` and `lock-vault` returning `true` => exit 11 (`OUTCOME_UNKNOWN`)
     *reply_data.lock().unwrap() = JsonVal::obj(vec![
         ("vault_unlocked", JsonVal::Bool(false)),
         ("external_egress_bytes", JsonVal::Int(0)),
@@ -8915,8 +9079,8 @@ fn fos_ykkdu_point2_negative_and_contradictory_booleans_refuse() {
     check_both(
         &mut sh,
         "echo vkey | fos crash unlock-vault",
-        14,
-        "MALFORMED_REPLY",
+        11,
+        "OUTCOME_UNKNOWN",
         "vault_unlocked",
     );
     *reply_data.lock().unwrap() = JsonVal::obj(vec![
@@ -8926,8 +9090,8 @@ fn fos_ykkdu_point2_negative_and_contradictory_booleans_refuse() {
     check_both(
         &mut sh,
         "fos crash lock-vault",
-        14,
-        "MALFORMED_REPLY",
+        11,
+        "OUTCOME_UNKNOWN",
         "vault_unlocked",
     );
 
@@ -9681,11 +9845,16 @@ fn fos_ykkdu_point4_strict_field_validation_and_secret_rotate_guard() {
         .eval_script("fos config views --zone z1")
         .expect("config views with zone missing synced_zone");
     assert_eq!(
-        cv_with_zone.exit_code, 14,
-        "config views --zone missing synced_zone must exit 14: out={:?} err={:?}",
+        cv_with_zone.exit_code, 11,
+        "config views --zone missing synced_zone must exit 11: out={:?} err={:?}",
         cv_with_zone.stdout, cv_with_zone.stderr
     );
-    assert!(cv_with_zone.stderr.contains("MALFORMED_REPLY"));
+    assert!(
+        cv_with_zone.stderr.contains("OUTCOME_UNKNOWN")
+            && cv_with_zone.stderr.contains("synced_zone"),
+        "err={:?}",
+        cv_with_zone.stderr
+    );
 
     // 4. `fos secret rotate` sends ZERO `secret.rotate` requests if `secret.list` has any malformed row.
     for bad_list in [Mode::SecretListMalformedRow, Mode::SecretListBadVersionRow] {
@@ -9815,8 +9984,8 @@ fn fos_ykkdu_point5_json_refusals_and_zone_create_malformed_exit_14() {
         }
     }
 
-    // 3. `fos zone create --image` with malformed `oci.materialize` replies MUST exit 14
-    //    (`MALFORMED_REPLY`) and create NO zone.
+    // 3. `fos zone create --image` with malformed `oci.materialize` replies MUST exit 11
+    //    (`OUTCOME_UNKNOWN`, naming the bad field) and create NO zone.
     let valid_digest = format!("blake3:{}", "aa".repeat(32));
     let malformed_cases = [
         (
@@ -9849,13 +10018,13 @@ fn fos_ykkdu_point5_json_refusals_and_zone_create_malformed_exit_14() {
             .eval_script(&format!("fos zone create {zname} --image img:1"))
             .expect("zone create malformed");
         assert_eq!(
-            r.exit_code, 14,
-            "case `{label}` must exit 14, got {} out={:?} err={:?}",
+            r.exit_code, 11,
+            "case `{label}` must exit 11, got {} out={:?} err={:?}",
             r.exit_code, r.stdout, r.stderr
         );
         assert!(
-            r.stderr.contains("MALFORMED_REPLY"),
-            "case `{label}` stderr must contain MALFORMED_REPLY: {:?}",
+            r.stderr.contains("OUTCOME_UNKNOWN"),
+            "case `{label}` stderr must contain OUTCOME_UNKNOWN: {:?}",
             r.stderr
         );
         let st = sh
@@ -10524,8 +10693,8 @@ fn fos_ykkdu_table_cross_checked_against_plane_methods_table() {
     }
 
     assert_eq!(FOS_COMMANDS.len(), 104);
-    assert_eq!(dry_supported, 23);
-    assert_eq!(approval_supported, 26);
+    assert_eq!(dry_supported, 25);
+    assert_eq!(approval_supported, 28);
 }
 
 #[test]
@@ -12304,10 +12473,16 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
     };
 
     let assert_malformed_both = |sh: &mut ShellState, cmd: &str, label: &str| {
+        let is_read = cmd.starts_with("fos mail inbox") || cmd.starts_with("fos mail events");
+        let (exp_exit, exp_code, exp_class, exp_wrote) = if is_read {
+            (14, "MALFORMED_REPLY", "integrity", "none")
+        } else {
+            (11, "OUTCOME_UNKNOWN", "unknown_outcome", "unknown")
+        };
         let txt = sh.eval_script(cmd).expect("eval malformed text");
         assert_eq!(
-            txt.exit_code, 14,
-            "[{label}] `{cmd}` text must exit 14, got {} out={:?} err={:?}",
+            txt.exit_code, exp_exit,
+            "[{label}] `{cmd}` text must exit {exp_exit}, got {} out={:?} err={:?}",
             txt.exit_code, txt.stdout, txt.stderr
         );
         assert!(
@@ -12316,8 +12491,8 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
             txt.stdout
         );
         assert!(
-            txt.stderr.contains("MALFORMED_REPLY"),
-            "[{label}] malformed text stderr missing MALFORMED_REPLY: {:?}",
+            txt.stderr.contains(exp_code),
+            "[{label}] malformed text stderr missing {exp_code}: {:?}",
             txt.stderr
         );
 
@@ -12325,8 +12500,8 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
             .eval_script(&format!("{cmd} --json"))
             .expect("eval malformed json");
         assert_eq!(
-            js.exit_code, 14,
-            "[{label}] `{cmd} --json` must exit 14, got {} out={:?} err={:?}",
+            js.exit_code, exp_exit,
+            "[{label}] `{cmd} --json` must exit {exp_exit}, got {} out={:?} err={:?}",
             js.exit_code, js.stdout, js.stderr
         );
         assert!(
@@ -12340,7 +12515,25 @@ fn fos_lvb12_1_mail_fake_plane_contract_and_safety() {
             env.get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(JsonVal::as_str),
-            Some("MALFORMED_REPLY")
+            Some(exp_code)
+        );
+        assert_eq!(
+            env.get("error")
+                .and_then(|e| e.get("class"))
+                .and_then(JsonVal::as_str),
+            Some(exp_class)
+        );
+        assert_eq!(
+            env.get("error")
+                .and_then(|e| e.get("wrote"))
+                .and_then(JsonVal::as_str),
+            Some(exp_wrote)
+        );
+        assert_eq!(
+            env.get("error")
+                .and_then(|e| e.get("retryable"))
+                .and_then(JsonVal::as_bool),
+            Some(false)
         );
     };
 
@@ -15334,23 +15527,29 @@ fn fos_fix12_1b_false_integrity_flags_exit_14() {
         );
     }
 
-    // Unrecognized `config.trial.eval` outcome remains MALFORMED_REPLY (exit 14, ok: false).
+    // Unrecognized `config.trial.eval` outcome after mutation exits 11 (OUTCOME_UNKNOWN, ok: false).
     let te_txt = sh
         .eval_script("fos config trial-eval --confirm")
         .expect("trial-eval bad txt");
     assert_eq!(
         (te_txt.exit_code, te_txt.stdout.as_str()),
-        (14, ""),
+        (11, ""),
         "err={:?}",
         te_txt.stderr
     );
-    assert!(te_txt.stderr.contains("MALFORMED_REPLY"));
+    assert!(te_txt.stderr.contains("OUTCOME_UNKNOWN") && te_txt.stderr.contains("outcome"));
     let te_js = sh
         .eval_script("fos config trial-eval --confirm --json")
         .expect("trial-eval bad json");
-    assert_eq!(te_js.exit_code, 14, "out={:?}", te_js.stdout);
+    assert_eq!(te_js.exit_code, 11, "out={:?}", te_js.stdout);
     let env = parse_json(te_js.stdout.trim()).expect("parse trial-eval bad json");
     assert_eq!(env.get("ok"), Some(&JsonVal::Bool(false)));
+    assert_eq!(
+        env.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonVal::as_str),
+        Some("OUTCOME_UNKNOWN")
+    );
 }
 
 #[test]
@@ -15995,12 +16194,12 @@ fn fos_fix12_item2_dry_run_effect_preview_and_plane_values() {
         let r = sh.eval_script(cmd).expect("missing plane field");
         assert_eq!(
             (r.exit_code, r.stdout.as_str()),
-            (14, ""),
+            (11, ""),
             "`{cmd}` err={:?}",
             r.stderr
         );
         assert!(
-            r.stderr.contains("MALFORMED_REPLY"),
+            r.stderr.contains("OUTCOME_UNKNOWN"),
             "`{cmd}` err={:?}",
             r.stderr
         );
@@ -16234,9 +16433,9 @@ fn fos_fix12_item2_ffsd_malformed_watch_and_lease_exit_14() {
                 )
             } else if op == "lease_acquire" {
                 if cur == "lease_acq_bad_type" {
-                    r#"{"ok":true,"op":"lease_acquire","mount_gen":7,"durable_seq":1,"lease_id":1,"token":"t1","holder":"p5-client","path":"/a","reason":123}"#.to_string()
+                    r#"{"ok":true,"op":"lease_acquire","mount_gen":7,"durable_seq":1,"lease_id":1,"token":"t1","holder":"p5-client","path":"/a","live":true,"reason":123}"#.to_string()
                 } else {
-                    r#"{"ok":true,"op":"lease_acquire","mount_gen":7,"durable_seq":1,"lease_id":1,"token":"t1","holder":"p5-client","path":"/a"}"#.to_string()
+                    r#"{"ok":true,"op":"lease_acquire","mount_gen":7,"durable_seq":1,"lease_id":1,"token":"t1","holder":"p5-client","path":"/a","live":true}"#.to_string()
                 }
             } else if op == "lease_list" {
                 r#"{"ok":true,"op":"lease_list","mount_gen":7,"durable_seq":1,"leases":[{"lease_id":1,"token":"t1","holder":"p5-client","path":"/a"}]}"#.to_string()
@@ -16460,7 +16659,7 @@ fn fos_3a9uy_touch_on_an_image_changes_only_the_times_of_the_inode() {
 }
 
 /// Writing an existing file through `Ext4Volume::write_file` must preserve every unknown inode
-/// byte (extended times, project id, checksums, ACLs, inline attributes), and `open_bytes` must
+/// byte (extended times, project id, checksums, inline attributes), and `open_bytes` must
 /// refuse non-256 inode sizes (including 128-byte images not tested against a real image).
 #[test]
 fn fos_3a9uy_write_file_preserves_unknown_inode_bytes_and_refuses_non_256() {
@@ -16480,7 +16679,7 @@ fn fos_3a9uy_write_file_preserves_unknown_inode_bytes_and_refuses_non_256() {
         0x24..0x28,  // osd1
         0x30..0x34,  // eh_generation
         0x40..0x64,  // unused inline extent slots
-        0x64..0x6C,  // i_generation + i_file_acl_lo
+        0x64..0x68,  // i_generation (`0x68..0x6C` is `i_file_acl_lo`, refused when non-zero)
         0x70..0x80,  // i_obso_faddr + osd2 (high uid/gid/blocks, checksum_lo)
         0x80..0x100, // i_extra_isize, checksum_hi, extended times, crtime, projid, inline xattrs
     ];
@@ -16592,8 +16791,8 @@ fn fos_3a9uy_a_restart_whose_token_is_withheld_succeeds() {
         (known, 0, "active_token=tok"),
         (JsonVal::Null, 0, "active_token=-"),
         (withheld, 0, "active_token=withheld"),
-        (JsonVal::s("tok"), 14, "active_token"),
-        (other, 14, "active_token"),
+        (JsonVal::s("tok"), 11, "active_token"),
+        (other, 11, "active_token"),
     ] {
         *token.lock().unwrap() = reply.clone();
         let text = sh.eval_script("fos service restart svc").expect("restart");
@@ -16601,6 +16800,11 @@ fn fos_3a9uy_a_restart_whose_token_is_withheld_succeeds() {
         let said = if code == 0 {
             &text.stdout
         } else {
+            assert!(
+                text.stderr.contains("OUTCOME_UNKNOWN"),
+                "err={:?}",
+                text.stderr
+            );
             &text.stderr
         };
         assert!(said.contains(shown), "`{shown}` is not in {said:?}");
@@ -21732,7 +21936,6 @@ fn fos_3yqs_fos_bmkt_doctor_tables_and_healthy_profiles() {
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
 
     struct PlaneGuard {
         child: Option<Child>,
@@ -21844,148 +22047,6 @@ fn fos_3yqs_fos_bmkt_doctor_tables_and_healthy_profiles() {
                 dir: Some(root),
             };
             (guard, profile, workspace, nerve_sock, operator_sock)
-        };
-
-    let vote_seq = AtomicU64::new(1);
-    let approve_cmd =
-        |sh: &mut ShellState, operator_sock: &Path, work_dir: &Path, plain_cmd: &str| -> String {
-            let first = sh
-                .eval_script(plain_cmd)
-                .unwrap_or_else(|e| panic!("eval unapproved `{plain_cmd}`: {e}"));
-            assert_eq!(
-                first.exit_code, 91,
-                "expected APPROVAL_REQUIRED (91) for `{plain_cmd}`, got rc={} out={:?} err={:?}",
-                first.exit_code, first.stdout, first.stderr
-            );
-            let ask = first
-                .stderr
-                .lines()
-                .find_map(|l| l.strip_prefix("1. ask: "))
-                .unwrap_or_else(|| panic!("missing `1. ask:` for `{plain_cmd}`:\n{}", first.stderr))
-                .to_string();
-            let ch_res = sh
-                .eval_script(&format!("{ask} --json"))
-                .unwrap_or_else(|e| panic!("eval `{ask} --json`: {e}"));
-            assert_eq!(
-                ch_res.exit_code, 0,
-                "challenge `{ask}` failed: rc={} out={:?} err={:?}",
-                ch_res.exit_code, ch_res.stdout, ch_res.stderr
-            );
-            let ch_j = parse_json(ch_res.stdout.trim()).expect("parse challenge json");
-            let data = ch_j.get("data").expect("challenge data");
-            let get_str = |key: &str| -> String {
-                data.get(key)
-                    .and_then(JsonVal::as_str)
-                    .unwrap_or_else(|| panic!("missing {key} in {data:?}"))
-                    .to_string()
-            };
-            let ap_id = get_str("operation_id");
-            let digest = get_str("canonical_digest");
-            let undo = get_str("compensation_summary");
-            let nonce = get_str("presence_nonce");
-            let vote_args = JsonVal::obj(vec![
-                ("operation_id", JsonVal::s(&ap_id)),
-                ("signed_challenge_digest", JsonVal::s(&digest)),
-                ("presented_compensation_summary", JsonVal::s(&undo)),
-                ("presence_nonce", JsonVal::s(&nonce)),
-                ("approved", JsonVal::Bool(true)),
-            ])
-            .to_json_string();
-            let seq = vote_seq.fetch_add(1, Ordering::Relaxed);
-            let out_file = work_dir.join(format!("vote-{seq}.json"));
-            let py = r#"
-import fcntl, json, os, pty, secrets, socket, sys, termios, time
-sock_path, out_path, op_id, args_raw = sys.argv[1:5]
-first = os.getpid()
-if os.fork():
-    os._exit(0)
-while os.getppid() == first:
-    time.sleep(0.01)
-os.setsid()
-m, s = pty.openpty()
-try:
-    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
-except OSError:
-    pass
-def rpc(payload):
-    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    c.connect(sock_path)
-    c.sendall((json.dumps(payload) + "\n").encode())
-    buf = b""
-    while not buf.endswith(b"\n"):
-        chunk = c.recv(65536)
-        if not chunk:
-            break
-        buf += chunk
-    c.close()
-    return json.loads(buf.decode())
-sec = "fos-session-" + secrets.token_hex(32)
-reg = rpc({
-    "request_id": f"doc-reg-{op_id}",
-    "surface": "fos",
-    "principal": "human-reviewer",
-    "tool_participating": True,
-    "op_id": f"doc-reg-{op_id}",
-    "method": "session.register",
-    "session": sec,
-    "args": {},
-})
-if not reg.get("ok"):
-    with open(out_path, "w") as f:
-        json.dump(reg, f)
-    os._exit(0)
-rep = rpc({
-    "request_id": f"doc-vote-{op_id}",
-    "surface": "fos",
-    "principal": "human-reviewer",
-    "tool_participating": True,
-    "op_id": op_id,
-    "method": "approval.vote",
-    "session": sec,
-    "args": json.loads(args_raw),
-})
-rpc({
-    "request_id": f"doc-end-{op_id}",
-    "surface": "fos",
-    "principal": "human-reviewer",
-    "tool_participating": True,
-    "op_id": f"doc-end-{op_id}",
-    "method": "session.end",
-    "session": sec,
-    "args": {},
-})
-with open(out_path + ".tmp", "w") as f:
-    json.dump(rep, f)
-os.replace(out_path + ".tmp", out_path)
-os.close(s)
-os.close(m)
-"#;
-            let st = Command::new("python3")
-                .args(["-IB", "-c", py])
-                .arg(operator_sock)
-                .arg(&out_file)
-                .arg(format!("doc-vote-{seq}"))
-                .arg(&vote_args)
-                .status()
-                .expect("spawn detached operator vote");
-            assert!(st.success(), "detached operator vote failed: {st}");
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while !out_file.exists() {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for vote reply"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let raw = std::fs::read_to_string(&out_file).expect("read vote reply");
-            let _ = std::fs::remove_file(&out_file);
-            let parsed = parse_json(raw.trim()).expect("parse vote reply");
-            assert_eq!(
-                parsed.get("ok").and_then(JsonVal::as_bool),
-                Some(true),
-                "operator vote failed: {raw}"
-            );
-            ap_id
         };
 
     let assert_healthy = |sh: &mut ShellState, label: &str| {
@@ -22154,14 +22215,14 @@ os.close(m)
         assert!(pub_rep.data.get("digest").is_some(), "{:?}", pub_rep.data);
 
         let unlock_base = format!("echo {VAULT_PASS} | fos secret unlock");
-        let ap_unlock = approve_cmd(&mut sh, &operator_sock, &workspace, &unlock_base);
+        let ap_unlock = approved_by_a_person(&mut sh, &operator_sock, &workspace, &unlock_base);
         let unlocked = sh
             .eval_script(&format!("{unlock_base} --require-approval {ap_unlock}"))
             .expect("secret unlock");
         assert_eq!(unlocked.exit_code, 0, "unlock err={:?}", unlocked.stderr);
 
         let add_base = "echo busy-secret-value | fos secret add busy-key";
-        let ap_add = approve_cmd(&mut sh, &operator_sock, &workspace, add_base);
+        let ap_add = approved_by_a_person(&mut sh, &operator_sock, &workspace, add_base);
         let added = sh
             .eval_script(&format!("{add_base} --require-approval {ap_add}"))
             .expect("secret add");
@@ -22228,14 +22289,14 @@ os.close(m)
                 .join(hex);
 
             let unlock_base = format!("echo {VAULT_PASS} | fos secret unlock");
-            let ap_unlock = approve_cmd(&mut sh, &operator_sock, &workspace, &unlock_base);
+            let ap_unlock = approved_by_a_person(&mut sh, &operator_sock, &workspace, &unlock_base);
             let r1 = sh
                 .eval_script(&format!("{unlock_base} --require-approval {ap_unlock}"))
                 .expect("unlock");
             assert_eq!(r1.exit_code, 0, "unlock err={:?}", r1.stderr);
 
             let add_base = "echo tbl-secret-v1 | fos secret add tbl-sec";
-            let ap_add = approve_cmd(&mut sh, &operator_sock, &workspace, add_base);
+            let ap_add = approved_by_a_person(&mut sh, &operator_sock, &workspace, add_base);
             let r2 = sh
                 .eval_script(&format!("{add_base} --require-approval {ap_add}"))
                 .expect("add secret");
@@ -23724,6 +23785,7 @@ fn foreign_text_escaped_once_in_terminal_and_raw_in_json() {
             ("holder", JsonVal::s("t-client")),
             ("path", JsonVal::s(poison)),
             ("reason", JsonVal::s("r")),
+            ("live", JsonVal::Bool(true)),
         ])
         .to_json_string(),
         "lease_list" => JsonVal::obj(vec![
@@ -24546,6 +24608,3511 @@ fn fos_sh_connects_to_pinned_canonical_socket_and_creates_private_store_under_um
             .mode()
             & 0o777,
         0o600
+    );
+
+    drop(std::fs::remove_dir_all(&base));
+}
+
+#[test]
+fn host_zone_redirection_and_mv_refuse_symlink_escape() {
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let outside = std::env::temp_dir().join(format!(
+        "fos-sh-host-zone-outside-{}-{nanos}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&outside));
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, b"keep").expect("write outside secret");
+
+    let mut sh = ShellState::new();
+    let created = sh.eval_script("fos zone create z").expect("create zone");
+    assert_eq!(created.exit_code, 0, "stderr={:?}", created.stderr);
+    let host_root = PathBuf::from(
+        created
+            .stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("host_root="))
+            .expect("host_root in stdout"),
+    );
+
+    symlink(outside.join("pwn_dangling.txt"), host_root.join("dangling"))
+        .expect("plant dangling symlink");
+    symlink(&secret, host_root.join("esc")).expect("plant escaping symlink");
+    std::fs::create_dir_all(host_root.join("sub")).expect("mkdir sub");
+    std::fs::create_dir_all(host_root.join("box/sub")).expect("mkdir box/sub");
+    symlink(
+        outside.join("pwn_dirswap.txt"),
+        host_root.join("box/sub/link"),
+    )
+    .expect("plant nested escaping symlink");
+    std::fs::create_dir_all(host_root.join("sub2")).expect("mkdir sub2");
+    std::fs::create_dir_all(host_root.join("box2/sub2")).expect("mkdir box2/sub2");
+    symlink(
+        outside.join("pwn_append.txt"),
+        host_root.join("box2/sub2/link"),
+    )
+    .expect("plant nested append escaping symlink");
+    std::fs::write(host_root.join("inside.txt"), b"before\n").expect("write inside");
+    symlink(host_root.join("inside.txt"), host_root.join("in_link")).expect("plant in-zone link");
+
+    // 1. Moving a dangling symlink into a redirected target must be refused. The function goes on
+    //    after it, so its status is that of `echo`, and the target is a file with its output.
+    let r1 = sh
+        .eval_script("fos zone exec z -- sh -c 'f() { mv /dangling /out; echo pwn; }; f > /out'")
+        .expect("eval dangling mv redirect");
+    assert_eq!(r1.exit_code, 0, "stderr={:?}", r1.stderr);
+    let alone = sh
+        .eval_script("fos zone exec z -- mv /dangling /moved_dangling")
+        .expect("eval dangling mv");
+    assert_ne!(alone.exit_code, 0, "stderr={:?}", alone.stderr);
+    for err in [&r1.stderr, &alone.stderr] {
+        assert!(err.contains("PERMISSION_DENIED"), "{err:?}");
+    }
+    let is_link = |name: &str| {
+        std::fs::symlink_metadata(host_root.join(name)).map(|meta| meta.file_type().is_symlink())
+    };
+    assert!(is_link("moved_dangling").is_err() && is_link("dangling").unwrap());
+    assert!(!is_link("out").expect("the redirected target"));
+    assert_eq!(std::fs::read(host_root.join("out")).unwrap(), b"pwn\n");
+    assert!(
+        !outside.join("pwn_dangling.txt").exists(),
+        "dangling symlink redirect wrote outside the zone"
+    );
+
+    // 2. Moving an escaping symlink targeting an existing outside file must be refused.
+    let r2 = sh
+        .eval_script("fos zone exec z -- mv /esc /moved_esc")
+        .expect("eval escaping mv");
+    assert_ne!(r2.exit_code, 0);
+    assert!(
+        r2.stderr.contains("PERMISSION_DENIED"),
+        "expected PERMISSION_DENIED: {:?}",
+        r2.stderr
+    );
+    assert!(std::fs::symlink_metadata(host_root.join("moved_esc")).is_err());
+    assert_eq!(std::fs::read(&secret).expect("read secret"), b"keep");
+
+    // 3. Swapping a real parent directory during buffered `>` redirection must be refused at commit.
+    let r3 = sh
+        .eval_script(
+            "fos zone exec z -- sh -c 'f() { rmdir /sub && mv /box/sub /sub && echo pwn; }; f > /sub/link'",
+        )
+        .expect("eval dir-swap redirect");
+    assert_ne!(
+        r3.exit_code, 0,
+        "dir-swap redirect must fail: out={:?} err={:?}",
+        r3.stdout, r3.stderr
+    );
+    assert!(
+        r3.stderr.contains("PERMISSION_DENIED"),
+        "expected PERMISSION_DENIED on commit: {:?}",
+        r3.stderr
+    );
+    assert!(
+        !outside.join("pwn_dirswap.txt").exists(),
+        "dir-swap redirect wrote outside the zone"
+    );
+
+    // 4. Same check for `>>` append redirection.
+    let r4 = sh
+        .eval_script(
+            "fos zone exec z -- sh -c 'f() { rmdir /sub2 && mv /box2/sub2 /sub2 && echo pwn; }; f >> /sub2/link'",
+        )
+        .expect("eval dir-swap append");
+    assert_ne!(r4.exit_code, 0, "dir-swap append must fail");
+    assert!(
+        r4.stderr.contains("PERMISSION_DENIED"),
+        "expected PERMISSION_DENIED on append commit: {:?}",
+        r4.stderr
+    );
+    assert!(
+        !outside.join("pwn_append.txt").exists(),
+        "dir-swap append wrote outside the zone"
+    );
+
+    // 5. Positive control: redirecting to a valid in-zone symlink succeeds.
+    let ok = sh
+        .eval_script("fos zone exec z -- sh -c 'f() { echo inside-ok; }; f > /in_link'")
+        .expect("eval in-zone redirect");
+    assert_eq!(ok.exit_code, 0, "stderr={:?}", ok.stderr);
+    assert_eq!(
+        std::fs::read(host_root.join("inside.txt")).expect("read inside"),
+        b"inside-ok\n"
+    );
+
+    if let Some(zones_base) = host_root.parent() {
+        drop(std::fs::remove_dir_all(zones_base));
+    }
+    drop(std::fs::remove_dir_all(&outside));
+}
+
+#[test]
+fn zone_create_protects_other_writers_and_unknown_ffsd_state() {
+    use fos_sh::ext4_volume::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
+    use fos_sh::ffsd_client::{decode_hex, encode_hex};
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = PathBuf::from(format!("/tmp/fos-sh-zrace-{}-{nanos}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+    std::fs::create_dir_all(&base).expect("mkdir base");
+
+    let img = base.join("root.ext4");
+    {
+        let mut vol =
+            Ext4Volume::create_file(&img, DEFAULT_VOLUME_BLOCKS, "zrace").expect("create ext4");
+        vol.mkdir_p("/etc").expect("mkdir /etc");
+        vol.mkdir_p("/var/lib/fos").expect("mkdir /var/lib/fos");
+        vol.write_file("/etc/os-release", b"NAME=\"FrankenOS\"\n")
+            .expect("write os-release");
+    }
+
+    let sock = base.join("ffsd.sock");
+    let listener = UnixListener::bind(&sock).expect("bind test ffsd");
+    let stop = Arc::new(AtomicBool::new(false));
+    let drop_zones_state_reply = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let drop_bg = Arc::clone(&drop_zones_state_reply);
+
+    let refusal_code = |why: &str| -> &'static str {
+        let absent = [
+            "no such file: ",
+            "no such directory: ",
+            "path not found: ",
+            "source not found: ",
+            "entry `",
+        ];
+        if absent.iter().any(|p| why.starts_with(p)) {
+            "NOT_FOUND"
+        } else {
+            "FS_ERROR"
+        }
+    };
+    let paths_overlap = |a: &str, b: &str| -> bool {
+        a == "/"
+            || b == "/"
+            || a == b
+            || a.starts_with(&format!("{b}/"))
+            || b.starts_with(&format!("{a}/"))
+    };
+
+    let srv = std::thread::spawn(move || {
+        let mut vol = Ext4Volume::open_file(&img).expect("open ext4");
+        let mount_gen = 1u64;
+        let mut durable_seq = 0u64;
+        let mut next_lease_id = 1u64;
+        let mut leases: BTreeMap<u64, (String, String)> = BTreeMap::new();
+        let mut cancelled: BTreeSet<String> = BTreeSet::new();
+        let mut seen_ops: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for conn in listener.incoming() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = conn else { break };
+            let Ok(clone) = stream.try_clone() else {
+                continue;
+            };
+            let mut reader = BufReader::new(clone);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(req) = parse_json(line.trim()) else {
+                continue;
+            };
+            let op = req.get("op").and_then(JsonVal::as_str).unwrap_or("");
+            let client_id = req.get("client_id").and_then(JsonVal::as_str).unwrap_or("");
+            let path = req.get("path").and_then(JsonVal::as_str).unwrap_or("/");
+            let dst = req.get("dst").and_then(JsonVal::as_str).unwrap_or("");
+            let parents = req
+                .get("parents")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            let data_hex = req.get("data_hex").and_then(JsonVal::as_str).unwrap_or("");
+            let op_id = req.get("op_id").and_then(JsonVal::as_str);
+            let fp = format!("{op}|{path}|{dst}|{parents}|{data_hex}");
+            let mutating = matches!(op, "mkdir" | "write" | "append" | "rm" | "rmdir" | "mv");
+            let dedup_key = op_id.map(|oid| format!("{client_id}:{oid}"));
+
+            let reply = if cancelled.contains(client_id) {
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("code", JsonVal::s("ACTIVATION_CANCELLED")),
+                    ("message", JsonVal::s("cancelled")),
+                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                ])
+                .to_json_string()
+            } else if mutating
+                && let Some(ref dk) = dedup_key
+                && let Some((saved_fp, cached)) = seen_ops.get(dk)
+            {
+                if saved_fp == &fp {
+                    cached.clone()
+                } else {
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("code", JsonVal::s("IDEMPOTENCY_CONFLICT")),
+                        ("message", JsonVal::s("conflicting op_id")),
+                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                    ])
+                    .to_json_string()
+                }
+            } else if mutating
+                && leases.values().any(|(holder, prefix)| {
+                    holder != client_id
+                        && (paths_overlap(prefix, path)
+                            || (!dst.is_empty() && paths_overlap(prefix, dst)))
+                })
+            {
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("code", JsonVal::s("LEASE_CONFLICT")),
+                    ("message", JsonVal::s("fenced by active lease")),
+                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                ])
+                .to_json_string()
+            } else {
+                let resp = match op {
+                    "ping" => JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(true)),
+                        ("op", JsonVal::s("ping")),
+                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ("blocks", JsonVal::Int(i64::from(DEFAULT_VOLUME_BLOCKS))),
+                    ]),
+                    "mkdir" => {
+                        let res = if parents {
+                            vol.mkdir_p(path)
+                        } else {
+                            vol.mkdir(path)
+                        };
+                        match res {
+                            Ok(ino) => {
+                                durable_seq += 1;
+                                JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("mkdir")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("ino", JsonVal::Int(ino as i64)),
+                                ])
+                            }
+                            Err(e) => JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s(refusal_code(&e))),
+                                ("message", JsonVal::s(&e)),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ]),
+                        }
+                    }
+                    "write" | "append" => {
+                        let bytes = decode_hex(data_hex).unwrap_or_default();
+                        let res = if op == "append" {
+                            vol.append_file(path, &bytes)
+                        } else {
+                            vol.write_file(path, &bytes)
+                        };
+                        match res {
+                            Ok(ino) => {
+                                durable_seq += 1;
+                                JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s(op)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("ino", JsonVal::Int(ino as i64)),
+                                    ("bytes", JsonVal::Int(bytes.len() as i64)),
+                                ])
+                            }
+                            Err(e) => JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s(refusal_code(&e))),
+                                ("message", JsonVal::s(&e)),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ]),
+                        }
+                    }
+                    "cat" => match vol.read_file(path) {
+                        Ok(bytes) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("cat")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ("bytes", JsonVal::Int(bytes.len() as i64)),
+                            ("data_hex", JsonVal::s(&encode_hex(&bytes))),
+                        ]),
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "ls" => match vol.list_dir(path) {
+                        Ok(entries) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("ls")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            (
+                                "entries",
+                                JsonVal::Arr(
+                                    entries
+                                        .into_iter()
+                                        .map(|e| {
+                                            JsonVal::obj(vec![
+                                                ("ino", JsonVal::Int(e.ino as i64)),
+                                                (
+                                                    "kind",
+                                                    JsonVal::s(match e.kind {
+                                                        EntryKind::Directory => "dir",
+                                                        EntryKind::File => "file",
+                                                        EntryKind::Special(_) => "other",
+                                                    }),
+                                                ),
+                                                ("name", JsonVal::s(&e.name)),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "stat" => match vol.stat(path) {
+                        Ok(st) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("stat")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ("ino", JsonVal::Int(st.ino as i64)),
+                            (
+                                "kind",
+                                JsonVal::s(match st.kind {
+                                    EntryKind::Directory => "dir",
+                                    EntryKind::File => "file",
+                                    EntryKind::Special(_) => "other",
+                                }),
+                            ),
+                            ("mode", JsonVal::Int(i64::from(st.mode))),
+                            ("size", JsonVal::Int(st.size as i64)),
+                            ("links", JsonVal::Int(i64::from(st.links))),
+                            ("blocks_512", JsonVal::Int(st.blocks_512 as i64)),
+                            ("extents", JsonVal::Int(i64::from(st.extent_count))),
+                        ]),
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "rm" => match vol.unlink(path) {
+                        Ok(()) => {
+                            durable_seq += 1;
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("rm")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ])
+                        }
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "rmdir" => match vol.rmdir(path) {
+                        Ok(()) => {
+                            durable_seq += 1;
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("rmdir")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ])
+                        }
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "mv" => match vol.rename(path, dst) {
+                        Ok(()) => {
+                            durable_seq += 1;
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("mv")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ])
+                        }
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "lease_acquire" => {
+                        let reason = req.get("reason").and_then(JsonVal::as_str).unwrap_or("");
+                        if leases.values().any(|(_, lp)| paths_overlap(lp, path)) {
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s("LEASE_CONFLICT")),
+                                ("message", JsonVal::s("overlapping active lease")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ])
+                        } else {
+                            let lid = next_lease_id;
+                            next_lease_id += 1;
+                            leases.insert(lid, (client_id.to_string(), path.to_string()));
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("lease_acquire")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ("lease_id", JsonVal::Int(lid as i64)),
+                                ("token", JsonVal::s(&format!("e1:g{mount_gen}:s{lid}"))),
+                                ("holder", JsonVal::s(client_id)),
+                                ("path", JsonVal::s(path)),
+                                ("reason", JsonVal::s(reason)),
+                                ("live", JsonVal::Bool(true)),
+                                ("replayed", JsonVal::Bool(false)),
+                            ])
+                        }
+                    }
+                    "lease_release" => {
+                        let lid = req
+                            .get("lease_id")
+                            .and_then(JsonVal::as_i64)
+                            .map(|v| v as u64);
+                        match lid.and_then(|id| leases.get(&id).map(|(h, _)| (id, h))) {
+                            None => JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s("LEASE_NOT_FOUND")),
+                                ("message", JsonVal::s("lease not found")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ]),
+                            Some((_, holder)) if holder != client_id => JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s("PERMISSION_DENIED")),
+                                ("message", JsonVal::s("foreign lease")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ]),
+                            Some((id, _)) => {
+                                leases.remove(&id);
+                                JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("lease_release")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("lease_id", JsonVal::Int(id as i64)),
+                                    ("released", JsonVal::Bool(true)),
+                                ])
+                            }
+                        }
+                    }
+                    "cancel_client" => {
+                        let tgt = req
+                            .get("target_client")
+                            .and_then(JsonVal::as_str)
+                            .unwrap_or(client_id);
+                        cancelled.insert(tgt.to_string());
+                        leases.retain(|_, (h, _)| h != tgt);
+                        JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("cancel_client")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ("cancelled_client", JsonVal::s(tgt)),
+                        ])
+                    }
+                    _ => JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("code", JsonVal::s("UNKNOWN_OP")),
+                        ("message", JsonVal::s("unknown op")),
+                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                    ]),
+                };
+                let encoded = resp.to_json_string();
+                if mutating
+                    && resp.get("ok").and_then(JsonVal::as_bool) == Some(true)
+                    && let Some(dk) = dedup_key
+                {
+                    seen_ops.insert(dk, (fp, encoded.clone()));
+                }
+                encoded
+            };
+            if (op == "write"
+                && path == "/var/lib/fos/zones.state"
+                && drop_bg.load(Ordering::Acquire))
+                || (op == "mv" && dst == "/zones/lost")
+            {
+                // Commit landed on disk, drop the reply so the client gets OUTCOME_UNKNOWN.
+                continue;
+            }
+            drop(stream.write_all(reply.as_bytes()));
+            drop(stream.write_all(b"\n"));
+            drop(stream.flush());
+        }
+    });
+
+    // 1. Unknown zones.state write outcome on ffsd must NOT roll back `/zones/dev` or delete new files.
+    let mut sh1 = ShellState::with_ffsd_root(sock.clone(), "client-a".into(), Some(1))
+        .expect("connect client-a");
+    assert_eq!(
+        sh1.eval_script(
+            "fos zone create dev && echo old-v1 > /zones/dev/old.txt && fos zone destroy dev"
+        )
+        .expect("seed closed dev")
+        .exit_code,
+        0
+    );
+    drop_zones_state_reply.store(true, Ordering::Release);
+    let unk = sh1
+        .eval_script("fos zone create dev --overwrite")
+        .expect("overwrite with dropped zones.state reply");
+    drop_zones_state_reply.store(false, Ordering::Release);
+    assert_eq!(
+        unk.exit_code, 11,
+        "OUTCOME_UNKNOWN on zones.state must exit 11: err={:?}",
+        unk.stderr
+    );
+    assert!(
+        unk.stderr.contains("OUTCOME_UNKNOWN")
+            && unk.stderr.contains("new files are already at /zones/dev")
+            && !unk.stderr.contains("no zone was created"),
+        "unexpected stderr on uncertain zones.state write: {:?}",
+        unk.stderr
+    );
+    let mut inspector = ShellState::with_ffsd_root(sock.clone(), "inspector".into(), Some(1))
+        .expect("connect inspector");
+    let new_os = inspector
+        .eval_script("cat /zones/dev/etc/os-release")
+        .expect("read new /zones/dev");
+    assert_eq!(
+        new_os.exit_code, 0,
+        "new /zones/dev must remain in place: {:?}",
+        new_os.stderr
+    );
+    assert!(new_os.stdout.contains("ZONE=\"dev\""));
+    assert_ne!(
+        inspector
+            .eval_script("cat /zones/dev/old.txt")
+            .expect("old.txt absent")
+            .exit_code,
+        0,
+        "/zones/dev must not have been rolled back to old.txt"
+    );
+    let kept_old = inspector
+        .eval_script("cat /zones/.old.dev/old.txt")
+        .expect("read .old.dev");
+    assert_eq!(kept_old.exit_code, 0);
+    assert_eq!(kept_old.stdout, "old-v1\n");
+
+    // 1b. No answer to the last rename arrives, but the new files are there, so the zone is made.
+    let lost = sh1
+        .eval_script("fos zone create lost && cat /zones/lost/etc/os-release")
+        .expect("create with dropped rename reply");
+    assert_eq!(lost.exit_code, 0, "err={:?}", lost.stderr);
+    assert!(lost.stdout.contains("ZONE=\"lost\""), "{:?}", lost.stdout);
+    let listed = sh1.eval_script("fos zone list").expect("list");
+    assert!(listed.stdout.contains("lost"), "{:?}", listed.stdout);
+
+    // 2. Concurrent writer between check and swap without `--overwrite` on ffsd must keep peer files,
+    //    and concurrent `fos zone create` on ffsd must preserve both entries in `zones.state`.
+    let oci_src = base.join("oci_src");
+    std::fs::create_dir_all(oci_src.join("etc")).expect("mkdir oci_src/etc");
+    std::fs::write(oci_src.join("etc/os-release"), b"NAME=\"Demo\"\n")
+        .expect("write oci os-release");
+    let oci_src_str = std::fs::canonicalize(&oci_src)
+        .expect("canon oci_src")
+        .to_string_lossy()
+        .into_owned();
+    let sock_for_plane = sock.clone();
+    let digest = format!("blake3:{}", "ab".repeat(32));
+    let plane = MockPlaneServer::start("zone-race", move |req_id, method, req| {
+        assert_eq!(method, "oci.materialize");
+        let zone = req
+            .get("args")
+            .and_then(|a| a.get("zone"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
+        if zone == "raced" {
+            let mut peer =
+                ShellState::with_ffsd_root(sock_for_plane.clone(), "peer-writer".into(), Some(1))
+                    .expect("connect peer-writer");
+            let r = peer
+                .eval_script("mkdir -p /zones/raced && printf keep-other > /zones/raced/other.txt")
+                .expect("peer create /zones/raced");
+            assert_eq!(r.exit_code, 0, "peer mkdir/write failed: {:?}", r.stderr);
+        } else if zone == "alpha" {
+            let mut peer =
+                ShellState::with_ffsd_root(sock_for_plane.clone(), "peer-b".into(), Some(1))
+                    .expect("connect peer-b");
+            let r = peer
+                .eval_script("fos zone create beta")
+                .expect("peer create beta");
+            assert_eq!(r.exit_code, 0, "peer create beta failed: {:?}", r.stderr);
+        }
+        mock_ok_envelope(
+            req_id,
+            JsonVal::obj(vec![
+                ("zone_root", JsonVal::s(&oci_src_str)),
+                ("tree_digest", JsonVal::s(&digest)),
+            ]),
+        )
+    });
+
+    sh1.set_nerve_socket(plane.sock.clone());
+    let raced = sh1
+        .eval_script("fos zone create raced --image demo:v1")
+        .expect("eval raced create");
+    assert_eq!(
+        raced.exit_code, 4,
+        "raced create without --overwrite must conflict: out={:?} err={:?}",
+        raced.stdout, raced.stderr
+    );
+    assert!(
+        raced.stderr.contains("ZONE_DIR_EXISTS"),
+        "expected ZONE_DIR_EXISTS: {:?}",
+        raced.stderr
+    );
+    let intact = inspector
+        .eval_script("cat /zones/raced/other.txt")
+        .expect("read peer file");
+    assert_eq!(intact.exit_code, 0, "peer file was deleted!");
+    assert_eq!(intact.stdout, "keep-other");
+
+    let alpha = sh1
+        .eval_script("fos zone create alpha --image demo:v1")
+        .expect("eval concurrent alpha create");
+    assert_eq!(
+        alpha.exit_code, 0,
+        "concurrent alpha create must succeed: err={:?}",
+        alpha.stderr
+    );
+    let list = inspector
+        .eval_script("fos zone list")
+        .expect("list merged zones");
+    assert_eq!(list.exit_code, 0, "err={:?}", list.stderr);
+    assert!(
+        list.stdout.contains("alpha state=open") && list.stdout.contains("beta state=open"),
+        "concurrent zones.state update lost an entry:\n{}",
+        list.stdout
+    );
+
+    // 3. Host fixture zone without `--overwrite` refuses dangling symlinks and existing dirs with exit 4.
+    let mut host_sh = ShellState::new();
+    let seed = host_sh
+        .eval_script("fos zone create seed")
+        .expect("create host seed");
+    assert_eq!(seed.exit_code, 0, "err={:?}", seed.stderr);
+    let seed_root = PathBuf::from(
+        seed.stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("host_root="))
+            .expect("seed host_root"),
+    );
+    let host_zones_base = seed_root.parent().expect("zones base");
+    symlink(
+        host_zones_base.join("no_such_target"),
+        host_zones_base.join("dangling_z"),
+    )
+    .expect("plant dangling host zone target");
+    let dang = host_sh
+        .eval_script("fos zone create dangling_z")
+        .expect("eval dangling host zone");
+    assert_eq!(
+        dang.exit_code, 4,
+        "dangling symlink target must conflict (exit 4): err={:?}",
+        dang.stderr
+    );
+    assert!(dang.stderr.contains("ZONE_DIR_EXISTS"));
+    assert!(std::fs::symlink_metadata(host_zones_base.join("dangling_z")).is_ok());
+
+    std::fs::create_dir_all(host_zones_base.join("peer_z")).expect("mkdir peer_z");
+    std::fs::write(host_zones_base.join("peer_z/keep.txt"), b"peer").expect("write peer_z");
+    let peer_res = host_sh
+        .eval_script("fos zone create peer_z")
+        .expect("eval existing peer host zone");
+    assert_eq!(peer_res.exit_code, 4, "err={:?}", peer_res.stderr);
+    assert_eq!(
+        std::fs::read(host_zones_base.join("peer_z/keep.txt")).expect("read peer_z"),
+        b"peer"
+    );
+
+    drop(std::fs::remove_dir_all(host_zones_base));
+    stop.store(true, Ordering::Release);
+    drop(UnixStream::connect(&sock));
+    srv.join().expect("join ffsd");
+    drop(plane);
+    drop(std::fs::remove_dir_all(&base));
+}
+
+#[test]
+fn ext4_image_with_external_ea_block_is_refused_before_write() {
+    use fos_sh::ext4_volume::{BLOCK_SIZE, EXT4_INODE_SIZE, Ext4Volume, INODE_TABLE_START_BLOCK};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir =
+        std::env::temp_dir().join(format!("fos-sh-ext4-xattr-{}-{nanos}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    let img = dir.join("ea.ext4");
+    let file_ino = {
+        let mut vol = Ext4Volume::create_file(&img, 64, "eavol").expect("create ext4");
+        vol.write_file("/note.txt", b"hello").expect("write note")
+    };
+
+    let base_raw = std::fs::read(&img).expect("read base image");
+    let inode_off = |ino: u32| -> usize {
+        (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + ((ino as usize) - 1) * EXT4_INODE_SIZE
+    };
+
+    for (label, target_ino) in [("file", file_ino), ("root-dir", 2u32)] {
+        let mut patched = base_raw.clone();
+        let off = inode_off(target_ino);
+        // Set `i_file_acl_lo` (inode offset 0x68) to a non-zero external attribute block
+        // and add its 8x512-byte sectors to `i_blocks_lo` (0x1C), matching a real ext4 EA block.
+        patched[off + 0x68..off + 0x6C].copy_from_slice(&15u32.to_le_bytes());
+        let blocks = u32::from_le_bytes(patched[off + 0x1C..off + 0x20].try_into().unwrap());
+        patched[off + 0x1C..off + 0x20].copy_from_slice(&(blocks + 8).to_le_bytes());
+        let case_img = dir.join(format!("ea-{label}.ext4"));
+        std::fs::write(&case_img, &patched).expect("write patched image");
+
+        let mount_err = ShellState::with_ext4_root(case_img.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{label}: with_ext4_root must refuse i_file_acl_lo != 0"));
+        assert!(
+            mount_err.contains("i_file_acl_lo"),
+            "{label}: unexpected mount err: {mount_err:?}"
+        );
+
+        let rw_err = Ext4Volume::open_file(&case_img)
+            .err()
+            .unwrap_or_else(|| panic!("{label}: open_file must refuse i_file_acl_lo != 0"));
+        assert!(
+            rw_err.contains("i_file_acl_lo"),
+            "{label}: unexpected open_file err: {rw_err:?}"
+        );
+
+        let ro_err = Ext4Volume::open_file_read_only(&case_img)
+            .err()
+            .unwrap_or_else(|| {
+                panic!("{label}: open_file_read_only must refuse i_file_acl_lo != 0")
+            });
+        assert!(
+            ro_err.contains("i_file_acl_lo"),
+            "{label}: unexpected open_file_read_only err: {ro_err:?}"
+        );
+
+        assert_eq!(
+            std::fs::read(&case_img).expect("re-read image"),
+            patched,
+            "{label}: refusing external EA image must leave every byte on disk untouched"
+        );
+    }
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn fos_cli_dashdash_positionals_and_unknown_option_secret_redaction() {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. Arguments behind `--` on fixed-arity `ffsd` commands must stay positionals, not options.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let sock = PathBuf::from(format!(
+        "/tmp/fos-sh-dd-opts-{}-{nanos}.sock",
+        std::process::id()
+    ));
+    drop(std::fs::remove_file(&sock));
+    let listener = UnixListener::bind(&sock).expect("bind dd mock ffsd");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    struct RecordedFfsdOp {
+        op: String,
+        path: String,
+        reason: Option<String>,
+        recursive: Option<bool>,
+        capacity: Option<i64>,
+    }
+
+    let seen: Arc<Mutex<Vec<RecordedFfsdOp>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen);
+    let srv = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = conn else { break };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let req = parse_json(line.trim()).expect("parse ffsd req");
+            let op = req.get("op").and_then(JsonVal::as_str).unwrap_or("");
+            let path = req.get("path").and_then(JsonVal::as_str).unwrap_or("");
+            let reply = match op {
+                "ping" => {
+                    r#"{"ok":true,"op":"ping","mount_gen":7,"durable_seq":1,"blocks":64}"#.into()
+                }
+                "cat" => r#"{"ok":false,"code":"NOT_FOUND","message":"no zones"}"#.into(),
+                "lease_acquire" => {
+                    let reason = req
+                        .get("reason")
+                        .and_then(JsonVal::as_str)
+                        .map(str::to_owned);
+                    seen_bg.lock().unwrap().push(RecordedFfsdOp {
+                        op: op.into(),
+                        path: path.into(),
+                        reason: reason.clone(),
+                        recursive: None,
+                        capacity: None,
+                    });
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(true)),
+                        ("op", JsonVal::s("lease_acquire")),
+                        ("mount_gen", JsonVal::Int(7)),
+                        ("durable_seq", JsonVal::Int(1)),
+                        ("lease_id", JsonVal::Int(1)),
+                        ("token", JsonVal::s("e1:g7:s1")),
+                        ("holder", JsonVal::s("dd-cli")),
+                        ("path", JsonVal::s(path)),
+                        ("reason", JsonVal::s(reason.as_deref().unwrap_or(""))),
+                        ("live", JsonVal::Bool(true)),
+                    ])
+                    .to_json_string()
+                }
+                "watch_register" => {
+                    let rec = req.get("recursive").and_then(JsonVal::as_bool);
+                    let cap = req.get("capacity").and_then(JsonVal::as_i64);
+                    seen_bg.lock().unwrap().push(RecordedFfsdOp {
+                        op: op.into(),
+                        path: path.into(),
+                        reason: None,
+                        recursive: rec,
+                        capacity: cap,
+                    });
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(true)),
+                        ("op", JsonVal::s("watch_register")),
+                        ("mount_gen", JsonVal::Int(7)),
+                        ("durable_seq", JsonVal::Int(1)),
+                        ("watch_id", JsonVal::Int(1)),
+                        ("path", JsonVal::s(path)),
+                        ("recursive", JsonVal::Bool(rec.unwrap_or(false))),
+                        ("capacity", JsonVal::Int(cap.unwrap_or(64))),
+                        ("head_seq", JsonVal::Int(1)),
+                    ])
+                    .to_json_string()
+                }
+                other => panic!("unexpected op `{other}`"),
+            };
+            drop(stream.write_all(reply.as_bytes()));
+            drop(stream.write_all(b"\n"));
+            drop(stream.flush());
+        }
+    });
+
+    let mut sh =
+        ShellState::with_ffsd_root(sock.clone(), "dd-cli".into(), Some(7)).expect("connect ffsd");
+    let lease_res = sh
+        .eval_script("fos fs-lease acquire --reason /etc -- --reason")
+        .expect("eval lease -- --reason");
+    assert_eq!(lease_res.exit_code, 0, "err={:?}", lease_res.stderr);
+    let watch_res = sh
+        .eval_script("fos watch register --capacity 8 -- --recursive")
+        .expect("eval watch -- --recursive");
+    assert_eq!(watch_res.exit_code, 0, "err={:?}", watch_res.stderr);
+    let poll_res = sh
+        .eval_script("fos watch poll -- --max")
+        .expect("eval watch poll -- --max");
+    assert_eq!(poll_res.exit_code, 2);
+    assert!(
+        poll_res.stderr.contains("invalid watch_id"),
+        "expected invalid watch_id, got: {:?}",
+        poll_res.stderr
+    );
+    {
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].op, "lease_acquire");
+        assert_eq!(recorded[0].path, "/--reason");
+        assert_eq!(recorded[0].reason.as_deref(), Some("/etc"));
+        assert_eq!(recorded[1].op, "watch_register");
+        assert_eq!(recorded[1].path, "/--recursive");
+        assert_eq!(recorded[1].recursive, None);
+        assert_eq!(recorded[1].capacity, Some(8));
+    }
+
+    // Variable-arity `fos config set` refuses option names after `--` instead of injecting them.
+    let cfg_refused = sh
+        .eval_script("fos config set --expected-head h1 -- foo=bar --actor admin:sys")
+        .expect("eval config set -- --actor");
+    assert_eq!(cfg_refused.exit_code, 2);
+
+    stop.store(true, Ordering::Release);
+    drop(UnixStream::connect(&sock));
+    srv.join().expect("join dd mock ffsd");
+    drop(std::fs::remove_file(&sock));
+
+    // 2. Unknown options with `=SECRET` (and any unknown option on secret/crash commands) must
+    //    never echo the secret value to stderr or `--json` stdout.
+    let mut offline = ShellState::new();
+    for cmd in [
+        "fos secret unlock --bogus-secret-canary",
+        "fos secret unlock --passphrase=SECRET_CANARY_42",
+        "fos secret unlock --passphrase=SECRET_CANARY_42 --json",
+        "fos crash unlock-vault --key=SECRET_CANARY_42",
+        "fos secret --passphrase=SECRET_CANARY_42",
+        "fos config set --token=SECRET_CANARY_42",
+        "fos config set --token=SECRET_CANARY_42 --json",
+        "fos --token=SECRET_CANARY_42",
+    ] {
+        let res = offline.eval_script(cmd).expect("eval bad opt");
+        assert_eq!(res.exit_code, 2, "{cmd}: err={:?}", res.stderr);
+        assert!(
+            !res.stderr.contains("SECRET_CANARY_42")
+                && !res.stdout.contains("SECRET_CANARY_42")
+                && !res.stderr.contains("bogus-secret-canary")
+                && !res.stdout.contains("bogus-secret-canary"),
+            "secret value or token leaked for `{cmd}`: out={:?} err={:?}",
+            res.stdout,
+            res.stderr
+        );
+    }
+    let cfg_err = offline
+        .eval_script("fos config set --token=SECRET_CANARY_42")
+        .expect("eval config bad opt");
+    assert!(
+        cfg_err.stderr.contains("unknown option `--token`"),
+        "expected option name without value: {:?}",
+        cfg_err.stderr
+    );
+}
+
+#[test]
+fn completion_quote_breakout_history_redaction_and_cmd_subst_parsing() {
+    // 1. Accepting a completion inside an unclosed single/double quote or after a tab must
+    //    replace the whole trailing shell word cleanly without quote breakout or injection.
+    let sq_cands = complete_line("printf '<%s>' 'foo ", &[], &["foo bar; id", "foo $(id)"]);
+    assert_eq!(sq_cands.len(), 2, "cands={sq_cands:?}");
+    for cand in &sq_cands {
+        let mut ed = LineEditor::new("printf '<%s>' 'foo ");
+        let accepted = ed.accept_completion(cand);
+        assert_eq!(
+            verify_completion_no_substitution(&accepted),
+            Ok(3),
+            "accepted line broke out of quotes: {accepted:?}"
+        );
+        let mut sh = ShellState::new();
+        let res = sh.eval_script(&accepted).expect("eval accepted sq");
+        assert_eq!(res.exit_code, 0, "err={:?}", res.stderr);
+        assert_eq!(res.stdout, format!("<{}>", cand.display));
+    }
+
+    let dq_cands = complete_line(r#"printf '<%s>' "foo "#, &[], &["foo $(echo PWNED)"]);
+    assert_eq!(dq_cands.len(), 1);
+    let mut dq_ed = LineEditor::new(r#"printf '<%s>' "foo "#);
+    let dq_accepted = dq_ed.accept_completion(&dq_cands[0]);
+    assert_eq!(
+        verify_completion_no_substitution(&dq_accepted),
+        Ok(3),
+        "double-quoted completion leaked substitution: {dq_accepted:?}"
+    );
+    let mut sh = ShellState::new();
+    let dq_res = sh.eval_script(&dq_accepted).expect("eval accepted dq");
+    assert_eq!(dq_res.exit_code, 0);
+    assert_eq!(dq_res.stdout, "<foo $(echo PWNED)>");
+
+    let tab_cands = complete_line("printf\t'<%s>'\tmy", &[], &["my file"]);
+    assert_eq!(tab_cands.len(), 1);
+    let mut tab_ed = LineEditor::new("printf\t'<%s>'\tmy");
+    let tab_accepted = tab_ed.accept_completion(&tab_cands[0]);
+    assert_eq!(tab_accepted, "printf\t'<%s>'\t'my file'");
+
+    // 2. History secret redaction closes `--` terminator, `--`-prefixed values, escaped-quote
+    //    subshells, backslash-escaped scripts, and `${...}` inside double quotes.
+    for (raw, leaked) in [
+        ("tool --token --my-dash-secret", "my-dash-secret"),
+        ("tool --password -- AFTER_DD_SECRET", "AFTER_DD_SECRET"),
+        (
+            r#"curl -H "Authorization: Bearer --my-dash-jwt""#,
+            "my-dash-jwt",
+        ),
+        (r#"sh -c "TOKEN=\"PART1 PART2\" cmd""#, "PART2"),
+        (r#"sh -c "curl -H \"X-Api-Key: KEY1 KEY2\"""#, "KEY2"),
+        (
+            r#"sh -c fos\ secret\ unlock\ ESCAPED_SPACE_SECRET"#,
+            "ESCAPED_SPACE_SECRET",
+        ),
+        ("fos secret add --unknown=OPT_VAL_SECRET", "OPT_VAL_SECRET"),
+        (
+            r#"echo "${x:-"$(fos secret unlock BRACE_QUOTE_SECRET)"}""#,
+            "BRACE_QUOTE_SECRET",
+        ),
+    ] {
+        let mut ed = LineEditor::new(raw);
+        let scrubbed = ed.commit_history(&[]);
+        assert!(
+            !scrubbed.contains(leaked),
+            "history redaction leaked `{leaked}` from `{raw}` -> `{scrubbed}`"
+        );
+    }
+    let mut keep_ed = LineEditor::new(r#"sh -c "echo \"hello\"""#);
+    assert_eq!(keep_ed.commit_history(&[]), r#"sh -c "echo \"hello\"""#);
+    let mut key_flag_ed = LineEditor::new("fos crash open-harvest c1 --key --json");
+    assert_eq!(
+        key_flag_ed.commit_history(&[]),
+        "fos crash open-harvest c1 --key --json"
+    );
+
+    // 3. Command substitution scanner must respect `${...}` inside double quotes and unquoted
+    //    code, and `#` comments after `|`, `<`, `>`, `&` delimiters.
+    let mut eval_sh = ShellState::new();
+    let dq_param = eval_sh
+        .eval_script(r#"A=clean; out=$(echo "${x:-"); A=PWNED #"} "); echo "$A|$out""#)
+        .expect("parse dq param in cmd subst");
+    assert_eq!(dq_param.exit_code, 0, "err={:?}", dq_param.stderr);
+    assert_eq!(dq_param.stdout, "clean|); A=PWNED # \n");
+
+    let unq_param = eval_sh
+        .eval_script(r#"echo $(echo ${x:-)})"#)
+        .expect("parse unquoted brace param with )");
+    assert_eq!(unq_param.exit_code, 0, "err={:?}", unq_param.stderr);
+    assert_eq!(unq_param.stdout, ")\n");
+
+    let unq_breakout = parse_script(r#"A=clean; echo $(echo ${x:-)}; A=PWNED #)"#);
+    assert!(
+        unq_breakout.is_err(),
+        "unterminated $(...) with #) comment must not close on ) inside ${{x:-)}}: {unq_breakout:?}"
+    );
+
+    let pipe_comment = eval_sh
+        .eval_script("A=clean; out=$(echo ok|#); A=PWNED\ncat); echo \"$A|$out\"")
+        .expect("parse pipe comment in cmd subst");
+    assert_eq!(pipe_comment.exit_code, 0, "err={:?}", pipe_comment.stderr);
+    assert_eq!(pipe_comment.stdout, "clean|ok\n");
+
+    let and_comment = eval_sh
+        .eval_script("A=clean; out=$(true&&#); A=PWNED\necho ok); echo \"$A|$out\"")
+        .expect("parse && comment in cmd subst");
+    assert_eq!(and_comment.exit_code, 0, "err={:?}", and_comment.stderr);
+    assert_eq!(and_comment.stdout, "clean|ok\n");
+
+    let redir_comment = eval_sh
+        .eval_script("A=clean; echo $(cat>#); A=PWNED\n) >/dev/null; echo \"$A\"")
+        .expect("parse redir comment in cmd subst");
+    assert_eq!(redir_comment.stdout, "clean\n");
+}
+
+#[test]
+fn ext4_init_root_concurrency_recovery_and_symlink_fifo_guards() {
+    use fos_sh::ext4_volume::{EXT4_SB_OFFSET, EXT4_SB_STATE_OFFSET, EXT4_VALID_FS, Ext4Volume};
+    use fos_sh::plane_client::JsonVal;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::{Arc, Barrier};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "fos-sh-ext4-hardening-{}-{nanos}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    // 1. Concurrent `--init-root` on a missing image must never expose a 0-byte file or leave
+    //    temporary staging files behind.
+    let race_img = dir.join("race.ext4");
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let p = race_img.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            ShellState::init_or_open_ext4_root(p).map(|mut sh| {
+                let r = sh.eval_script("cat /etc/os-release").expect("cat");
+                assert_eq!(r.exit_code, 0);
+                assert!(r.stdout.contains("FrankenOS"));
+            })
+        }));
+    }
+    let mut successes = 0usize;
+    for h in handles {
+        match h.join().expect("thread join") {
+            Ok(()) => successes += 1,
+            Err(e) => {
+                assert!(
+                    e.contains("IMAGE_BUSY"),
+                    "concurrent --init-root loser must fail with IMAGE_BUSY, not truncation: {e:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        successes >= 1,
+        "at least one concurrent --init-root must win"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+    // 2. Reopening an unclean image whose bootstrap entries already exist via `--init-root`
+    //    must restore `EXT4_VALID_FS` on clean close even when zero writes occur.
+    let rec_img = dir.join("recover.ext4");
+    {
+        let _sh = ShellState::init_or_open_ext4_root(rec_img.clone()).expect("init recover img");
+    }
+    let state_off = EXT4_SB_OFFSET + EXT4_SB_STATE_OFFSET;
+    {
+        let mut raw = std::fs::read(&rec_img).expect("read rec_img");
+        let cur = u16::from_le_bytes([raw[state_off], raw[state_off + 1]]);
+        let cleared = cur & !EXT4_VALID_FS;
+        raw[state_off..state_off + 2].copy_from_slice(&cleared.to_le_bytes());
+        std::fs::write(&rec_img, &raw).expect("write unclean rec_img");
+    }
+    {
+        let mut sh =
+            ShellState::init_or_open_ext4_root(rec_img.clone()).expect("reopen unclean rec_img");
+        let cat = sh.eval_script("cat /etc/os-release").expect("cat");
+        assert_eq!(cat.exit_code, 0);
+        assert!(cat.stdout.contains("FrankenOS"));
+    }
+    let after_raw = std::fs::read(&rec_img).expect("read recovered rec_img");
+    let after_state = u16::from_le_bytes([after_raw[state_off], after_raw[state_off + 1]]);
+    assert_ne!(
+        after_state & EXT4_VALID_FS,
+        0,
+        "clean close after --init-root recovery must restore EXT4_VALID_FS"
+    );
+
+    // 3. `fos zone create --image` importing into ext4 must refuse a symlinked `zone_root`.
+    let real_oci = dir.join("real_oci");
+    std::fs::create_dir_all(real_oci.join("etc")).expect("mkdir real_oci");
+    std::fs::write(real_oci.join("etc/secret.txt"), b"from-target").expect("write target");
+    let link_oci = dir.join("link_oci");
+    symlink(&real_oci, &link_oci).expect("symlink link_oci");
+    let link_oci_str = link_oci.to_string_lossy().into_owned();
+    let digest = format!("blake3:{}", "cd".repeat(32));
+    let plane = MockPlaneServer::start("sym-import", move |req_id, method, _| {
+        assert_eq!(method, "oci.materialize");
+        mock_ok_envelope(
+            req_id,
+            JsonVal::obj(vec![
+                ("zone_root", JsonVal::s(&link_oci_str)),
+                ("tree_digest", JsonVal::s(&digest)),
+            ]),
+        )
+    });
+    let mut z_sh = ShellState::with_ext4_root(rec_img.clone()).expect("mount rec_img");
+    z_sh.set_nerve_socket(plane.sock.clone());
+    let sym_res = z_sh
+        .eval_script("fos zone create symz --image demo:v1")
+        .expect("eval symlink zone import");
+    assert_ne!(sym_res.exit_code, 0, "symlinked src_dir must be refused");
+    assert!(
+        sym_res.stderr.contains("is a link"),
+        "expected symlink refusal: {:?}",
+        sym_res.stderr
+    );
+    drop(plane);
+    drop(z_sh);
+
+    // 4. Opening a FIFO via `open_file_read_only` or `open_file` must fail immediately without blocking.
+    let fifo = dir.join("pipe.ext4");
+    let mkfifo_status = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo failed");
+    let ro_err = Ext4Volume::open_file_read_only(&fifo)
+        .err()
+        .expect("open_file_read_only on FIFO must fail");
+    assert!(
+        ro_err.contains("not a regular file"),
+        "unexpected FIFO ro err: {ro_err:?}"
+    );
+    let rw_err = Ext4Volume::open_file(&fifo)
+        .err()
+        .expect("open_file on FIFO must fail");
+    assert!(
+        rw_err.contains("not a regular file"),
+        "unexpected FIFO rw err: {rw_err:?}"
+    );
+
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// A process that died while it made an image leaves a file behind. In a container the next one
+/// often has the same process number. It makes its image all the same and leaves that file alone.
+/// The longest name that a file can have is good for an image, too.
+#[test]
+fn an_image_is_made_beside_the_files_of_a_dead_process_and_under_a_long_name() {
+    let dir = std::env::temp_dir().join(format!("fos-sh-dead-tmp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    // `exec` keeps the process number.
+    let start = "for n in 1 2 3; do printf left >\".fos-image.tmp.$$.$n\" || exit 90; done
+        exec \"$0\" --root-image \"$1\" --init-root -c 'cat /etc/os-release'";
+    // 62 signs of four bytes each and the ending: 253 of the 255 bytes that a name can have.
+    let long = format!("{}.ext4", "\u{1f5bf}".repeat(62));
+    for (round, image) in ["short.ext4", long.as_str()].into_iter().enumerate() {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", start, env!("CARGO_BIN_EXE_fos-sh"), image])
+            .current_dir(&dir)
+            .output()
+            .expect("start fos-sh");
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(out.status.code(), Some(0), "{image}: {stderr}");
+        assert!(stdout.contains("ID=frankenos"), "{image}: {stdout}");
+        assert!(dir.join(image).is_file(), "{image}");
+        let left = std::fs::read_dir(&dir).expect("read dir").flatten();
+        let left = left.filter(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        let left: Vec<_> = left
+            .map(|e| std::fs::read(e.path()).expect("read"))
+            .collect();
+        assert_eq!(left, vec![b"left".to_vec(); 3 * (round + 1)], "{image}");
+    }
+    std::fs::remove_dir_all(&dir).expect("remove the folder");
+}
+
+#[test]
+fn ffsd_live_flag_op_id_uniqueness_zone_recreate_and_ext4_emlink() {
+    use fos_sh::ext4_volume::{
+        BLOCK_SIZE, DEFAULT_VOLUME_BLOCKS, EXT4_INODE_SIZE, EntryKind, Ext4Volume,
+        INODE_TABLE_START_BLOCK,
+    };
+    use fos_sh::ffsd_client::{FfsdClient, decode_hex, encode_hex};
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    // 1. `lease_acquire` returning `live: false` must fail closed instead of pretending lease is held.
+    let dead_lease_srv = FakeFfsd::start("dead-lease", |op| match op {
+        "cat" => r#"{"ok":false,"code":"NOT_FOUND","message":"no zones"}"#.into(),
+        "lease_acquire" => JsonVal::obj(vec![
+            ("ok", JsonVal::Bool(true)),
+            ("op", JsonVal::s("lease_acquire")),
+            ("mount_gen", JsonVal::Int(7)),
+            ("durable_seq", JsonVal::Int(1)),
+            ("lease_id", JsonVal::Int(1)),
+            ("token", JsonVal::s("e1:g7:s1")),
+            ("holder", JsonVal::s("t-client")),
+            ("path", JsonVal::s("/a")),
+            ("reason", JsonVal::s("r")),
+            ("live", JsonVal::Bool(false)),
+            ("replayed", JsonVal::Bool(true)),
+        ])
+        .to_json_string(),
+        other => panic!("unexpected op `{other}`"),
+    });
+    let mut dead_sh = dead_lease_srv.shell().expect("connect dead-lease ffsd");
+    let dead_res = dead_sh
+        .eval_script("fos fs-lease acquire /a")
+        .expect("eval dead lease acquire");
+    assert_eq!(
+        (dead_res.exit_code, dead_res.stdout.as_str()),
+        (4, ""),
+        "live=false lease_acquire must fail with exit 4: err={:?}",
+        dead_res.stderr
+    );
+    assert!(dead_res.stderr.contains("live=false"));
+    drop(dead_lease_srv);
+
+    // 2. Two independent `FfsdClient::connect` instances with the same `client_id` produce
+    //    distinct per-session nonces inside `op_id`, and recreating a destroyed `ffsd` zone
+    //    works across destroy/recreate/reload without hitting `ACTIVATION_CANCELLED`.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = PathBuf::from(format!(
+        "/tmp/fos-sh-recreate-{}-{nanos}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&base));
+    std::fs::create_dir_all(&base).expect("mkdir base");
+    let img = base.join("root.ext4");
+    {
+        let mut vol =
+            Ext4Volume::create_file(&img, DEFAULT_VOLUME_BLOCKS, "recre").expect("create ext4");
+        vol.mkdir_p("/etc").expect("mkdir /etc");
+        vol.mkdir_p("/var/lib/fos").expect("mkdir /var/lib/fos");
+        vol.write_file("/etc/os-release", b"NAME=\"FrankenOS\"\n")
+            .expect("write os-release");
+    }
+    let sock = base.join("ffsd.sock");
+    let listener = UnixListener::bind(&sock).expect("bind recreate ffsd");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let op_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let op_ids_bg = Arc::clone(&op_ids);
+    let refusal_code = |why: &str| -> &'static str {
+        let absent = [
+            "no such file: ",
+            "no such directory: ",
+            "path not found: ",
+            "source not found: ",
+            "entry `",
+        ];
+        if absent.iter().any(|p| why.starts_with(p)) {
+            "NOT_FOUND"
+        } else {
+            "FS_ERROR"
+        }
+    };
+    let srv = std::thread::spawn(move || {
+        let mut vol = Ext4Volume::open_file(&img).expect("open ext4");
+        let mount_gen = 1u64;
+        let mut durable_seq = 0u64;
+        let mut next_lease_id = 1u64;
+        let mut leases: BTreeMap<u64, (String, String)> = BTreeMap::new();
+        let mut cancelled: BTreeSet<String> = BTreeSet::new();
+        for conn in listener.incoming() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = conn else { break };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let req = parse_json(line.trim()).expect("parse req");
+            let op = req.get("op").and_then(JsonVal::as_str).unwrap_or("");
+            let client_id = req.get("client_id").and_then(JsonVal::as_str).unwrap_or("");
+            let path = req.get("path").and_then(JsonVal::as_str).unwrap_or("/");
+            let dst = req.get("dst").and_then(JsonVal::as_str).unwrap_or("");
+            let parents = req
+                .get("parents")
+                .and_then(JsonVal::as_bool)
+                .unwrap_or(false);
+            let data_hex = req.get("data_hex").and_then(JsonVal::as_str).unwrap_or("");
+            if let Some(oid) = req.get("op_id").and_then(JsonVal::as_str) {
+                op_ids_bg.lock().unwrap().push(oid.to_string());
+            }
+            let reply = if cancelled.contains(client_id) {
+                JsonVal::obj(vec![
+                    ("ok", JsonVal::Bool(false)),
+                    ("code", JsonVal::s("ACTIVATION_CANCELLED")),
+                    ("message", JsonVal::s("client activation cancelled")),
+                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                ])
+            } else {
+                match op {
+                    "ping" => JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(true)),
+                        ("op", JsonVal::s("ping")),
+                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ("blocks", JsonVal::Int(i64::from(DEFAULT_VOLUME_BLOCKS))),
+                    ]),
+                    "mkdir" => {
+                        let res = if parents {
+                            vol.mkdir_p(path)
+                        } else {
+                            vol.mkdir(path)
+                        };
+                        match res {
+                            Ok(ino) => {
+                                durable_seq += 1;
+                                JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s("mkdir")),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("ino", JsonVal::Int(ino as i64)),
+                                ])
+                            }
+                            Err(e) => JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s(refusal_code(&e))),
+                                ("message", JsonVal::s(&e)),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ]),
+                        }
+                    }
+                    "write" | "append" => {
+                        let bytes = decode_hex(data_hex).unwrap_or_default();
+                        let res = if op == "append" {
+                            vol.append_file(path, &bytes)
+                        } else {
+                            vol.write_file(path, &bytes)
+                        };
+                        match res {
+                            Ok(ino) => {
+                                durable_seq += 1;
+                                JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(true)),
+                                    ("op", JsonVal::s(op)),
+                                    ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                    ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                    ("ino", JsonVal::Int(ino as i64)),
+                                    ("bytes", JsonVal::Int(bytes.len() as i64)),
+                                ])
+                            }
+                            Err(e) => JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s(refusal_code(&e))),
+                                ("message", JsonVal::s(&e)),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ]),
+                        }
+                    }
+                    "cat" => match vol.read_file(path) {
+                        Ok(bytes) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("cat")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ("bytes", JsonVal::Int(bytes.len() as i64)),
+                            ("data_hex", JsonVal::s(&encode_hex(&bytes))),
+                        ]),
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "ls" => match vol.list_dir(path) {
+                        Ok(entries) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("ls")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            (
+                                "entries",
+                                JsonVal::Arr(
+                                    entries
+                                        .into_iter()
+                                        .map(|e| {
+                                            JsonVal::obj(vec![
+                                                ("ino", JsonVal::Int(e.ino as i64)),
+                                                (
+                                                    "kind",
+                                                    JsonVal::s(match e.kind {
+                                                        EntryKind::Directory => "dir",
+                                                        EntryKind::File => "file",
+                                                        EntryKind::Special(_) => "other",
+                                                    }),
+                                                ),
+                                                ("name", JsonVal::s(&e.name)),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "stat" => match vol.stat(path) {
+                        Ok(st) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("stat")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ("ino", JsonVal::Int(st.ino as i64)),
+                            (
+                                "kind",
+                                JsonVal::s(match st.kind {
+                                    EntryKind::Directory => "dir",
+                                    EntryKind::File => "file",
+                                    EntryKind::Special(_) => "other",
+                                }),
+                            ),
+                            ("mode", JsonVal::Int(i64::from(st.mode))),
+                            ("size", JsonVal::Int(st.size as i64)),
+                            ("links", JsonVal::Int(i64::from(st.links))),
+                            ("blocks_512", JsonVal::Int(st.blocks_512 as i64)),
+                            ("extents", JsonVal::Int(i64::from(st.extent_count))),
+                        ]),
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "rm" => match vol.unlink(path) {
+                        Ok(()) => {
+                            durable_seq += 1;
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("rm")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ])
+                        }
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "rmdir" => match vol.rmdir(path) {
+                        Ok(()) => {
+                            durable_seq += 1;
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("rmdir")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ])
+                        }
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "mv" => match vol.rename(path, dst) {
+                        Ok(()) => {
+                            durable_seq += 1;
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("mv")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ])
+                        }
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s(refusal_code(&e))),
+                            ("message", JsonVal::s(&e)),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ]),
+                    },
+                    "lease_acquire" => {
+                        let reason = req.get("reason").and_then(JsonVal::as_str).unwrap_or("");
+                        let lid = next_lease_id;
+                        next_lease_id += 1;
+                        leases.insert(lid, (client_id.to_string(), path.to_string()));
+                        JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("lease_acquire")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ("lease_id", JsonVal::Int(lid as i64)),
+                            ("token", JsonVal::s(&format!("e1:g{mount_gen}:s{lid}"))),
+                            ("holder", JsonVal::s(client_id)),
+                            ("path", JsonVal::s(path)),
+                            ("reason", JsonVal::s(reason)),
+                            ("live", JsonVal::Bool(true)),
+                            ("replayed", JsonVal::Bool(false)),
+                        ])
+                    }
+                    "lease_release" => {
+                        let lid = req
+                            .get("lease_id")
+                            .and_then(JsonVal::as_i64)
+                            .map(|v| v as u64)
+                            .unwrap_or(0);
+                        leases.remove(&lid);
+                        JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("lease_release")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ("lease_id", JsonVal::Int(lid as i64)),
+                            ("released", JsonVal::Bool(true)),
+                        ])
+                    }
+                    "cancel_client" => {
+                        let tgt = req
+                            .get("target_client")
+                            .and_then(JsonVal::as_str)
+                            .unwrap_or(client_id);
+                        cancelled.insert(tgt.to_string());
+                        leases.retain(|_, (h, _)| h != tgt);
+                        JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("cancel_client")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ("cancelled_client", JsonVal::s(tgt)),
+                        ])
+                    }
+                    other => panic!("unexpected op `{other}`"),
+                }
+            };
+            drop(stream.write_all(reply.to_json_string().as_bytes()));
+            drop(stream.write_all(b"\n"));
+            drop(stream.flush());
+        }
+    });
+
+    // Distinct per-session nonces inside `op_id` for two independent clients with the same id.
+    let (c1, _) = FfsdClient::connect(sock.clone(), "same-id".into(), Some(1)).expect("c1");
+    let (c2, _) = FfsdClient::connect(sock.clone(), "same-id".into(), Some(1)).expect("c2");
+    c1.mkdir("/nonce_a").expect("c1 mkdir");
+    c2.mkdir("/nonce_b").expect("c2 mkdir");
+    {
+        let ids = op_ids.lock().unwrap();
+        assert_eq!(ids.len(), 2, "ids={ids:?}");
+        let extract_nonce = |oid: &str| -> String {
+            let parts: Vec<&str> = oid.rsplitn(4, '-').collect();
+            assert_eq!(parts.len(), 4, "op_id missing random nonce segment: {oid}");
+            assert_eq!(parts[2].len(), 16, "nonce must be 16 hex chars: {oid}");
+            assert!(parts[2].bytes().all(|b| b.is_ascii_hexdigit()));
+            parts[2].to_string()
+        };
+        assert_ne!(
+            extract_nonce(&ids[0]),
+            extract_nonce(&ids[1]),
+            "distinct client sessions must carry distinct op_id nonces: {ids:?}"
+        );
+    }
+
+    // Create -> exec -> destroy -> recreate -> exec (twice + fresh shell reload).
+    let mut sh = ShellState::with_ffsd_root(sock.clone(), "recre-cli".into(), Some(1)).expect("sh");
+    let run_cycle = |sh: &mut ShellState, script: &str| {
+        let r = sh.eval_script(script).expect("eval recreate script");
+        assert_eq!(r.exit_code, 0, "`{script}` failed: err={:?}", r.stderr);
+        r.stdout
+    };
+    run_cycle(
+        &mut sh,
+        "fos zone create ephem && fos zone exec ephem -- cat /etc/os-release && fos zone destroy ephem",
+    );
+    let out1 = run_cycle(
+        &mut sh,
+        "fos zone create ephem --overwrite && fos zone exec ephem -- sh -c 'echo reborn1 > /home/agent/r.txt && cat /home/agent/r.txt'",
+    );
+    assert!(out1.contains("reborn1\n"), "out1={out1:?}");
+    run_cycle(&mut sh, "fos zone destroy ephem");
+    let out2 = run_cycle(
+        &mut sh,
+        "fos zone create ephem --overwrite && fos zone exec ephem -- sh -c 'echo reborn2 > /home/agent/r.txt && cat /home/agent/r.txt'",
+    );
+    assert!(out2.contains("reborn2\n"), "out2={out2:?}");
+
+    let mut reloaded =
+        ShellState::with_ffsd_root(sock.clone(), "recre-cli".into(), Some(1)).expect("reloaded");
+    let out3 = run_cycle(
+        &mut reloaded,
+        "fos zone exec ephem -- cat /home/agent/r.txt",
+    );
+    assert_eq!(out3, "reborn2\n");
+
+    stop.store(true, Ordering::Release);
+    drop(UnixStream::connect(&sock));
+    srv.join().expect("join recreate ffsd");
+
+    // 3. `Ext4Volume::mkdir` and `Ext4Volume::rename` must refuse `u16` parent link-count
+    //    overflow (`EMLINK`) without modifying the volume.
+    let emlink_img = base.join("emlink.ext4");
+    let full_ino = {
+        let mut vol = Ext4Volume::create_file(&emlink_img, 64, "emlink").expect("create emlink");
+        let ino = vol.mkdir("/full_dir").expect("mkdir full_dir");
+        vol.mkdir("/src_dir").expect("mkdir src_dir");
+        ino
+    };
+    {
+        let mut raw = std::fs::read(&emlink_img).expect("read emlink");
+        let off = (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE
+            + ((full_ino as usize) - 1) * EXT4_INODE_SIZE;
+        raw[off + 0x1A..off + 0x1C].copy_from_slice(&u16::MAX.to_le_bytes());
+        std::fs::write(&emlink_img, &raw).expect("patch links_count=u16::MAX");
+    }
+    {
+        let mut vol = Ext4Volume::open_file(&emlink_img).expect("open emlink");
+        let mk_err = vol
+            .mkdir("/full_dir/child")
+            .expect_err("mkdir into u16::MAX-link parent must fail with EMLINK");
+        assert!(mk_err.contains("EMLINK"), "mk_err={mk_err:?}");
+        let mv_err = vol
+            .rename("/src_dir", "/full_dir/moved")
+            .expect_err("rename dir into u16::MAX-link parent must fail with EMLINK");
+        assert!(mv_err.contains("EMLINK"), "mv_err={mv_err:?}");
+        assert!(vol.stat("/full_dir/child").is_err());
+        assert!(vol.stat("/full_dir/moved").is_err());
+        assert!(vol.stat("/src_dir").is_ok());
+    }
+
+    drop(std::fs::remove_dir_all(&base));
+}
+
+#[test]
+fn zone_exec_reports_exit_16_when_table_update_is_fenced() {
+    use fos_sh::ext4_volume::Ext4Volume;
+    use fos_sh::ffsd_client::FfsdClient;
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::collections::BTreeMap;
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base = std::env::temp_dir().join(format!(
+        "fos-sh-zone-exec-fenced-{}-{nanos}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&base));
+    std::fs::create_dir_all(&base).expect("mkdir base");
+
+    let img = base.join("root.ext4");
+    let sock = base.join("ffsd.sock");
+    let vol = Ext4Volume::create_file(&img, 128, "zexec").expect("create ext4");
+    let vol_shared = Arc::new(Mutex::new(vol));
+    let vol_bg = Arc::clone(&vol_shared);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let listener = UnixListener::bind(&sock).expect("bind mock ffsd");
+
+    let srv = std::thread::spawn(move || {
+        let mount_gen = 1u64;
+        let mut durable_seq = 1u64;
+        let mut next_lease_id = 1u64;
+        let mut leases: BTreeMap<u64, (String, String)> = BTreeMap::new();
+        for conn in listener.incoming() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = conn else { break };
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone ffsd"));
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let req = parse_json(line.trim()).expect("parse ffsd req");
+            let op = req.get("op").and_then(JsonVal::as_str).unwrap_or("");
+            let client_id = req.get("client_id").and_then(JsonVal::as_str).unwrap_or("");
+            let path = req.get("path").and_then(JsonVal::as_str).unwrap_or("");
+            let reply = {
+                let mut v = vol_bg.lock().unwrap();
+                match op {
+                    "ping" => JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(true)),
+                        ("op", JsonVal::s("ping")),
+                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                        ("blocks", JsonVal::Int(128)),
+                    ]),
+                    "cat" => match v.read_file(path) {
+                        Ok(data) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("cat")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            (
+                                "data_hex",
+                                JsonVal::s(&fos_sh::ffsd_client::encode_hex(&data)),
+                            ),
+                        ]),
+                        Err(e) => {
+                            let code = if e.contains("path not found") {
+                                "NOT_FOUND"
+                            } else {
+                                "FS_ERROR"
+                            };
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s(code)),
+                                ("message", JsonVal::s(&e)),
+                            ])
+                        }
+                    },
+                    "stat" => match v.stat(path) {
+                        Ok(st) => {
+                            let kind = match st.kind {
+                                fos_sh::ext4_volume::EntryKind::Directory => "dir",
+                                fos_sh::ext4_volume::EntryKind::File => "file",
+                                fos_sh::ext4_volume::EntryKind::Special(_) => "special",
+                            };
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("stat")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ("ino", JsonVal::Int(i64::from(st.ino))),
+                                ("kind", JsonVal::s(kind)),
+                                ("mode", JsonVal::Int(i64::from(st.mode))),
+                                ("size", JsonVal::Int(st.size as i64)),
+                                ("links", JsonVal::Int(i64::from(st.links))),
+                                ("blocks_512", JsonVal::Int(i64::from(st.blocks_512))),
+                                ("extents", JsonVal::Int(i64::from(st.extent_count))),
+                            ])
+                        }
+                        Err(e) => {
+                            let code = if e.contains("path not found") {
+                                "NOT_FOUND"
+                            } else {
+                                "FS_ERROR"
+                            };
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s(code)),
+                                ("message", JsonVal::s(&e)),
+                            ])
+                        }
+                    },
+                    "ls" => match v.list_dir(path) {
+                        Ok(entries) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("ls")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            (
+                                "entries",
+                                JsonVal::Arr(
+                                    entries
+                                        .into_iter()
+                                        .map(|e| {
+                                            let k = match e.kind {
+                                                fos_sh::ext4_volume::EntryKind::Directory => "dir",
+                                                fos_sh::ext4_volume::EntryKind::File => "file",
+                                                fos_sh::ext4_volume::EntryKind::Special(_) => {
+                                                    "special"
+                                                }
+                                            };
+                                            JsonVal::obj(vec![
+                                                ("ino", JsonVal::Int(i64::from(e.ino))),
+                                                ("kind", JsonVal::s(k)),
+                                                ("name", JsonVal::s(&e.name)),
+                                            ])
+                                        })
+                                        .collect(),
+                                ),
+                            ),
+                        ]),
+                        Err(e) => JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(false)),
+                            ("code", JsonVal::s("NOT_FOUND")),
+                            ("message", JsonVal::s(&e)),
+                        ]),
+                    },
+                    "mkdir" | "write" | "append" | "mv" | "rm" | "rmdir" => {
+                        let fenced = leases.values().any(|(holder, lp)| {
+                            holder != client_id
+                                && (path == lp || path.starts_with(&format!("{lp}/")))
+                        });
+                        if fenced {
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s("LEASE_CONFLICT")),
+                                ("message", JsonVal::s("path fenced by foreign lease")),
+                            ])
+                        } else {
+                            let res: Result<u32, String> = match op {
+                                "mkdir" => {
+                                    if req.get("parents").and_then(JsonVal::as_bool) == Some(true) {
+                                        v.mkdir_p(path)
+                                    } else {
+                                        v.mkdir(path)
+                                    }
+                                }
+                                "write" => {
+                                    let hex =
+                                        req.get("data_hex").and_then(JsonVal::as_str).unwrap_or("");
+                                    let bytes =
+                                        fos_sh::ffsd_client::decode_hex(hex).expect("decode hex");
+                                    v.write_file(path, &bytes)
+                                }
+                                "append" => {
+                                    let hex =
+                                        req.get("data_hex").and_then(JsonVal::as_str).unwrap_or("");
+                                    let bytes =
+                                        fos_sh::ffsd_client::decode_hex(hex).expect("decode hex");
+                                    v.append_file(path, &bytes)
+                                }
+                                "mv" => {
+                                    let dst =
+                                        req.get("dst").and_then(JsonVal::as_str).unwrap_or("");
+                                    v.rename(path, dst).map(|()| 0)
+                                }
+                                "rm" => v.unlink(path).map(|()| 0),
+                                "rmdir" => v.rmdir(path).map(|()| 0),
+                                _ => unreachable!(),
+                            };
+                            match res {
+                                Ok(ino) => {
+                                    durable_seq += 1;
+                                    JsonVal::obj(vec![
+                                        ("ok", JsonVal::Bool(true)),
+                                        ("op", JsonVal::s(op)),
+                                        ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                        ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                        ("ino", JsonVal::Int(i64::from(ino))),
+                                    ])
+                                }
+                                Err(e) => JsonVal::obj(vec![
+                                    ("ok", JsonVal::Bool(false)),
+                                    ("code", JsonVal::s("FS_ERROR")),
+                                    ("message", JsonVal::s(&e)),
+                                ]),
+                            }
+                        }
+                    }
+                    "lease_acquire" => {
+                        let conflict = leases.values().any(|(h, lp)| h != client_id && lp == path);
+                        if conflict {
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(false)),
+                                ("code", JsonVal::s("LEASE_CONFLICT")),
+                                (
+                                    "message",
+                                    JsonVal::s("zones.state lease held by foreign client"),
+                                ),
+                            ])
+                        } else {
+                            let lid = next_lease_id;
+                            next_lease_id += 1;
+                            leases.insert(lid, (client_id.to_string(), path.to_string()));
+                            let reason = req.get("reason").and_then(JsonVal::as_str).unwrap_or("");
+                            JsonVal::obj(vec![
+                                ("ok", JsonVal::Bool(true)),
+                                ("op", JsonVal::s("lease_acquire")),
+                                ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                                ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                                ("lease_id", JsonVal::Int(lid as i64)),
+                                ("token", JsonVal::s(&format!("e1:g1:s{lid}"))),
+                                ("holder", JsonVal::s(client_id)),
+                                ("path", JsonVal::s(path)),
+                                ("reason", JsonVal::s(reason)),
+                                ("live", JsonVal::Bool(true)),
+                            ])
+                        }
+                    }
+                    "lease_release" => {
+                        let lid = req.get("lease_id").and_then(JsonVal::as_i64).unwrap_or(0) as u64;
+                        leases.remove(&lid);
+                        JsonVal::obj(vec![
+                            ("ok", JsonVal::Bool(true)),
+                            ("op", JsonVal::s("lease_release")),
+                            ("mount_gen", JsonVal::Int(mount_gen as i64)),
+                            ("durable_seq", JsonVal::Int(durable_seq as i64)),
+                            ("lease_id", JsonVal::Int(lid as i64)),
+                            ("released", JsonVal::Bool(true)),
+                        ])
+                    }
+                    other => panic!("unexpected op `{other}`"),
+                }
+            };
+            drop(stream.write_all(reply.to_json_string().as_bytes()));
+            drop(stream.write_all(b"\n"));
+            drop(stream.flush());
+        }
+    });
+
+    let mut sh = ShellState::with_ffsd_root(sock.clone(), "exec-cli".into(), Some(1)).expect("sh");
+    let created = sh.eval_script("fos zone create dev").expect("create dev");
+    assert_eq!(created.exit_code, 0, "err={:?}", created.stderr);
+
+    // Hold an external lease on `/var/lib/fos/zones.state` while `fos zone exec` runs.
+    let (holder, _) = FfsdClient::connect(sock.clone(), "external-holder".into(), Some(1))
+        .expect("connect external holder");
+    let ext_lease = holder
+        .lease_acquire("/var/lib/fos/zones.state", Some("fence-table"))
+        .expect("acquire external table lease");
+
+    let fenced_ok = sh
+        .eval_script("fos zone exec dev -- sh -c 'echo ran >> /home/agent/marker.txt'")
+        .expect("eval fenced zone exec");
+    assert_eq!(
+        fenced_ok.exit_code, 16,
+        "post-exec table persist failure must exit 16 (not 4): out={:?} err={:?}",
+        fenced_ok.stdout, fenced_ok.stderr
+    );
+    assert!(
+        fenced_ok.stderr.contains("command ran and exited 0")
+            && fenced_ok
+                .stderr
+                .contains("only its count in the zone table was not written"),
+        "stderr must report that the command ran and exited 0: {:?}",
+        fenced_ok.stderr
+    );
+    // The command's side effect inside the zone happened exactly once.
+    let marker = sh
+        .eval_script("cat /zones/dev/home/agent/marker.txt")
+        .expect("read marker");
+    assert_eq!(marker.exit_code, 0, "err={:?}", marker.stderr);
+    assert_eq!(marker.stdout, "ran\n");
+
+    // When the command itself exits non-zero, its own exit code stays the answer.
+    let fenced_fail = sh
+        .eval_script("fos zone exec dev -- sh -c 'exit 7'")
+        .expect("eval fenced non-zero zone exec");
+    assert_eq!(
+        fenced_fail.exit_code, 7,
+        "non-zero command exit code must be preserved: err={:?}",
+        fenced_fail.stderr
+    );
+
+    holder
+        .lease_release(ext_lease.lease_id)
+        .expect("release external lease");
+    stop.store(true, Ordering::Release);
+    drop(UnixStream::connect(&sock));
+    srv.join().expect("join ffsd");
+    drop(std::fs::remove_dir_all(&base));
+}
+
+#[test]
+fn ext4_rejects_reserved_dir_inode_zombie_inodes_and_overlapping_extents() {
+    use fos_sh::ext4_volume::{
+        BGDT_BLOCK, BLOCK_BITMAP_BLOCK, BLOCK_SIZE, EXT4_EXTENT_MAGIC, EXT4_EXTENTS_FL,
+        EXT4_FT_DIR, EXT4_INODE_SIZE, EXT4_MODE_DIR, EXT4_ROOT_INO, EXT4_SB_OFFSET,
+        EXT4_SB_STATE_OFFSET, Ext4Volume, INODE_TABLE_START_BLOCK,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let base =
+        std::env::temp_dir().join(format!("fos-sh-ext4-guards-{}-{nanos}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+    std::fs::create_dir_all(&base).expect("mkdir base");
+
+    let inode_off = |ino: u32| -> usize {
+        (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE + ((ino as usize) - 1) * EXT4_INODE_SIZE
+    };
+
+    // 1. Directory entry pointing to reserved inode 3 with a valid directory block must be
+    //    rejected by `fsck_validate()` (and by `open_file` when unclean).
+    let res_img = base.join("reserved-dir.ext4");
+    {
+        let mut vol = Ext4Volume::create_file(&res_img, 64, "resdir").expect("create resdir");
+        vol.mkdir("/sub").expect("mkdir sub");
+    }
+    let mut raw = std::fs::read(&res_img).expect("read resdir");
+    // Repoint `/sub` to reserved inode 3 and copy `/sub`'s inode & dir `.` entry to inode 3.
+    let root_off = inode_off(EXT4_ROOT_INO);
+    let root_blk =
+        u32::from_le_bytes(raw[root_off + 0x3C..root_off + 0x40].try_into().unwrap()) as usize;
+    let sub_ino = {
+        let vol = Ext4Volume::open_bytes(&raw).expect("open clean");
+        vol.stat("/sub").expect("stat sub").ino
+    };
+    let sub_off = inode_off(sub_ino);
+    let sub_blk =
+        u32::from_le_bytes(raw[sub_off + 0x3C..sub_off + 0x40].try_into().unwrap()) as usize;
+    // Copy sub inode into reserved inode 3 and clear sub_ino's bitmap bit.
+    let sub_inode_bytes = raw[sub_off..sub_off + EXT4_INODE_SIZE].to_vec();
+    let ino3_off = inode_off(3);
+    raw[ino3_off..ino3_off + EXT4_INODE_SIZE].copy_from_slice(&sub_inode_bytes);
+    raw[ino3_off..ino3_off + 2].copy_from_slice(&EXT4_MODE_DIR.to_le_bytes());
+    // Clear sub_ino allocation bit and update free_inodes counters so ONLY reserved inode 3 is wrong.
+    let ib_blk = (fos_sh::ext4_volume::INODE_BITMAP_BLOCK as usize) * BLOCK_SIZE;
+    let bit_idx = (sub_ino - 1) as usize;
+    raw[ib_blk + bit_idx / 8] &= !(1u8 << (bit_idx % 8));
+    let sb_free_inodes_off = EXT4_SB_OFFSET + 0x10;
+    let old_fi = u32::from_le_bytes(
+        raw[sb_free_inodes_off..sb_free_inodes_off + 4]
+            .try_into()
+            .unwrap(),
+    );
+    raw[sb_free_inodes_off..sb_free_inodes_off + 4].copy_from_slice(&(old_fi + 1).to_le_bytes());
+    let bg_fi_off = (BGDT_BLOCK as usize) * BLOCK_SIZE + 0x0E;
+    raw[bg_fi_off..bg_fi_off + 2].copy_from_slice(&((old_fi + 1) as u16).to_le_bytes());
+    // Patch `.` in `sub_blk` to point to inode 3 and patch root's `sub` entry to inode 3.
+    raw[sub_blk * BLOCK_SIZE..sub_blk * BLOCK_SIZE + 4].copy_from_slice(&3u32.to_le_bytes());
+    let sub_name_pos = raw[root_blk * BLOCK_SIZE..(root_blk + 1) * BLOCK_SIZE]
+        .windows(3)
+        .position(|w| w == b"sub")
+        .expect("find sub entry");
+    let sub_entry_off = root_blk * BLOCK_SIZE + sub_name_pos - 8;
+    raw[sub_entry_off..sub_entry_off + 4].copy_from_slice(&3u32.to_le_bytes());
+    raw[sub_entry_off + 7] = EXT4_FT_DIR;
+    // Mark unclean so `open_file` runs structural fsck, and verify both `fsck_validate` and `open_file` fail.
+    let res_findings = Ext4Volume::open_bytes(&raw)
+        .expect("open reserved-dir bytes")
+        .fsck_findings();
+    assert!(
+        res_findings
+            .iter()
+            .any(|f| f.contains("references reserved inode 3")),
+        "fsck must reject reserved dir inode 3: {res_findings:?}"
+    );
+    raw[EXT4_SB_OFFSET + EXT4_SB_STATE_OFFSET..EXT4_SB_OFFSET + EXT4_SB_STATE_OFFSET + 2]
+        .copy_from_slice(&0u16.to_le_bytes());
+    std::fs::write(&res_img, &raw).expect("write reserved-dir image");
+    let open_res_err = Ext4Volume::open_file(&res_img)
+        .err()
+        .expect("unclean open_file must reject reserved dir inode 3");
+    assert!(
+        open_res_err.starts_with("IMAGE_UNCLEAN:") && open_res_err.contains("reserved inode 3"),
+        "unexpected error: {open_res_err:?}"
+    );
+
+    // 2. Clean-flagged image with zombie (`dtime != 0`, `links_count == 0`) or zero-mode (`mode == 0`)
+    //    inodes must fail closed on `read_file`, `write_file`, `stat`, and shell `cat`.
+    let zimg = base.join("zombie.ext4");
+    let (ino_dtime, ino_zero_links, ino_zero_mode) = {
+        let mut vol = Ext4Volume::create_file(&zimg, 64, "zombie").expect("create zombie");
+        let a = vol.write_file("/deleted.txt", b"ghost").expect("write a");
+        let b = vol.write_file("/unlinked.txt", b"zero").expect("write b");
+        let c = vol.write_file("/nomode.txt", b"zero").expect("write c");
+        (a, b, c)
+    };
+    let mut zraw = std::fs::read(&zimg).expect("read zombie");
+    // Patch `i_dtime = 42` on /deleted.txt, `i_links_count = 0` on /unlinked.txt, `i_mode = 0` on /nomode.txt.
+    let off_a = inode_off(ino_dtime);
+    zraw[off_a + 0x14..off_a + 0x18].copy_from_slice(&42u32.to_le_bytes());
+    let off_b = inode_off(ino_zero_links);
+    zraw[off_b + 0x1A..off_b + 0x1C].copy_from_slice(&0u16.to_le_bytes());
+    let off_c = inode_off(ino_zero_mode);
+    zraw[off_c..off_c + 2].copy_from_slice(&0u16.to_le_bytes());
+    std::fs::write(&zimg, &zraw).expect("write patched zombie");
+
+    {
+        let mut vol = Ext4Volume::open_file(&zimg).expect("open clean-flagged zombie image");
+        let err_dt = vol
+            .read_file("/deleted.txt")
+            .expect_err("read_file must refuse i_dtime != 0");
+        assert!(err_dt.contains("i_dtime=42"), "err_dt={err_dt:?}");
+        assert!(vol.stat("/deleted.txt").is_err());
+        assert!(vol.write_file("/deleted.txt", b"x").is_err());
+
+        let err_ln = vol
+            .read_file("/unlinked.txt")
+            .expect_err("read_file must refuse links_count == 0");
+        assert!(err_ln.contains("zero link count"), "err_ln={err_ln:?}");
+        assert!(vol.stat("/unlinked.txt").is_err());
+        assert!(vol.write_file("/unlinked.txt", b"x").is_err());
+
+        let err_md = vol
+            .stat("/nomode.txt")
+            .expect_err("stat must refuse mode == 0");
+        assert!(err_md.contains("invalid file type"), "err_md={err_md:?}");
+        assert!(vol.read_file("/nomode.txt").is_err());
+    }
+    {
+        let mut sh = ShellState::with_ext4_root(zimg.clone()).expect("mount zombie in shell");
+        for path in ["/deleted.txt", "/unlinked.txt", "/nomode.txt"] {
+            let r = sh.eval_script(&format!("cat {path}")).expect("eval cat");
+            assert_ne!(r.exit_code, 0, "shell cat {path} must fail closed");
+        }
+    }
+
+    // 3. Intra-inode overlapping physical extents must be refused on read and fsck.
+    let ov_img = base.join("overlap.ext4");
+    let ov_ino = {
+        let mut vol = Ext4Volume::create_file(&ov_img, 64, "ovlp").expect("create ovlp");
+        vol.write_file("/ov.bin", &[b'A'; BLOCK_SIZE])
+            .expect("write 1-block file")
+    };
+    let mut ov_raw = std::fs::read(&ov_img).expect("read ovlp");
+    let ov_off = inode_off(ov_ino);
+    let phys_blk = u32::from_le_bytes(ov_raw[ov_off + 0x3C..ov_off + 0x40].try_into().unwrap());
+    // Ensure block bitmap bit is set (already set) and add a second logical extent pointing to
+    // the exact same physical block (`logical=1, len=1, phys=phys_blk`).
+    let _ = BLOCK_BITMAP_BLOCK;
+    ov_raw[ov_off + 0x04..ov_off + 0x08].copy_from_slice(&((2 * BLOCK_SIZE) as u32).to_le_bytes());
+    ov_raw[ov_off + 0x20..ov_off + 0x24].copy_from_slice(&EXT4_EXTENTS_FL.to_le_bytes());
+    ov_raw[ov_off + 0x28..ov_off + 0x2A].copy_from_slice(&EXT4_EXTENT_MAGIC.to_le_bytes());
+    ov_raw[ov_off + 0x2A..ov_off + 0x2C].copy_from_slice(&2u16.to_le_bytes());
+    ov_raw[ov_off + 0x40..ov_off + 0x44].copy_from_slice(&1u32.to_le_bytes());
+    ov_raw[ov_off + 0x44..ov_off + 0x46].copy_from_slice(&1u16.to_le_bytes());
+    ov_raw[ov_off + 0x46..ov_off + 0x48].copy_from_slice(&0u16.to_le_bytes());
+    ov_raw[ov_off + 0x48..ov_off + 0x4C].copy_from_slice(&phys_blk.to_le_bytes());
+    std::fs::write(&ov_img, &ov_raw).expect("write overlap image");
+
+    let ov_vol = Ext4Volume::open_file_read_only(&ov_img).expect("open overlap image");
+    let ov_err = ov_vol
+        .read_file("/ov.bin")
+        .expect_err("overlapping physical extents must be refused on read_file");
+    assert!(
+        ov_err.contains("ext4 extents overlap physically"),
+        "ov_err={ov_err:?}"
+    );
+    let ov_fsck = ov_vol
+        .fsck_validate()
+        .expect_err("overlapping physical extents must fail fsck_validate");
+    assert!(
+        ov_fsck.contains("ext4 extents overlap physically"),
+        "ov_fsck={ov_fsck:?}"
+    );
+    drop(ov_vol);
+    drop(std::fs::remove_dir_all(&base));
+}
+
+#[test]
+fn ffsd_retry_pre_dedup_refusals_return_outcome_unknown() {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let sock = PathBuf::from(format!(
+        "/tmp/fos-sh-ffsd-retry-{}-{nanos}.sock",
+        std::process::id()
+    ));
+    drop(std::fs::remove_file(&sock));
+    let listener = UnixListener::bind(&sock).expect("bind mock ffsd");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let retry_code: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let retry_code_bg = Arc::clone(&retry_code);
+    let write_attempt = Arc::new(AtomicUsize::new(0));
+    let write_attempt_bg = Arc::clone(&write_attempt);
+    let volume_stopped = Arc::new(AtomicBool::new(false));
+    let volume_stopped_bg = Arc::clone(&volume_stopped);
+
+    let srv = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(mut stream) = conn else { break };
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone sock"));
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
+            let req = parse_json(line.trim()).expect("parse req");
+            let op = req.get("op").and_then(JsonVal::as_str).unwrap_or("");
+            let reply = match op {
+                "ping" => r#"{"ok":true,"op":"ping","mount_gen":3,"durable_seq":1,"blocks":64}"#
+                    .to_string(),
+                "stat" if req.get("path").and_then(JsonVal::as_str) == Some("/") => {
+                    r#"{"ok":true,"op":"stat","mount_gen":3,"durable_seq":1,"ino":2,"kind":"dir","mode":16877,"size":4096,"links":3,"blocks_512":8,"extents":1}"#
+                        .to_string()
+                }
+                "cat" | "stat" if volume_stopped_bg.load(Ordering::Acquire) => {
+                    r#"{"ok":false,"code":"OUTCOME_UNKNOWN","message":"the volume stopped"}"#
+                        .to_string()
+                }
+                "cat" | "stat" => {
+                    r#"{"ok":false,"code":"NOT_FOUND","message":"no such file"}"#.to_string()
+                }
+                "write" | "append" | "mkdir" | "rm" | "rmdir" | "mv" => {
+                    let n = write_attempt_bg.fetch_add(1, Ordering::AcqRel);
+                    if n.is_multiple_of(2) {
+                        // First attempt: drop connection so client gets NoAnswer and retries with same op_id.
+                        continue;
+                    }
+                    let code = retry_code_bg.lock().unwrap().clone();
+                    JsonVal::obj(vec![
+                        ("ok", JsonVal::Bool(false)),
+                        ("code", JsonVal::s(&code)),
+                        ("message", JsonVal::s("injected retry refusal")),
+                    ])
+                    .to_json_string()
+                }
+                other => panic!("unexpected op `{other}`"),
+            };
+            drop(stream.write_all(reply.as_bytes()));
+            drop(stream.write_all(b"\n"));
+            drop(stream.flush());
+        }
+    });
+
+    let mut sh =
+        ShellState::with_ffsd_root(sock.clone(), "retry-cli".into(), Some(3)).expect("connect");
+
+    // Pre-dedup / uncertain retry refusals must stay OUTCOME_UNKNOWN (exit 11).
+    for code in [
+        "SERVER_BUSY",
+        "SERVER_SHUTTING_DOWN",
+        "IO_TIMEOUT",
+        "IO_ERROR",
+        "ACTIVATION_LIMIT_EXCEEDED",
+        "TRUNCATED_FRAME",
+        "FRAME_TOO_LARGE",
+        "OUTCOME_UNKNOWN",
+        "STALE_MOUNT_GEN",
+        "ACTIVATION_CANCELLED",
+    ] {
+        *retry_code.lock().unwrap() = code.to_string();
+        let res = sh.eval_script("echo hi > /retry.txt").expect("eval write");
+        assert_eq!(
+            res.exit_code, 11,
+            "lost reply followed by {code} must exit 11 (OUTCOME_UNKNOWN), got err={:?}",
+            res.stderr
+        );
+        assert!(
+            res.stderr.contains("OUTCOME_UNKNOWN:"),
+            "lost reply followed by {code} must report OUTCOME_UNKNOWN: {:?}",
+            res.stderr
+        );
+    }
+
+    // Each command that changes a file says so, and a plain refusal stays a plain failure.
+    for (code, exit) in [("SERVER_BUSY", 11), ("LEASE_CONFLICT", 4), ("FS_ERROR", 1)] {
+        *retry_code.lock().unwrap() = code.to_string();
+        for cmd in [
+            "echo hi >> /retry.txt",
+            "touch /retry.txt",
+            "mkdir /retry",
+            "rmdir /retry",
+            "rm /retry.txt",
+            "mv /retry.txt /other.txt",
+        ] {
+            let res = sh.eval_script(cmd).expect("eval change");
+            assert_eq!(res.exit_code, exit, "`{cmd}`, {code}: {:?}", res.stderr);
+            assert!(res.stderr.contains(code), "`{cmd}`: {:?}", res.stderr);
+        }
+    }
+
+    // Post-dedup definite refusal (`LEASE_CONFLICT`) stays a clean conflict (not OUTCOME_UNKNOWN).
+    *retry_code.lock().unwrap() = "LEASE_CONFLICT".to_string();
+    let definite = sh
+        .eval_script("echo hi > /retry.txt")
+        .expect("eval definite");
+    assert_eq!(
+        definite.exit_code, 4,
+        "post-dedup LEASE_CONFLICT should exit 4: err={:?}",
+        definite.stderr
+    );
+    assert!(
+        !definite.stderr.contains("OUTCOME_UNKNOWN:"),
+        "post-dedup LEASE_CONFLICT must not claim OUTCOME_UNKNOWN: {:?}",
+        definite.stderr
+    );
+
+    // For `grep`, 1 would say that no line matched.
+    for cmd in ["grep x /none.txt", "grep x /none.txt /none.txt"] {
+        let res = sh.eval_script(cmd).expect("eval grep");
+        assert_eq!(res.exit_code, 2, "`{cmd}`: {:?}", res.stderr);
+    }
+
+    // A stopped volume refuses reads with the same word. A command that only reads changed nothing.
+    volume_stopped.store(true, Ordering::Release);
+    let list = sh.eval_script("fos zone list").expect("eval list");
+    assert_eq!(list.exit_code, 16, "{:?}", list.stderr);
+    let seen = sh.eval_script("fos situation --json").expect("eval seen");
+    assert_eq!(seen.exit_code, 16, "{:?}", seen.stdout);
+    let refusal = parse_json(seen.stdout.trim()).expect("one refusal");
+    let error = refusal.get("error").expect("error");
+    for (key, value) in [("code", "STATE_RELOAD_FAILED"), ("wrote", "none")] {
+        assert_eq!(error.get(key).and_then(JsonVal::as_str), Some(value));
+    }
+
+    stop.store(true, Ordering::Release);
+    drop(UnixStream::connect(&sock));
+    srv.join().expect("join ffsd");
+    drop(std::fs::remove_file(&sock));
+}
+
+#[test]
+fn identity_auth_local_console_requires_terminal_and_routes_to_oper_sock() {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    type Recorded = Vec<(&'static str, String, Option<String>, Option<i64>)>;
+    let calls: Arc<Mutex<Recorded>> = Arc::default();
+    let handler = |sock_name: &'static str| {
+        let calls = Arc::clone(&calls);
+        move |req_id: &str, method: &str, req: &JsonVal| {
+            let args = req.get("args");
+            let transport = args
+                .and_then(|a| a.get("transport"))
+                .and_then(JsonVal::as_str)
+                .map(str::to_string);
+            let epoch = args.and_then(|a| a.get("epoch")).and_then(JsonVal::as_i64);
+            calls
+                .lock()
+                .unwrap()
+                .push((sock_name, method.to_string(), transport, epoch));
+            let data = if method == "identity.auth" {
+                JsonVal::obj(vec![
+                    ("session_id", JsonVal::s("sess-console-1")),
+                    ("principal_id", JsonVal::s("human/recovery-console")),
+                    ("auth_epoch", JsonVal::Int(3)),
+                ])
+            } else {
+                JsonVal::obj(vec![])
+            };
+            mock_ok_envelope(req_id, data)
+        }
+    };
+    let agents = MockPlaneServer::start("id-auth-tty", handler("nerve.sock"));
+    let people = agents.beside("oper.sock", handler("oper.sock"));
+
+    let fos_bin = env!("CARGO_BIN_EXE_fos-sh");
+    let sess_dir = agents.dir.join("sess");
+
+    // 1. Without a terminal (detached session, no controlling TTY): local-console refuses
+    //    `TERMINAL_REQUIRED` (exit 5) in both text and JSON, sending zero plane requests.
+    let run_headless = |tag: &str, cmd: &str| -> (i64, String, String) {
+        let out_path = agents.dir.join(format!("headless-{tag}.json"));
+        let py = r#"
+import json, os, subprocess, sys
+fos_bin, nerve_sock, sess_dir, out_path, cmd = sys.argv[1:6]
+env = os.environ.copy()
+env.pop("FOS_NERVE_SOCK", None)
+env["FOS_SESSION_DIR"] = sess_dir
+p = subprocess.run(
+    [fos_bin, "--nerve-sock", nerve_sock, "-c", cmd],
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    env=env,
+    start_new_session=True,
+    timeout=30,
+)
+with open(out_path, "w") as f:
+    json.dump({"code": p.returncode, "stdout": p.stdout, "stderr": p.stderr}, f)
+"#;
+        let st = Command::new("python3")
+            .args(["-c", py])
+            .arg(fos_bin)
+            .arg(&agents.sock)
+            .arg(&sess_dir)
+            .arg(&out_path)
+            .arg(cmd)
+            .status()
+            .expect("spawn headless helper");
+        assert!(st.success(), "headless helper failed for `{cmd}`: {st:?}");
+        let raw = std::fs::read_to_string(&out_path).expect("read headless output");
+        let obj = parse_json(raw.trim()).expect("parse headless output");
+        (
+            obj.get("code").and_then(JsonVal::as_i64).unwrap_or(-1),
+            obj.get("stdout")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string(),
+            obj.get("stderr")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string(),
+        )
+    };
+
+    let (code, out, err) = run_headless(
+        "txt",
+        "fos identity auth k-recov --transport local-console --epoch 3",
+    );
+    assert_eq!(code, 5, "out={out:?} err={err:?}");
+    assert!(
+        out.is_empty() && err.contains("TERMINAL_REQUIRED"),
+        "err={err:?}"
+    );
+
+    let (code, out, err) = run_headless(
+        "json",
+        "fos identity auth k-recov --transport local-console --epoch 3 --json",
+    );
+    assert_eq!(code, 5, "out={out:?} err={err:?}");
+    assert!(
+        err.is_empty(),
+        "json refusal must keep stderr empty: {err:?}"
+    );
+    let env = parse_json(out.trim()).expect("parse json refusal");
+    assert_eq!(
+        env.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonVal::as_str),
+        Some("TERMINAL_REQUIRED")
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "local-console without terminal must send zero requests: {:?}",
+        calls.lock().unwrap()
+    );
+
+    // Control: `--transport remote` without a terminal still routes to `nerve.sock`.
+    let (code, out, err) = run_headless("remote", "fos identity auth k-login --transport remote");
+    assert_eq!(code, 0, "out={out:?} err={err:?}");
+    {
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "recorded={recorded:?}");
+        assert_eq!(recorded[0].0, "nerve.sock");
+        assert_eq!(recorded[0].1, "identity.auth");
+        assert_eq!(recorded[0].2.as_deref(), Some("remote"));
+    }
+    calls.lock().unwrap().clear();
+
+    // 2. With its own PTY terminal: `--transport local-console` routes ONLY to `oper.sock`
+    //    and ends the person session afterward.
+    let out_path = agents.dir.join("pty-local-console.json");
+    let py_pty = r#"
+import fcntl, json, os, pty, subprocess, sys, termios, time
+fos_bin, nerve_sock, sess_dir, out_path, cmd = sys.argv[1:6]
+told, tell = os.pipe()
+middle = os.fork()
+if middle:
+    os.close(tell)
+    os.waitpid(middle, 0)
+    sys.exit(0 if os.read(told, 1) == b"+" else 1)
+above = os.getpid()
+if os.fork():
+    os._exit(0)
+while os.getppid() == above:
+    time.sleep(0.01)
+os.setsid()
+m, s = pty.openpty()
+fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+env = os.environ.copy()
+env.pop("FOS_NERVE_SOCK", None)
+env["FOS_SESSION_DIR"] = sess_dir
+p = subprocess.run(
+    [fos_bin, "--nerve-sock", nerve_sock, "-c", cmd],
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    env=env,
+    timeout=30,
+)
+with open(out_path, "w") as f:
+    json.dump({"code": p.returncode, "stdout": p.stdout, "stderr": p.stderr}, f)
+os.write(tell, b"+")
+os._exit(0)
+"#;
+    let st = Command::new("python3")
+        .args(["-c", py_pty])
+        .arg(fos_bin)
+        .arg(&agents.sock)
+        .arg(&sess_dir)
+        .arg(&out_path)
+        .arg("fos identity auth k-recov --transport local-console --epoch 3")
+        .status()
+        .expect("spawn pty helper");
+    assert!(st.success(), "pty helper failed: {st:?}");
+    let raw = std::fs::read_to_string(&out_path).expect("read pty output");
+    let obj = parse_json(raw.trim()).expect("parse pty output");
+    assert_eq!(
+        obj.get("code").and_then(JsonVal::as_i64),
+        Some(0),
+        "pty local-console auth failed: {raw}"
+    );
+    {
+        let recorded = calls.lock().unwrap();
+        assert!(
+            recorded.iter().all(|c| c.0 == "oper.sock"),
+            "local-console must route only to oper.sock: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|c| {
+                c.1 == "identity.auth" && c.2.as_deref() == Some("local-console") && c.3 == Some(3)
+            }),
+            "missing expected identity.auth call on oper.sock: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|c| c.1 == "session.end"),
+            "person session must end after command: {recorded:?}"
+        );
+    }
+
+    drop(people);
+    drop(agents);
+}
+
+/// Ask for the approval of one command, as its refusal says, and let a person at a terminal of
+/// their own vote for it. Returns what `--require-approval` takes.
+fn approved_by_a_person(
+    sh: &mut ShellState,
+    operator_sock: &std::path::Path,
+    work_dir: &std::path::Path,
+    plain_cmd: &str,
+) -> String {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static VOTES: AtomicU64 = AtomicU64::new(1);
+    let first = sh
+        .eval_script(plain_cmd)
+        .unwrap_or_else(|e| panic!("eval unapproved `{plain_cmd}`: {e}"));
+    assert_eq!(
+        first.exit_code, 91,
+        "expected APPROVAL_REQUIRED (91) for `{plain_cmd}`, got rc={} out={:?} err={:?}",
+        first.exit_code, first.stdout, first.stderr
+    );
+    let ask = first
+        .stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("1. ask: "))
+        .unwrap_or_else(|| panic!("missing `1. ask:` for `{plain_cmd}`:\n{}", first.stderr))
+        .to_string();
+    let ch_res = sh
+        .eval_script(&format!("{ask} --json"))
+        .unwrap_or_else(|e| panic!("eval `{ask} --json`: {e}"));
+    assert_eq!(
+        ch_res.exit_code, 0,
+        "challenge `{ask}` failed: rc={} out={:?} err={:?}",
+        ch_res.exit_code, ch_res.stdout, ch_res.stderr
+    );
+    let ch_j = parse_json(ch_res.stdout.trim()).expect("parse challenge json");
+    let data = ch_j.get("data").expect("challenge data");
+    let get_str = |key: &str| -> String {
+        data.get(key)
+            .and_then(JsonVal::as_str)
+            .unwrap_or_else(|| panic!("missing {key} in {data:?}"))
+            .to_string()
+    };
+    let ap_id = get_str("operation_id");
+    let digest = get_str("canonical_digest");
+    let undo = get_str("compensation_summary");
+    let nonce = get_str("presence_nonce");
+    let vote_args = JsonVal::obj(vec![
+        ("operation_id", JsonVal::s(&ap_id)),
+        ("signed_challenge_digest", JsonVal::s(&digest)),
+        ("presented_compensation_summary", JsonVal::s(&undo)),
+        ("presence_nonce", JsonVal::s(&nonce)),
+        ("approved", JsonVal::Bool(true)),
+    ])
+    .to_json_string();
+    let seq = VOTES.fetch_add(1, Ordering::Relaxed);
+    let out_file = work_dir.join(format!("vote-{seq}.json"));
+    let py = r#"
+import fcntl, json, os, pty, secrets, socket, sys, termios, time
+sock_path, out_path, op_id, args_raw = sys.argv[1:5]
+first = os.getpid()
+if os.fork():
+    os._exit(0)
+while os.getppid() == first:
+    time.sleep(0.01)
+os.setsid()
+m, s = pty.openpty()
+try:
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+except OSError:
+    pass
+def rpc(payload):
+    c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c.connect(sock_path)
+    c.sendall((json.dumps(payload) + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        chunk = c.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    c.close()
+    return json.loads(buf.decode())
+sec = "fos-session-" + secrets.token_hex(32)
+reg = rpc({
+    "request_id": f"doc-reg-{op_id}",
+    "surface": "fos",
+    "principal": "human-reviewer",
+    "tool_participating": True,
+    "op_id": f"doc-reg-{op_id}",
+    "method": "session.register",
+    "session": sec,
+    "args": {},
+})
+if not reg.get("ok"):
+    with open(out_path, "w") as f:
+        json.dump(reg, f)
+    os._exit(0)
+rep = rpc({
+    "request_id": f"doc-vote-{op_id}",
+    "surface": "fos",
+    "principal": "human-reviewer",
+    "tool_participating": True,
+    "op_id": op_id,
+    "method": "approval.vote",
+    "session": sec,
+    "args": json.loads(args_raw),
+})
+rpc({
+    "request_id": f"doc-end-{op_id}",
+    "surface": "fos",
+    "principal": "human-reviewer",
+    "tool_participating": True,
+    "op_id": f"doc-end-{op_id}",
+    "method": "session.end",
+    "session": sec,
+    "args": {},
+})
+with open(out_path + ".tmp", "w") as f:
+    json.dump(rep, f)
+os.replace(out_path + ".tmp", out_path)
+os.close(s)
+os.close(m)
+"#;
+    let st = Command::new("python3")
+        .args(["-IB", "-c", py])
+        .arg(operator_sock)
+        .arg(&out_file)
+        .arg(format!("doc-vote-{seq}"))
+        .arg(&vote_args)
+        .status()
+        .expect("spawn detached operator vote");
+    assert!(st.success(), "detached operator vote failed: {st}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !out_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for vote reply"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let raw = std::fs::read_to_string(&out_file).expect("read vote reply");
+    let _ = std::fs::remove_file(&out_file);
+    let parsed = parse_json(raw.trim()).expect("parse vote reply");
+    assert_eq!(
+        parsed.get("ok").and_then(JsonVal::as_bool),
+        Some(true),
+        "operator vote failed: {raw}"
+    );
+    ap_id
+}
+
+#[test]
+fn identity_auth_local_console_epoch_checks_with_terminal() {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::io::{BufRead as _, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+            drop(self.0.wait());
+        }
+    }
+
+    let repo_root = std::env::var("FOS_REPO_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .expect("repo root")
+                .to_path_buf()
+        });
+    let plane_bin = build_hosted_plane_for_test(&repo_root);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = PathBuf::from("/tmp").join(format!(
+        "fp-id-recov-{}-{:08x}",
+        std::process::id(),
+        (nanos & 0xffff_ffff) as u32
+    ));
+    let profile = root.join("profile");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&profile).expect("mkdir profile");
+    std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+
+    let init = Command::new(&plane_bin)
+        .args(["workspace-init", "--profile"])
+        .arg(&profile)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "--budget",
+            "500",
+            "--cleanup-reserve",
+            "10",
+            "--final-turn-reserve",
+            "10",
+        ])
+        .output()
+        .expect("workspace-init");
+    assert!(init.status.success(), "workspace-init failed: {init:?}");
+
+    let mut child = Command::new(&plane_bin)
+        .args(["workspace-serve", "--profile"])
+        .arg(&profile)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args(["--timeout-secs", "60"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn workspace-serve");
+    let child_stdout = child.stdout.take().expect("stdout");
+    let _guard = ChildGuard(child);
+    let mut ready_line = String::new();
+    BufReader::new(child_stdout)
+        .read_line(&mut ready_line)
+        .expect("ready line");
+    let ready = parse_json(ready_line.trim()).expect("ready json");
+    let socket = |name: &str| {
+        let path = ready.get(name).and_then(JsonVal::as_str);
+        path.expect("a socket of the plane").to_string()
+    };
+    let (nerve_sock, operator_sock) = (socket("nerve_sock"), socket("operator_sock"));
+
+    let mut sh = ShellState::new();
+    sh.set_nerve_socket(PathBuf::from(&nerve_sock));
+    let (plain, json) = ("", " --json");
+    for (setup_cmd, form) in [
+        (
+            "fos identity enroll enr-1 k-login:fp-l k-approve:fp-a k-recov:fp-r",
+            plain,
+        ),
+        (
+            "fos identity delegate k-login k-agent-1 agent/coder fp-ag1",
+            plain,
+        ),
+        (
+            "fos identity delegate k-login k-agent-2 agent/coder2 fp-ag2",
+            plain,
+        ),
+        ("fos identity revoke k-agent-2", json),
+        ("fos identity revoke k-login", json),
+    ] {
+        // Each of them needs the approval of a person.
+        let ap = approved_by_a_person(&mut sh, operator_sock.as_ref(), &root, setup_cmd);
+        let r = sh
+            .eval_script(&format!("{setup_cmd} --require-approval {ap}{form}"))
+            .expect("setup cmd");
+        assert_eq!(
+            r.exit_code, 0,
+            "`{setup_cmd}` failed: out={:?} err={:?}",
+            r.stdout, r.stderr
+        );
+    }
+
+    // Remote recovery key is still forbidden on `nerve.sock`.
+    let rem = sh
+        .eval_script("fos identity auth k-recov --transport remote --epoch 3")
+        .expect("remote recovery auth");
+    assert_eq!(rem.exit_code, 5, "err={:?}", rem.stderr);
+    assert!(
+        rem.stderr
+            .contains("CONSOLE_RECOVERY_KEY_FORBIDDEN_REMOTELY"),
+        "err={:?}",
+        rem.stderr
+    );
+
+    let fos_bin = env!("CARGO_BIN_EXE_fos-sh");
+    let sess_dir = root.join("pty-sess");
+    let run_with_pty = |tag: &str, cmd: &str| -> (i64, String, String) {
+        let out_path = root.join(format!("pty-{tag}.json"));
+        let py = r#"
+import fcntl, json, os, pty, subprocess, sys, termios, time
+fos_bin, nerve_sock, sess_dir, out_path, cmd = sys.argv[1:6]
+told, tell = os.pipe()
+middle = os.fork()
+if middle:
+    os.close(tell)
+    os.waitpid(middle, 0)
+    sys.exit(0 if os.read(told, 1) == b"+" else 1)
+above = os.getpid()
+if os.fork():
+    os._exit(0)
+while os.getppid() == above:
+    time.sleep(0.01)
+os.setsid()
+m, s = pty.openpty()
+fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+env = os.environ.copy()
+env.pop("FOS_NERVE_SOCK", None)
+env["FOS_SESSION_DIR"] = sess_dir
+p = subprocess.run(
+    [fos_bin, "--nerve-sock", nerve_sock, "-c", cmd],
+    stdin=subprocess.DEVNULL,
+    capture_output=True,
+    text=True,
+    env=env,
+    timeout=30,
+)
+with open(out_path, "w") as f:
+    json.dump({"code": p.returncode, "stdout": p.stdout, "stderr": p.stderr}, f)
+os.write(tell, b"+")
+os._exit(0)
+"#;
+        let st = Command::new("python3")
+            .args(["-c", py])
+            .arg(fos_bin)
+            .arg(&nerve_sock)
+            .arg(&sess_dir)
+            .arg(&out_path)
+            .arg(cmd)
+            .status()
+            .expect("spawn pty helper");
+        assert!(st.success(), "pty helper failed for `{cmd}`: {st:?}");
+        let raw = std::fs::read_to_string(&out_path).expect("read pty output");
+        let obj = parse_json(raw.trim()).expect("parse pty output");
+        (
+            obj.get("code").and_then(JsonVal::as_i64).unwrap_or(-1),
+            obj.get("stdout")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string(),
+            obj.get("stderr")
+                .and_then(JsonVal::as_str)
+                .unwrap_or("")
+                .to_string(),
+        )
+    };
+
+    // Stale recovery epoch fails with exit 4 (`RECOVERY_EPOCH_MISMATCH`) over the terminal.
+    let (code_stale, _out_stale, err_stale) = run_with_pty(
+        "stale-epoch",
+        "fos identity auth k-recov --transport local-console --epoch 1",
+    );
+    assert_eq!(
+        code_stale, 4,
+        "stale recovery epoch must exit 4: err={err_stale:?}"
+    );
+    assert!(
+        err_stale.contains("RECOVERY_EPOCH_MISMATCH"),
+        "err={err_stale:?}"
+    );
+
+    // Exact recovery epoch succeeds with exit 0 over the terminal (`oper.sock`).
+    let (code_ok, out_ok, err_ok) = run_with_pty(
+        "exact-epoch",
+        "fos identity auth k-recov --transport local-console --epoch 3 --json",
+    );
+    assert_eq!(
+        code_ok, 0,
+        "valid local-console recovery auth failed: out={out_ok:?} err={err_ok:?}"
+    );
+    assert!(
+        out_ok.contains("\"principal_id\":\"human/recovery-console\"")
+            && out_ok.contains("\"auth_epoch\":\"3\""),
+        "unexpected recovery auth json: {out_ok:?}"
+    );
+
+    drop(_guard);
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn mutating_malformed_reply_exits_11_outcome_unknown_and_repl_bounds_line_length() {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let server = MockPlaneServer::start("mut-mal-11", |req_id, method, req| {
+        let is_dry = req
+            .get("args")
+            .and_then(|a| a.get("dry_run"))
+            .and_then(JsonVal::as_bool)
+            == Some(true);
+        let data = if is_dry {
+            // Omit `dry_run: true` to trigger preview malformed reply.
+            JsonVal::obj(vec![])
+        } else {
+            match method {
+                // Missing required `new_head` on mutating config.commit.
+                "config.commit" => JsonVal::obj(vec![("revision", JsonVal::Int(2))]),
+                // Missing required `authority_head` on read-only config.get.
+                "config.get" => JsonVal::obj(vec![("revision", JsonVal::Int(1))]),
+                // Missing required `message_id` on mutating mail.send.
+                "mail.send" => JsonVal::obj(vec![
+                    ("sender", JsonVal::s("ann")),
+                    ("recipient", JsonVal::s("bob")),
+                ]),
+                // Missing required `zone_root` on mutating oci.materialize.
+                "oci.materialize" => JsonVal::obj(vec![("tree_digest", JsonVal::s("blake3:aa"))]),
+                _ => JsonVal::obj(vec![]),
+            }
+        };
+        mock_ok_envelope(req_id, data)
+    });
+
+    let mut sh = ShellState::new();
+    sh.set_nerve_socket(server.sock.clone());
+    let h = format!("blake3:{}", "ab".repeat(32));
+
+    // 1a. Mutating `fos config set` malformed reply -> exit 11, OUTCOME_UNKNOWN, wrote: unknown,
+    //     retryable: false, recovery fix present, missing field preserved in message.
+    let cfg_cmd = format!("fos config set k=v --expected-head {h}");
+    let cfg_txt = sh.eval_script(&cfg_cmd).expect("config set txt");
+    assert_eq!((cfg_txt.exit_code, cfg_txt.stdout.as_str()), (11, ""));
+    assert!(
+        cfg_txt.stderr.contains("OUTCOME_UNKNOWN:")
+            && cfg_txt.stderr.contains("new_head")
+            && cfg_txt.stderr.contains("fos op status "),
+        "cfg_txt stderr={:?}",
+        cfg_txt.stderr
+    );
+    let cfg_js = sh
+        .eval_script(&format!("{cfg_cmd} --json"))
+        .expect("config set json");
+    assert_eq!(cfg_js.exit_code, 11, "out={:?}", cfg_js.stdout);
+    assert!(cfg_js.stderr.is_empty());
+    let env = parse_json(cfg_js.stdout.trim()).expect("parse cfg json");
+    let err = env.get("error").expect("error obj");
+    assert_eq!(
+        err.get("code").and_then(JsonVal::as_str),
+        Some("OUTCOME_UNKNOWN")
+    );
+    assert_eq!(
+        err.get("class").and_then(JsonVal::as_str),
+        Some("unknown_outcome")
+    );
+    assert_eq!(err.get("wrote").and_then(JsonVal::as_str), Some("unknown"));
+    assert_eq!(err.get("retryable").and_then(JsonVal::as_bool), Some(false));
+    assert!(
+        err.get("message")
+            .and_then(JsonVal::as_str)
+            .is_some_and(|m| m.contains("new_head")),
+        "missing field in message: {}",
+        cfg_js.stdout
+    );
+    assert!(
+        err.get("fix")
+            .and_then(JsonVal::as_array)
+            .is_some_and(|arr| !arr.is_empty()),
+        "missing recovery error.fix: {}",
+        cfg_js.stdout
+    );
+
+    // 1b. Mutating `fos mail send` malformed reply keeps both field name and `--idem` retry note.
+    let mail_js = sh
+        .eval_script("fos mail send bob subj --body hi --idem k-1 --actor ann --json")
+        .expect("mail send json");
+    assert_eq!(mail_js.exit_code, 11, "out={:?}", mail_js.stdout);
+    let mail_env = parse_json(mail_js.stdout.trim()).expect("parse mail json");
+    let mail_msg = mail_env
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(JsonVal::as_str)
+        .unwrap_or("");
+    assert!(
+        mail_msg.contains("message_id") && mail_msg.contains("--idem k-1"),
+        "mail_msg={mail_msg:?}"
+    );
+
+    // 1c. Mutating `fos zone create --image` malformed `oci.materialize` reply -> exit 11 + recovery fix.
+    let zc = sh
+        .eval_script("fos zone create zm --image img:1")
+        .expect("zone create malformed");
+    assert_eq!((zc.exit_code, zc.stdout.as_str()), (11, ""));
+    assert!(
+        zc.stderr.contains("OUTCOME_UNKNOWN:")
+            && zc.stderr.contains("zone_root")
+            && zc.stderr.contains("fos op status "),
+        "zc stderr={:?}",
+        zc.stderr
+    );
+
+    // 1d. Reading command and `--dry-run` preview stay exit 14 (`MALFORMED_REPLY`, `wrote: none`).
+    for cmd in [
+        "fos config get --json".to_string(),
+        format!("fos config set k=v --expected-head {h} --dry-run --json"),
+    ] {
+        let r = sh.eval_script(&cmd).expect("eval read/dry-run");
+        assert_eq!(
+            r.exit_code, 14,
+            "`{cmd}` out={:?} err={:?}",
+            r.stdout, r.stderr
+        );
+        let e = parse_json(r.stdout.trim()).expect("parse read/dry-run json");
+        assert_eq!(
+            e.get("error")
+                .and_then(|x| x.get("code"))
+                .and_then(JsonVal::as_str),
+            Some("MALFORMED_REPLY")
+        );
+        assert_eq!(
+            e.get("error")
+                .and_then(|x| x.get("wrote"))
+                .and_then(JsonVal::as_str),
+            Some("none")
+        );
+    }
+
+    // 2. Interactive REPL refuses lines longer than 1 MiB cleanly with exit 2 instead of OOMing.
+    let fos_bin = env!("CARGO_BIN_EXE_fos-sh");
+    let mut big_child = Command::new(fos_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn fos-sh repl");
+    {
+        let mut stdin = big_child.stdin.take().expect("stdin");
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..18 {
+            if stdin.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    }
+    let big_out = big_child.wait_with_output().expect("wait big repl");
+    assert_eq!(
+        big_out.status.code(),
+        Some(2),
+        "oversized REPL line must exit 2: stderr={:?}",
+        String::from_utf8_lossy(&big_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&big_out.stderr).contains("exceeds 1048576-byte limit"),
+        "stderr={:?}",
+        String::from_utf8_lossy(&big_out.stderr)
+    );
+
+    // Control: normal REPL input still runs and exits cleanly.
+    let mut ok_child = Command::new(fos_bin)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn normal fos-sh repl");
+    ok_child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"echo repl-ok\nexit 0\n")
+        .expect("write normal repl");
+    let ok_out = ok_child.wait_with_output().expect("wait normal repl");
+    assert_eq!(ok_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&ok_out.stdout), "repl-ok\n");
+}
+
+#[test]
+fn fos_sh_refuses_cross_dir_oper_hardlink_and_mcp_serve_canonical_paths() {
+    use nervec::plane_session::UNIX_SOCKET_PATH_MAX_BYTES;
+    use std::io::{self, Read};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let base = PathBuf::from(format!("/tmp/fos-sh-oper-peer-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+    let dir_a = base.join("a");
+    let dir_b = base.join("b");
+    let store = base.join("store");
+    std::fs::create_dir_all(&dir_a).expect("mkdir a");
+    std::fs::create_dir_all(&dir_b).expect("mkdir b");
+    std::fs::create_dir_all(&store).expect("mkdir store");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).expect("chmod store");
+
+    // 1. Cross-directory hard link to a listening `oper.sock`: agent `fos-sh` must refuse
+    //    after checking `peer_addr()` with zero payload bytes sent.
+    let oper_sock = dir_a.join("oper.sock");
+    let alias_sock = dir_b.join("alias.sock");
+    let listener = UnixListener::bind(&oper_sock).expect("bind oper.sock");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    std::fs::hard_link(&oper_sock, &alias_sock).expect("hard link alias -> oper.sock");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let bytes_seen = Arc::new(AtomicUsize::new(0));
+    let stop_srv = Arc::clone(&stop);
+    let bytes_srv = Arc::clone(&bytes_seen);
+    let srv = std::thread::spawn(move || {
+        loop {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    drop(conn.set_read_timeout(Some(Duration::from_millis(200))));
+                    let mut buf = [0u8; 512];
+                    if let Ok(n) = conn.read(&mut buf) {
+                        bytes_srv.fetch_add(n, Ordering::SeqCst);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if stop_srv.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_fos-sh");
+    let out = Command::new(bin)
+        .env_remove("FOS_NERVE_SOCK")
+        .env_remove("FOS_FFSD_SOCK")
+        .env("FOS_SESSION_DIR", &store)
+        .arg("--nerve-sock")
+        .arg(&alias_sock)
+        .args(["-c", "fos exposure status --json"])
+        .output()
+        .expect("run fos-sh on cross-dir hardlink to oper.sock");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "cross-dir hardlink to oper.sock must exit 7: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("fos approval vote") || stderr.contains("fos approval vote"),
+        "refusal must mention operator approval command: stdout={stdout} stderr={stderr}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().expect("join oper listener");
+    assert_eq!(
+        bytes_seen.load(Ordering::SeqCst),
+        0,
+        "oper.sock must receive zero payload bytes from agent fos-sh via cross-dir hardlink"
+    );
+
+    // 2. `fos-sh mcp serve` checks canonical socket paths even in observer mode (no `--actor`)
+    //    and refuses `--nerve-sock` pointing to `oper.sock`.
+    let mut deep = base.join("d");
+    while deep.join("mcp.sock").as_os_str().len() <= UNIX_SOCKET_PATH_MAX_BYTES + 4 {
+        deep.push("nested-segment-0123456789");
+    }
+    std::fs::create_dir_all(&deep).expect("mkdir deep profile");
+    std::fs::write(deep.join("mcp.sock"), "").expect("seed deep mcp.sock");
+    std::fs::write(deep.join("nerve.sock"), "").expect("seed deep nerve.sock");
+    let short_prof = base.join("p");
+    symlink(&deep, &short_prof).expect("symlink short profile -> deep profile");
+
+    let prof_out = Command::new(bin)
+        .env_remove("FOS_NERVE_SOCK")
+        .env_remove("FOS_PLANE_PROFILE")
+        .args(["mcp", "serve", "--profile"])
+        .arg(&short_prof)
+        .output()
+        .expect("run fos-sh mcp serve --profile short symlink");
+    let prof_err = String::from_utf8_lossy(&prof_out.stderr);
+    assert_eq!(
+        prof_out.status.code(),
+        Some(2),
+        "mcp serve --profile short symlink to overlong target must exit 2: {prof_err}"
+    );
+    assert!(
+        prof_err.contains("SOCKET_PATH_TOO_LONG"),
+        "expected SOCKET_PATH_TOO_LONG: {prof_err}"
+    );
+
+    let nsock_out = Command::new(bin)
+        .env_remove("FOS_NERVE_SOCK")
+        .env_remove("FOS_PLANE_PROFILE")
+        .args(["mcp", "serve", "--nerve-sock"])
+        .arg(short_prof.join("nerve.sock"))
+        .output()
+        .expect("run fos-sh mcp serve --nerve-sock short symlink");
+    let nsock_err = String::from_utf8_lossy(&nsock_out.stderr);
+    assert_eq!(
+        nsock_out.status.code(),
+        Some(2),
+        "mcp serve --nerve-sock short symlink to overlong target must exit 2: {nsock_err}"
+    );
+    assert!(
+        nsock_err.contains("SOCKET_PATH_TOO_LONG"),
+        "expected SOCKET_PATH_TOO_LONG: {nsock_err}"
+    );
+
+    let oper_mcp_out = Command::new(bin)
+        .env_remove("FOS_NERVE_SOCK")
+        .env_remove("FOS_PLANE_PROFILE")
+        .args(["mcp", "serve", "--nerve-sock"])
+        .arg(&oper_sock)
+        .output()
+        .expect("run fos-sh mcp serve --nerve-sock oper.sock");
+    let oper_mcp_err = String::from_utf8_lossy(&oper_mcp_out.stderr);
+    assert_eq!(
+        oper_mcp_out.status.code(),
+        Some(7),
+        "mcp serve --nerve-sock oper.sock must refuse with exit 7: {oper_mcp_err}"
+    );
+    assert!(
+        oper_mcp_err.contains("fos approval vote"),
+        "expected operator refusal message: {oper_mcp_err}"
+    );
+
+    drop(std::fs::remove_dir_all(&base));
+}
+
+#[test]
+fn fos_sh_mcp_serve_observer_strips_ambient_env_and_how_to_ask_refuses_hidden_chars() {
+    use fos_sh::plane_client::{JsonVal, parse_json};
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let base = PathBuf::from(format!("/tmp/fos-sh-obs-ask-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&base));
+    let prof = base.join("prof");
+    let store = base.join("store");
+    std::fs::create_dir_all(&prof).expect("mkdir prof");
+    std::fs::create_dir_all(&store).expect("mkdir store");
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).expect("chmod store");
+
+    // 1. Observer-mode `fos-sh mcp serve` (no `--actor`) must strip ambient
+    //    `FOS_MCP_PRINCIPAL` and `FOS_MCP_SESSION` before spawning `hosted-plane`.
+    let stub = base.join("hosted-plane-stub.sh");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nprintf 'P=%s S=%s\\n' \"${FOS_MCP_PRINCIPAL-UNSET}\" \"${FOS_MCP_SESSION-UNSET}\"\n",
+    )
+    .expect("write stub");
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o700)).expect("chmod stub");
+
+    let bin = env!("CARGO_BIN_EXE_fos-sh");
+    let obs_out = Command::new(bin)
+        .env_remove("FOS_NERVE_SOCK")
+        .env_remove("FOS_PLANE_PROFILE")
+        .env("FOS_MCP_PRINCIPAL", "ambient-admin")
+        .env("FOS_MCP_SESSION", "fos-session-ambient-secret")
+        .args(["mcp", "serve", "--profile"])
+        .arg(&prof)
+        .arg("--hosted-plane")
+        .arg(&stub)
+        .output()
+        .expect("run observer-mode fos-sh mcp serve");
+    let obs_stdout = String::from_utf8_lossy(&obs_out.stdout);
+    let obs_stderr = String::from_utf8_lossy(&obs_out.stderr);
+    assert_eq!(
+        obs_out.status.code(),
+        Some(0),
+        "observer mcp serve stub must exit 0: out={obs_stdout:?} err={obs_stderr:?}"
+    );
+    assert_eq!(
+        obs_stdout, "P=UNSET S=UNSET\n",
+        "observer-mode mcp serve must strip ambient principal/session env vars"
+    );
+
+    // 2. Approval advice suppresses `how_to_ask` when peer `effect_args` carries bidi or
+    //    Unicode line-separator characters, falling back to `error.fix` instead.
+    let sock = base.join("nerve.sock");
+    let listener = UnixListener::bind(&sock).expect("bind mock nerve.sock");
+    let srv = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut line = String::new();
+        let mut reader = BufReader::new(conn.try_clone().expect("clone"));
+        reader.read_line(&mut line).expect("read req");
+        let req = parse_json(line.trim()).expect("parse req");
+        let req_id = req
+            .get("request_id")
+            .and_then(JsonVal::as_str)
+            .expect("req_id");
+        let reply = format!(
+            concat!(
+                r#"{{"ok":false,"data":null,"meta":{{"request_id":"{req_id}"}},"warnings":[],"#,
+                r#""error":{{"code":"APPROVAL_REQUIRED","class":"challenge","message":"needs approval","#,
+                r#""evidence":{{"effect_method":"service.stop","effect_args":"{{\"name\":\"web\u202espoof\u2028cmd\"}}"}},"#,
+                r#""fix":[{{"command":"fos approval challenge --help","rationale":"Ask a person to approve","effect":"R0","destructive":false}}]}}}}"#
+            ),
+            req_id = req_id
+        );
+        writeln!(conn, "{reply}").expect("write challenge reply");
+    });
+
+    let ask_out = Command::new(bin)
+        .env_remove("FOS_NERVE_SOCK")
+        .env_remove("FOS_FFSD_SOCK")
+        .env("FOS_SESSION_DIR", &store)
+        .arg("--nerve-sock")
+        .arg(&sock)
+        .args(["-c", "fos service stop web"])
+        .output()
+        .expect("run fos service stop web");
+    srv.join().expect("join mock server");
+    let ask_stderr = String::from_utf8_lossy(&ask_out.stderr);
+    assert_eq!(ask_out.status.code(), Some(91), "stderr={ask_stderr:?}");
+    assert!(
+        !ask_stderr.contains("1. ask: fos approval challenge "),
+        "how_to_ask must refuse bidi/line-separator chars in peer effect_args: {ask_stderr:?}"
+    );
+    assert!(
+        ask_stderr.contains("try: fos approval challenge --help"),
+        "expected fallback to error.fix when how_to_ask refuses: {ask_stderr:?}"
     );
 
     drop(std::fs::remove_dir_all(&base));

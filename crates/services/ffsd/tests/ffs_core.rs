@@ -662,6 +662,33 @@ fn a_stalled_preparation_neither_blocks_nor_joins_a_later_one() {
     }
 }
 
+/// Each volume counts its preparations from one, so those of two volumes have equal keys.
+#[test]
+fn a_verdict_on_a_preparation_of_another_volume_touches_nothing() {
+    for publish in [false, true] {
+        let (mut elsewhere, mut fixture) = (Fixture::new(), Fixture::new());
+        let foreign = elsewhere.prepare(&[write("/foreign", b"foreign")]);
+        let foreign = foreign.expect("prepare elsewhere");
+        let own = write("/own", b"own");
+        let mine = fixture.prepare(&[own]).expect("prepare");
+        let refused = if publish {
+            fixture.volume.publish(foreign).map(drop)
+        } else {
+            fixture.volume.abort(foreign)
+        };
+        assert!(
+            matches!(refused, Err(FfsdError::TxNotFound(_))),
+            "{refused:?}"
+        );
+        // The volume still serves, and its own preparation still waits for its verdict.
+        fixture.check();
+        fixture.volume.publish(mine).expect("publish");
+        fixture.volume.sync().expect("sync");
+        fixture.model.apply(&own);
+        fixture.check_after_restart();
+    }
+}
+
 #[test]
 fn a_change_too_large_for_the_journal_is_refused_whole() {
     let mut fixture = Fixture::new();
@@ -690,6 +717,8 @@ fn after_a_failed_boundary_nothing_is_served_until_the_image_is_opened_again() {
     assert!(stopped(fixture.volume.list_dir("/").map(drop)));
     assert!(stopped(fixture.volume.write_file("/b", b"b").map(drop)));
     assert!(stopped(fixture.volume.sync()));
+    let numbers = fixture.volume.published_and_durable();
+    assert!(stopped(numbers.map(drop)));
 
     let next = Disk::new(fixture.disk.bytes());
     let volume = FfsCoreVolume::open(Box::new(next.clone()), 2).expect("open again");

@@ -14,7 +14,7 @@ use depotd::blake3_hex;
 use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
@@ -69,13 +69,19 @@ fn is_pause(e: &std::io::Error) -> bool {
 /// Read one `\n`-terminated frame up to `max_bytes` within total wall-clock
 /// `timeout`, polling in slices so a trickling peer cannot extend `SO_RCVTIMEO`
 /// forever and `stop` terminates waiting promptly.
+///
+/// Intended for single-frame unbuffered `Read` streams; bytes read in the final
+/// chunk past the first `\n` are not retained. For reused buffered streams, use
+/// [`read_bounded_line_buf`].
 pub fn read_bounded_line_limited<R: Read>(
     stream: &mut R,
     max_bytes: usize,
     timeout: Duration,
     stop: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, (Vec<u8>, PlaneError)> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
     let mut raw = Vec::new();
     let mut chunk = [0u8; SOCKET_READ_CHUNK_BYTES];
     while stop.is_none_or(|s| !s.load(Ordering::SeqCst)) && Instant::now() < deadline {
@@ -124,6 +130,70 @@ pub fn read_bounded_line_limited<R: Read>(
     Err((raw, PlaneError::TransportInterrupted(why.into())))
 }
 
+/// Read one `\n`-terminated frame up to `max_bytes` from a buffered reader
+/// within total wall-clock `timeout`, consuming only through the first `\n` so
+/// bytes already buffered for subsequent frames remain intact in `reader`.
+pub fn read_bounded_line_buf<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<u8>, (Vec<u8>, PlaneError)> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    let mut raw = Vec::new();
+    while stop.is_none_or(|s| !s.load(Ordering::SeqCst)) && Instant::now() < deadline {
+        let (take, done, exceeded) = match reader.fill_buf() {
+            Ok([]) => {
+                return Err((
+                    raw,
+                    PlaneError::TransportInterrupted(
+                        "peer closed stream without complete frame".into(),
+                    ),
+                ));
+            }
+            Ok(avail) => {
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    if raw.len().saturating_add(take) > max_bytes {
+                        (take, false, true)
+                    } else {
+                        raw.extend_from_slice(&avail[..take]);
+                        (take, true, false)
+                    }
+                } else {
+                    let take = avail.len();
+                    if raw.len().saturating_add(take) > max_bytes {
+                        (take, false, true)
+                    } else {
+                        raw.extend_from_slice(avail);
+                        (take, false, false)
+                    }
+                }
+            }
+            Err(e) if is_pause(&e) => continue,
+            Err(e) => return Err((raw, PlaneError::TransportInterrupted(e.to_string()))),
+        };
+        reader.consume(take);
+        if exceeded {
+            return Err((
+                raw,
+                PlaneError::TransportInterrupted("frame exceeded maximum frame size".into()),
+            ));
+        }
+        if done {
+            return Ok(raw);
+        }
+    }
+    let why = if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+        "listener stopped"
+    } else {
+        "frame read timed out"
+    };
+    Err((raw, PlaneError::TransportInterrupted(why.into())))
+}
+
 /// Read one `\n`-terminated frame up to `MAX_FRAME_BYTES` within total wall-clock
 /// `timeout`, polling in slices so a trickling peer cannot extend `SO_RCVTIMEO`
 /// forever and `stop` terminates waiting promptly.
@@ -143,7 +213,9 @@ pub fn write_bounded_all<W: Write>(
     timeout: Duration,
     stop: Option<&AtomicBool>,
 ) -> Result<(), PlaneError> {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
     while !bytes.is_empty() {
         if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
             return Err(PlaneError::TransportInterrupted("listener stopped".into()));
@@ -1423,6 +1495,7 @@ struct PendingForward {
     req_id: String,
     peer_addr: SocketAddr,
     zone_id: String,
+    anchor_digest: String,
     grant_id: String,
     destination: String,
     payload_digest: String,
@@ -1623,6 +1696,7 @@ impl BrokerState {
                     req_id,
                     peer_addr: self.peer_addr,
                     zone_id: zone_id.to_string(),
+                    anchor_digest: anchor_digest.to_string(),
                     grant_id: grant_id.to_string(),
                     destination: destination.to_string(),
                     payload_digest,
@@ -1636,10 +1710,10 @@ impl BrokerState {
         }
     }
 
-    /// Re-check posture and grant right after TCP connect succeeded, then mint and
-    /// record the receipt as `SentAnswerUnknown` immediately before writing bytes on
-    /// the socket. If posture degraded or the grant was withdrawn while connecting,
-    /// returns `Err(refusal)` and records nothing (no bytes leave the host).
+    /// Re-check anchor, posture, destination policy, and grant right after TCP connect
+    /// succeeded, then mint and record the receipt as `SentAnswerUnknown` immediately
+    /// before writing bytes on the socket. If policy, posture, or grant changed while
+    /// connecting, returns `Err(refusal)` and records nothing (no bytes leave the host).
     fn commit_before_send(
         &mut self,
         pending: &PendingForward,
@@ -1651,11 +1725,28 @@ impl BrokerState {
                 "zone trust anchor digest mismatch",
             ));
         };
+        if !ct_eq(
+            anchor.anchor_digest.as_bytes(),
+            pending.anchor_digest.as_bytes(),
+        ) {
+            return Err(self.err(
+                &pending.req_id,
+                "INVALID_TRUST_ANCHOR",
+                "zone trust anchor digest mismatch",
+            ));
+        }
         if anchor.require_brokered && !self.confinement.supports_brokered_effects() {
             return Err(self.err(
                 &pending.req_id,
                 "REQUIRED_POSTURE_UNAVAILABLE",
                 "policy requires BROKERED_EFFECTS but host confinement is degraded or absent",
+            ));
+        }
+        if !anchor.allowed_destinations.contains(&pending.destination) {
+            return Err(self.err(
+                &pending.req_id,
+                "EGRESS_DENIED_POLICY",
+                "untrusted taint or unapproved destination refused by egress broker",
             ));
         }
         let Some(grant) = self.grants.get(&pending.grant_id) else {
@@ -1665,6 +1756,20 @@ impl BrokerState {
                 "outbound grant does not exist",
             ));
         };
+        if grant.zone_id != pending.zone_id {
+            return Err(self.err(
+                &pending.req_id,
+                "GRANT_NOT_FOUND",
+                "outbound grant does not exist",
+            ));
+        }
+        if grant.destination != pending.destination {
+            return Err(self.err(
+                &pending.req_id,
+                "GRANT_SCOPE_MISMATCH",
+                "outbound grant does not cover requested destination",
+            ));
+        }
         if !grant.active {
             return Err(self.err(
                 &pending.req_id,
@@ -3923,5 +4028,205 @@ mod tests {
             }
             other => panic!("expected TransportInterrupted(timed out), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn egress_broker_commit_before_send_rechecks_destination_anchor_and_grant_scope() {
+        let peer = ObservingPeer::start().expect("start peer");
+        let dir = TempDir::new("broker-recheck-toctou");
+        let jail = ProfileJail::open(&dir.0).expect("jail");
+        let conf = build_confinement_report(
+            "linux".into(),
+            all_applied_features(),
+            BrokerObservation::Running {
+                socket_path: dir.0.join("broker.sock").to_string_lossy().into_owned(),
+            },
+            true,
+            Vec::new(),
+        );
+        let broker = EgressBroker::start(&jail, conf, peer.addr()).expect("start broker");
+        let anchor = broker
+            .register_zone("z-recheck", &["dest-a.internal"], true)
+            .expect("register zone");
+        broker
+            .issue_grant("g-a", "z-recheck", "dest-a.internal")
+            .expect("issue grant");
+
+        let req_line = JsonValue::obj(vec![
+            ("request_id", JsonValue::str_val("req-recheck-1")),
+            ("method", JsonValue::str_val("egress.dispatch")),
+            (
+                "args",
+                JsonValue::obj(vec![
+                    ("zone_id", JsonValue::str_val("z-recheck")),
+                    ("zone_anchor", JsonValue::str_val(&anchor)),
+                    ("grant_id", JsonValue::str_val("g-a")),
+                    ("destination", JsonValue::str_val("dest-a.internal")),
+                    ("untrusted_taint", JsonValue::Bool(false)),
+                    ("payload", JsonValue::str_val("toctou-check")),
+                ]),
+            ),
+        ])
+        .to_canonical_string();
+
+        let pending = {
+            let guard = broker.state.lock().expect("lock state");
+            match guard.prepare_request(&req_line) {
+                PreparedDispatch::Forward(p) => p,
+                PreparedDispatch::Immediate(r) => panic!("expected Forward, got {r:?}"),
+            }
+        };
+
+        let refusal_code = |res: Result<(String, JsonValue), JsonValue>| -> Option<String> {
+            let err = res.expect_err("commit_before_send must refuse");
+            err.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str)
+                .map(String::from)
+        };
+
+        // 1. Zone allowed_destinations narrowed mid-connect via public `register_zone`.
+        broker
+            .register_zone("z-recheck", &["dest-b.internal"], true)
+            .expect("narrow allowed_destinations");
+        {
+            let mut guard = broker.state.lock().expect("lock state");
+            assert_eq!(
+                refusal_code(guard.commit_before_send(&pending)).as_deref(),
+                Some("EGRESS_DENIED_POLICY"),
+                "destination removed during connect must be refused before send"
+            );
+            assert!(guard.issued_receipts.is_empty());
+        }
+
+        // Restore destination allowance.
+        broker
+            .register_zone("z-recheck", &["dest-a.internal"], true)
+            .expect("restore allowed_destinations");
+
+        // 2. Grant destination scope changed mid-connect -> GRANT_SCOPE_MISMATCH.
+        {
+            let mut guard = broker.state.lock().expect("lock state");
+            guard.grants.get_mut("g-a").unwrap().destination = "dest-b.internal".into();
+            assert_eq!(
+                refusal_code(guard.commit_before_send(&pending)).as_deref(),
+                Some("GRANT_SCOPE_MISMATCH"),
+                "grant destination mismatch must be refused before send"
+            );
+            assert!(guard.issued_receipts.is_empty());
+            guard.grants.get_mut("g-a").unwrap().destination = "dest-a.internal".into();
+        }
+
+        // 3. Grant zone_id changed mid-connect -> GRANT_NOT_FOUND.
+        {
+            let mut guard = broker.state.lock().expect("lock state");
+            guard.grants.get_mut("g-a").unwrap().zone_id = "z-other".into();
+            assert_eq!(
+                refusal_code(guard.commit_before_send(&pending)).as_deref(),
+                Some("GRANT_NOT_FOUND"),
+                "grant zone_id mismatch must be refused before send"
+            );
+            assert!(guard.issued_receipts.is_empty());
+            guard.grants.get_mut("g-a").unwrap().zone_id = "z-recheck".into();
+        }
+
+        // 4. Zone anchor digest rotated mid-connect -> INVALID_TRUST_ANCHOR.
+        {
+            let mut guard = broker.state.lock().expect("lock state");
+            let saved = guard
+                .anchors
+                .get("z-recheck")
+                .unwrap()
+                .anchor_digest
+                .clone();
+            guard.anchors.get_mut("z-recheck").unwrap().anchor_digest = "rotated-anchor".into();
+            assert_eq!(
+                refusal_code(guard.commit_before_send(&pending)).as_deref(),
+                Some("INVALID_TRUST_ANCHOR"),
+                "rotated trust anchor must be refused before send"
+            );
+            assert!(guard.issued_receipts.is_empty());
+            guard.anchors.get_mut("z-recheck").unwrap().anchor_digest = saved;
+        }
+
+        // 5. Public call after narrowing refuses with EGRESS_DENIED_POLICY and delivers nothing.
+        broker
+            .register_zone("z-recheck", &["dest-b.internal"], true)
+            .expect("narrow again");
+        let denied = broker
+            .call(
+                "req-live-denied",
+                "egress.dispatch",
+                JsonValue::obj(vec![
+                    ("zone_id", JsonValue::str_val("z-recheck")),
+                    ("zone_anchor", JsonValue::str_val(&anchor)),
+                    ("grant_id", JsonValue::str_val("g-a")),
+                    ("destination", JsonValue::str_val("dest-a.internal")),
+                    ("untrusted_taint", JsonValue::Bool(false)),
+                    ("payload", JsonValue::str_val("blocked")),
+                ]),
+            )
+            .expect("broker call");
+        assert_eq!(
+            denied
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some("EGRESS_DENIED_POLICY"),
+            "{denied:?}"
+        );
+        assert_eq!(peer.received_count(), 0);
+
+        assert!(broker.shutdown().expect("shutdown"));
+        peer.shutdown();
+    }
+
+    #[test]
+    fn read_bounded_line_buf_preserves_bytes_after_first_newline_on_reused_bufreader() {
+        use std::io::BufReader;
+        use std::net::Shutdown;
+
+        let (mut writer, reader_sock) = UnixStream::pair().expect("unix pair");
+        reader_sock
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("set read timeout");
+        let mut reader = BufReader::new(reader_sock);
+
+        // Write two back-to-back frames in a single write so BufReader pulls both at once.
+        writer
+            .write_all(b"{\"seq\":1}\n{\"seq\":2}\n")
+            .expect("write two lines");
+        let l1 = read_bounded_line_buf(&mut reader, MAX_FRAME_BYTES, Duration::from_secs(1), None)
+            .expect("first line");
+        let l2 = read_bounded_line_buf(&mut reader, MAX_FRAME_BYTES, Duration::from_secs(1), None)
+            .expect("second line");
+        assert_eq!(l1, b"{\"seq\":1}\n");
+        assert_eq!(l2, b"{\"seq\":2}\n");
+
+        // Multi-chunk line (> 8 KiB) followed immediately by another line in the same stream.
+        let mut big = vec![b'a'; 10_000];
+        big.push(b'\n');
+        let mut combined = big.clone();
+        combined.extend_from_slice(b"tail\n");
+        writer.write_all(&combined).expect("write big + tail");
+        let got_big =
+            read_bounded_line_buf(&mut reader, MAX_FRAME_BYTES, Duration::from_secs(1), None)
+                .expect("big line");
+        let got_tail =
+            read_bounded_line_buf(&mut reader, MAX_FRAME_BYTES, Duration::from_secs(1), None)
+                .expect("tail line");
+        assert_eq!(got_big, big);
+        assert_eq!(got_tail, b"tail\n");
+
+        // Oversized line is rejected cleanly.
+        writer.write_all(b"0123456789\n").expect("write over-limit");
+        let (_, err) = read_bounded_line_buf(&mut reader, 8, Duration::from_secs(1), None)
+            .expect_err("must reject line > max_bytes");
+        assert!(
+            matches!(err, PlaneError::TransportInterrupted(ref m) if m.contains("maximum frame size")),
+            "unexpected error: {err:?}"
+        );
+
+        drop(writer.shutdown(Shutdown::Both));
     }
 }

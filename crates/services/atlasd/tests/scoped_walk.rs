@@ -877,7 +877,7 @@ while True:
     for who_name in ["ann", "bob"] {
         assert_eq!(
             code_of(&cli.call(
-                "ann",
+                who_name,
                 false,
                 "workspace.budget.carve",
                 JsonValue::obj(vec![

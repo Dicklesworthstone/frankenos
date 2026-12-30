@@ -206,6 +206,101 @@ def _independent_validate_envelope(
     return None
 
 
+def _independent_validate_binding_trace(trace: dict[str, Any]) -> str | None:
+    """Independent Python binding-trace verifier (distinct from nervec's Rust validator)."""
+    if not isinstance(trace, dict):
+        return "binding trace must be a JSON object"
+    events = trace.get("events")
+    if not isinstance(events, list) or not events:
+        return "binding trace must contain a non-empty events list"
+
+    last_total: int | None = None
+    by_scope: dict[str, int] = {}
+    by_approval: dict[str, int] = {}
+    completed_scopes: set[str] = set()
+
+    for idx, ev in enumerate(events):
+        if not isinstance(ev, dict):
+            return f"event[{idx}] must be an object"
+        prod_emb = ev.get("producer_embedding")
+        rep_emb = ev.get("reported_embedding")
+        if prod_emb is not None and rep_emb is not None and prod_emb != rep_emb:
+            return f"event[{idx}] embedding provenance mismatch: {prod_emb!r} != {rep_emb!r}"
+
+        kind = ev.get("kind", "")
+        exit_code = ev.get("exit_code")
+        err_class = ev.get("class", "")
+        wrote = ev.get("wrote", "")
+        retryable = ev.get("retryable")
+
+        if exit_code == 11 or err_class == "unknown_outcome" or wrote == "unknown":
+            fix_txt = json.dumps(ev.get("fix", "")).lower()
+            if (
+                exit_code != 11
+                or (err_class and err_class != "unknown_outcome")
+                or wrote != "unknown"
+                or retryable is True
+                or (("acquire" in fix_txt or "revoke" in fix_txt or "resend" in fix_txt) and "status" not in fix_txt)
+            ):
+                return f"event[{idx}] unknown outcome advises resend or violates exit 11 disposition"
+
+        if exit_code == 6 or err_class == "budget":
+            cause = str(ev.get("cause", "")).lower()
+            err_obj = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+            err_code = str(err_obj.get("code", "")).upper()
+            if (
+                wrote == "unknown"
+                or (err_class and err_class != "budget")
+                or cause in ("lost_reply", "unknown_outcome", "denied", "challenge")
+                or "LOST" in err_code
+                or "UNKNOWN" in err_code
+            ):
+                return f"event[{idx}] misclassified budget exit 6"
+
+        if "effect_dispatches" in ev or kind in ("approval_continue", "status_lookup", "operation", "replay", "read_lookup"):
+            cur = ev.get("effect_dispatches")
+            delta = 0
+            if cur is not None:
+                if not _is_int(cur) or cur < 0:
+                    return f"event[{idx}] invalid effect_dispatches={cur!r}"
+                if last_total is not None:
+                    if cur < last_total:
+                        return f"event[{idx}] effect_dispatches regressed from {last_total} to {cur}"
+                    delta = cur - last_total
+                else:
+                    delta = cur
+                last_total = cur
+
+            is_read_only = kind in ("status_lookup", "read_lookup")
+            if is_read_only and delta > 0:
+                return f"event[{idx}] second effect dispatch on read-only {kind} (delta={delta})"
+
+            scope_key = ev.get("scope_key")
+            if isinstance(scope_key, str) and scope_key:
+                by_scope[scope_key] = by_scope.get(scope_key, 0) + delta
+                if by_scope[scope_key] > 1:
+                    return f"event[{idx}] second effect dispatch for scope {scope_key!r} (count={by_scope[scope_key]})"
+                ok_flag = ev.get("ok") is True
+                is_replay_ev = ev.get("is_replay") is True or kind == "status_lookup" or (ok_flag and scope_key in completed_scopes)
+                if ok_flag and is_replay_ev:
+                    if ev.get("replayed") is not True:
+                        return f"event[{idx}] hidden replay: replayed=true missing for scope {scope_key!r}"
+                    if ev.get("narrow_clearance") is True:
+                        for field_state in ("holder_state", "path_state", "reason_state"):
+                            if ev.get(field_state) == "Known":
+                                return f"event[{idx}] hidden replay: narrowed clearance disclosed {field_state}=Known"
+                if ok_flag and not is_read_only:
+                    completed_scopes.add(scope_key)
+
+            approval_id = ev.get("approval_id")
+            if isinstance(approval_id, str) and approval_id:
+                by_approval[approval_id] = by_approval.get(approval_id, 0) + delta
+                if by_approval[approval_id] > 1:
+                    return f"event[{idx}] second effect dispatch for approval {approval_id!r} (count={by_approval[approval_id]})"
+
+    return None
+
+
 def _compile_generated_ipc_driver(gen_dir: Path, scratch: Path) -> Path | None:
     """Compile a standalone Rust IPC client directly importing generated `ipc_binding.rs`."""
     if shutil.which("rustc") is None:
@@ -358,7 +453,17 @@ fn main() -> ExitCode {{
             println!("{{raw}}");
             ExitCode::from(exit_code_of(&raw))
         }}
-        IpcTransportOutcome::UnavailableBeforeAdmission(msg) => {{
+        IpcTransportOutcome::MismatchedReply(msg) => {{
+            let jmsg = ipc_binding::generated_ipc_client::escape_json_str(&msg);
+            let out = String::from(
+                r#"{{"ok":false,"tool_version":"generated-ipc-client/0.1.0","data":null,"meta":{{"schema":"fos.lease.ipc.v1","anchor":"hosted-live-cut-1","surface":"ipc","embedding":"Hosted"}},"warnings":[],"commands":[],"error":{{"code":"MISMATCHED_REQUEST_ID","class":"internal","message":"#,
+            ) + &jmsg
+                + r#","wrote":"none","retryable":false,"fix":[]}}}}"#;
+            println!("{{out}}");
+            ExitCode::from(16)
+        }}
+        IpcTransportOutcome::UnavailableBeforeAdmission(msg)
+        | IpcTransportOutcome::ReadUnanswered(msg) => {{
             let jmsg = ipc_binding::generated_ipc_client::escape_json_str(&msg);
             let out = String::from(
                 r#"{{"ok":false,"tool_version":"generated-ipc-client/0.1.0","data":null,"meta":{{"schema":"fos.lease.ipc.v1","anchor":"hosted-live-cut-1","surface":"ipc","embedding":"Hosted"}},"warnings":[],"commands":[],"error":{{"code":"HOSTED_TRANSPORT_ERROR","class":"unavailable","message":"#,
@@ -1379,6 +1484,9 @@ def run_suite(run: Cases) -> None:
         p_ok = subprocess.run([str(run.binary), "validate-binding", str(tr_clean)], capture_output=True, text=True, timeout=15, check=False)
         if p_ok.returncode != 0:
             raise ValueError(f"clean binding trace rejected: {p_ok.stdout}")
+        py_clean_err = _independent_validate_binding_trace(clean_trace)
+        if py_clean_err is not None:
+            raise ValueError(f"independent trace validator rejected clean_trace: {py_clean_err}")
 
         def check_validator1_fails(name: str, trace_obj: dict[str, Any], expected_code: str) -> None:
             p_file = scratch / f"defect_{name}.json"
@@ -1413,9 +1521,9 @@ def run_suite(run: Cases) -> None:
         t_dup = json.loads(json.dumps(clean_trace))
         t_dup["events"][2]["effect_dispatches"] = 2
         check_validator1_fails("second_dispatch", t_dup, "SecondEffectDispatch")
-        # Independent Python dispatch-counter oracle also rejects observed count != 1!
-        if not (t_dup["events"][2]["effect_dispatches"] > t_dup["events"][1]["effect_dispatches"]):
-            raise ValueError("independent dispatch counter failed to detect second dispatch")
+        py_dup_err = _independent_validate_binding_trace(t_dup)
+        if py_dup_err is None or "second effect dispatch" not in py_dup_err:
+            raise ValueError(f"independent trace validator failed to detect second dispatch: {py_dup_err!r}")
         defects_caught += 1
 
         # Defect 3: Misclassified budget exit 6 for lost reply.
@@ -1577,7 +1685,32 @@ def run_unit_tests() -> int:
         else:
             raise AssertionError("expected _mcp_call to reject duplicate JSON keys")
 
-    print(json.dumps({"unit": "test_agt02_e2e", "status": "passed", "checks": 4}))
+    # 5. _independent_validate_binding_trace accepts clean traces and rejects second-dispatch & replay defects.
+    clean_trace = {
+        "interface": "fos.lease@1",
+        "events": [
+            {"kind": "challenge", "exit_code": 91, "class": "challenge", "wrote": "none", "retryable": False, "producer_embedding": "Hosted", "reported_embedding": "Hosted"},
+            {"kind": "approval_continue", "scope_key": "p:s:1:revoke:k1", "approval_id": "chg-0001", "ok": False, "exit_code": 11, "class": "unknown_outcome", "wrote": "unknown", "retryable": False, "fix": "fos lease status --operation revoke --idempotency-key <key>", "effect_dispatches": 1, "producer_embedding": "Hosted", "reported_embedding": "Hosted"},
+            {"kind": "status_lookup", "scope_key": "p:s:1:revoke:k1", "ok": True, "exit_code": 0, "replayed": True, "narrow_clearance": True, "holder_state": "Withheld", "path_state": "Withheld", "reason_state": "Withheld", "effect_dispatches": 1, "producer_embedding": "Hosted", "reported_embedding": "Hosted"},
+        ],
+    }
+    assert _independent_validate_binding_trace(clean_trace) is None
+    dup_lookup = json.loads(json.dumps(clean_trace))
+    dup_lookup["events"][2]["effect_dispatches"] = 2
+    dup_err = _independent_validate_binding_trace(dup_lookup)
+    assert dup_err is not None and "second effect dispatch" in dup_err, dup_err
+    dup_approval = json.loads(json.dumps(clean_trace))
+    dup_approval["events"].append({"kind": "approval_continue", "scope_key": "p:s:1:revoke:k2", "approval_id": "chg-0001", "ok": True, "exit_code": 0, "effect_dispatches": 2})
+    app_err = _independent_validate_binding_trace(dup_approval)
+    assert app_err is not None and "second effect dispatch" in app_err, app_err
+    regressed = json.loads(json.dumps(clean_trace))
+    regressed["events"][2]["effect_dispatches"] = 0
+    assert _independent_validate_binding_trace(regressed) is not None
+    hidden_rep = json.loads(json.dumps(clean_trace))
+    hidden_rep["events"][2]["replayed"] = False
+    assert _independent_validate_binding_trace(hidden_rep) is not None
+
+    print(json.dumps({"unit": "test_agt02_e2e", "status": "passed", "checks": 5}))
     return 0
 
 

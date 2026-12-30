@@ -517,14 +517,25 @@ def check_edit_retry(
                 and (workspace / "src/app.rs").read_bytes() == b"pub fn answer() -> u32 { 1 }", step + " effect")
     rows = [json.loads(line) for line in cut.splitlines()]
     commits = [r for r in rows if r["kind"] == "OpCommit" and r["payload"].get("method") == "workspace.edit"]
+
+    def seen_by(who: str) -> list[int]:
+        """The records that an agent sees and counts: no vote, and of an approval only what it asked for itself."""
+        def hidden(row: dict) -> bool:
+            event = row["payload"].get("event", "request.done")
+            what = str(row["payload"].get("method") if event == "request.done" else event)
+            return what == "approval.vote" or what.startswith("approval.") and row["principal"] != who
+        return [r["seq"] for r in rows if not hidden(r)]
+
+    require(len(seen_by("alice")) < len(seen_by("operator")) < len(rows), "hidden approvals")
     require(len(commits) == 1 and commits[0]["op_id"] == saved["op_id"]
-            and commits[0]["seq"] == saved["witness_seq"] and commits[0]["payload"]["receipt"]["cost"] == 2, "Witness")
+            and seen_by("alice").index(commits[0]["seq"]) + 1 == saved["witness_seq"]
+            and commits[0]["payload"]["receipt"]["cost"] == 2, "Witness")
     situation = run_fos(fos, server, "fos situation --json")
     require(situation.returncode == 0, "situation")
     view = hst02.read(situation.stdout)["data"]
     budget = [r["budget"] for r in view["child_budgets"] if r["agent"] == "alice"]
     require(len(budget) == 1 and budget[0]["spent"] == 2 and budget[0]["available"] == 88
-            and view["committed_edits_total"] == 1 and view["atlas_applied_seq"] == len(rows)
+            and view["committed_edits_total"] == 1 and view["atlas_applied_seq"] == len(seen_by("operator"))
             and sorted((r["path"]["value"]["untrusted"], r["holder"]) for r in view["active_leases"])
             == [("src/app.rs", "alice"), (other, "alice")], "balance and leases")
     fresh = f"fos edit alice {other} next --cost 2 --idem {os.urandom(16).hex()}"
@@ -1157,26 +1168,30 @@ def check_lost_receipt(plane: Path, root: Path, *, fos: Path | None = None, nerv
         reply = json.loads(text)
         return reply["ok"], [warning["code"] if isinstance(warning, dict) else warning for warning in reply["warnings"]]
 
-    def carve(form: KeptWalk, op: str) -> tuple[bool, list[str]]:
-        return told(form.raw("ann", op, "workspace.budget.carve", agent=op, amount=5))
+    def carve(op: str) -> tuple[bool, list[str]]:
+        return told(server.raw(op, op, "workspace.budget.carve", agent=op, amount=5))
+
+    def reserve(form: KeptWalk, op: str) -> tuple[bool, list[str]]:
+        return told(form.raw("ann", op, "exposure.reserve", res_id=op, max_exposure=0))
 
     def shell(op: str) -> tuple[bool, list[str]]:
-        run = run_fos(fos, place / "v" / "p" / "nerve.sock", f"fos budget carve {op} 5")
+        run = run_fos(fos, place / "v" / "p" / "nerve.sock", f"fos exposure reserve {op} 0")
         return run.returncode == 0, re.findall("^warning: ([A-Z_]+): ", run.stderr, re.MULTILINE)
 
     def tool(op: str) -> tuple[bool, list[str]]:
         gateway = ToolWalk(nervec, *of)
         gateway.secrets = server.secrets
         try:
-            return carve(gateway, op)
+            return reserve(gateway, op)
         finally:
             gateway.gateways["ann"].close()
 
-    clients = {"socket": lambda op: carve(server, op), "mcp": tool}
+    # The server makes the names of the records of a carve. A reservation has one, with the name of the request.
+    clients = {"carve": carve, "socket": lambda op: reserve(server, op), "mcp": tool}
     if nervec:
         command = CommandWalk(nervec, *of)
         command.secrets = server.secrets
-        clients["nervec fos"] = lambda op: command.secret("ann") and carve(command, op)
+        clients["nervec fos"] = lambda op: command.secret("ann") and reserve(command, op)
     if fos:
         clients["fos-sh"] = shell
     wrong = []
@@ -1186,6 +1201,8 @@ def check_lost_receipt(plane: Path, root: Path, *, fos: Path | None = None, nerv
         if not server.command("workspace-init", [], "--budget", "1000")["ok"] or not server.serve()["ok"]:
             raise ValueError("no server for the lost receipts")
         for number, (name, send) in enumerate(clients.items()):
+            for turn in (1, 2, 3) if name == "carve" else ():
+                server.introduce(f"r{number}-{turn}")  # an agent carves for itself once, and needs nobody's vote
             # The first request may also introduce its sender. The second one shows how long the records are.
             clean = [send(f"r{number}-1")]
             before = log.stat().st_size
@@ -1211,14 +1228,16 @@ def check_lost_receipt(plane: Path, root: Path, *, fos: Path | None = None, nerv
             records, broken = server.chain()
             new = [record["kind"] for record in records[recorded:]]
             if clean != [(True, [])] * 2 or lost != (True, ["RECEIPT_NOT_RECORDED"]) or broken \
-                    or new != ["SessionRegister", "OpIntent", "OpCommit"]:
+                    or new != (["OpIntent", "OpCommit"] if name == "carve" else ["OpCommit"]):
                 wrong.append((name, clean, lost, new, broken))
             if not full_disk:
                 server.serve()
-            if name == "fos-sh":
+            if fos and name == "carve":
                 # The command that a refusal names for it finds what began and has no end (fos-zckc7.20).
                 begun = next(record["payload"]["of_request"] for record in reversed(records) if record["kind"] == "OpIntent")
-                found = run_fos(fos, place / "v" / "p" / "nerve.sock", f"fos op status {begun['principal']} {begun['op_id']}")
+                sock = place / "v" / "p" / "nerve.sock"
+                keep_secret(session_file(sock, begun["principal"]), server.secret(begun["principal"]))
+                found = run_fos(fos, sock, f"fos op status {begun['principal']} {begun['op_id']}")
                 if found.returncode or "status=UnresolvedAfterDurableIntent" not in found.stdout:
                     wrong.append((name, "fos op status", found.returncode, found.stdout, found.stderr))
         if wrong:
@@ -1632,9 +1651,11 @@ def check_live_socket_edit_retry(
             return reply["data"]
 
         for who, amount, places in (("alice", 100, ("src/app.rs", "src/peer.rs")), ("bob", 50, ("src/bob.rs",))):
-            ask("operator", "workspace.budget.carve", agent=who, amount=amount, cleanup_reserve=5, final_turn_reserve=5)
+            ask(who, "workspace.budget.carve", agent=who, amount=amount, cleanup_reserve=5, final_turn_reserve=5)
             for place in places:
                 ask(who, "workspace.lease.acquire", path=place, reason="fos-zckc7.2-socket")
+        # Its session is a record that everybody sees, so it must be older than the saved receipt.
+        ask("operator", "workspace.situation")
 
         # Drop first reply through a real relay AFTER upstream Witness commit
         proxy = root / "sock-drop.sock"
@@ -1740,7 +1761,7 @@ def check_live_socket_edit_retry(
         require([(r["op_id"], r["seq"]) for r in commits] == [(saved["op_id"], saved["witness_seq"])], "one commit")
         balance = [b["budget"] for b in ask("operator", "workspace.situation")["child_budgets"] if b["agent"] == "alice"]
         require([(b["spent"], b["available"]) for b in balance] == [(2, 88)], "balance")
-        cut = journal.read_bytes()  # with the session of the operator, if that was new
+        require(journal.read_bytes() == cut, "reads leave the log as it was")
 
         # Optional nervec fos surface agrees on the exact same stored operation
         if nervec is not None:
@@ -3027,8 +3048,8 @@ def main() -> int:
                 errors.append(f"fos situation --json failed: {r_sit_j.stdout!r}")
 
             # 4. Budget carve + Lease acquire + Lease list + Conflict negative control
-            r_ca = run_fos(fos_bin, nerve_sock, "fos budget carve alice 100 --cleanup 5 --final 5")
-            r_cb = run_fos(fos_bin, nerve_sock, "fos budget carve bob 40")
+            r_ca = run_approved(fos_bin, nerve_sock, "fos budget carve alice 100 --cleanup 5 --final 5")
+            r_cb = run_approved(fos_bin, nerve_sock, "fos budget carve bob 40")
             r_la = run_fos(fos_bin, nerve_sock, "fos lease acquire alice src/app.rs --reason live-e2e")
             r_ll = run_fos(fos_bin, nerve_sock, "fos lease list")
             r_conflict = run_fos(fos_bin, nerve_sock, "fos lease acquire bob src/app.rs --reason contend")
@@ -3092,8 +3113,11 @@ def main() -> int:
 
             # 8. A query writes nothing. A rebuild makes the file again from the log (fos-j446s).
             view = profile / "atlas.view"
-            view.write_bytes(b"")
+            was = view.stat()
             r_old = run_fos(fos_bin, nerve_sock, "fos atlas query --agent alice --reset-view --json")
+            now = view.stat()
+            same = (now.st_ino, now.st_ctime_ns) == (was.st_ino, was.st_ctime_ns)
+            view.write_bytes(b"")
             r_dry = run_fos(fos_bin, nerve_sock, "fos atlas rebuild --dry-run")
             kept = view.read_bytes()
             r_new = run_fos(fos_bin, nerve_sock, "fos atlas rebuild --json")
@@ -3105,10 +3129,10 @@ def main() -> int:
             person = hst02.Plane(plane_bin, profile, workspace).person
             whole = hst02.read(person("op-view", f"op-rebuild-{os.urandom(6).hex()}", "atlas.rebuild")).get("data") or {}
             told = json.loads(view.read_text() or "{}")
-            if (r_old.returncode != 2 or r_dry.returncode != 0 or "would be rebuilt" not in r_dry.stdout or kept
+            if (r_old.returncode != 2 or not same or r_dry.returncode != 0 or "would be rebuilt" not in r_dry.stdout or kept
                     or not made.get("matched_live_cut") or not again or not whole.get("matched_live_cut")
                     or not told.get("cut_digest") or told["cut_digest"] != whole.get("cut_digest")):
-                errors.append(f"atlas rebuild unexpected: {r_old!r} {r_dry!r} {kept[:80]!r} {r_new!r} {whole!r}")
+                errors.append(f"atlas rebuild unexpected: {r_old!r} {same} {r_dry!r} {kept[:80]!r} {r_new!r} {whole!r}")
             r_at = run_fos(fos_bin, nerve_sock, "fos atlas query --agent alice --json")
             if r_at.returncode != 0:
                 errors.append(f"fos atlas query failed: {r_at.stderr!r}")

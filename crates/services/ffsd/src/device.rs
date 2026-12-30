@@ -3,7 +3,6 @@
 //! (`fos-8het`) for `ffsd` (`STO.05` & `STO.10` G1).
 
 use depotd::blake3_hex;
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -179,35 +178,38 @@ impl SimByteDevice {
         persist_home_sectors: bool,
         tear_last_write: bool,
     ) -> Result<Vec<u8>, FfsdError> {
+        if cut_seq > history.len() {
+            return Err(FfsdError::OutOfBounds(cut_seq as u64));
+        }
         let mut dev = Self::from_durable_image("cut-replay", initial_image)?;
-        let mut pending: BTreeMap<usize, (BlockRegion, [u8; BLOCK_SIZE])> = BTreeMap::new();
-        for (idx_op, op) in history.iter().take(cut_seq).enumerate() {
+        let mut pending: Vec<(usize, BlockRegion, &[u8], bool)> = Vec::new();
+        for (idx_op, op) in history[..cut_seq].iter().enumerate() {
             match op {
                 RecordedOp::WriteBlock {
                     lba, region, data, ..
                 } => {
-                    let idx = *lba as usize;
+                    let idx = usize::try_from(*lba).map_err(|_| FfsdError::OutOfBounds(*lba))?;
                     if idx >= TOTAL_BLOCKS {
                         return Err(FfsdError::OutOfBounds(*lba));
                     }
-                    let mut buf = dev.durable[idx];
-                    if tear_last_write && idx_op + 1 == cut_seq {
-                        // Torn multi-sector write: only first 512 bytes land before power cuts!
-                        buf[..512].copy_from_slice(&data[..512]);
-                    } else {
-                        buf.copy_from_slice(data);
+                    if data.len() != BLOCK_SIZE {
+                        return Err(FfsdError::Io(format!(
+                            "recorded write to lba {lba} has {} bytes, expected {BLOCK_SIZE}",
+                            data.len()
+                        )));
                     }
-                    pending.insert(idx, (*region, buf));
+                    let is_torn = tear_last_write && idx_op + 1 == cut_seq;
+                    pending.push((idx, *region, data.as_slice(), is_torn));
                 }
                 RecordedOp::Flush { .. } => {
-                    for (idx, (_, buf)) in std::mem::take(&mut pending) {
-                        dev.durable[idx] = buf;
+                    for (idx, _, data, _) in std::mem::take(&mut pending) {
+                        dev.durable[idx].copy_from_slice(data);
                     }
                 }
             }
         }
-        // Apply any unflushed pending writes whose region was selected to persist before cut!
-        for (idx, (region, buf)) in pending {
+        // Apply unflushed pending writes in chronological order when their region persists.
+        for (idx, region, data, is_torn) in pending {
             let persists = match region {
                 BlockRegion::Superblock => true,
                 BlockRegion::JournalData => persist_journal_data,
@@ -215,7 +217,12 @@ impl SimByteDevice {
                 BlockRegion::HomeSector => persist_home_sectors,
             };
             if persists {
-                dev.durable[idx] = buf;
+                if is_torn {
+                    // Torn multi-sector write: only first 512 bytes land before power cuts!
+                    dev.durable[idx][..512].copy_from_slice(&data[..512]);
+                } else {
+                    dev.durable[idx].copy_from_slice(data);
+                }
             }
         }
         dev.crash_power_cut();
@@ -457,4 +464,90 @@ pub fn audit_replica_placement(
         primary_digest: blake3_hex(&primary_bytes),
         replica_digest: blake3_hex(&replica_bytes),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block_slice(image: &[u8], lba: usize) -> &[u8] {
+        let start = lba * BLOCK_SIZE;
+        &image[start..start + BLOCK_SIZE]
+    }
+
+    #[test]
+    fn materialize_cut_preserves_lba_write_order_and_tears_over_prior_pending_write() {
+        let initial = vec![0u8; TOTAL_BLOCKS * BLOCK_SIZE];
+
+        // 1. A later non-persisting write to the same LBA must not erase an earlier persisting write.
+        let mut dev1 = SimByteDevice::new("sim-mixed-region");
+        dev1.write_block(4, BlockRegion::JournalData, &[0x11; BLOCK_SIZE])
+            .expect("write journal block");
+        dev1.write_block(4, BlockRegion::HomeSector, &[0x22; BLOCK_SIZE])
+            .expect("write home block");
+        let cut1 =
+            SimByteDevice::materialize_cut(&initial, dev1.history(), 2, true, false, false, false)
+                .expect("materialize mixed-region cut");
+        assert_eq!(block_slice(&cut1, 4), &[0x11; BLOCK_SIZE]);
+
+        // 2. A torn last write tears over the prior persisting pending write, not clean disk.
+        let mut dev2 = SimByteDevice::new("sim-torn-pending");
+        dev2.write_block(5, BlockRegion::JournalData, &[0xAA; BLOCK_SIZE])
+            .expect("first journal write");
+        dev2.write_block(5, BlockRegion::JournalData, &[0xBB; BLOCK_SIZE])
+            .expect("second journal write");
+        let cut2 =
+            SimByteDevice::materialize_cut(&initial, dev2.history(), 2, true, false, false, true)
+                .expect("materialize torn cut");
+        let blk5 = block_slice(&cut2, 5);
+        assert_eq!(&blk5[..512], &[0xBB; 512]);
+        assert_eq!(&blk5[512..], &[0xAA; BLOCK_SIZE - 512]);
+
+        // 3. When the earlier pending write did not persist, the torn write tears over durable disk.
+        let mut dev3 = SimByteDevice::new("sim-torn-unpersisted-prior");
+        dev3.write_block(6, BlockRegion::HomeSector, &[0xCC; BLOCK_SIZE])
+            .expect("unpersisted home write");
+        dev3.write_block(6, BlockRegion::JournalData, &[0xDD; BLOCK_SIZE])
+            .expect("persisted journal write");
+        let cut3 =
+            SimByteDevice::materialize_cut(&initial, dev3.history(), 2, true, false, false, true)
+                .expect("materialize torn cut with unpersisted prior");
+        let blk6 = block_slice(&cut3, 6);
+        assert_eq!(&blk6[..512], &[0xDD; 512]);
+        assert_eq!(&blk6[512..], &[0x00; BLOCK_SIZE - 512]);
+    }
+
+    #[test]
+    fn materialize_cut_refuses_out_of_bounds_cut_seq_and_invalid_write_length() {
+        let initial = vec![0u8; TOTAL_BLOCKS * BLOCK_SIZE];
+        let mut dev = SimByteDevice::new("sim-bounds");
+        dev.write_block(1, BlockRegion::JournalData, &[0x55; BLOCK_SIZE])
+            .expect("write block");
+
+        let zero =
+            SimByteDevice::materialize_cut(&initial, dev.history(), 0, true, true, true, true)
+                .expect("cut_seq 0 returns initial image");
+        assert_eq!(zero, initial);
+
+        assert_eq!(
+            SimByteDevice::materialize_cut(&initial, dev.history(), 2, true, true, true, false),
+            Err(FfsdError::OutOfBounds(2))
+        );
+
+        for bad_len in [0, 128, BLOCK_SIZE - 1, BLOCK_SIZE + 1] {
+            let bad_history = vec![RecordedOp::WriteBlock {
+                seq: 1,
+                lba: 2,
+                region: BlockRegion::JournalData,
+                data: vec![0xAB; bad_len],
+            }];
+            let err =
+                SimByteDevice::materialize_cut(&initial, &bad_history, 1, true, true, true, false)
+                    .expect_err("non-BLOCK_SIZE write must return Err instead of panicking");
+            assert!(
+                matches!(err, FfsdError::Io(_)),
+                "expected FfsdError::Io for len={bad_len}, got {err:?}"
+            );
+        }
+    }
 }

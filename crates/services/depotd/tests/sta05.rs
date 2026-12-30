@@ -2358,3 +2358,474 @@ fn hosted_open_syncs_parent_of_created_root_and_skips_sync_when_existing() {
         );
     }
 }
+
+#[test]
+fn hosted_journals_enforce_writer_reader_symmetry_and_preserve_valid_logs() {
+    use depotd::VerifiedDepotJournals;
+
+    let frame = |body: &str| -> String { format!("{}|{body}\n", blake3_hex(body.as_bytes())) };
+
+    // 1. Existing valid journals produced across crash-before-transfer, dedup puts,
+    //    out-of-put-order independent root publications, cancellations, and removals
+    //    must stay readable by `read_hosted`, `open_hosted`, and `VerifiedDepotJournals`.
+    {
+        let dir = hosted_dir("journal_valid_complex");
+        let mut d = Depot::open_hosted(&dir).expect("open fresh hosted depot");
+        let child = d
+            .put("dom-a", ObjectKind::Blob, b"child", &[], "tx1", "alice")
+            .expect("put child");
+        let parent1 = d
+            .put(
+                "dom-a",
+                ObjectKind::Manifest,
+                b"parent",
+                std::slice::from_ref(&child.digest),
+                "tx2",
+                "alice",
+            )
+            .expect("put parent gen1");
+        // Crash between durable ADD_ROOT and WAL TRANSFER on parent gen1.
+        d.publish_root(
+            "r-parent-1",
+            &parent1.pub_id,
+            &parent1.digest,
+            parent1.generation,
+            true,
+        )
+        .expect("publish parent1 with dropped transfer");
+        drop(d);
+
+        // Reopen (writes COLLECTOR_GEN=2), dedup put parent gen2, publish gen2,
+        // plus two independent blobs published in reverse put order, and an older
+        // cancelled offer after a newer dedup put.
+        let mut d = Depot::open_hosted(&dir).expect("reopen after dropped transfer");
+        let cg = d.collector_gen();
+        d.reopen_depot_pins(cg, &[]).expect("reopen pins");
+        let parent2 = d
+            .put(
+                "dom-a",
+                ObjectKind::Manifest,
+                b"parent",
+                std::slice::from_ref(&child.digest),
+                "tx3",
+                "alice",
+            )
+            .expect("dedup put parent gen2");
+        d.publish_root(
+            "r-parent-2",
+            &parent2.pub_id,
+            &parent2.digest,
+            parent2.generation,
+            false,
+        )
+        .expect("publish parent2");
+        let a = d
+            .put("dom-a", ObjectKind::Blob, b"alpha", &[], "tx4", "alice")
+            .expect("put alpha");
+        let b = d
+            .put("dom-a", ObjectKind::Blob, b"beta", &[], "tx5", "alice")
+            .expect("put beta");
+        d.publish_root("r-beta", &b.pub_id, &b.digest, b.generation, false)
+            .expect("publish beta first");
+        d.publish_root("r-alpha", &a.pub_id, &a.digest, a.generation, false)
+            .expect("publish alpha second");
+        let stale_offer = d
+            .put("dom-a", ObjectKind::Blob, b"gamma", &[], "tx6", "alice")
+            .expect("put gamma gen1");
+        let _newer_offer = d
+            .put("dom-a", ObjectKind::Blob, b"gamma", &[], "tx7", "alice")
+            .expect("put gamma gen2");
+        d.cancel_publish(&stale_offer.pub_id)
+            .expect("cancel older provisional offer after dedup put");
+        d.remove_root("dom-a", "r-alpha").expect("remove r-alpha");
+        drop(d);
+
+        let wal_bytes = fs::read(dir.join("pin_wal.log")).expect("read pin_wal.log");
+        let roots_bytes = fs::read(dir.join("roots.log")).expect("read roots.log");
+        VerifiedDepotJournals::replay_bytes(Some(&wal_bytes), Some(&roots_bytes))
+            .expect("valid combined journals must replay cleanly");
+        VerifiedDepotJournals::replay_bytes(None, Some(&roots_bytes))
+            .expect("valid roots.log alone must replay cleanly");
+        Depot::read_hosted(&dir).expect("read_hosted must accept valid existing journals");
+        Depot::open_hosted(&dir).expect("open_hosted must accept valid existing journals");
+        fs::remove_dir_all(dir).expect("cleanup valid dir");
+    }
+
+    let d1 = blake3_hex(b"obj-one");
+    let d2 = blake3_hex(b"obj-two");
+    let d3 = blake3_hex(b"obj-three");
+    let c1 = blake3_hex(b"child-one");
+    let c2 = blake3_hex(b"child-two");
+
+    // 2. `COLLECTOR_GEN = u64::MAX - 1` on disk must be refused before `open_hosted`
+    //    can append `COLLECTOR_GEN = u64::MAX` and lock out `read_hosted`.
+    {
+        let dir = hosted_dir("journal_cg_max_minus_1");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let wal = format!(
+            "{}{}",
+            frame(&format!(
+                "PUT\tpub_1\ttx1\talice\tdom-a\t{d1}\tBlob\t1\t2\t"
+            )),
+            frame("COLLECTOR_GEN\t18446744073709551614")
+        );
+        let wal_path = dir.join("pin_wal.log");
+        fs::write(&wal_path, wal.as_bytes()).expect("write pin_wal");
+        assert_eq!(
+            Depot::open_hosted(&dir).expect_err("skipped COLLECTOR_GEN near u64::MAX must fail"),
+            DepotError::InvalidManifest
+        );
+        assert_eq!(
+            fs::read(wal_path).expect("read pin_wal after refusal"),
+            wal.as_bytes(),
+            "refused open_hosted must not append COLLECTOR_GEN=u64::MAX"
+        );
+        fs::remove_dir_all(dir).expect("cleanup cg dir");
+    }
+
+    // 3. Journals that live writers can never produce must be refused by `open_hosted`,
+    //    `read_hosted`, and `VerifiedDepotJournals::replay_bytes`.
+    let combined_bad_cases = [
+        (
+            "reversed_generation_add_root",
+            format!(
+                "{}{}{}{}",
+                frame(&format!(
+                    "PUT\tpub_1\ttx1\talice\tdom-a\t{d1}\tBlob\t1\t2\t"
+                )),
+                frame("TRANSFER\tpub_1"),
+                frame(&format!(
+                    "PUT\tpub_2\ttx2\talice\tdom-a\t{d1}\tBlob\t2\t3\t"
+                )),
+                frame("TRANSFER\tpub_2"),
+            ),
+            format!(
+                "{}{}",
+                frame(&format!("ADD_ROOT\tdom-a\tr2\t{d1}\t2\talice\t{d1}")),
+                frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t1\talice\t{d1}")),
+            ),
+        ),
+        (
+            "transfer_stale_offer_after_newer_dedup_put",
+            format!(
+                "{}{}{}",
+                frame(&format!(
+                    "PUT\tpub_1\ttx1\talice\tdom-a\t{d1}\tBlob\t1\t2\t"
+                )),
+                frame(&format!(
+                    "PUT\tpub_2\ttx2\talice\tdom-a\t{d1}\tBlob\t2\t3\t"
+                )),
+                frame("TRANSFER\tpub_1"),
+            ),
+            frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t1\talice\t{d1}")),
+        ),
+        (
+            "transfer_root_order_mismatch",
+            format!(
+                "{}{}{}{}",
+                frame(&format!(
+                    "PUT\tpub_1\ttx1\talice\tdom-a\t{d1}\tBlob\t1\t2\t"
+                )),
+                frame("TRANSFER\tpub_1"),
+                frame(&format!(
+                    "PUT\tpub_2\ttx2\talice\tdom-a\t{d2}\tBlob\t1\t3\t"
+                )),
+                frame("TRANSFER\tpub_2"),
+            ),
+            format!(
+                "{}{}",
+                frame(&format!("ADD_ROOT\tdom-a\tr2\t{d2}\t1\talice\t{d2}")),
+                frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t1\talice\t{d1}")),
+            ),
+        ),
+        (
+            "non_canonical_collector_gen_plus",
+            frame("COLLECTOR_GEN\t+2"),
+            String::new(),
+        ),
+        (
+            "non_canonical_collector_gen_leading_zero",
+            frame("COLLECTOR_GEN\t0002"),
+            String::new(),
+        ),
+        (
+            "non_canonical_put_generation_plus",
+            frame(&format!(
+                "PUT\tpub_1\ttx1\talice\tdom-a\t{d1}\tBlob\t+1\t2\t"
+            )),
+            String::new(),
+        ),
+        (
+            "non_canonical_put_gc_epoch_leading_zero",
+            frame(&format!(
+                "PUT\tpub_1\ttx1\talice\tdom-a\t{d1}\tBlob\t1\t0002\t"
+            )),
+            String::new(),
+        ),
+        (
+            "non_canonical_add_root_generation_plus",
+            frame(&format!(
+                "PUT\tpub_1\ttx1\talice\tdom-a\t{d1}\tBlob\t1\t2\t"
+            )),
+            frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t+1\talice\t{d1}")),
+        ),
+        (
+            "skipped_collector_gen",
+            frame("COLLECTOR_GEN\t500"),
+            String::new(),
+        ),
+        (
+            "skipped_pub_seq",
+            frame(&format!(
+                "PUT\tpub_7\ttx1\talice\tdom-a\t{d1}\tBlob\t1\t2\t"
+            )),
+            String::new(),
+        ),
+        (
+            "skipped_generation",
+            frame(&format!(
+                "PUT\tpub_1\ttx1\talice\tdom-a\t{d1}\tBlob\t42\t2\t"
+            )),
+            String::new(),
+        ),
+        (
+            "skipped_gc_epoch",
+            frame(&format!(
+                "PUT\tpub_1\ttx1\talice\tdom-a\t{d1}\tBlob\t1\t999\t"
+            )),
+            String::new(),
+        ),
+    ];
+
+    for (idx, (label, wal, roots)) in combined_bad_cases.into_iter().enumerate() {
+        let dir = hosted_dir(&format!("journal_bad_{idx}"));
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("pin_wal.log"), wal.as_bytes()).expect("write pin_wal");
+        if !roots.is_empty() {
+            fs::write(dir.join("roots.log"), roots.as_bytes()).expect("write roots");
+        }
+        assert_eq!(
+            Depot::read_hosted(&dir).expect_err(label),
+            DepotError::InvalidManifest,
+            "{label}: read_hosted must reject"
+        );
+        assert_eq!(
+            Depot::open_hosted(&dir).expect_err(label),
+            DepotError::InvalidManifest,
+            "{label}: open_hosted must reject"
+        );
+        assert_eq!(
+            VerifiedDepotJournals::replay_bytes(
+                Some(wal.as_bytes()),
+                (!roots.is_empty()).then_some(roots.as_bytes()),
+            )
+            .expect_err(label),
+            DepotError::InvalidManifest,
+            "{label}: replay_bytes must reject"
+        );
+        fs::remove_dir_all(dir).expect("cleanup bad dir");
+    }
+
+    // 4. `roots.log`-only replay (`wal == None`) must reject duplicate `(domain, digest, gen)`,
+    //    reversed generation order, non-canonical integers, conflicting closures across
+    //    generations, and multi-node cycles, while accepting valid DAGs.
+    let roots_only_bad = [
+        (
+            "duplicate_add_root_same_gen",
+            format!(
+                "{}{}",
+                frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t1\talice\t{d1}")),
+                frame(&format!("ADD_ROOT\tdom-a\tr2\t{d1}\t1\talice\t{d1}")),
+            ),
+        ),
+        (
+            "reversed_gen_roots_only",
+            format!(
+                "{}{}",
+                frame(&format!("ADD_ROOT\tdom-a\tr2\t{d1}\t2\talice\t{d1}")),
+                frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t1\talice\t{d1}")),
+            ),
+        ),
+        (
+            "non_canonical_gen_roots_only",
+            frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t01\talice\t{d1}")),
+        ),
+        (
+            "conflicting_closure_across_generations",
+            format!(
+                "{}{}",
+                frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t1\talice\t{d1},{c1}")),
+                frame(&format!("ADD_ROOT\tdom-a\tr2\t{d1}\t2\talice\t{d1},{c2}")),
+            ),
+        ),
+        (
+            "two_node_mutual_cycle",
+            format!(
+                "{}{}",
+                frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t1\talice\t{d1},{d2}")),
+                frame(&format!("ADD_ROOT\tdom-a\tr2\t{d2}\t1\talice\t{d2},{d1}")),
+            ),
+        ),
+        (
+            "three_node_cycle",
+            format!(
+                "{}{}{}",
+                frame(&format!("ADD_ROOT\tdom-a\tr1\t{d1}\t1\talice\t{d1},{d2}")),
+                frame(&format!("ADD_ROOT\tdom-a\tr2\t{d2}\t1\talice\t{d2},{d3}")),
+                frame(&format!("ADD_ROOT\tdom-a\tr3\t{d3}\t1\talice\t{d3},{d1}")),
+            ),
+        ),
+    ];
+
+    for (label, roots) in roots_only_bad {
+        assert_eq!(
+            VerifiedDepotJournals::replay_bytes(None, Some(roots.as_bytes())).expect_err(label),
+            DepotError::InvalidManifest,
+            "{label}: roots-only replay must reject"
+        );
+    }
+
+    // Valid diamond DAG in `roots.log` alone (even published parent-first) must be accepted.
+    let valid_diamond = format!(
+        "{}{}{}{}",
+        frame(&format!(
+            "ADD_ROOT\tdom-a\tr-top\t{d1}\t2\talice\t{d1},{d2},{d3}"
+        )),
+        frame(&format!(
+            "ADD_ROOT\tdom-a\tr-left\t{d2}\t1\talice\t{d2},{c1}"
+        )),
+        frame(&format!(
+            "ADD_ROOT\tdom-a\tr-right\t{d3}\t1\talice\t{d3},{c1}"
+        )),
+        frame(&format!("ADD_ROOT\tdom-a\tr-leaf\t{c1}\t1\talice\t{c1}")),
+    );
+    VerifiedDepotJournals::replay_bytes(None, Some(valid_diamond.as_bytes()))
+        .expect("valid diamond DAG in roots-only replay must succeed");
+}
+
+#[test]
+fn read_hosted_on_nonexistent_dir_returns_not_found_and_detects_later_creation() {
+    // Mint a valid SealedHandle from an independent store so `read_sealed` can be exercised.
+    let seed_dir = hosted_dir("read_missing_seed");
+    let mut seed = Depot::open_hosted(&seed_dir).expect("open seed store");
+    let put = seed
+        .put(
+            "dom-a",
+            ObjectKind::Blob,
+            b"seed-bytes",
+            &[],
+            "tx1",
+            "alice",
+        )
+        .expect("seed put");
+    let handle = seed.seal("dom-a", &put.digest).expect("seed seal");
+    drop(seed);
+    fs::remove_dir_all(seed_dir).expect("cleanup seed");
+
+    // 1. Open a nonexistent directory with `read_hosted`: every read must return
+    //    `DepotError::NotFound`, never `IoError`, without creating the directory.
+    let missing = hosted_dir("read_missing_absent");
+    assert!(!missing.exists());
+    let mut reader = Depot::read_hosted(&missing).expect("read_hosted on absent dir");
+    assert!(
+        !reader
+            .behind_journals()
+            .expect("behind_journals on absent dir")
+    );
+    assert!(
+        matches!(
+            reader.open_signed(&SCOPE, "r1"),
+            Err(DepotError::NotFound(_))
+        ),
+        "open_signed on nonexistent dir must return NotFound"
+    );
+    assert!(
+        matches!(reader.seal("dom-a", DIGEST), Err(DepotError::NotFound(_))),
+        "seal on nonexistent dir must return NotFound"
+    );
+    assert!(
+        matches!(reader.read_sealed(&handle), Err(DepotError::NotFound(_))),
+        "read_sealed on nonexistent dir must return NotFound"
+    );
+    assert!(
+        matches!(reader.open_oci("oci", "img1"), Err(DepotError::NotFound(_))),
+        "open_oci on nonexistent dir must return NotFound"
+    );
+    assert!(
+        matches!(
+            reader.register_kernel_pin("map-1", "dom-a", DIGEST),
+            Err(DepotError::NotFound(_))
+        ),
+        "register_kernel_pin on nonexistent dir must return NotFound"
+    );
+    assert!(
+        !missing.exists(),
+        "read-only queries must never create a nonexistent depot directory"
+    );
+
+    // 2. If another writer later creates `missing` and writes to its journals,
+    //    the stale read-only handle must observe `behind_journals() == true` and
+    //    fail closed with `IoError`, never serving stale `NotFound`.
+    let mut writer = Depot::open_hosted(&missing).expect("writer creates store");
+    writer
+        .put("dom-a", ObjectKind::Blob, b"created", &[], "tx1", "alice")
+        .expect("writer put");
+    drop(writer);
+    assert!(
+        reader
+            .behind_journals()
+            .expect("behind_journals after concurrent creation")
+    );
+    assert!(
+        matches!(reader.seal("dom-a", DIGEST), Err(DepotError::IoError(_))),
+        "seal after concurrent journal creation must fail closed with IoError"
+    );
+    assert!(
+        matches!(
+            reader.open_signed(&SCOPE, "r1"),
+            Err(DepotError::IoError(_))
+        ),
+        "open_signed after concurrent journal creation must fail closed with IoError"
+    );
+    assert!(
+        matches!(reader.open_oci("oci", "img1"), Err(DepotError::IoError(_))),
+        "open_oci after concurrent journal creation must fail closed with IoError"
+    );
+    fs::remove_dir_all(missing).expect("cleanup created missing dir");
+
+    // 3. A read-only handle that already observed non-empty journals (`known_bytes > 0`)
+    //    must still fail closed with `IoError` if the store directory is later deleted.
+    let populated = hosted_dir("read_missing_deleted_populated");
+    let mut w = Depot::open_hosted(&populated).expect("create populated");
+    w.put("dom-a", ObjectKind::Blob, b"kept", &[], "tx1", "alice")
+        .expect("put kept");
+    drop(w);
+    let mut pop_reader = Depot::read_hosted(&populated).expect("read populated");
+    fs::remove_dir_all(populated).expect("delete populated dir");
+    assert!(
+        matches!(
+            pop_reader.seal("dom-a", DIGEST),
+            Err(DepotError::IoError(_))
+        ),
+        "deleting a populated store after read_hosted must fail with IoError"
+    );
+
+    // 4. A dangling symlink placed at an initially nonexistent directory must fail
+    //    closed with `IoError` rather than being treated as absent.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let sym_missing = hosted_dir("read_missing_dangling_sym");
+        let mut sym_reader = Depot::read_hosted(&sym_missing).expect("read_hosted absent sym");
+        symlink(hosted_dir("read_missing_nowhere"), &sym_missing).expect("create dangling symlink");
+        assert!(
+            matches!(
+                sym_reader.seal("dom-a", DIGEST),
+                Err(DepotError::IoError(_))
+            ),
+            "dangling symlink at nonexistent depot root must fail closed with IoError"
+        );
+        fs::remove_file(sym_missing).expect("cleanup dangling symlink");
+    }
+}

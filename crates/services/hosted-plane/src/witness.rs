@@ -291,7 +291,7 @@ impl ProfileJail {
     }
 
     /// Status queries must not create a profile or change its permissions.
-    pub(crate) fn open_existing(root: &Path) -> Result<Self, PlaneError> {
+    pub fn open_existing(root: &Path) -> Result<Self, PlaneError> {
         Self::open_profile(root, false)
     }
 

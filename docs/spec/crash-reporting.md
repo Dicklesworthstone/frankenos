@@ -21,8 +21,26 @@ core-fault recording, and once-only fallback-boot harvesting (`crates/services/h
   every secret ([secrets-broker.md](secrets-broker.md)). Reject unknown
   records and caller-supplied fault fields before touching the partition. Preserve the
   observed kind and status through harvest, and refuse to replace an unharvested record.
-  A repeated call is therefore refused with `CRASH_CONFLICT` (`fos-3uuir`).
+  A repeated call is therefore refused with `CRASH_CONFLICT` (`fos-3uuir`), or with
+  `APPROVAL_ALREADY_CONSUMED` if it names the approval of the first one.
   The separate `rel06` exercise models slot fallback and nested core faults.
+- Sealing is R2. On a socket it needs a person's approval ([approvals.md](approvals.md)), because
+  whoever has the vault key can read the sealed record. The approval names the crash, the
+  `record_digest`, the component and who asks. A crash that could not be saved is gone after a
+  restart, and the next one gets its ID, but not its approval. It also names what gets lost, if
+  anything does. `replaces_crash_id` is
+  a sealed record that the seal overwrites, because the harvest history is full and it cannot be
+  harvested. `replaces_unopenable_core` says that the partition holds a core of an earlier version
+  that nobody can open. `next_harvest_drops` is the harvested record that the harvest of this one
+  drops, because only 256 are kept. If one of these changes before the call, the call is refused
+  with `APPROVAL_EFFECT_MISMATCH`. The approval does not bind the vault key. A crash recipient key
+  that is registered with the profile (plan §31.5) does not exist yet.
+- The log gets a `crash.seal` event with the `crash_id` and the `record_digest` before the
+  partition is written ([hosted-plane.md](hosted-plane.md)). If the disk refuses the partition
+  afterwards, or the store of the other crashes that is saved before it, the refusal says that
+  nothing was sealed. The approval stays used up, and the crash
+  can be sealed with another one until the server restarts. A restart does not keep the private
+  payload of an unsealed crash, so sealing it is then refused with `REPORT_UNAVAILABLE`.
 - `CrashRecord` / `CrashView`: separates public fault metadata (`crash_id`, `component`,
   `boot_slot`, `trap_or_signal`, `record_digest`), operator diagnostic fields (`region_id`,
   `symbolized_frames`, `witness_seq`), and private secret payload (`private_payload`).

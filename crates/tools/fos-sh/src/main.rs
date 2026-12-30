@@ -13,7 +13,7 @@ use fos_sh::plane_client::{
     JsonVal, PlaneClient, PlaneError, exit_for_class, parse_json, session_intro_recovery_fixes,
 };
 use fos_sh::run_run01_self_test;
-use nervec::plane_session::check_unix_socket_path;
+use nervec::plane_session::{check_unix_socket_path, refuse_operator_socket};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
@@ -48,20 +48,47 @@ fn exit_with(ended: io::Result<i32>) -> ExitCode {
     }
 }
 
+const MAX_REPL_LINE_BYTES: usize = 1024 * 1024;
+
 fn run_repl(sh: &mut ShellState, show_prompt: bool) -> io::Result<i32> {
+    use std::io::Read as _;
+
     let mut last_code = 0i32;
     if show_prompt {
         show("FrankenOS\n", "")?;
     }
 
-    let mut lines = io::stdin().lock().lines();
+    let mut stdin = io::stdin().lock();
     loop {
         if show_prompt {
             show(&format!("FrankenOS:{}$ ", sh.cwd()), "")?;
         }
-        let Some(raw_line) = lines.next().transpose()? else {
+        let mut raw_bytes = Vec::new();
+        let n = stdin
+            .by_ref()
+            .take((MAX_REPL_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut raw_bytes)?;
+        if n == 0 {
             return Ok(last_code);
-        };
+        }
+        let ended_with_nl = raw_bytes.ends_with(b"\n");
+        if raw_bytes.len() > MAX_REPL_LINE_BYTES
+            && !(ended_with_nl && raw_bytes.len() == MAX_REPL_LINE_BYTES + 1)
+        {
+            show(
+                "",
+                &format!("fos-sh: input line exceeds {MAX_REPL_LINE_BYTES}-byte limit\n"),
+            )?;
+            return Ok(2);
+        }
+        if ended_with_nl {
+            raw_bytes.pop();
+            if raw_bytes.ends_with(b"\r") {
+                raw_bytes.pop();
+            }
+        }
+        let raw_line = String::from_utf8(raw_bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -564,16 +591,41 @@ fn run_mcp_subcommand(
         return ExitCode::from(2);
     }
 
-    // Explicit CLI flags always take precedence over ambient environment variables.
-    let resolved_profile = if let Some(p) = profile {
-        Some(p)
-    } else if let Some(sock) = nerve_sock {
-        if let Err(err) = check_unix_socket_path(&sock) {
+    let check_mcp_sock_path = |path: &Path| -> Result<(), ExitCode> {
+        if let Err(err) = check_unix_socket_path(path) {
             eprintln!(
                 "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
                 visible(&err.to_string())
             );
-            return ExitCode::from(2);
+            return Err(ExitCode::from(2));
+        }
+        match refuse_operator_socket(path) {
+            Ok(Some(real)) => {
+                if let Err(err) = check_unix_socket_path(&real) {
+                    eprintln!(
+                        "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
+                        visible(&err.to_string())
+                    );
+                    return Err(ExitCode::from(2));
+                }
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(e) => {
+                eprintln!("fos mcp serve: {}", visible(&e.to_string()));
+                Err(ExitCode::from(
+                    u8::try_from(exit_for_class("unavailable")).unwrap_or(7),
+                ))
+            }
+        }
+    };
+
+    // Explicit CLI flags always take precedence over ambient environment variables.
+    let resolved_profile = if let Some(p) = profile {
+        Some(p)
+    } else if let Some(sock) = nerve_sock {
+        if let Err(code) = check_mcp_sock_path(&sock) {
+            return code;
         }
         let Some(raw_parent) = sock.parent() else {
             eprintln!(
@@ -588,12 +640,8 @@ fn run_mcp_subcommand(
             raw_parent.to_path_buf()
         };
         let mcp_sock = parent.join("mcp.sock");
-        if let Err(err) = check_unix_socket_path(&mcp_sock) {
-            eprintln!(
-                "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
-                visible(&err.to_string())
-            );
-            return ExitCode::from(2);
+        if let Err(code) = check_mcp_sock_path(&mcp_sock) {
+            return code;
         }
         if fs::symlink_metadata(&mcp_sock).is_err() {
             eprintln!(
@@ -612,12 +660,8 @@ fn run_mcp_subcommand(
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
     {
-        if let Err(err) = check_unix_socket_path(&sock) {
-            eprintln!(
-                "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
-                visible(&err.to_string())
-            );
-            return ExitCode::from(2);
+        if let Err(code) = check_mcp_sock_path(&sock) {
+            return code;
         }
         let parent = sock.parent().map(|raw_parent| {
             if raw_parent.as_os_str().is_empty() {
@@ -628,12 +672,8 @@ fn run_mcp_subcommand(
         });
         if let Some(parent) = parent {
             let mcp_sock = parent.join("mcp.sock");
-            if let Err(err) = check_unix_socket_path(&mcp_sock) {
-                eprintln!(
-                    "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
-                    visible(&err.to_string())
-                );
-                return ExitCode::from(2);
+            if let Err(code) = check_mcp_sock_path(&mcp_sock) {
+                return code;
             }
             fs::symlink_metadata(&mcp_sock).is_ok().then_some(parent)
         } else {
@@ -646,6 +686,25 @@ fn run_mcp_subcommand(
         eprintln!("fos mcp serve: missing --profile <dir> (or FOS_PLANE_PROFILE)");
         return ExitCode::from(2);
     };
+
+    if let Err(code) = check_mcp_sock_path(&profile_dir.join("mcp.sock")) {
+        return code;
+    }
+    if let Ok(real_profile) = fs::canonicalize(&profile_dir)
+        && let Err(err) = check_unix_socket_path(&real_profile.join("mcp.sock"))
+    {
+        eprintln!(
+            "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
+            visible(&err.to_string())
+        );
+        return ExitCode::from(2);
+    }
+    let profile_nerve = profile_dir.join("nerve.sock");
+    if (actor.is_some() || fs::symlink_metadata(&profile_nerve).is_ok())
+        && let Err(code) = check_mcp_sock_path(&profile_nerve)
+    {
+        return code;
+    }
 
     let hosted_bin = match resolve_hosted_plane_bin(hosted_plane_bin.as_deref()) {
         Ok(b) => b,
@@ -719,6 +778,10 @@ fn run_mcp_subcommand(
                 return ExitCode::from(u8::try_from(code).unwrap_or(7));
             }
         };
+    } else {
+        gateway
+            .env_remove("FOS_MCP_PRINCIPAL")
+            .env_remove("FOS_MCP_SESSION");
     }
     match gateway
         .args(["mcp-stdio", "--profile"])
@@ -2725,7 +2788,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             ));
         }
 
-        // T46: Local-console-only recovery key + exact auth_epoch fencing!
+        // T46: Local-console-only recovery key is refused without a person at a terminal.
         let (code, _out, err) = eval_cmd(
             &mut sh,
             "fos identity auth k-recov --transport remote --epoch 3",
@@ -2735,26 +2798,16 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
                 "T46 remote recovery key must fail: code={code} err={err}"
             ));
         }
-        let (code, _out, err) = eval_cmd(
-            &mut sh,
+        for cmd in [
             "fos identity auth k-recov --transport local-console --epoch 1",
-        )?;
-        if code != 4 || !err.contains("RECOVERY_EPOCH_MISMATCH") {
-            return Err(format!(
-                "T46 stale recovery epoch must fail: code={code} err={err}"
-            ));
-        }
-        let (code, recov_raw, err) = eval_cmd(
-            &mut sh,
-            "fos identity auth k-recov --transport local-console --epoch 3 --json",
-        )?;
-        if code != 0
-            || !recov_raw.contains("\"principal_id\":\"human/recovery-console\"")
-            || !recov_raw.contains("\"auth_epoch\":\"3\"")
-        {
-            return Err(format!(
-                "T46 valid local-console recovery auth failed: code={code} out={recov_raw} err={err}"
-            ));
+            "fos identity auth k-recov --transport local-console --epoch 3",
+        ] {
+            let (code, _out, err) = eval_cmd(&mut sh, cmd)?;
+            if code != 5 || !err.contains("TERMINAL_REQUIRED") {
+                return Err(format!(
+                    "T46 `{cmd}` without a terminal must fail: code={code} err={err}"
+                ));
+            }
         }
 
         // T47: Live As-Of Historical Queries + Typed Unknown Controls + Authenticated Evidence Anchor (`STA.10` / `fos-63ctu`)!
@@ -3383,7 +3436,28 @@ fn build_static_linux_probe_elf() -> Vec<u8> {
 }
 
 fn run_ffsd_self_test(explicit_bin: Option<&Path>) -> ExitCode {
-    match run_ffsd_self_test_inner(explicit_bin) {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let scratch = PathBuf::from("/tmp").join(format!("fos-sh-ffsd-{}-{nanos}", std::process::id()));
+    let made = fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch)
+        .map_err(|e| format!("mkdir scratch: {e}"));
+    let ended = made.and_then(|()| {
+        let ended = run_ffsd_self_test_inner(explicit_bin, &scratch);
+        // It can hold a whole build of ffsd, so it goes after a failure too.
+        let removed =
+            fs::remove_dir_all(&scratch).map_err(|e| format!("remove {}: {e}", scratch.display()));
+        match (ended, removed) {
+            (Err(why), Err(also)) => Err(format!("{why}; {also}")),
+            (ended, removed) => ended.and_then(|report| removed.map(|()| report)),
+        }
+    });
+    match ended {
         Ok(report) => exit_with(show(&format!("{report}\n"), "").map(|()| 0)),
         Err(msg) => {
             eprintln!("fos-sh --ffsd-self-test FAILED: {msg}");
@@ -3431,7 +3505,9 @@ fn spawn_ffsd_daemon(
     Ok(ChildGuard(child))
 }
 
-fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, String> {
+fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>, scratch: &Path) -> Result<String, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
     let ffsd_bin = if let Some(p) = explicit_bin {
         p.to_path_buf()
     } else {
@@ -3445,7 +3521,11 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         } else {
             let manifest = Path::new("crates/services/ffsd/Cargo.toml");
             if manifest.is_file() {
-                let ffsd_target = PathBuf::from("/tmp").join("fos-sh-ffsd-target");
+                let ffsd_target = scratch.join("ffsd-target");
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&ffsd_target)
+                    .map_err(|e| format!("mkdir ffsd target: {e}"))?;
                 let built = ffsd_target.join("debug").join("ffsd");
                 let build = Command::new("cargo")
                     .args([
@@ -3481,12 +3561,6 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         return Err(format!("ffsd binary not found: {}", ffsd_bin.display()));
     }
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let scratch = PathBuf::from("/tmp").join(format!("fos-sh-ffsd-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&scratch).map_err(|e| format!("mkdir scratch: {e}"))?;
     let img_path = scratch.join("root.ext4");
     let sock1 = scratch.join("ffsd.sock");
 
@@ -3990,7 +4064,6 @@ fn run_ffsd_self_test_inner(explicit_bin: Option<&Path>) -> Result<String, Strin
         }
     }
 
-    fs::remove_dir_all(&scratch).map_err(|e| format!("remove {}: {e}", scratch.display()))?;
     Ok(format!(
         "{{\"all_passed\":true,\"cases_passed\":13,\"cases_total\":13,\"e2fsck_status\":\"{e2fsck_status}\",\"embedding\":\"Hosted\",\"mount_gens_verified\":[1,2],\"reboot_persistence\":true,\"stale_mount_gen_fenced\":true,\"client_cancellation_isolated\":true}}"
     ))

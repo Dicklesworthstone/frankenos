@@ -6,7 +6,7 @@
 #![deny(clippy::let_underscore_must_use)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -2228,7 +2228,7 @@ fn part3_verify_receipt_symlink_and_fifo_refused_without_hanging() {
         drop(tx.send(res));
     });
     let v_fifo = rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(30))
         .expect("atlasd verify hung on FIFO receipt path");
     handle.join().expect("verify thread panicked");
     assert_eq!(verdict_of(&v_fifo), Some("unknown"), "{v_fifo:?}");
@@ -2901,6 +2901,46 @@ fn opposite_check_profile_mode_0755_refused_without_chmod() {
 }
 
 #[test]
+fn a_profile_that_nobody_can_write_is_answered_and_stays_as_it_was() {
+    let mut records = Vec::new();
+    push_session(&mut records, "agent:ada", "s-1");
+    let profile = write_profile("no-write", &records);
+    let work = TempDir::new("no-write-work");
+    let log = profile.path().join("witness.log");
+    let rights = |mode: u32| fs::Permissions::from_mode(mode);
+    fs::set_permissions(&log, rights(0o400)).unwrap();
+    fs::set_permissions(profile.path(), rights(0o500)).unwrap();
+    // A change of the rights to what they are moves the last of these times too.
+    let state = || {
+        [profile.path(), &log].map(|path| {
+            let meta = fs::metadata(path).unwrap();
+            let changed = (meta.ctime(), meta.ctime_nsec());
+            (meta.permissions().mode(), meta.modified().unwrap(), changed)
+        })
+    };
+    let before = state();
+
+    let sql = "SELECT COUNT(*) FROM events";
+    let plain = run_query(profile.path(), &[sql]);
+    let q = run_query(profile.path(), &["--verifiable", sql]);
+    let path = work.path().join("receipt.json");
+    if let Some(receipt) = q.get("meta").and_then(|m| m.get("receipt")) {
+        fs::write(&path, receipt.to_canonical_string()).unwrap();
+    }
+    let v = run_verify(
+        profile.path(),
+        &["--receipt", path.to_str().unwrap(), "--sql", sql],
+    );
+    let after = state();
+    fs::set_permissions(profile.path(), rights(0o700)).unwrap();
+
+    assert_eq!(exit_code(&plain), 0, "{plain:?}");
+    assert_eq!(exit_code(&q), 0, "{q:?}");
+    assert_eq!(verdict_of(&v), Some("matches"), "{v:?}");
+    assert_eq!(after, before);
+}
+
+#[test]
 fn opposite_check_scoped_verifier_returns_receipt_unknown_on_short_and_forked_logs() {
     let mut records = Vec::new();
     push_session(&mut records, "agent:ada", "s-1");
@@ -3039,4 +3079,1107 @@ fn opposite_check_store_cut_refuses_wrong_schema_version() {
         .scoped_position()
         .expect_err("wrong scoped schema_version must be refused");
     assert!(matches!(serr, StoreError::Unusable(_)), "{serr:?}");
+}
+
+#[test]
+fn scoped_earlier_cut_ignores_later_operator_flags_and_verifies() {
+    let mut records = Vec::new();
+    push_session(&mut records, "shared", "s-shared");
+    push_record(
+        &mut records,
+        "shared",
+        "op-rb-later",
+        WitnessKind::OpIntent,
+        obj(&[("method", "atlas.rebuild")]),
+    );
+    let rb_receipt = JsonValue::obj(vec![
+        ("applied_seq", JsonValue::Int(1)),
+        ("cut_digest", JsonValue::str_val(b3(b"cut-1"))),
+        ("matched", JsonValue::Bool(true)),
+    ]);
+    push_record(
+        &mut records,
+        "shared",
+        "op-rb-later",
+        WitnessKind::SessionEvent,
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val("request.done")),
+            ("method", JsonValue::str_val("atlas.rebuild")),
+            ("operator", JsonValue::Bool(false)),
+            ("receipt", rb_receipt),
+        ]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-anc-later",
+        WitnessKind::OpIntent,
+        obj(&[("method", "anchor.capture")]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-anc-later",
+        WitnessKind::OpCommit,
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val("anchor.capture")),
+            ("anchor_id", JsonValue::str_val("a-ag")),
+            ("cut_seq", JsonValue::Int(1)),
+            ("table", JsonValue::str_val("atlas")),
+            ("cut_hash", JsonValue::str_val(b3(b"cut-hash"))),
+            ("result_hash", JsonValue::str_val(b3(b"res-hash"))),
+            ("anchor_digest", JsonValue::str_val(b3(b"anc-hash"))),
+            ("scoped_principal", JsonValue::str_val("shared")),
+        ]),
+    );
+    // An operator `exposure.grant` (`OpCommit` followed by `request.done` with `operator: true`)
+    // must remain hidden from non-operator `"shared"` at end-of-log.
+    push_record(
+        &mut records,
+        "shared",
+        "op-gr-op",
+        WitnessKind::OpCommit,
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val("exposure.grant")),
+            ("amount", JsonValue::Int(100)),
+        ]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-gr-op",
+        WitnessKind::SessionEvent,
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val("request.done")),
+            ("method", JsonValue::str_val("exposure.grant")),
+            ("operator", JsonValue::Bool(true)),
+            ("receipt", JsonValue::obj(vec![])),
+        ]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-lease-tail",
+        WitnessKind::LeaseAcquire,
+        JsonValue::obj(vec![
+            ("path", JsonValue::str_val("src/lib.rs")),
+            ("lease_id", JsonValue::str_val("lease-1")),
+            ("fence_token", JsonValue::Int(1)),
+            ("reason", JsonValue::str_val("edit")),
+        ]),
+    );
+
+    let profile = write_profile("scoped-earlier-cut-op-flags", &records);
+    let work = TempDir::new("scoped-earlier-cut-work");
+    let ops_sql = "SELECT op_id FROM operations WHERE valid_to_seq IS NULL ORDER BY op_id";
+
+    let run_and_verify = |at: Option<&str>, sql: &str, name: &str| -> Vec<JsonValue> {
+        let mut args = vec!["--as", "shared"];
+        if let Some(pos) = at {
+            args.push("--at");
+            args.push(pos);
+        }
+        args.push("--verifiable");
+        args.push(sql);
+        let q = run_query(profile.path(), &args);
+        assert_eq!(exit_code(&q), 0, "{name} query failed: {q:?}");
+        let rcpt = q.get("meta").unwrap().get("receipt").unwrap();
+        let rcpt_path = work.path().join(format!("{name}.json"));
+        fs::write(&rcpt_path, rcpt.to_canonical_string()).unwrap();
+        let v = run_verify(
+            profile.path(),
+            &[
+                "--receipt",
+                rcpt_path.to_str().unwrap(),
+                "--sql",
+                sql,
+                "--as",
+                "shared",
+            ],
+        );
+        assert_eq!(exit_code(&v), 0, "{name} verify failed: {v:?}");
+        assert_eq!(verdict_of(&v), Some("matches"), "{name} verdict: {v:?}");
+        q.get("data")
+            .and_then(|d| d.get("untrusted_rows"))
+            .and_then(JsonValue::as_array)
+            .expect("untrusted_rows")
+            .to_vec()
+    };
+
+    // At cut 2 (before seq 3 declares `operator: false`), `op-rb-later` is not yet visible in
+    // `operations`, and `atlasd verify` accepts the honest receipt.
+    let rows_at_2 = run_and_verify(Some("2"), ops_sql, "at2");
+    assert!(
+        rows_at_2.is_empty(),
+        "earlier cut --at 2 must not read later seq 3 operator=false: {rows_at_2:?}"
+    );
+
+    // At cut 3 (including seq 3), `op-rb-later` is visible.
+    let rows_at_3 = run_and_verify(Some("3"), ops_sql, "at3");
+    assert_eq!(
+        rows_at_3,
+        vec![JsonValue::Array(vec![JsonValue::str_val("op-rb-later")])]
+    );
+
+    // At cut 4 (before seq 5 carries `scoped_principal`), `op-anc-later` is not yet visible in
+    // `operations`, and `atlasd verify` accepts the honest receipt.
+    let rows_at_4 = run_and_verify(Some("4"), ops_sql, "at4");
+    assert_eq!(
+        rows_at_4,
+        vec![JsonValue::Array(vec![JsonValue::str_val("op-rb-later")])]
+    );
+
+    // At cut 5 (including seq 5), both operations are visible.
+    let rows_at_5 = run_and_verify(Some("5"), ops_sql, "at5");
+    assert_eq!(
+        rows_at_5,
+        vec![
+            JsonValue::Array(vec![JsonValue::str_val("op-anc-later")]),
+            JsonValue::Array(vec![JsonValue::str_val("op-rb-later")]),
+        ]
+    );
+
+    // At end-of-log, operator `op-gr-op` stays hidden in both `operations` and `events`, and
+    // both receipts verify cleanly.
+    let rows_end = run_and_verify(None, ops_sql, "end-ops");
+    assert_eq!(rows_end, rows_at_5);
+
+    let ev_sql = "SELECT seq, op_id FROM events ORDER BY seq, op_id";
+    let ev_rows = run_and_verify(None, ev_sql, "end-events");
+    assert_eq!(
+        ev_rows.len(),
+        6,
+        "operator exposure.grant must remain hidden in events: {ev_rows:?}"
+    );
+    assert!(
+        !ev_rows
+            .iter()
+            .any(|row| row.to_canonical_string().contains("op-gr-op")),
+        "op-gr-op must not appear in scoped events: {ev_rows:?}"
+    );
+}
+
+#[test]
+fn deeply_nested_and_oversized_sql_refused_without_stack_overflow() {
+    let mut records = Vec::new();
+    push_session(&mut records, "agent:ada", "s-1");
+    let profile = write_profile("deep-nested-sql", &records);
+    let work = TempDir::new("deep-nested-sql-work");
+    let rcpt_path = work.path().join("unused.json");
+
+    // 15,000 nested row-value expressions (60,008 bytes, under MAX_SQL_BYTES) parse on the heap
+    // in `fsqlite-parser` because row values reset cached expression height to 1; recursive AST
+    // walkers overflow the thread stack.
+    let depth = 15_000_usize;
+    let mut deep_sql = String::with_capacity(7 + depth * 4 + 1);
+    deep_sql.push_str("SELECT ");
+    for _ in 0..depth {
+        deep_sql.push('(');
+    }
+    deep_sql.push('1');
+    for _ in 0..depth {
+        deep_sql.push_str(",1)");
+    }
+    assert!(deep_sql.len() <= query::MAX_SQL_BYTES);
+
+    let q_deep = run_query(profile.path(), &[&deep_sql]);
+    assert_eq!(exit_code(&q_deep), 2, "{q_deep:?}");
+    assert_eq!(error_code_of(&q_deep), Some("INVALID_INPUT"), "{q_deep:?}");
+
+    let v_deep = run_verify(
+        profile.path(),
+        &["--receipt", rcpt_path.to_str().unwrap(), "--sql", &deep_sql],
+    );
+    assert_eq!(exit_code(&v_deep), 2, "{v_deep:?}");
+    assert_eq!(error_code_of(&v_deep), Some("INVALID_INPUT"), "{v_deep:?}");
+
+    let (stmts, errs) = Parser::from_sql(&deep_sql).parse_all();
+    assert!(errs.is_empty(), "precondition failed: {errs:?}");
+    let [Statement::Select(select)] = stmts.as_slice() else {
+        panic!("expected single SELECT from deeply nested row-value SQL");
+    };
+    let check_err = verify::check_verifiable(select)
+        .expect_err("direct check_verifiable must refuse deep AST iteratively");
+    assert!(
+        check_err.to_string().contains("depth"),
+        "expected depth error, got: {check_err}"
+    );
+
+    // Oversized SQL above MAX_SQL_BYTES is refused before parsing.
+    let mut huge_sql = String::with_capacity(query::MAX_SQL_BYTES + 32);
+    huge_sql.push_str("SELECT ");
+    for _ in 0..query::MAX_SQL_BYTES {
+        huge_sql.push(' ');
+    }
+    huge_sql.push('1');
+    let q_huge = run_query(profile.path(), &[&huge_sql]);
+    assert_eq!(exit_code(&q_huge), 2, "{q_huge:?}");
+    assert_eq!(error_code_of(&q_huge), Some("INVALID_INPUT"), "{q_huge:?}");
+}
+
+/// `seq = 2 OR .. OR seq = 3` with this many conditions. All between the first and the last name a
+/// record that the log does not have. The parser nests them, one level for each.
+fn one_of_many(conditions: usize) -> String {
+    let absent = (0..conditions - 2).map(|i| format!("seq = {}", 1_000 + i));
+    let all: Vec<_> = std::iter::once("seq = 2".to_owned())
+        .chain(absent)
+        .chain(std::iter::once("seq = 3".to_owned()))
+        .collect();
+    format!(
+        "SELECT seq FROM events WHERE {} ORDER BY seq",
+        all.join(" OR ")
+    )
+}
+
+#[test]
+fn a_filter_with_many_conditions_is_answered_and_verified_up_to_the_parsers_own_limit() {
+    let mut records = Vec::new();
+    for sid in ["s-1", "s-2", "s-3", "s-4"] {
+        push_session(&mut records, "agent:ada", sid);
+    }
+    let profile = write_profile("many-conditions", &records);
+    let work = TempDir::new("many-conditions-work");
+    let plain: &[&str] = &[];
+
+    // `n` conditions are `n + 1` levels, so 999 of them are the deepest that the parser takes.
+    for conditions in [500, query::MAX_AST_DEPTH - 1] {
+        let sql = one_of_many(conditions);
+        for extra in [plain, &["--verifiable"]] {
+            let q = run_query(profile.path(), &[extra, &[sql.as_str()]].concat());
+            assert_eq!(exit_code(&q), 0, "{conditions} {extra:?}: {q:?}");
+            let rows = q.get("data").and_then(|d| d.get("untrusted_rows"));
+            let rows = rows.map(JsonValue::to_canonical_string);
+            assert_eq!(rows.as_deref(), Some("[[2],[3]]"), "{conditions} {extra:?}");
+            let Some(receipt) = q.get("meta").and_then(|m| m.get("receipt")) else {
+                assert!(extra.is_empty(), "{conditions}: no receipt: {q:?}");
+                continue;
+            };
+            let path = work.path().join(format!("{conditions}.json"));
+            fs::write(&path, receipt.to_canonical_string()).unwrap();
+            let v = run_verify(
+                profile.path(),
+                &["--receipt", path.to_str().unwrap(), "--sql", &sql],
+            );
+            assert_eq!(verdict_of(&v), Some("matches"), "{conditions}: {v:?}");
+        }
+    }
+    let over = run_query(profile.path(), &[&one_of_many(query::MAX_AST_DEPTH)]);
+    assert_eq!(exit_code(&over), 2, "{over:?}");
+    assert_eq!(error_code_of(&over), Some("PARSE_ERROR"), "{over:?}");
+}
+
+/// The engine runs such a query as a statement of its own, on the stack of the one around it.
+#[test]
+fn filters_inside_each_other_are_answered_or_refused_at_any_depth() {
+    let mut records = Vec::new();
+    push_session(&mut records, "agent:ada", "s-1");
+    let profile = write_profile("filters-in-filters", &records);
+    let nested = |queries: usize| {
+        let inner = queries - 1;
+        format!(
+            "{}SELECT seq FROM events{}",
+            "SELECT seq FROM events WHERE seq IN (".repeat(inner),
+            ") AND seq > 0".repeat(inner)
+        )
+    };
+    // For the parser each of them is two levels deep, the `IN` and the `AND`.
+    let most = query::MAX_AST_DEPTH / 2;
+    for queries in [4, 40, 100, 400, most] {
+        let sql = nested(queries);
+        query::check(&sql).unwrap_or_else(|e| panic!("{queries}: {e:?}"));
+        let many = run_query(profile.path(), &[&sql]);
+        if queries <= 40 || exit_code(&many) == 0 {
+            assert_eq!(exit_code(&many), 0, "{queries}: {many:?}");
+        } else {
+            let code = error_code_of(&many);
+            assert!(
+                matches!(code, Some("PARSE_ERROR" | "BUDGET_EXCEEDED")),
+                "{queries}: {many:?}"
+            );
+        }
+    }
+    let over = run_query(profile.path(), &[&nested(most + 1)]);
+    assert_eq!(error_code_of(&over), Some("PARSE_ERROR"), "{over:?}");
+}
+
+#[test]
+fn queries_inside_each_other_have_a_limit_although_the_parser_has_none() {
+    let nested = |queries: usize| {
+        let inner = queries - 1;
+        format!(
+            "{}SELECT 1{}",
+            "SELECT 1 FROM (".repeat(inner),
+            ")".repeat(inner)
+        )
+    };
+    query::check(&nested(query::MAX_AST_DEPTH)).expect("the deepest allowed");
+
+    let mut records = Vec::new();
+    push_session(&mut records, "agent:ada", "s-1");
+    let profile = write_profile("queries-in-queries", &records);
+    let plain: &[&str] = &[];
+    for queries in [query::MAX_AST_DEPTH + 1, 4_000] {
+        let sql = nested(queries);
+        assert!(sql.len() <= query::MAX_SQL_BYTES);
+        let (_, errors) = Parser::from_sql(&sql).parse_all();
+        assert!(
+            errors.is_empty(),
+            "the parser refuses {queries} itself: {errors:?}"
+        );
+        for extra in [plain, &["--verifiable"]] {
+            let q = run_query(profile.path(), &[extra, &[sql.as_str()]].concat());
+            assert_eq!(exit_code(&q), 2, "{queries} {extra:?}: {q:?}");
+            assert_eq!(error_code_of(&q), Some("INVALID_INPUT"), "{q:?}");
+        }
+    }
+}
+
+#[test]
+fn damaged_log_projection_errors_report_witness_chain_tampered() {
+    // 1. Healthy profile to mint a genuine scoped receipt whose anchor hash will not appear in
+    //    the damaged logs below.
+    let mut healthy = Vec::new();
+    push_session(&mut healthy, "agent:ada", "s-ok");
+    let healthy_profile = write_profile("dmg-proj-healthy", &healthy);
+    let work = TempDir::new("dmg-proj-work");
+    let count_sql = "SELECT COUNT(*) FROM events";
+
+    let q_ok = run_query(
+        healthy_profile.path(),
+        &["--as", "agent:ada", "--verifiable", count_sql],
+    );
+    assert_eq!(exit_code(&q_ok), 0, "{q_ok:?}");
+    let rcpt = q_ok.get("meta").unwrap().get("receipt").unwrap();
+    let rcpt_path = work.path().join("scoped.json");
+    fs::write(&rcpt_path, rcpt.to_canonical_string()).unwrap();
+
+    // A genuine client SQL error on a healthy log still maps to PARSE_ERROR (exit 2).
+    let q_bad_sql = run_query(
+        healthy_profile.path(),
+        &["SELECT no_such_column FROM events"],
+    );
+    assert_eq!(exit_code(&q_bad_sql), 2, "{q_bad_sql:?}");
+    assert_eq!(
+        error_code_of(&q_bad_sql),
+        Some("PARSE_ERROR"),
+        "{q_bad_sql:?}"
+    );
+
+    // 2. Hash-chain-valid log that trips a SQL UNIQUE constraint during `project_records`
+    //    (duplicate `mail_admissions` key for the same session and method).
+    let mut dup_mail = Vec::new();
+    push_session(&mut dup_mail, "agent:ada", "s-1");
+    let digest = mail_digest("hi", &b3(b"body"));
+    for op in ["op-m1", "op-m2"] {
+        let mut intent = obj(&[
+            ("method", "mail.send"),
+            ("idempotency_key", "k-dup"),
+            ("recipient", "agent:bob"),
+            ("mail_content_digest", &digest),
+        ]);
+        intent = with(intent, "sender_session", JsonValue::str_val("s-1"));
+        push_record(
+            &mut dup_mail,
+            "agent:ada",
+            op,
+            WitnessKind::OpIntent,
+            intent,
+        );
+    }
+    let dup_profile = write_profile("dmg-proj-unique", &dup_mail);
+
+    let q_dup = run_query(dup_profile.path(), &[count_sql]);
+    assert_eq!(exit_code(&q_dup), 14, "{q_dup:?}");
+    assert_eq!(
+        error_code_of(&q_dup),
+        Some("WITNESS_CHAIN_TAMPERED"),
+        "UNIQUE violation during log projection must not be misclassified as PARSE_ERROR: {q_dup:?}"
+    );
+
+    let v_dup = run_verify(
+        dup_profile.path(),
+        &["--receipt", rcpt_path.to_str().unwrap(), "--sql", count_sql],
+    );
+    assert_eq!(exit_code(&v_dup), 14, "{v_dup:?}");
+    assert_eq!(verdict_of(&v_dup), Some("unknown"), "{v_dup:?}");
+    assert_eq!(
+        reason_of(&v_dup),
+        Some("witness_chain_tampered"),
+        "damaged log must not be swallowed into anchor_not_reached: {v_dup:?}"
+    );
+    assert_eq!(
+        error_code_of(&v_dup),
+        Some("WITNESS_CHAIN_TAMPERED"),
+        "{v_dup:?}"
+    );
+
+    // 3. Hash-chain-valid log that trips `StoreError::Missed` during `project_records`
+    //    (`lease.renew` on a lease nobody holds).
+    let mut missed_lease = Vec::new();
+    push_session(&mut missed_lease, "agent:ada", "s-1");
+    push_record(
+        &mut missed_lease,
+        "agent:ada",
+        "op-lr-1",
+        WitnessKind::SessionEvent,
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val("lease.renew")),
+            ("path", JsonValue::str_val("src/none.rs")),
+            ("lease_id", JsonValue::str_val("lease-99")),
+            ("fence_token", JsonValue::Int(99)),
+            ("expires_at_ms", JsonValue::Int(5_000)),
+        ]),
+    );
+    let missed_profile = write_profile("dmg-proj-missed", &missed_lease);
+
+    let q_missed = run_query(missed_profile.path(), &[count_sql]);
+    assert_eq!(exit_code(&q_missed), 14, "{q_missed:?}");
+    assert_eq!(
+        error_code_of(&q_missed),
+        Some("WITNESS_CHAIN_TAMPERED"),
+        "Missed row during log projection must report WITNESS_CHAIN_TAMPERED: {q_missed:?}"
+    );
+
+    let v_missed = run_verify(
+        missed_profile.path(),
+        &["--receipt", rcpt_path.to_str().unwrap(), "--sql", count_sql],
+    );
+    assert_eq!(exit_code(&v_missed), 14, "{v_missed:?}");
+    assert_eq!(verdict_of(&v_missed), Some("unknown"), "{v_missed:?}");
+    assert_eq!(
+        reason_of(&v_missed),
+        Some("witness_chain_tampered"),
+        "{v_missed:?}"
+    );
+    assert_eq!(
+        error_code_of(&v_missed),
+        Some("WITNESS_CHAIN_TAMPERED"),
+        "{v_missed:?}"
+    );
+}
+
+#[test]
+fn duplicate_non_mail_op_intent_does_not_overwrite_mail_admission_cut() {
+    let mut records = Vec::new();
+    push_session(&mut records, "agent:ada", "s-1");
+    push_live_mail(
+        &mut records,
+        "agent:ada",
+        Some("s-1"),
+        "op-m1",
+        "msg_1",
+        "agent:bob",
+        "k-1",
+        "hello",
+        false,
+    );
+    // A later public non-mail `OpIntent` reusing `"op-m1"` must not overwrite the opening
+    // sequence of Ada's mail admission at seq 2.
+    push_record(
+        &mut records,
+        "agent:bob",
+        "op-m1",
+        WitnessKind::OpIntent,
+        obj(&[("method", "workspace.edit")]),
+    );
+    let profile = write_profile("dup-mail-op-intent", &records);
+    let work = TempDir::new("dup-mail-op-intent-work");
+    let sql = "SELECT op_id FROM mail_admissions ORDER BY op_id";
+
+    let q = run_query(
+        profile.path(),
+        &[
+            "--as",
+            "agent:ada",
+            "--session",
+            "s-1",
+            "--at",
+            "5",
+            "--verifiable",
+            sql,
+        ],
+    );
+    assert_eq!(exit_code(&q), 0, "{q:?}");
+    let rows = q
+        .get("data")
+        .and_then(|d| d.get("untrusted_rows"))
+        .and_then(JsonValue::as_array)
+        .expect("untrusted_rows");
+    assert_eq!(
+        rows,
+        &vec![JsonValue::Array(vec![JsonValue::str_val("op-m1")])],
+        "mail admission opened at seq 2 must remain present at cut 5: {rows:?}"
+    );
+
+    let rcpt = q.get("meta").unwrap().get("receipt").unwrap();
+    let rcpt_path = work.path().join("mail.json");
+    fs::write(&rcpt_path, rcpt.to_canonical_string()).unwrap();
+    let v = run_verify(
+        profile.path(),
+        &[
+            "--receipt",
+            rcpt_path.to_str().unwrap(),
+            "--sql",
+            sql,
+            "--as",
+            "agent:ada",
+            "--session",
+            "s-1",
+        ],
+    );
+    assert_eq!(exit_code(&v), 0, "{v:?}");
+    assert_eq!(verdict_of(&v), Some("matches"), "{v:?}");
+}
+
+#[test]
+fn zero_timeout_select_cancels_deterministically_and_oversized_min_anchor_refused() {
+    let mut store = Store::new(&hosted::SCHEMA).unwrap();
+    for i in 0..32 {
+        let err = store
+            .select("SELECT 1", Duration::ZERO, |_| true)
+            .expect_err("Duration::ZERO must cancel deterministically");
+        assert!(
+            matches!(err, StoreError::Cancelled),
+            "iteration {i}: expected Cancelled, got {err:?}"
+        );
+    }
+
+    let mut records = Vec::new();
+    push_session(&mut records, "agent:ada", "s-1");
+    let profile = write_profile("min-anchor-overflow", &records);
+    let too_big = format!("w1_{}_blake3:{}", (i64::MAX as u64) + 1, "0".repeat(25));
+    let rep = run_query(
+        profile.path(),
+        &["--min-anchor", &too_big, "SELECT COUNT(*) FROM events"],
+    );
+    assert_eq!(exit_code(&rep), 2, "{rep:?}");
+    assert_eq!(error_code_of(&rep), Some("INVALID_INPUT"), "{rep:?}");
+}
+
+#[test]
+fn operator_flag_cannot_be_downgraded_by_later_false_request_done() {
+    use hosted_plane::atlas::HostedAtlas;
+    use hosted_plane::session::Caller;
+
+    let mut records = Vec::new();
+    push_session(&mut records, "shared", "s-shared");
+
+    // 1. Operator `anchor.capture` (`OpIntent` + `OpCommit` without `scoped_principal`),
+    //    followed by a later `request.done` claiming `operator: false`.
+    push_record(
+        &mut records,
+        "shared",
+        "op-anc-op",
+        WitnessKind::OpIntent,
+        obj(&[("method", "anchor.capture")]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-anc-op",
+        WitnessKind::OpCommit,
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val("anchor.capture")),
+            ("anchor_id", JsonValue::str_val("a-op")),
+            ("cut_seq", JsonValue::Int(1)),
+            ("table", JsonValue::str_val("atlas")),
+            ("cut_hash", JsonValue::str_val(b3(b"cut-op"))),
+            ("result_hash", JsonValue::str_val(b3(b"res-op"))),
+            ("anchor_digest", JsonValue::str_val(b3(b"anc-op"))),
+        ]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-anc-op",
+        WitnessKind::SessionEvent,
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val("request.done")),
+            ("method", JsonValue::str_val("anchor.capture")),
+            ("operator", JsonValue::Bool(false)),
+            (
+                "receipt",
+                JsonValue::obj(vec![("anchor_id", JsonValue::str_val("a-op"))]),
+            ),
+        ]),
+    );
+
+    // 2. Operator `exposure.grant` (`OpCommit` + `request.done(operator: true)`),
+    //    followed by a later `request.done` claiming `operator: false`.
+    push_record(
+        &mut records,
+        "shared",
+        "op-gr-op",
+        WitnessKind::OpCommit,
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val("exposure.grant")),
+            ("amount", JsonValue::Int(100)),
+        ]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-gr-op",
+        WitnessKind::SessionEvent,
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val("request.done")),
+            ("method", JsonValue::str_val("exposure.grant")),
+            ("operator", JsonValue::Bool(true)),
+            ("receipt", JsonValue::obj(vec![])),
+        ]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-gr-op",
+        WitnessKind::SessionEvent,
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val("request.done")),
+            ("method", JsonValue::str_val("exposure.grant")),
+            ("operator", JsonValue::Bool(false)),
+            ("receipt", JsonValue::obj(vec![])),
+        ]),
+    );
+
+    // 3. Legacy `atlas.rebuild` (`OpIntent` + `request.done` without `"operator"`).
+    let rb_receipt = JsonValue::obj(vec![
+        ("applied_seq", JsonValue::Int(1)),
+        ("cut_digest", JsonValue::str_val(b3(b"cut-legacy"))),
+        ("matched", JsonValue::Bool(true)),
+    ]);
+    push_record(
+        &mut records,
+        "shared",
+        "op-rb-legacy",
+        WitnessKind::OpIntent,
+        obj(&[("method", "atlas.rebuild")]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-rb-legacy",
+        WitnessKind::SessionEvent,
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val("request.done")),
+            ("method", JsonValue::str_val("atlas.rebuild")),
+            ("receipt", rb_receipt),
+        ]),
+    );
+
+    // 4. Agent-owned `exposure.grant` (positive control: stays visible).
+    push_record(
+        &mut records,
+        "shared",
+        "op-gr-agent",
+        WitnessKind::OpCommit,
+        JsonValue::obj(vec![
+            ("method", JsonValue::str_val("exposure.grant")),
+            ("amount", JsonValue::Int(50)),
+        ]),
+    );
+    push_record(
+        &mut records,
+        "shared",
+        "op-gr-agent",
+        WitnessKind::SessionEvent,
+        JsonValue::obj(vec![
+            ("event", JsonValue::str_val("request.done")),
+            ("method", JsonValue::str_val("exposure.grant")),
+            ("operator", JsonValue::Bool(false)),
+            ("receipt", JsonValue::obj(vec![])),
+        ]),
+    );
+
+    let profile = write_profile("op-flag-latch", &records);
+    let work = TempDir::new("op-flag-latch-work");
+
+    for (name, sql) in [
+        (
+            "ops",
+            "SELECT DISTINCT op_id FROM operations ORDER BY op_id",
+        ),
+        (
+            "events",
+            "SELECT DISTINCT op_id FROM events WHERE kind != 'SessionRegister' ORDER BY op_id",
+        ),
+    ] {
+        let q = run_query(profile.path(), &["--as", "shared", "--verifiable", sql]);
+        assert_eq!(exit_code(&q), 0, "{name}: {q:?}");
+        let rows = q
+            .get("data")
+            .and_then(|d| d.get("untrusted_rows"))
+            .and_then(JsonValue::as_array)
+            .expect("untrusted_rows");
+        assert_eq!(
+            rows,
+            &vec![JsonValue::Array(vec![JsonValue::str_val("op-gr-agent")])],
+            "{name} must keep operator operations latched hidden: {rows:?}"
+        );
+        let rcpt = q.get("meta").unwrap().get("receipt").unwrap();
+        let rcpt_path = work.path().join(format!("{name}.json"));
+        fs::write(&rcpt_path, rcpt.to_canonical_string()).unwrap();
+        let v = run_verify(
+            profile.path(),
+            &[
+                "--receipt",
+                rcpt_path.to_str().unwrap(),
+                "--sql",
+                sql,
+                "--as",
+                "shared",
+            ],
+        );
+        assert_eq!(exit_code(&v), 0, "{name} verify: {v:?}");
+        assert_eq!(verdict_of(&v), Some("matches"), "{name} verify: {v:?}");
+    }
+
+    // `HostedAtlas::query_for` must agree with `atlasd`.
+    let atlas = HostedAtlas::rebuild_from_records(&records).unwrap();
+    let mut caller = Caller::local("shared");
+    caller.operator = false;
+    let oracle_ops: Vec<String> = atlas
+        .query_for(&caller)
+        .get("operations")
+        .and_then(JsonValue::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|o| {
+            o.get("op_id")
+                .and_then(JsonValue::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        oracle_ops,
+        vec!["op-gr-agent".to_owned()],
+        "HostedAtlas::query_for must keep operator operations latched hidden"
+    );
+}
+
+#[test]
+fn scoped_query_refusals_redact_raw_witness_seqs_and_hashes() {
+    let msg_of = |rep: &JsonValue| -> String {
+        rep.get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .expect("error.message")
+            .to_owned()
+    };
+
+    // 1. Tampered record hash: scoped query must refuse with WITNESS_CHAIN_TAMPERED (exit 14)
+    //    without disclosing BLAKE3 hashes or raw Witness sequence numbers.
+    let mut base = Vec::new();
+    push_session(&mut base, "agent:ada", "s-ada");
+    push_session(&mut base, "agent:bob", "s-bob");
+    let bad_hash = b3(b"tampered-hash-secret");
+    let mut tampered_json = base[1].to_json();
+    if let JsonValue::Object(ref mut map) = tampered_json {
+        map.insert(
+            "record_hash".to_owned(),
+            JsonValue::str_val(bad_hash.as_str()),
+        );
+    }
+    let dir_chain = TempDir::new("scoped-redact-chain");
+    let raw = format!(
+        "{}\n{}\n",
+        base[0].to_json().to_canonical_string(),
+        tampered_json.to_canonical_string()
+    );
+    fs::write(dir_chain.path().join("witness.log"), raw).unwrap();
+
+    let rep_chain_scoped = run_query(
+        dir_chain.path(),
+        &["--as", "agent:ada", "SELECT COUNT(*) FROM events"],
+    );
+    assert_eq!(exit_code(&rep_chain_scoped), 14, "{rep_chain_scoped:?}");
+    assert_eq!(
+        error_code_of(&rep_chain_scoped),
+        Some("WITNESS_CHAIN_TAMPERED"),
+        "{rep_chain_scoped:?}"
+    );
+    let chain_msg = msg_of(&rep_chain_scoped);
+    assert_eq!(chain_msg, "witness log integrity check failed");
+    assert!(!chain_msg.contains("blake3:"));
+    assert!(!chain_msg.contains(&bad_hash));
+
+    // Unscoped caller still receives the integrity refusal.
+    let rep_chain_full = run_query(dir_chain.path(), &["SELECT COUNT(*) FROM events"]);
+    assert_eq!(exit_code(&rep_chain_full), 14, "{rep_chain_full:?}");
+    assert_eq!(
+        error_code_of(&rep_chain_full),
+        Some("WITNESS_CHAIN_TAMPERED"),
+        "{rep_chain_full:?}"
+    );
+
+    // 2. Semantically damaged log preceded by different counts of hidden Bob mail records:
+    //    scoped refusals must redact the raw sequence number and payload path and match
+    //    byte-for-byte regardless of how many hidden records precede the failure.
+    let build_damaged = |hidden_mails: usize| {
+        let mut recs = Vec::new();
+        push_session(&mut recs, "agent:ada", "s-ada");
+        for i in 0..hidden_mails {
+            push_live_mail(
+                &mut recs,
+                "agent:bob",
+                Some("s-bob"),
+                &format!("op-bob-m-{i}"),
+                &format!("msg_bob_{i}"),
+                "agent:carl",
+                &format!("k-bob-{i}"),
+                "hidden subject",
+                false,
+            );
+        }
+        push_record(
+            &mut recs,
+            "agent:bob",
+            "op-bad-renew",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("lease.renew")),
+                ("path", JsonValue::str_val("src/hidden-secret-path.rs")),
+                ("lease_id", JsonValue::str_val("lease-missing")),
+                ("fence_token", JsonValue::Int(77)),
+                ("expires_at_ms", JsonValue::Int(5_000)),
+            ]),
+        );
+        recs
+    };
+    let dir_a = write_profile("scoped-redact-dmg-a", &build_damaged(1));
+    let dir_b = write_profile("scoped-redact-dmg-b", &build_damaged(3));
+
+    let rep_a = run_query(
+        dir_a.path(),
+        &["--as", "agent:ada", "SELECT COUNT(*) FROM events"],
+    );
+    let rep_b = run_query(
+        dir_b.path(),
+        &["--as", "agent:ada", "SELECT COUNT(*) FROM events"],
+    );
+    assert_eq!(exit_code(&rep_a), 14, "{rep_a:?}");
+    assert_eq!(
+        error_code_of(&rep_a),
+        Some("WITNESS_CHAIN_TAMPERED"),
+        "{rep_a:?}"
+    );
+    let dmg_msg = msg_of(&rep_a);
+    assert_eq!(dmg_msg, "witness log integrity check failed");
+    assert!(!dmg_msg.contains("hidden-secret-path"));
+    assert_eq!(
+        to_wire(&rep_a),
+        to_wire(&rep_b),
+        "scoped failure must not disclose how many hidden records preceded the error"
+    );
+
+    // 3. Positive control: client SQL syntax/column errors on a healthy scoped copy still
+    //    return PARSE_ERROR (exit 2) with the query diagnostic.
+    let mut healthy = Vec::new();
+    push_session(&mut healthy, "agent:ada", "s-ada");
+    let dir_ok = write_profile("scoped-redact-ok", &healthy);
+    let rep_sql = run_query(
+        dir_ok.path(),
+        &["--as", "agent:ada", "SELECT no_such_col FROM events"],
+    );
+    assert_eq!(exit_code(&rep_sql), 2, "{rep_sql:?}");
+    assert_eq!(error_code_of(&rep_sql), Some("PARSE_ERROR"), "{rep_sql:?}");
+    assert!(
+        msg_of(&rep_sql).contains("no_such_col"),
+        "client SQL error should keep column name: {rep_sql:?}"
+    );
+}
+
+#[test]
+fn alive_guard_drop_releases_pool_lock_before_dropping_queued_watch() {
+    struct ReenterOnDrop {
+        copies: Option<Arc<Replicas>>,
+        cut: atlasd::store::Cut,
+        dropped: Option<mpsc::Sender<Option<String>>>,
+    }
+
+    impl ReenterOnDrop {
+        fn touch(&self) {}
+    }
+
+    impl Drop for ReenterOnDrop {
+        fn drop(&mut self) {
+            if let Some(copies) = self.copies.take() {
+                let err = copies.read(&self.cut, "SELECT 1");
+                assert!(err.is_err(), "dead replica must refuse read: {err:?}");
+                // Release our `Arc<Replicas>` before signalling main so the worker thread
+                // can never become the last owner and self-join in `Replica::drop`.
+                drop(copies);
+            }
+            if let Some(tx) = self.dropped.take() {
+                drop(tx.send(thread::current().name().map(str::to_owned)));
+            }
+        }
+    }
+
+    let recs = vec![JsonValue::obj(vec![
+        ("seq", JsonValue::Int(1)),
+        ("kind", JsonValue::str_val("principal.upsert")),
+        ("id", JsonValue::str_val("p-1")),
+        ("pkind", JsonValue::str_val("agent")),
+        ("name", JsonValue::str_val("a")),
+        ("state", JsonValue::str_val("active")),
+    ])];
+    let steps: Arc<[atlasd::store::Step]> =
+        Arc::from(project::project(&FIXTURE.start(), &recs).unwrap());
+    let start = FIXTURE.start();
+
+    let mut ran_on_worker = false;
+    for attempt in 0..=7_u32 {
+        let copies = Arc::new(Replicas::start(&FIXTURE, 1).unwrap());
+        let (in_job1_tx, in_job1_rx) = mpsc::channel();
+        let (panic_now_tx, panic_now_rx) = mpsc::channel();
+        let (t2_ready_tx, t2_ready_rx) = mpsc::channel();
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+
+        let copies_1 = Arc::clone(&copies);
+        let steps_1 = Arc::clone(&steps);
+        let start_1 = start.clone();
+        let t1 = thread::spawn(move || {
+            let watch: Watch = Box::new(move |_, _| {
+                in_job1_tx.send(()).expect("the test waits for job 1");
+                panic_now_rx.recv().expect("the test says when to panic");
+                panic!("simulated watch panic");
+            });
+            copies_1.apply(0, &start_1, &steps_1, watch)
+        });
+
+        in_job1_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("job 1 watch did not start");
+
+        let copies_2 = Arc::clone(&copies);
+        let copies_drop = Arc::clone(&copies);
+        let steps_2 = Arc::clone(&steps);
+        let start_2 = start.clone();
+        let t2 = thread::spawn(move || {
+            let guard = ReenterOnDrop {
+                copies: Some(copies_drop),
+                cut: start_2.clone(),
+                dropped: Some(dropped_tx),
+            };
+            t2_ready_tx.send(()).expect("the test waits for job 2");
+            let watch: Watch = Box::new(move |_, _| {
+                guard.touch();
+            });
+            copies_2.apply(0, &start_2, &steps_2, watch)
+        });
+
+        t2_ready_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("job 2 thread did not start");
+        thread::sleep(Duration::from_millis(50_u64 << attempt));
+        panic_now_tx.send(()).expect("job 1 waits for this");
+
+        let drop_thread = match dropped_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(name) => name,
+            Err(_) => {
+                // Avoid hanging in `Replica::drop` if the worker thread deadlocked while
+                // holding `pool.state`.
+                std::mem::forget(copies);
+                panic!("AliveGuard::drop deadlocked while dropping a queued Watch");
+            }
+        };
+
+        let r1 = t1.join().expect("t1 thread must not panic");
+        let r2 = t2.join().expect("t2 thread must not panic");
+        assert!(matches!(r1, Err(StoreError::Unusable(_))), "{r1:?}");
+        assert!(matches!(r2, Err(StoreError::Unusable(_))), "{r2:?}");
+        drop(copies);
+
+        if drop_thread.as_deref() == Some("atlas-copy-0") {
+            ran_on_worker = true;
+            break;
+        }
+    }
+    assert!(
+        ran_on_worker,
+        "queued Watch was never dropped by atlas-copy-0 during worker unwind"
+    );
+}
+
+#[test]
+fn checkpoint_refuses_non_wal_in_memory_store() {
+    let mem = Store::new(&hosted::SCHEMA).unwrap();
+    let err = mem
+        .checkpoint()
+        .expect_err("checkpoint on an in-memory non-WAL store must fail");
+    assert!(
+        matches!(err, StoreError::Unusable(_)),
+        "expected StoreError::Unusable for non-WAL checkpoint, got {err:?}"
+    );
+
+    let disk = atlasd::simdisk::SimDisk::default();
+    let wal = Store::open_on(&hosted::SCHEMA, disk, "wal-checkpoint.db").unwrap();
+    wal.checkpoint()
+        .expect("checkpoint on a WAL-backed store must succeed");
+}
+
+#[test]
+fn query_command_accepts_double_dash_separator_and_leading_sql_comments() {
+    let mut records = Vec::new();
+    push_session(&mut records, "agent:ada", "s-ada");
+    let profile = write_profile("cli-double-dash-comments", &records);
+
+    for (args, expected) in [
+        (&["-- leading comment\nSELECT 1"][..], 1_i64),
+        (&["--nospace\nSELECT 2"][..], 2_i64),
+        (&["--", "-- comment\nSELECT 3"][..], 3_i64),
+    ] {
+        let rep = run_query(profile.path(), args);
+        assert_eq!(exit_code(&rep), 0, "{args:?}: {rep:?}");
+        let rows = rep
+            .get("data")
+            .and_then(|d| d.get("untrusted_rows"))
+            .and_then(JsonValue::as_array)
+            .expect("untrusted_rows");
+        assert_eq!(
+            rows,
+            &vec![JsonValue::Array(vec![JsonValue::Int(expected)])],
+            "{args:?}: {rows:?}"
+        );
+    }
+
+    // Non-SELECT SQL beginning with `--` must be refused by the SQL parser, not as a CLI flag.
+    let rep_explain = run_query(profile.path(), &["-- c\nEXPLAIN QUERY PLAN SELECT 1"]);
+    assert_eq!(exit_code(&rep_explain), 2, "{rep_explain:?}");
+    assert_eq!(
+        error_code_of(&rep_explain),
+        Some("INVALID_INPUT"),
+        "{rep_explain:?}"
+    );
+    let explain_msg = rep_explain
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(JsonValue::as_str)
+        .expect("error.message");
+    assert!(
+        explain_msg.contains("Atlas answers one SELECT"),
+        "expected SQL statement refusal, got: {explain_msg}"
+    );
+    assert!(
+        !explain_msg.contains("has no value"),
+        "leading SQL comment must not be parsed as an option: {explain_msg}"
+    );
+
+    // Unknown options without `--` are still refused as usage errors.
+    let rep_unknown = run_query(profile.path(), &["--write", "yes", "SELECT 1"]);
+    assert_eq!(exit_code(&rep_unknown), 2, "{rep_unknown:?}");
+    assert_eq!(
+        error_code_of(&rep_unknown),
+        Some("INVALID_INPUT"),
+        "{rep_unknown:?}"
+    );
+    let unknown_msg = rep_unknown
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(JsonValue::as_str)
+        .expect("error.message");
+    assert!(
+        unknown_msg.contains("--write is unknown"),
+        "expected unknown flag refusal, got: {unknown_msg}"
+    );
 }

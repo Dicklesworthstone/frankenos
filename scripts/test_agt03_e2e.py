@@ -139,7 +139,7 @@ INDEPENDENT_WORKSPACE_METHODS: tuple[tuple[str, str], ...] = (
     ("audit_use_cert", "R0"),
     ("audit_non_use_cert", "R0"),
     ("crash_list", "R0"),
-    ("crash_seal_core", "R1"),
+    ("crash_seal_core", "R2"),
     ("graph_query", "R0"),
     ("identity_bind_agent", "R1"),
     ("anchor_as_of", "R0"),
@@ -2354,10 +2354,67 @@ def main() -> int:
                         with conn.makefile("rb") as reader:
                             req_obj = _decode_unique(reader.readline(1 << 20))
                         w_seen.append(req_obj)
+                        method_name = req_obj.get("method")
+                        if method_name == "workspace.situation":
+                            data = {
+                                "workspace_root": "/workspace",
+                                "workspace_tree_digest": "blake3:0000000000000000000000000000000000000000000000000000000000000000",
+                                "workspace_file_count": "1",
+                                "matches_initial_tree": True,
+                                "witness_head_seq": "1",
+                                "atlas_applied_seq": "1",
+                                "atlas_cut_digest": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+                                "registered_agents": "1",
+                                "active_leases": [],
+                                "lease_conflicts": "0",
+                                "branches": [],
+                                "active_edits": "0",
+                                "committed_edits_total": "0",
+                                "undone_edits": "0",
+                                "root_budget": {
+                                    "total_grant": "100",
+                                    "spent": "0",
+                                    "carved": "0",
+                                    "cleanup_reserve": "10",
+                                    "final_turn_reserve": "10",
+                                    "available": "80",
+                                    "conserved": True,
+                                },
+                                "child_budgets": [],
+                                "refused_exfil_count": "0",
+                                "confinement": {
+                                    "os": "linux",
+                                    "embedding": "Hosted",
+                                    "achieved_level": "process",
+                                    "kernel_fencing": False,
+                                    "process_thread": True,
+                                    "filesystem": True,
+                                    "network": True,
+                                    "syscall_filter": False,
+                                    "broker_active": True,
+                                    "clock_monotonic": True,
+                                    "hidden_features": [],
+                                },
+                            }
+                        else:
+                            data = {
+                                "op_id": req_obj.get("op_id", "op-1"),
+                                "agent": req_obj.get("principal", "agent"),
+                                "path": "a.rs",
+                                "cost": "2",
+                                "charged": "2",
+                                "replayed": method_name == "workspace.edit.status",
+                                "budget_available_after": "78",
+                                "bytes_written": "2",
+                                "pre_existed": False,
+                                "post_digest": "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+                                "idempotency_epoch": "1",
+                                "witness_seq": "1",
+                            }
                         reply = {
                             "ok": True,
                             "meta": {"request_id": req_obj["request_id"]},
-                            "data": {"witness_seq": "1", "witness_head_seq": "1"},
+                            "data": data,
                         }
                         conn.sendall((json.dumps(reply) + "\n").encode())
                         return req_obj

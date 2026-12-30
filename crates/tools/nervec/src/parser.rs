@@ -254,8 +254,14 @@ fn lex(src: &str) -> Result<Vec<Token>, Diagnostic> {
             });
             continue;
         }
-        if b.is_ascii_digit() {
+        if b.is_ascii_digit()
+            || (b == b'-' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        {
             let start = i;
+            if b == b'-' {
+                i += 1;
+                col += 1;
+            }
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
                 col += 1;
@@ -975,6 +981,22 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
                 span: err.span,
                 method: None,
                 message: format!("duplicate error `{}`", err.name),
+            });
+        }
+        if crate::contract_kit::class_exit(&err.class).is_none() {
+            let allowed: Vec<&str> = (2..=95_i64)
+                .filter_map(crate::contract_kit::exit_class)
+                .collect();
+            diags.push(Diagnostic {
+                code: "InvalidErrorClass",
+                span: err.span,
+                method: None,
+                message: format!(
+                    "error `{}` has unknown class `{}`; allowed classes: {}",
+                    err.name,
+                    err.class,
+                    allowed.join(", ")
+                ),
             });
         }
     }

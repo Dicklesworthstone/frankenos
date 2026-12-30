@@ -119,7 +119,8 @@ struct OperationKey {
 
 const DEFAULT_SESSION: &str = "ses_g1_01";
 const DEFAULT_EPOCH: u64 = 1;
-const INTERFACE_MAJOR: &str = "fos.lease@1";
+/// The one interface that this sample serves.
+pub(crate) const INTERFACE_MAJOR: &str = "fos.lease@1";
 const DEFAULT_CHALLENGE_TTL_MS: u64 = 60_000;
 
 /// Constant-time byte equality for MACs, approval tokens, and shared secrets.

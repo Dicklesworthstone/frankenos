@@ -36,6 +36,7 @@
 
 ## Nerve interface
 
+* **Nerve / hosted-plane authority for `workspace.budget.carve`:** Carving records the calling principal in Witness (older logs naming `operator` or containing pre-rule cross-agent carves remain readable on replay). An agent may carve for itself without approval; carving for any other principal requires a person's approval (`approval(others)`) bound to `(agent, amount, cleanup_reserve, final_turn_reserve)`. The principal name `operator` on an agent socket carries no special authority. `workspace.swarm.run` continues carving for its workers in-process under its own rule while naming its caller. **Known open gap:** an agent can still carve a large part of the shared root budget for itself; capping or approving self-carves remains open.
 * **Callers:** `hosted-plane` CLI (`hosted-plane agt08`, `hosted-plane agt09`), `fos budget`, `fos capsule`, and `scripts/test_agt08_agt09_e2e.py`.
 * **Operations:** `budget.carve_child`, `budget.reserve_exposure`, `budget.cancel_reservation`, `budget.reconcile_exposure`, `capsule.assemble`, `capsule.verify_receipt`.
 

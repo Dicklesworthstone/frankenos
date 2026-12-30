@@ -317,16 +317,16 @@ record AtlasSlot {
 
 record ImportedMail {
   archive_kind: Name,
-  project_slug: Name,
+  project_slug: Epistemic<Untrusted<Text>>,
   archive_message_id: u64,
   created: Text,
   path: Epistemic<Untrusted<Text>>,
   file_digest: Hash,
-  claimed_sender: Text,
+  claimed_sender: Epistemic<Untrusted<Text>>,
   recipient_kind: Name,
-  thread_id: Option<Text>,
-  topic: Option<Text>,
-  importance: Name,
+  thread_id: Option<Epistemic<Untrusted<Text>>>,
+  topic: Option<Epistemic<Untrusted<Text>>>,
+  importance: Epistemic<Untrusted<Text>>,
   ack_required: bool,
 }
 
@@ -533,6 +533,8 @@ record EffectDetails {
   last_edit: Option<Name>,
   retained_unresolved: Option<u64>,
   amount: Option<u64>,
+  cleanup_reserve: Option<u64>,
+  final_turn_reserve: Option<u64>,
   session_id: Option<Name>,
   ref_id: Option<Name>,
   client_id: Option<PrincipalRef>,
@@ -547,6 +549,15 @@ record EffectDetails {
   clearance: Option<Name>,
   expected_capture_seq: Option<u64>,
   crash_id: Option<Name>,
+  component: Option<Name>,
+  /// The record of the crash that is sealed. Another one can have the same `crash_id` later.
+  record_digest: Option<Hash>,
+  /// The sealed record that this one takes the place of, because it can no longer be harvested.
+  replaces_crash_id: Option<Name>,
+  /// The partition holds a record of an earlier version that nobody can open. It is lost.
+  replaces_unopenable_core: Option<bool>,
+  /// The oldest harvested record. The harvest of this one drops it, because no more are kept.
+  next_harvest_drops: Option<Name>,
   key: Option<Text>,
   vault_key: Option<Text>,
   lock: Option<bool>,

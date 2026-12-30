@@ -1100,6 +1100,8 @@ pub fn method_visibility_policy(method: &str) -> VisibilityPolicy {
         | "approval.challenge"
         | "approval.spend"
         | "approval.return"
+        | "crash.seal"
+        | "crash.seal-core"
         | "crash.unlock-vault"
         | "crash.vault_opened"
         | "crash.vault_closed"
@@ -1211,7 +1213,7 @@ pub fn request_done_visibility_policy(method: &str, operator: Option<bool>) -> V
 /// log. Both `HostedAtlas` and `atlasd` check this single list and fail closed on missing,
 /// non-string, or unlisted event names. Historical CLI and test event names remain listed
 /// so older logs stay readable.
-pub const KNOWN_SESSION_EVENTS: [&str; 22] = [
+pub const KNOWN_SESSION_EVENTS: [&str; 23] = [
     LEASE_RELEASE,
     LEASE_REVOKE,
     LEASE_RENEW,
@@ -1223,6 +1225,7 @@ pub const KNOWN_SESSION_EVENTS: [&str; 22] = [
     SLOT_EXPIRE_EVENT,
     "approval.spend",
     "approval.return",
+    "crash.seal",
     "crash.vault_opened",
     "crash.vault_closed",
     "log.cut",
@@ -1258,9 +1261,8 @@ pub fn event_visibility_policy_with_operator(
             request_done_visibility_policy(m, operator)
         }),
         crate::migration::TRANSCRIPT_IMPORT_EVENT => VisibilityPolicy::OperatorOnly,
-        "crash.vault_opened" | "crash.vault_closed" | "approval.spend" | "approval.return" => {
-            VisibilityPolicy::PrincipalOnly
-        }
+        "crash.seal" | "crash.vault_opened" | "crash.vault_closed" | "approval.spend"
+        | "approval.return" => VisibilityPolicy::PrincipalOnly,
         "session.end"
         | "session.renew"
         | LEASE_RELEASE
@@ -1524,14 +1526,23 @@ pub fn record_policy(rec: &WitnessRecord, said: Option<bool>) -> VisibilityPolic
             {
                 VisibilityPolicy::OperatorOnly
             } else {
-                method_visibility_policy(method)
+                match method_visibility_policy(method) {
+                    VisibilityPolicy::PrincipalOnly if said == Some(true) => {
+                        VisibilityPolicy::OperatorOnly
+                    }
+                    policy => policy,
+                }
             }
         }
         WitnessKind::SessionEvent => {
             let event = rec.payload.get("event").and_then(JsonValue::as_str);
             let method = rec.payload.get("method").and_then(JsonValue::as_str);
             let operator = rec.payload.get("operator").and_then(JsonValue::as_bool);
-            let operator = operator.or(said);
+            let operator = if said == Some(true) {
+                Some(true)
+            } else {
+                operator.or(said)
+            };
             event.map_or(VisibilityPolicy::OperatorOnly, |ev| {
                 event_visibility_policy_with_operator(ev, method, operator)
             })
@@ -2472,12 +2483,17 @@ impl HostedAtlas {
                     op.commit_seq = Some(rec.seq);
                     op.execution_count = 1;
                     op.receipt = rec.payload.get("receipt").cloned();
-                    if let Some(flag) = operator {
+                    if let Some(flag) = operator
+                        && op.operator != Some(true)
+                    {
                         op.operator = Some(flag);
                     }
                     // Only now the log says that a person did this. Its earlier records are no
                     // more for an agent of the same name than this one.
-                    if operator == Some(true) {
+                    let hide_earlier = op.operator == Some(true)
+                        || request_done_visibility_policy(&op.method, op.operator)
+                            == VisibilityPolicy::OperatorOnly;
+                    if hide_earlier {
                         for seq in earlier.into_iter().flatten() {
                             if let Some(vis @ RecordVisibility::PrincipalOnly(_)) =
                                 self.seq_visibility.get_mut(&seq)
@@ -2609,8 +2625,19 @@ impl HostedAtlas {
                     }
                     self.keyed_ops.commit(&rec.op_id, commit_receipt);
                 }
+                let mut hide_intent: Option<u64> = None;
                 if is_anchor_capture {
-                    entry.operator = Some(is_anchor_of_operator(&rec.payload));
+                    let is_op = entry.operator == Some(true) || is_anchor_of_operator(&rec.payload);
+                    entry.operator = Some(is_op);
+                    if is_op {
+                        hide_intent = Some(entry.intent_seq);
+                    }
+                }
+                if let Some(intent_seq) = hide_intent
+                    && let Some(vis @ RecordVisibility::PrincipalOnly(_)) =
+                        self.seq_visibility.get_mut(&intent_seq)
+                {
+                    *vis = RecordVisibility::OperatorOnly;
                 }
                 self.record_session_seq(&rec.principal, rec.seq);
             }

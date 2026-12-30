@@ -452,6 +452,7 @@ fn said(rec: &WitnessRecord) -> Option<Said> {
         | "config.authority_spend"
         | "config.image_trial"
         | "config.trial_confirmed"
+        | "crash.seal"
         | "crash.vault_closed"
         | "crash.vault_opened"
         | "depot.publish"

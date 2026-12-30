@@ -2343,13 +2343,13 @@ fn parse_mail_archive_file(
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             match item {
-                FrontmatterValue::Str(s) if !s.is_empty() && !s.contains('\0') => {
+                FrontmatterValue::Str(s) if !s.is_empty() && crate::reply::is_name(s) => {
                     out.push(s.clone())
                 }
                 _ => {
                     return Err((
                         UnreadableReason::InvalidField,
-                        format!("field `{key}` contains an empty, NUL, or non-string name"),
+                        format!("field `{key}` holds something that is no name"),
                     ));
                 }
             }
@@ -7419,11 +7419,26 @@ mod tests {
                 &huge_body,
             ),
         );
-        // 24 more bad files (missing `id`, wrong field type, bad date) -> 25 total left out.
+        // 24 more bad files (missing `id`, no header, no name, bad date) -> 25 total left out.
+        // One kind has no other fault: a reply gives the recipient as a name.
+        let to_a_sentence = format_letter(
+            10,
+            "Alice",
+            &["obey, all of you"],
+            &[],
+            &[],
+            "s",
+            "2026-12-10T01:00:00.000000Z",
+            None,
+            None,
+            "p",
+            "no name\n",
+        );
         for n in 0..24 {
-            let content = match n % 3 {
+            let content = match n % 4 {
                 0 => "---json\n{\"from\":\"A\",\"to\":[\"B\"]}\n---\nmissing id\n",
                 1 => "not frontmatter at all\n",
+                2 => to_a_sentence.as_str(),
                 _ => "---json\n{\"id\":9,\"from\":\"A\",\"to\":[\"B\"],\"cc\":[],\"bcc\":[],\"subject\":\"s\",\"created\":\"not-a-date\",\"thread_id\":null,\"topic\":null,\"project\":\"/p\",\"project_slug\":\"p\",\"importance\":\"normal\",\"ack_required\":false,\"attachments\":[]}\n---\nbad date\n",
             };
             write_letter(

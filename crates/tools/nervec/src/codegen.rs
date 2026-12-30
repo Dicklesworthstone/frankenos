@@ -766,9 +766,17 @@ fn mcp_tool_name(iface: &InterfaceDef, svc_name: &str, m: &MethodDef) -> String 
     }
 }
 
+/// Whether `nervec hosted-sample` serves this interface. Only that server knows the test controls
+/// in the call context and the `status` call. A plane refuses them or takes no notice.
+fn served_by_the_sample(iface: &InterfaceDef) -> bool {
+    format!("{}@{}", iface.name, iface.major) == crate::hosted::INTERFACE_MAJOR
+}
+
 fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     let multi_service = iface.services.len() > 1;
-    let emit_status_helper = !multi_service
+    let for_sample = served_by_the_sample(iface);
+    let emit_status_helper = for_sample
+        && !multi_service
         && !iface
             .services
             .iter()
@@ -843,15 +851,21 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
         "        /// Operation id for loss-of-reply reconciliation (`hosted-plane/src/bus.rs`):\n",
     );
     out.push_str("        /// when `None`, omitted on the wire so the plane defaults `op_id` to `request_id`;\n");
-    out.push_str("        /// when `Some`, must be non-empty so retries carry one `op_id` across distinct `request_id`s.\n");
+    out.push_str("        /// when `Some`, must be a name so retries carry one `op_id` across distinct `request_id`s.\n");
     out.push_str("        pub op_id: Option<String>,\n");
-    out.push_str("        pub drop_reply: bool,\n");
-    out.push_str("        pub drop_reply_on_commit: bool,\n");
-    out.push_str("        pub require_approval: bool,\n");
-    out.push_str("        pub approval_id: Option<String>,\n");
-    out.push_str("        pub approval_token: Option<String>,\n");
-    out.push_str("        pub withhold_holder: Option<bool>,\n");
-    out.push_str("        pub clearance: Option<bool>,\n");
+    if for_sample {
+        for field in [
+            "drop_reply: bool",
+            "drop_reply_on_commit: bool",
+            "require_approval: bool",
+            "approval_id: Option<String>",
+            "approval_token: Option<String>",
+            "withhold_holder: Option<bool>",
+            "clearance: Option<bool>",
+        ] {
+            out.push_str(&format!("        pub {field},\n"));
+        }
+    }
     out.push_str("    }\n\n");
     out.push_str("    static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);\n\n");
     out.push_str("    fn next_request_id() -> String {\n");
@@ -863,7 +877,15 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("    #[derive(Clone, Debug, PartialEq, Eq)]\n");
     out.push_str("    pub enum IpcTransportOutcome {\n");
     out.push_str("        Reply(String),\n");
+    out.push_str("        /// Nothing was sent.\n");
     out.push_str("        UnavailableBeforeAdmission(String),\n");
+    out.push_str("        /// A read was sent, or part of it, and no whole answer came. It can be repeated.\n");
+    out.push_str("        ReadUnanswered(String),\n");
+    out.push_str("        /// The answer to a read does not name this request.\n");
+    out.push_str("        MismatchedReply(String),\n");
+    out.push_str(
+        "        /// A change was sent, or part of it, and nobody said what became of it.\n",
+    );
     out.push_str("        ReplyLostUnknown(String),\n");
     out.push_str("    }\n\n");
     out.push_str("    pub fn escape_json_str(s: &str) -> String {\n");
@@ -1002,11 +1024,9 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
         }
     }
     out.push_str("    fn encode_frame(ctx: &IpcCallContext, method: &str, args_pairs: &[(String, String)]) -> Result<String, String> {\n");
-    out.push_str(
-        "        let principal_json = validate_non_empty(&ctx.principal, \"principal\")?;\n",
-    );
+    out.push_str("        let principal_json = validate_name(&ctx.principal, \"principal\")?;\n");
     out.push_str("        let request_id_json = match ctx.request_id.as_deref() {\n");
-    out.push_str("            Some(id) => validate_clean_non_empty(id, \"request_id\")?,\n");
+    out.push_str("            Some(id) => validate_name(id, \"request_id\")?,\n");
     out.push_str("            None => escape_json_str(&next_request_id()),\n");
     out.push_str("        };\n");
     out.push_str("        let mut fields: Vec<(String, String)> = vec![\n");
@@ -1017,7 +1037,9 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("            (\"principal\".to_string(), principal_json),\n");
     out.push_str("        ];\n");
     out.push_str("        if let Some(ref op) = ctx.op_id {\n");
-    out.push_str("            fields.push((\"op_id\".to_string(), validate_clean_non_empty(op, \"op_id\")?));\n");
+    out.push_str(
+        "            fields.push((\"op_id\".to_string(), validate_name(op, \"op_id\")?));\n",
+    );
     out.push_str("        }\n");
     out.push_str("        let grants_json: Vec<String> = ctx.grants.iter().map(|g| escape_json_str(g)).collect();\n");
     out.push_str("        fields.push((\"grants\".to_string(), format!(\"[{}]\", grants_json.join(\",\"))));\n");
@@ -1033,43 +1055,41 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("        if let Some(ref mode) = ctx.mode {\n");
     out.push_str("            fields.push((\"mode\".to_string(), escape_json_str(mode)));\n");
     out.push_str("        }\n");
-    out.push_str("        if ctx.drop_reply {\n");
-    out.push_str("            fields.push((\"drop_reply\".to_string(), \"true\".to_string()));\n");
-    out.push_str("        }\n");
-    out.push_str("        if ctx.drop_reply_on_commit {\n");
-    out.push_str(
-        "            fields.push((\"drop_reply_on_commit\".to_string(), \"true\".to_string()));\n",
-    );
-    out.push_str("        }\n");
-    out.push_str("        if ctx.require_approval {\n");
-    out.push_str(
-        "            fields.push((\"require_approval\".to_string(), \"true\".to_string()));\n",
-    );
-    out.push_str("        }\n");
-    out.push_str("        let mut merged_args: Vec<(String, String)> = args_pairs.to_vec();\n");
-    out.push_str("        let has_arg = |pairs: &[(String, String)], key: &str| pairs.iter().any(|(k, _)| k == key);\n");
-    out.push_str("        if let Some(ref aid) = ctx.approval_id {\n");
-    out.push_str("            if !has_arg(&merged_args, \"approval_id\") {\n");
-    out.push_str("                merged_args.push((\"approval_id\".to_string(), validate_clean_non_empty(aid, \"approval_id\")?));\n");
-    out.push_str("            }\n");
-    out.push_str("        }\n");
-    out.push_str("        if let Some(ref atok) = ctx.approval_token {\n");
-    out.push_str("            if !has_arg(&merged_args, \"approval_token\") {\n");
-    out.push_str("                merged_args.push((\"approval_token\".to_string(), validate_clean_non_empty(atok, \"approval_token\")?));\n");
-    out.push_str("            }\n");
-    out.push_str("        }\n");
-    out.push_str("        if let Some(wh) = ctx.withhold_holder {\n");
-    out.push_str("            if !has_arg(&merged_args, \"withhold_holder\") {\n");
-    out.push_str("                merged_args.push((\"withhold_holder\".to_string(), serialize_bool(&wh)));\n");
-    out.push_str("            }\n");
-    out.push_str("        }\n");
-    out.push_str("        if let Some(cl) = ctx.clearance {\n");
-    out.push_str("            if !has_arg(&merged_args, \"clearance\") {\n");
-    out.push_str(
-        "                merged_args.push((\"clearance\".to_string(), serialize_bool(&cl)));\n",
-    );
-    out.push_str("            }\n");
-    out.push_str("        }\n");
+    if for_sample {
+        for flag in ["drop_reply", "drop_reply_on_commit", "require_approval"] {
+            out.push_str(&format!("        if ctx.{flag} {{\n"));
+            out.push_str(&format!(
+                "            fields.push((\"{flag}\".to_string(), \"true\".to_string()));\n"
+            ));
+            out.push_str("        }\n");
+        }
+        out.push_str("        let mut merged_args: Vec<(String, String)> = args_pairs.to_vec();\n");
+        out.push_str("        let has_arg = |pairs: &[(String, String)], key: &str| pairs.iter().any(|(k, _)| k == key);\n");
+        out.push_str("        if let Some(ref aid) = ctx.approval_id {\n");
+        out.push_str("            if !has_arg(&merged_args, \"approval_id\") {\n");
+        out.push_str("                merged_args.push((\"approval_id\".to_string(), validate_clean_non_empty(aid, \"approval_id\")?));\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+        out.push_str("        if let Some(ref atok) = ctx.approval_token {\n");
+        out.push_str("            if !has_arg(&merged_args, \"approval_token\") {\n");
+        out.push_str("                merged_args.push((\"approval_token\".to_string(), validate_clean_non_empty(atok, \"approval_token\")?));\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+        out.push_str("        if let Some(wh) = ctx.withhold_holder {\n");
+        out.push_str("            if !has_arg(&merged_args, \"withhold_holder\") {\n");
+        out.push_str("                merged_args.push((\"withhold_holder\".to_string(), serialize_bool(&wh)));\n");
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+        out.push_str("        if let Some(cl) = ctx.clearance {\n");
+        out.push_str("            if !has_arg(&merged_args, \"clearance\") {\n");
+        out.push_str(
+            "                merged_args.push((\"clearance\".to_string(), serialize_bool(&cl)));\n",
+        );
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+    } else {
+        out.push_str("        let merged_args = args_pairs;\n");
+    }
     out.push_str("        let args_str: Vec<String> = merged_args.iter().map(|(k, v)| format!(\"{}:{v}\", escape_json_str(k))).collect();\n");
     out.push_str(
         "        fields.push((\"args\".to_string(), format!(\"{{{}}}\", args_str.join(\",\"))));\n",
@@ -1118,7 +1138,7 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("            return if is_mutation {\n");
     out.push_str("                IpcTransportOutcome::ReplyLostUnknown(format!(\"write interrupted: {e}\"))\n");
     out.push_str("            } else {\n");
-    out.push_str("                IpcTransportOutcome::UnavailableBeforeAdmission(format!(\"read write failed: {e}\"))\n");
+    out.push_str("                IpcTransportOutcome::ReadUnanswered(format!(\"write interrupted: {e}\"))\n");
     out.push_str("            };\n");
     out.push_str("        }\n");
     out.push_str("        let mut reader = BufReader::new(stream).take(1 << 20);\n");
@@ -1136,7 +1156,7 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("                        if is_mutation {\n");
     out.push_str("                            IpcTransportOutcome::ReplyLostUnknown(\"reply meta.request_id missing or mismatched after possible mutation dispatch\".to_string())\n");
     out.push_str("                        } else {\n");
-    out.push_str("                            IpcTransportOutcome::UnavailableBeforeAdmission(\"reply meta.request_id missing or mismatched on read-only query\".to_string())\n");
+    out.push_str("                            IpcTransportOutcome::MismatchedReply(\"reply meta.request_id missing or mismatched on read-only query\".to_string())\n");
     out.push_str("                        }\n");
     out.push_str("                    }\n");
     out.push_str("                }\n");
@@ -1145,7 +1165,7 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("                if is_mutation {\n");
     out.push_str("                    IpcTransportOutcome::ReplyLostUnknown(\"lost reply after possible mutation dispatch\".to_string())\n");
     out.push_str("                } else {\n");
-    out.push_str("                    IpcTransportOutcome::UnavailableBeforeAdmission(\"lost reply on read-only query\".to_string())\n");
+    out.push_str("                    IpcTransportOutcome::ReadUnanswered(\"lost or cut reply on read-only query\".to_string())\n");
     out.push_str("                }\n");
     out.push_str("            }\n");
     out.push_str("        }\n");
@@ -3697,17 +3717,23 @@ service Beta {
             "multi-service interface must not emit bare encode_status_ipc_frame"
         );
 
-        const SINGLE_SRC: &str = r#"interface fos.single@1;
-
-service Alpha {
-  method ping() -> bool { effect R0; tier core; }
-}
-"#;
-        let single = parse_and_validate(SINGLE_SRC).expect("parse single");
-        let single_bundle = generate_bundle(&single, SINGLE_SRC);
-        assert!(
-            single_bundle.files["ipc_binding.rs"].contains("pub fn encode_status_ipc_frame("),
-            "single-service interface without a status method keeps encode_status_ipc_frame"
-        );
+        // Only `fos.lease@1`, which the sample serves, gets the helper, and never beside a method
+        // of the same name.
+        let helpers = |interface: &str, method: &str| {
+            let src = format!(
+                "interface {interface};\n\nservice Alpha {{\n  method {method}() -> bool {{ effect R0; tier core; }}\n}}\n"
+            );
+            let iface = parse_and_validate(&src).expect("parse single");
+            let client = &generate_bundle(&iface, &src).files["ipc_binding.rs"];
+            (
+                client.matches("pub fn encode_status_ipc_frame(").count(),
+                client.contains("operation: &str"),
+            )
+        };
+        assert_eq!(helpers("fos.lease@1", "ping"), (1, true));
+        assert_eq!(helpers("fos.lease@1", "status"), (1, false));
+        assert_eq!(helpers("fos.lease@2", "ping"), (0, false));
+        assert_eq!(helpers("fos.single@1", "ping"), (0, false));
+        assert_eq!(helpers("fos.single@1", "status"), (1, false));
     }
 }

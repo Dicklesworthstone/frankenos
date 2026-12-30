@@ -15,6 +15,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -121,6 +122,7 @@ pub fn check_unix_socket_path(path: &Path) -> Result<(), SocketPathTooLong> {
 pub const OPERATOR_SOCK: &str = "oper.sock";
 const OPERATOR_REFUSAL: &str = "a person approves with `fos approval vote` at a terminal";
 const MAX_SYMLINK_DEPTH: usize = 40;
+const MAX_LOCK_VERIFY_ATTEMPTS: usize = 16;
 const SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_LOCK_POLL_MIN: Duration = Duration::from_millis(1);
 const SESSION_LOCK_POLL_MAX: Duration = Duration::from_millis(20);
@@ -209,31 +211,45 @@ fn check_owner_and_mode(
     Ok(())
 }
 
-fn check_dir_trust(dir: &Path, expected_uid: u32) -> io::Result<bool> {
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
+fn dir_symlink_err(dir: &Path) -> io::Error {
+    let cmd = format!("rm {}", shell_arg(dir));
+    store_refused(
+        format!(
+            "session directory `{}` is a symbolic link; remove it (`{cmd}`) or set `FOS_SESSION_DIR` to a real private directory (`chmod 700`)",
+            dir.display()
+        ),
+        cmd,
+    )
+}
+
+fn not_dir_err(dir: &Path) -> io::Error {
+    let cmd = format!("rm {}", shell_arg(dir));
+    store_refused(
+        format!(
+            "session path `{}` is not a directory; remove it (`{cmd}`) or set `FOS_SESSION_DIR` to a private directory (`chmod 700`)",
+            dir.display()
+        ),
+        cmd,
+    )
+}
+
+fn store_changed_err(kind: &str, path: &Path, detail: &str) -> io::Error {
+    let fix = EXPORT_PRIVATE_STORE_FIX.to_string();
+    store_refused(
+        format!(
+            "{kind} `{}` {detail}; run `{fix}` to use a private session directory",
+            path.display()
+        ),
+        fix,
+    )
+}
+
+fn check_dir_meta(dir: &Path, meta: &fs::Metadata, expected_uid: u32) -> io::Result<()> {
     if meta.file_type().is_symlink() {
-        let cmd = format!("rm {}", shell_arg(dir));
-        return Err(store_refused(
-            format!(
-                "session directory `{}` is a symbolic link; remove it (`{cmd}`) or set `FOS_SESSION_DIR` to a real private directory (`chmod 700`)",
-                dir.display()
-            ),
-            cmd,
-        ));
+        return Err(dir_symlink_err(dir));
     }
     if !meta.is_dir() {
-        let cmd = format!("rm {}", shell_arg(dir));
-        return Err(store_refused(
-            format!(
-                "session path `{}` is not a directory; remove it (`{cmd}`) or set `FOS_SESSION_DIR` to a private directory (`chmod 700`)",
-                dir.display()
-            ),
-            cmd,
-        ));
+        return Err(not_dir_err(dir));
     }
     check_owner_and_mode(
         "session directory",
@@ -241,7 +257,40 @@ fn check_dir_trust(dir: &Path, expected_uid: u32) -> io::Result<bool> {
         meta.uid(),
         meta.mode(),
         expected_uid,
-    )?;
+    )
+}
+
+fn check_lock_meta(lock_path: &Path, meta: &fs::Metadata, expected_uid: u32) -> io::Result<()> {
+    if meta.file_type().is_symlink() {
+        return Err(store_changed_err(
+            "session lock file",
+            lock_path,
+            "is a symbolic link",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(store_changed_err(
+            "session lock file",
+            lock_path,
+            "is not a regular file",
+        ));
+    }
+    check_owner_and_mode(
+        "session lock file",
+        lock_path,
+        meta.uid(),
+        meta.mode(),
+        expected_uid,
+    )
+}
+
+fn check_dir_trust(dir: &Path, expected_uid: u32) -> io::Result<bool> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    check_dir_meta(dir, &meta, expected_uid)?;
     Ok(true)
 }
 
@@ -249,18 +298,22 @@ fn names_operator_sock(path: &Path) -> bool {
     path.file_name().is_some_and(|name| name == OPERATOR_SOCK)
 }
 
-fn same_file_as_operator_sock(resolved: &Path) -> bool {
-    let sibling = resolved.with_file_name(OPERATOR_SOCK);
-    match (fs::metadata(resolved), fs::metadata(&sibling)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+fn same_inode(a: &Path, b: &Path) -> bool {
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
         _ => false,
     }
+}
+
+fn same_file_as_operator_sock(resolved: &Path) -> bool {
+    let sibling = resolved.with_file_name(OPERATOR_SOCK);
+    same_inode(resolved, &sibling)
 }
 
 /// Refuse `oper.sock` by its given path, its canonical target (following symlinks),
 /// any dangling symlink chain targeting `oper.sock`, or a same-directory hard link.
 /// Returns the canonicalized path when `socket` exists.
-pub(crate) fn refuse_operator_socket(socket: &Path) -> io::Result<Option<PathBuf>> {
+pub fn refuse_operator_socket(socket: &Path) -> io::Result<Option<PathBuf>> {
     if names_operator_sock(socket) {
         return Err(io::Error::other(OPERATOR_REFUSAL));
     }
@@ -306,6 +359,82 @@ pub(crate) fn refuse_operator_socket(socket: &Path) -> io::Result<Option<PathBuf
         }
         Err(e) => Err(e),
     }
+}
+
+/// Verify after `connect` — before writing any byte — that the connected Unix peer
+/// is not `oper.sock` and, when `expected_target` was resolved beforehand, still
+/// refers to that same socket.
+pub fn verify_connected_agent_socket(
+    stream: &UnixStream,
+    expected_target: Option<&Path>,
+) -> io::Result<()> {
+    let peer = stream.peer_addr()?;
+    let Some(peer_path) = peer.as_pathname() else {
+        if cfg!(target_os = "linux") {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "connected Unix socket peer has no filesystem pathname",
+            ));
+        }
+        return Ok(());
+    };
+    let peer_canon = refuse_operator_socket(peer_path)?;
+    if let (Some(expected), Some(actual)) = (expected_target, peer_canon.as_deref())
+        && actual != expected
+        && !same_inode(actual, expected)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "connected socket `{}` does not match resolved target `{}`",
+                actual.display(),
+                expected.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Connect to an agent Unix-domain socket, refusing `oper.sock` and overlong paths
+/// both before `connect` and via `peer_addr()` on the connected stream before any
+/// byte is written.
+pub fn connect_agent_socket(
+    socket: &Path,
+    expected_target: Option<&Path>,
+) -> io::Result<UnixStream> {
+    check_unix_socket_path(socket)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let resolved = refuse_operator_socket(socket)?;
+    if let Some(ref target) = resolved {
+        check_unix_socket_path(target)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    }
+    if let Some(expected) = expected_target {
+        check_unix_socket_path(expected)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        if names_operator_sock(expected) || same_file_as_operator_sock(expected) {
+            return Err(io::Error::other(OPERATOR_REFUSAL));
+        }
+    }
+    if let (Some(expected), Some(actual)) = (expected_target, resolved.as_deref())
+        && actual != expected
+        && !same_inode(actual, expected)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "socket `{}` resolved to `{}` instead of `{}`",
+                socket.display(),
+                actual.display(),
+                expected.display()
+            ),
+        ));
+    }
+    let connect_path = expected_target.or(resolved.as_deref()).unwrap_or(socket);
+    let pinned = expected_target.or(resolved.as_deref());
+    let stream = UnixStream::connect(connect_path)?;
+    verify_connected_agent_socket(&stream, pinned)?;
+    Ok(stream)
 }
 
 /// How long a request may take (`fos-zckc7.4`, option `--deadline` of plan D.5). The
@@ -358,8 +487,12 @@ pub enum Next {
 pub struct PlaneSession {
     /// Root session store directory checked before reading or writing.
     store: Option<PathBuf>,
+    /// Verified `(dev, ino)` of `store` once observed on disk.
+    store_id: Option<(u64, u64)>,
     /// Nowhere for a person who approves something. That secret ends with the process.
     file: Option<PathBuf>,
+    /// Verified `(dev, ino)` of the socket subdirectory once observed on disk.
+    dir_id: Option<(u64, u64)>,
     /// Canonical socket path verified when this session was opened.
     socket: Option<PathBuf>,
     secret: Option<String>,
@@ -392,30 +525,64 @@ impl PlaneSession {
                 "principal must not be empty",
             ));
         }
-        let (store_root, file, resolved_socket, saved) = match store {
+        let (store_root, store_id, file, dir_id, resolved_socket, saved) = match store {
             Some(store) => {
                 let me = current_uid()?;
-                check_dir_trust(&store, me)?;
+                let store_dir = VerifiedDir::open_existing(&store, me)?;
                 let resolved_sock = match resolved {
                     Some(resolved) => resolved,
-                    None => {
-                        let canonical = fs::canonicalize(socket)?;
-                        check_unix_socket_path(&canonical)
-                            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-                        canonical
-                    }
+                    None => match refuse_operator_socket(socket)? {
+                        Some(canonical) => {
+                            check_unix_socket_path(&canonical)
+                                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                            canonical
+                        }
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!("socket `{}` does not exist", socket.display()),
+                            ));
+                        }
+                    },
                 };
-                let sock_dir = store.join(file_name_bytes(resolved_sock.as_os_str().as_bytes()));
-                let dir_exists = check_dir_trust(&sock_dir, me)?;
-                let file = sock_dir.join(file_name(principal));
-                let saved = if dir_exists { read(&file)? } else { None };
-                (Some(store), Some(file), Some(resolved_sock), saved)
+                let sock_dir_path =
+                    store.join(file_name_bytes(resolved_sock.as_os_str().as_bytes()));
+                let file = sock_dir_path.join(file_name(principal));
+                let (sock_dir, saved) = match &store_dir {
+                    Some(sdir) => {
+                        let ddir = VerifiedDir::open_existing(&sock_dir_path, me)?;
+                        sdir.verify_still_same(me)?;
+                        let saved = match &ddir {
+                            Some(dir_handle) => {
+                                let saved = read(&file)?;
+                                sdir.verify_still_same(me)?;
+                                dir_handle.verify_still_same(me)?;
+                                saved
+                            }
+                            None => None,
+                        };
+                        (ddir, saved)
+                    }
+                    None => (None, None),
+                };
+                let store_id = store_dir.as_ref().map(VerifiedDir::id);
+                let dir_id = sock_dir.as_ref().map(VerifiedDir::id);
+                (
+                    Some(store),
+                    store_id,
+                    Some(file),
+                    dir_id,
+                    Some(resolved_sock),
+                    saved,
+                )
             }
-            None => (None, None, resolved, None),
+            None => (None, None, None, None, resolved, None),
         };
         Ok(Self {
             store: store_root,
+            store_id,
             file,
+            dir_id,
             socket: resolved_socket,
             read_only: saved.as_ref().is_some_and(|saved| saved.read_only),
             secret: saved.map(|saved| saved.secret),
@@ -428,7 +595,9 @@ impl PlaneSession {
     pub fn unsaved() -> io::Result<Self> {
         Ok(Self {
             store: None,
+            store_id: None,
             file: None,
+            dir_id: None,
             socket: None,
             secret: Some(new_secret()?),
             read_only: false,
@@ -477,10 +646,16 @@ impl PlaneSession {
                 // The plane does not know this secret either way, so nobody loses a session.
                 let given_up = used_up || read_only != self.read_only;
                 let old = self.secret.as_deref().filter(|_| given_up);
-                let store = self.store.as_deref();
-                let saved = keep_in(store, file, old, read_only, SESSION_LOCK_TIMEOUT)?;
-                self.read_only = saved.read_only;
-                self.secret = Some(saved.secret);
+                let kept = keep_in_verified(
+                    self.store.as_deref(),
+                    self.store_id,
+                    file,
+                    self.dir_id,
+                    old,
+                    read_only,
+                    SESSION_LOCK_TIMEOUT,
+                )?;
+                self.now_kept(kept);
             }
             None if self.secret.is_some() => self.read_only = read_only,
             None => {
@@ -500,18 +675,31 @@ impl PlaneSession {
             return Ok(());
         };
         if let (Some(file), Some(secret)) = (&self.file, &self.secret) {
-            let store = self.store.as_deref();
-            change(store, file, SESSION_LOCK_TIMEOUT, |saved| match saved {
-                // Another command has taken the next secret.
-                Some(other) if other.secret != *secret => Ok((other, false)),
-                _ => {
-                    let secret = secret.clone();
-                    Ok((Saved { secret, read_only }, true))
-                }
-            })?;
+            change(
+                self.store.as_deref(),
+                self.store_id,
+                file,
+                self.dir_id,
+                SESSION_LOCK_TIMEOUT,
+                |saved| match saved {
+                    // Another command has taken the next secret.
+                    Some(other) if other.secret != *secret => Ok((other, false)),
+                    _ => {
+                        let secret = secret.clone();
+                        Ok((Saved { secret, read_only }, true))
+                    }
+                },
+            )?;
         }
         self.read_only = read_only;
         Ok(())
+    }
+
+    fn now_kept(&mut self, kept: Kept) {
+        self.read_only = kept.saved.read_only;
+        self.secret = Some(kept.saved.secret);
+        self.store_id = kept.store_id;
+        self.dir_id = Some(kept.dir_id);
     }
 }
 
@@ -709,7 +897,7 @@ fn lock_within(lock: &File, limit: Duration) -> io::Result<()> {
     }
 }
 
-fn create_missing_ancestors(path: &Path) -> io::Result<()> {
+fn create_missing_ancestors(path: &Path, me: u32) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut cur = path;
     loop {
@@ -730,7 +918,17 @@ fn create_missing_ancestors(path: &Path) -> io::Result<()> {
     for dir in missing.into_iter().rev() {
         match DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                if let Ok(fd) = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(OPEN_REGULAR_FLAGS)
+                    .open(&dir)
+                    && let Ok(meta) = fd.metadata()
+                    && meta.is_dir()
+                    && meta.uid() == me
+                    && (meta.mode() & 0o777) != 0o700
+                {
+                    fd.set_permissions(fs::Permissions::from_mode(0o700))?;
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
@@ -739,71 +937,108 @@ fn create_missing_ancestors(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Create `dir` (when absent) with exact mode 0700 without following a symlink on `dir`,
-/// then open it with `O_NOFOLLOW` and verify type, owner, and mode via `fstat`.
-fn ensure_private_dir(dir: &Path, me: u32, create_ancestors: bool) -> io::Result<File> {
-    check_dir_trust(dir, me)?;
-    if create_ancestors
-        && let Some(parent) = dir.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        create_missing_ancestors(parent)?;
+/// An open, verified private directory whose `(dev, ino)` identity is pinned across
+/// file and lock operations so a directory swap between check and use is caught.
+struct VerifiedDir {
+    path: PathBuf,
+    file: File,
+    dev: u64,
+    ino: u64,
+}
+
+impl VerifiedDir {
+    fn id(&self) -> (u64, u64) {
+        (self.dev, self.ino)
     }
-    let created = match DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(e) => return Err(e),
-    };
-    if created
-        && let Ok(lmeta) = fs::symlink_metadata(dir)
-        && !lmeta.file_type().is_symlink()
-        && lmeta.is_dir()
-        && lmeta.uid() == me
-        && (lmeta.mode() & 0o777) != 0o700
-    {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+
+    fn open_fd(dir: &Path) -> io::Result<File> {
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(OPEN_REGULAR_FLAGS)
+            .open(dir)
+        {
+            Ok(f) => Ok(f),
+            Err(e) if e.raw_os_error() == Some(ERRNO_ELOOP) => Err(dir_symlink_err(dir)),
+            Err(e) if e.raw_os_error() == Some(ERRNO_ENXIO) => Err(not_dir_err(dir)),
+            Err(e) => Err(e),
+        }
     }
-    let dir_file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(OPEN_REGULAR_FLAGS)
-        .open(dir)
-    {
-        Ok(f) => f,
-        Err(e) if e.raw_os_error() == Some(ERRNO_ELOOP) => {
-            let cmd = format!("rm {}", shell_arg(dir));
-            return Err(store_refused(
-                format!(
-                    "session directory `{}` is a symbolic link; remove it (`{cmd}`) or set `FOS_SESSION_DIR` to a real private directory (`chmod 700`)",
-                    dir.display()
-                ),
-                cmd,
+
+    fn open_existing(dir: &Path, me: u32) -> io::Result<Option<Self>> {
+        if !check_dir_trust(dir, me)? {
+            return Ok(None);
+        }
+        let dir_file = match Self::open_fd(dir) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let meta = dir_file.metadata()?;
+        check_dir_meta(dir, &meta, me)?;
+        let verified = Self {
+            path: dir.to_path_buf(),
+            file: dir_file,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        verified.verify_still_same(me)?;
+        Ok(Some(verified))
+    }
+
+    /// Create `dir` (when absent) with exact mode 0700 without following a symlink on `dir`,
+    /// then open it with `O_NOFOLLOW` and verify type, owner, mode, and path identity.
+    fn ensure(dir: &Path, me: u32, create_ancestors: bool) -> io::Result<Self> {
+        check_dir_trust(dir, me)?;
+        if create_ancestors
+            && let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_missing_ancestors(parent, me)?;
+        }
+        let created = match DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(e) => return Err(e),
+        };
+        let dir_file = Self::open_fd(dir)?;
+        let mut dir_meta = dir_file.metadata()?;
+        if !dir_meta.is_dir() {
+            return Err(not_dir_err(dir));
+        }
+        if created && dir_meta.uid() == me && (dir_meta.mode() & 0o777) != 0o700 {
+            dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
+            dir_meta = dir_file.metadata()?;
+        }
+        check_dir_meta(dir, &dir_meta, me)?;
+        let verified = Self {
+            path: dir.to_path_buf(),
+            file: dir_file,
+            dev: dir_meta.dev(),
+            ino: dir_meta.ino(),
+        };
+        verified.verify_still_same(me)?;
+        Ok(verified)
+    }
+
+    fn verify_still_same(&self, me: u32) -> io::Result<()> {
+        check_dir_meta(&self.path, &self.file.metadata()?, me)?;
+        let path_meta = fs::symlink_metadata(&self.path).map_err(|e| {
+            store_changed_err(
+                "session directory",
+                &self.path,
+                &format!("disappeared while in use ({e})"),
+            )
+        })?;
+        check_dir_meta(&self.path, &path_meta, me)?;
+        if (path_meta.dev(), path_meta.ino()) != (self.dev, self.ino) {
+            return Err(store_changed_err(
+                "session directory",
+                &self.path,
+                "changed identity while in use",
             ));
         }
-        Err(e) => return Err(e),
-    };
-    let mut dir_meta = dir_file.metadata()?;
-    if !dir_meta.is_dir() {
-        let cmd = format!("rm {}", shell_arg(dir));
-        return Err(store_refused(
-            format!(
-                "session path `{}` is not a directory; remove it (`{cmd}`) or set `FOS_SESSION_DIR` to a private directory (`chmod 700`)",
-                dir.display()
-            ),
-            cmd,
-        ));
+        Ok(())
     }
-    if created && dir_meta.uid() == me && (dir_meta.mode() & 0o777) != 0o700 {
-        dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
-        dir_meta = dir_file.metadata()?;
-    }
-    check_owner_and_mode(
-        "session directory",
-        dir,
-        dir_meta.uid(),
-        dir_meta.mode(),
-        me,
-    )?;
-    Ok(dir_file)
 }
 
 fn open_private_lock(lock_path: &Path, me: u32) -> io::Result<File> {
@@ -920,6 +1155,80 @@ fn open_private_lock(lock_path: &Path, me: u32) -> io::Result<File> {
     ))
 }
 
+fn verify_lock_inode(
+    lock_path: &Path,
+    lock: &File,
+    expected_id: (u64, u64),
+    me: u32,
+) -> io::Result<()> {
+    let fd_meta = lock.metadata()?;
+    check_lock_meta(lock_path, &fd_meta, me)?;
+    let path_meta = fs::symlink_metadata(lock_path).map_err(|e| {
+        store_changed_err(
+            "session lock file",
+            lock_path,
+            &format!("disappeared while locked ({e})"),
+        )
+    })?;
+    check_lock_meta(lock_path, &path_meta, me)?;
+    if (path_meta.dev(), path_meta.ino()) != expected_id
+        || (fd_meta.dev(), fd_meta.ino()) != expected_id
+    {
+        return Err(store_changed_err(
+            "session lock file",
+            lock_path,
+            "changed identity while locked",
+        ));
+    }
+    Ok(())
+}
+
+/// Acquire `flock` on `lock_path` and verify after locking that `store_dir`,
+/// `sock_dir`, and `lock_path` still name the exact inode we locked. If `.lock`
+/// was unlinked or replaced while waiting, drop the stale handle and retry.
+fn lock_verified(
+    store_dir: Option<&VerifiedDir>,
+    sock_dir: &VerifiedDir,
+    lock_path: &Path,
+    me: u32,
+    lock_timeout: Duration,
+) -> io::Result<(File, (u64, u64))> {
+    let deadline = Instant::now().checked_add(lock_timeout);
+    for _ in 0..MAX_LOCK_VERIFY_ATTEMPTS {
+        if let Some(sdir) = store_dir {
+            sdir.verify_still_same(me)?;
+        }
+        sock_dir.verify_still_same(me)?;
+        let lock = open_private_lock(lock_path, me)?;
+        let remaining = deadline
+            .and_then(|end| end.checked_duration_since(Instant::now()))
+            .unwrap_or(Duration::ZERO);
+        lock_within(&lock, remaining)?;
+        if let Some(sdir) = store_dir {
+            sdir.verify_still_same(me)?;
+        }
+        sock_dir.verify_still_same(me)?;
+        let fd_meta = lock.metadata()?;
+        check_lock_meta(lock_path, &fd_meta, me)?;
+        let lock_id = (fd_meta.dev(), fd_meta.ino());
+        match fs::symlink_metadata(lock_path) {
+            Ok(path_meta) => {
+                check_lock_meta(lock_path, &path_meta, me)?;
+                if (path_meta.dev(), path_meta.ino()) == lock_id {
+                    return Ok((lock, lock_id));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(store_changed_err(
+        "session lock file",
+        lock_path,
+        "changed repeatedly while acquiring lock",
+    ))
+}
+
 #[cfg(test)]
 fn keep_within(file: &Path, old: Option<&str>, lock_timeout: Duration) -> io::Result<String> {
     keep_in(None, file, old, false, lock_timeout).map(|saved| saved.secret)
@@ -927,6 +1236,7 @@ fn keep_within(file: &Path, old: Option<&str>, lock_timeout: Duration) -> io::Re
 
 /// The secret in this file, or a new one with this limit if there is none or only this
 /// `old` one. Commands that run at the same time get the same.
+#[cfg(test)]
 fn keep_in(
     store: Option<&Path>,
     file: &Path,
@@ -934,43 +1244,112 @@ fn keep_in(
     read_only: bool,
     lock_timeout: Duration,
 ) -> io::Result<Saved> {
-    change(store, file, lock_timeout, |saved| {
-        if let Some(saved) = saved.filter(|saved| Some(&*saved.secret) != old) {
-            return Ok((saved, false));
-        }
-        let secret = new_secret()?;
-        Ok((Saved { secret, read_only }, true))
-    })
+    keep_in_verified(store, None, file, None, old, read_only, lock_timeout).map(|kept| kept.saved)
+}
+
+/// What a session file says, and the identities (device, inode) of the store and of the
+/// folder it is kept in.
+struct Kept {
+    saved: Saved,
+    store_id: Option<(u64, u64)>,
+    dir_id: (u64, u64),
+}
+
+/// The same, if the store and the folder are still the ones that were seen earlier.
+fn keep_in_verified(
+    store: Option<&Path>,
+    expected_store_id: Option<(u64, u64)>,
+    file: &Path,
+    expected_dir_id: Option<(u64, u64)>,
+    old: Option<&str>,
+    read_only: bool,
+    lock_timeout: Duration,
+) -> io::Result<Kept> {
+    change(
+        store,
+        expected_store_id,
+        file,
+        expected_dir_id,
+        lock_timeout,
+        |saved| {
+            if let Some(saved) = saved.filter(|saved| Some(&*saved.secret) != old) {
+                return Ok((saved, false));
+            }
+            let secret = new_secret()?;
+            Ok((Saved { secret, read_only }, true))
+        },
+    )
 }
 
 /// What the file says in the end. `choose` sees what it says now, and tells whether its
 /// answer has to be written. Nobody else changes the file meanwhile.
 fn change(
     store: Option<&Path>,
+    expected_store_id: Option<(u64, u64)>,
     file: &Path,
+    expected_dir_id: Option<(u64, u64)>,
     lock_timeout: Duration,
     choose: impl FnOnce(Option<Saved>) -> io::Result<(Saved, bool)>,
-) -> io::Result<Saved> {
+) -> io::Result<Kept> {
     let me = current_uid()?;
     let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if let Some(store) = store {
-        drop(ensure_private_dir(store, me, true)?);
+    let store_dir = match store {
+        Some(store_path) => {
+            let sdir = VerifiedDir::ensure(store_path, me, true)?;
+            if expected_store_id.is_some_and(|expected| sdir.id() != expected) {
+                return Err(store_changed_err(
+                    "session directory",
+                    store_path,
+                    "changed identity while in use",
+                ));
+            }
+            Some(sdir)
+        }
+        None => None,
+    };
+    let sock_dir = VerifiedDir::ensure(dir, me, store.is_none())?;
+    if expected_dir_id.is_some_and(|expected| sock_dir.id() != expected) {
+        return Err(store_changed_err(
+            "session directory",
+            dir,
+            "changed identity while in use",
+        ));
     }
-    let dir_file = ensure_private_dir(dir, me, store.is_none())?;
+    if let Some(ref sdir) = store_dir {
+        sdir.verify_still_same(me)?;
+    }
     // A principal has no name that starts so, because its dot would be written `%2e`.
     let lock_path = dir.join(".lock");
-    let lock = open_private_lock(&lock_path, me)?;
-    lock_within(&lock, lock_timeout)?;
-    let (saved, is_new) = choose(read(file)?)?;
+    let (lock, lock_id) =
+        lock_verified(store_dir.as_ref(), &sock_dir, &lock_path, me, lock_timeout)?;
+    let verify_all = || -> io::Result<()> {
+        if let Some(ref sdir) = store_dir {
+            sdir.verify_still_same(me)?;
+        }
+        sock_dir.verify_still_same(me)?;
+        verify_lock_inode(&lock_path, &lock, lock_id, me)
+    };
+
+    verify_all()?;
+    let existing = read(file)?;
+    verify_all()?;
+    let (saved, is_new) = choose(existing)?;
+    let kept = Kept {
+        saved,
+        store_id: store_dir.as_ref().map(VerifiedDir::id),
+        dir_id: sock_dir.id(),
+    };
     if !is_new {
-        return Ok(saved);
+        return Ok(kept);
     }
     let new_path = dir.join(".new");
+    verify_all()?;
     match fs::remove_file(&new_path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    verify_all()?;
     let mut new = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -978,18 +1357,67 @@ fn change(
         .custom_flags(OPEN_REGULAR_FLAGS)
         .open(&new_path)?;
     new.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let new_meta = new.metadata()?;
+    if !new_meta.is_file() {
+        drop(new);
+        drop(fs::remove_file(&new_path));
+        return Err(store_changed_err(
+            "session staging file",
+            &new_path,
+            "is not a regular file",
+        ));
+    }
+    check_owner_and_mode(
+        "session file",
+        &new_path,
+        new_meta.uid(),
+        new_meta.mode(),
+        me,
+    )?;
+    let new_id = (new_meta.dev(), new_meta.ino());
     // Without its secret, a name stays taken until the session ends.
-    let limit = if saved.read_only { READ_ONLY } else { "" };
-    let line = format!("{}{limit}", saved.secret);
+    let limit = if kept.saved.read_only { READ_ONLY } else { "" };
+    let line = format!("{}{limit}", kept.saved.secret);
     if let Err(e) = writeln!(new, "{line}").and_then(|()| new.sync_all()) {
         drop(new);
         drop(fs::remove_file(&new_path));
         return Err(e);
     }
     drop(new);
+    verify_all()?;
+    let staged_meta = fs::symlink_metadata(&new_path)?;
+    if staged_meta.file_type().is_symlink()
+        || !staged_meta.is_file()
+        || (staged_meta.dev(), staged_meta.ino()) != new_id
+    {
+        return Err(store_changed_err(
+            "session staging file",
+            &new_path,
+            "changed before install",
+        ));
+    }
     fs::rename(&new_path, file)?;
-    dir_file.sync_all()?;
-    Ok(saved)
+    verify_all()?;
+    let installed_meta = fs::symlink_metadata(file)?;
+    if installed_meta.file_type().is_symlink()
+        || !installed_meta.is_file()
+        || (installed_meta.dev(), installed_meta.ino()) != new_id
+    {
+        return Err(store_changed_err(
+            "session file",
+            file,
+            "changed during install",
+        ));
+    }
+    check_owner_and_mode(
+        "session file",
+        file,
+        installed_meta.uid(),
+        installed_meta.mode(),
+        me,
+    )?;
+    sock_dir.file.sync_all()?;
+    Ok(kept)
 }
 
 #[cfg(test)]

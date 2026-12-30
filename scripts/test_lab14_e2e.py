@@ -499,7 +499,9 @@ fn main() {
     match invoke_ipc_unix(std::path::Path::new(&args[0]), &frame, changes) {
         IpcTransportOutcome::Reply(reply) => println!("{reply}"),
         IpcTransportOutcome::ReplyLostUnknown(_) => std::process::exit(11),
-        IpcTransportOutcome::UnavailableBeforeAdmission(_) => std::process::exit(7),
+        IpcTransportOutcome::UnavailableBeforeAdmission(_)
+        | IpcTransportOutcome::ReadUnanswered(_) => std::process::exit(7),
+        IpcTransportOutcome::MismatchedReply(_) => std::process::exit(16),
     }
 }
 """

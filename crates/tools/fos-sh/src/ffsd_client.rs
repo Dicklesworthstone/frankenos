@@ -14,12 +14,14 @@
 use crate::ext4_volume::{EntryKind, Ext4DirEntry, Ext4FsckReport, Ext4Stat, Ext4Volume};
 use crate::plane_client::{JsonVal, parse_json};
 use nervec::plane_session::check_unix_socket_path;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Matches `ffsd::server::MAX_FRAME_BYTES` (16 MiB).
 pub const MAX_FFSD_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -43,7 +45,19 @@ pub struct FfsdClient {
     sock_path: PathBuf,
     client_id: String,
     mount_gen: u64,
+    op_nonce: u64,
     op_seq: Arc<AtomicU64>,
+}
+
+fn fresh_op_nonce() -> u64 {
+    let mut h = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    h.write_u128(nanos);
+    h.write_u32(std::process::id());
+    h.write_u64(NEXT_FFSD_OP_SEQ.fetch_add(1, Ordering::Relaxed));
+    h.finish()
 }
 
 /// Summary returned by `ffsd` `ping`.
@@ -175,6 +189,7 @@ impl FfsdClient {
             sock_path,
             client_id,
             mount_gen,
+            op_nonce: fresh_op_nonce(),
             op_seq: Arc::new(AtomicU64::new(1)),
         };
         Ok((
@@ -208,6 +223,7 @@ impl FfsdClient {
             sock_path: self.sock_path.clone(),
             client_id: format!("{}:{scope}", self.client_id),
             mount_gen: self.mount_gen,
+            op_nonce: self.op_nonce,
             op_seq: Arc::clone(&self.op_seq),
         }
     }
@@ -215,7 +231,12 @@ impl FfsdClient {
     fn next_op_id(&self, op: &str) -> String {
         let seq = NEXT_FFSD_OP_SEQ.fetch_add(1, Ordering::Relaxed);
         self.op_seq.store(seq, Ordering::Relaxed);
-        format!("{}-{}-{op}-{seq}", self.client_id, std::process::id())
+        format!(
+            "{}-{}-{:016x}-{op}-{seq}",
+            self.client_id,
+            std::process::id(),
+            self.op_nonce
+        )
     }
 
     fn base_fields(
@@ -248,15 +269,15 @@ impl FfsdClient {
             // lives, so the same frame again cannot act twice.
             sent = send_frame(&self.sock_path, payload);
             unknown = match &sent {
-                // These two come before the service looks at the id.
-                Err(Failure::Refused(why)) => {
-                    why.starts_with("STALE_MOUNT_GEN") || why.starts_with("ACTIVATION_CANCELLED")
-                }
+                // Any refusal returned before the service checks its applied-operation cache
+                // (or an explicit unknown/oversized reply) leaves the first attempt uncertain.
+                Err(Failure::Refused(why)) => is_pre_dedup_or_uncertain_refusal(why),
                 Err(_) => true,
                 Ok(_) => false,
             };
         }
         let reply = sent.map_err(|failure| match failure.why() {
+            why if unknown && why.starts_with("OUTCOME_UNKNOWN:") => why,
             why if unknown => format!(
                 "OUTCOME_UNKNOWN: `{expected_op}` may have happened, look before you repeat it: {why}"
             ),
@@ -667,6 +688,20 @@ impl FfsdClient {
             .and_then(JsonVal::as_str)
             .ok_or_else(|| "PROTOCOL_ERROR: ffsd lease_acquire reply missing `reason`".to_string())?
             .to_string();
+        match reply.get("live") {
+            Some(JsonVal::Bool(true)) => {}
+            Some(JsonVal::Bool(false)) => {
+                return Err(
+                    "LEASE_CONFLICT: ffsd lease_acquire returned live=false (lease is no longer active)"
+                        .into(),
+                );
+            }
+            _ => {
+                return Err(
+                    "PROTOCOL_ERROR: ffsd lease_acquire reply missing boolean `live`".into(),
+                );
+            }
+        }
         Ok(FfsdLease {
             mount_gen: json_u64(&reply, "mount_gen")?,
             durable_seq: json_u64(&reply, "durable_seq")?,
@@ -862,6 +897,22 @@ impl Failure {
     }
 }
 
+fn is_pre_dedup_or_uncertain_refusal(why: &str) -> bool {
+    matches!(
+        why.split(':').next().unwrap_or_default().trim(),
+        "STALE_MOUNT_GEN"
+            | "ACTIVATION_CANCELLED"
+            | "ACTIVATION_LIMIT_EXCEEDED"
+            | "SERVER_BUSY"
+            | "SERVER_SHUTTING_DOWN"
+            | "IO_TIMEOUT"
+            | "IO_ERROR"
+            | "TRUNCATED_FRAME"
+            | "FRAME_TOO_LARGE"
+            | "OUTCOME_UNKNOWN"
+    )
+}
+
 fn send_frame(sock_path: &Path, payload: &JsonVal) -> Result<JsonVal, Failure> {
     if let Err(err) = check_unix_socket_path(sock_path) {
         return Err(Failure::NotSent(format!("SOCKET_PATH_TOO_LONG: {err}")));
@@ -1016,6 +1067,7 @@ mod tests {
             client_id: "alice".into(),
             mount_gen: 7,
             op_seq: Arc::new(AtomicU64::new(1)),
+            op_nonce: fresh_op_nonce(),
         };
         let mut frames = Vec::new();
         let returned = thread::scope(|scope| {

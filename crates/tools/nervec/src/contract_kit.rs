@@ -84,11 +84,7 @@ impl EpistemicValue {
                     return Err("Pending variant must carry only `state` and `how`".into());
                 }
                 Ok(Self::Pending {
-                    how: obj
-                        .get("how")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| "Pending variant missing `how`".to_string())?
-                        .to_string(),
+                    how: non_empty_clean_epistemic_field(obj, "how", "Pending")?,
                 })
             }
             "Unknown" => {
@@ -96,11 +92,7 @@ impl EpistemicValue {
                     return Err("Unknown variant must carry only `state` and `reason`".into());
                 }
                 Ok(Self::Unknown {
-                    reason: obj
-                        .get("reason")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| "Unknown variant missing `reason`".to_string())?
-                        .to_string(),
+                    reason: non_empty_clean_epistemic_field(obj, "reason", "Unknown")?,
                 })
             }
             "Withheld" => {
@@ -111,11 +103,7 @@ impl EpistemicValue {
                     return Err("Withheld variant must carry only `state` and `how`".into());
                 }
                 Ok(Self::Withheld {
-                    how: obj
-                        .get("how")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| "Withheld variant missing `how`".to_string())?
-                        .to_string(),
+                    how: non_empty_clean_epistemic_field(obj, "how", "Withheld")?,
                 })
             }
             "Stale" => {
@@ -127,11 +115,7 @@ impl EpistemicValue {
                         .get("value")
                         .ok_or_else(|| "Stale variant missing `value`".to_string())?
                         .clone(),
-                    as_of: obj
-                        .get("as_of")
-                        .and_then(JsonValue::as_str)
-                        .ok_or_else(|| "Stale variant missing `as_of`".to_string())?
-                        .to_string(),
+                    as_of: non_empty_clean_epistemic_field(obj, "as_of", "Stale")?,
                 })
             }
             "Absent" => {
@@ -143,6 +127,23 @@ impl EpistemicValue {
             other => Err(format!("unknown epistemic state `{other}`")),
         }
     }
+}
+
+fn non_empty_clean_epistemic_field(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    variant: &str,
+) -> Result<String, String> {
+    let text = obj
+        .get(key)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| format!("{variant} variant missing `{key}`"))?;
+    if text.trim().is_empty() || text.chars().any(char::is_control) {
+        return Err(format!(
+            "{variant} variant `{key}` must be non-empty and free of control characters"
+        ));
+    }
+    Ok(text.to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

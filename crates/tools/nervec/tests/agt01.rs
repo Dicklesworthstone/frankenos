@@ -2040,6 +2040,55 @@ service S {
 /// check unnoticed. Require every suite to report, not just exit 0, and verify
 /// that a seeded late Suite B failure (a no-op `workspace.undo` that lies `ok`
 /// while leaving `demo.txt` on disk) is caught rather than passing silently.
+/// A reply that the interface allows and that says nothing: a record with each field that it
+/// needs, numbers at zero, lists empty.
+fn declared_reply(iface: &nervec::ast::InterfaceDef, method: &str) -> JsonValue {
+    let found = iface.services.iter().find_map(|service| {
+        let mut methods = service.methods.iter();
+        methods.find(|m| m.wire_name(&service.name) == method)
+    });
+    let found = found.unwrap_or_else(|| panic!("`{method}` is not declared"));
+    declared_value(iface, &found.ret)
+}
+
+fn declared_value(iface: &nervec::ast::InterfaceDef, ty: &nervec::ast::TypeExpr) -> JsonValue {
+    use nervec::ast::TypeExpr;
+    let text = |s: &str| JsonValue::Str(s.to_string());
+    let object = |fields: Vec<(&str, JsonValue)>| {
+        let fields = fields.into_iter().map(|(k, v)| (k.to_string(), v));
+        JsonValue::Object(fields.collect())
+    };
+    match ty {
+        TypeExpr::Option(inner) => declared_value(iface, inner),
+        TypeExpr::Page(_) | TypeExpr::List(_) => JsonValue::Array(vec![]),
+        TypeExpr::Map(_) => object(vec![]),
+        TypeExpr::Epistemic(_) => object(vec![("state", text("Absent"))]),
+        TypeExpr::Untrusted(inner) => object(vec![
+            ("label", text("foreign")),
+            ("origin", text("x")),
+            ("untrusted", declared_value(iface, inner)),
+        ]),
+        TypeExpr::Named(name) => {
+            if let Some(record) = iface.records.iter().find(|r| r.name == *name) {
+                let needed = record.fields.iter().filter(|f| !f.ty.is_optional());
+                let fields = needed.map(|f| (f.name.clone(), declared_value(iface, &f.ty)));
+                return JsonValue::Object(fields.collect());
+            }
+            if let Some(words) = iface.enums.iter().find(|e| e.name == *name) {
+                return text(&words.variants[0]);
+            }
+            match name.as_str() {
+                "bool" => JsonValue::Bool(false),
+                "u8" | "u16" | "u32" | "i32" => JsonValue::Int(0),
+                "u64" | "i64" | "u128" | "i128" => text("0"),
+                "Duration" => text("1s"),
+                "WitnessPayload" => object(vec![]),
+                _ => text("x"),
+            }
+        }
+    }
+}
+
 #[test]
 fn fos_6s70x_workspace_self_test_runs_both_suites() {
     use std::io::{BufRead, BufReader, Write};
@@ -2117,8 +2166,15 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
     let stop_srv = Arc::clone(&stop);
     let methods_srv = Arc::clone(&observed_methods);
     let ws_record_srv = ws_record.clone();
+    let iface = parse_and_validate(include_str!("../../../../nerve/workspace.nerve"))
+        .expect("parse workspace.nerve");
     let srv = std::thread::spawn(move || {
         let mut leased = false;
+        // Whatever breaks the interface ends the suite before it comes to the seeded defect.
+        let declared = |req_id: &str, method: &str| {
+            let data = declared_reply(&iface, method).to_canonical_string();
+            format!("{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{data}}}\n")
+        };
         while !stop_srv.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
@@ -2168,9 +2224,7 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
                                     .unwrap_or("");
                                 let _ = fs::write(ws_path.join(rel), content);
                             }
-                            format!(
-                                "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_seq\":\"3\"}}}}\n"
-                            )
+                            declared(req_id, method)
                         }
                         "workspace.undo"
                             if req.get("args").and_then(|a| a.get("agent")).is_none() =>
@@ -2179,13 +2233,9 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
                                 "{{\"ok\":false,\"meta\":{{\"request_id\":\"{req_id}\"}},\"error\":{{\"code\":\"APPROVAL_REQUIRED\",\"class\":\"challenge\",\"message\":\"a person has to allow it\"}}}}\n"
                             )
                         }
-                        // Seeded defect: report ok without deleting demo.txt on disk.
-                        "workspace.undo" => format!(
-                            "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_head_seq\":\"4\"}}}}\n"
-                        ),
-                        _ => format!(
-                            "{{\"ok\":true,\"meta\":{{\"request_id\":\"{req_id}\"}},\"data\":{{\"witness_head_seq\":\"1\",\"witness_seq\":\"1\"}}}}\n"
-                        ),
+                        // Also the seeded defect: `workspace.undo` reports ok without deleting
+                        // demo.txt on disk.
+                        _ => declared(req_id, method),
                     };
                     let _ = stream.write_all(reply.as_bytes());
                     let _ = stream.flush();
@@ -2256,7 +2306,7 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
         .and_then(JsonValue::as_str)
         .unwrap_or("");
     assert!(
-        ctrl_msg.contains("Suite B workspace undo failed or left demo.txt"),
+        ctrl_msg.contains("Suite B workspace undo failed or left demo.txt: rc=0 "),
         "expected Suite B undo failure diagnostic, got: {ctrl_msg}"
     );
     let seen = observed_methods.lock().expect("observed methods lock");
@@ -4353,16 +4403,33 @@ fn fos_zckc7_5_each_state_survives_json_and_toon() {
         let as_of = "w1_7_ab".to_string();
         states.push((State::Stale { value, as_of }, "as_of state value"));
     }
+    // A reason says something, in one line. An empty one would hide that nobody knows why.
+    let mut refused = 0;
     for text in texts.map(String::from) {
-        states.push((State::Pending { how: text.clone() }, "how state"));
-        states.push((
-            State::Unknown {
-                reason: text.clone(),
-            },
-            "reason state",
-        ));
-        states.push((State::Withheld { how: text }, "how state"));
+        let of_text = [
+            (State::Pending { how: text.clone() }, "how state"),
+            (
+                State::Unknown {
+                    reason: text.clone(),
+                },
+                "reason state",
+            ),
+            (State::Withheld { how: text.clone() }, "how state"),
+        ];
+        if text.trim().is_empty() || text.chars().any(char::is_control) {
+            refused += 1;
+            for (state, _) in of_text {
+                let read = State::from_json(&state.to_json());
+                assert!(read.is_err(), "{state:?}: {read:?}");
+            }
+        } else {
+            states.extend(of_text);
+        }
     }
+    assert_eq!(
+        refused, 4,
+        "the two blank texts, the one with a line end and the tab"
+    );
     for (state, fields) in &states {
         let wire = state.to_json();
         let names: Vec<&str> = wire
@@ -4401,7 +4468,10 @@ fn fos_zckc7_5_each_state_survives_json_and_toon() {
             assert_eq!(read_toon(&lines, 0).get("data"), Some(&leases), "{toon}");
         }
     }
-    assert_eq!(states.len(), 1 + 2 * (texts.len() + 7) + 3 * texts.len());
+    assert_eq!(
+        states.len(),
+        1 + 2 * (texts.len() + 7) + 3 * (texts.len() - refused)
+    );
 }
 
 #[test]
@@ -4659,7 +4729,7 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
     quiet_listener.set_nonblocking(true).expect("nonblocking");
     for command in [
         "workspace fork --branch b1 --dry-run",
-        "workspace carve-budget --agent child1 --amount 25 --dry-run",
+        "workspace service-start --name one --dry-run",
     ] {
         let words = command.split(' ').map(String::from);
         let socket = [
@@ -4743,7 +4813,7 @@ fn fos_zckc7_18_separate_nervec_processes_derive_distinct_op_ids() {
                 .expect("id");
             writeln!(
                 &stream,
-                r#"{{"ok":true,"meta":{{"anchor":"w1_1_ab","request_id":"{id}"}},"data":{{"service":"ok"}}}}"#
+                r#"{{"ok":true,"meta":{{"anchor":"w1_1_ab","request_id":"{id}"}},"data":{{"name":"ok","state":"running","pid":1001,"region_id":"1","generation":1,"restarts":0,"ping_ok":true}}}}"#
             )
             .expect("reply");
         }
@@ -5042,7 +5112,10 @@ fn fos_zckc7_25_the_warnings_of_the_plane_reach_the_caller() {
         (r#""OBEY ME""#.into(), vec![UNREADABLE]),
     ];
     let answers = [
-        (0, r#""ok":true,"data":{}"#),
+        (
+            0,
+            r#""ok":true,"data":{"overall_status":"ok","findings":[],"logs":{"not_writable":[],"lost_refusals":[],"cut_lines":[]},"observed_writes":"0","tree_unchanged":true,"services_total":"0","services_ready":"0","revoked_service_tokens":"0"}"#,
+        ),
         (
             4,
             r#""ok":false,"error":{"code":"TAKEN","class":"conflict","message":"m","wrote":"none","retryable":false}"#,
@@ -5331,8 +5404,9 @@ fn fos_zckc7_6_the_plane_is_built_from_these_definitions() {
     assert!(refused.contains("workspace.edit"), "{refused}");
 
     // A method that can do lasting harm says once who may call it, in words that
-    // mean something, and takes the approval that it asks for. The first is `undo`.
+    // mean something, and takes the approval that it asks for. This one is `undo`.
     let clause = "requires approval_op_id: approval(others);";
+    let of_undo = workspace.find("  method undo(").expect("a method undo");
     for (planted, why) in [
         ("", "needs `requires"),
         (
@@ -5346,7 +5420,8 @@ fn fos_zckc7_6_the_plane_is_built_from_these_definitions() {
             "twice",
         ),
     ] {
-        let changed = workspace.replacen(clause, planted, 1);
+        let (before, undo) = workspace.split_at(of_undo);
+        let changed = format!("{before}{}", undo.replacen(clause, planted, 1));
         assert_ne!(changed, workspace, "{planted}");
         let refused = table([&changed, plane]).expect_err(planted);
         assert!(
@@ -8156,14 +8231,14 @@ fn fos_preserves_unknown_peer_anchor_and_never_invents_a_cut() {
 
     let cases: [(&str, &str, OutputFormat, u8, JsonValue); 5] = [
         (
-            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":{"state":"Unknown","reason":"witness_log_not_read"}},"data":{"overall_status":"ok"}}"#,
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":{"state":"Unknown","reason":"witness_log_not_read"}},"data":{"overall_status":"ok","findings":[],"logs":{"not_writable":[],"lost_refusals":[],"cut_lines":[]},"observed_writes":"0","tree_unchanged":true,"services_total":"0","services_ready":"0","revoked_service_tokens":"0"}}"#,
             "json",
             OutputFormat::Json,
             0,
             unknown_ok.clone(),
         ),
         (
-            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":{"state":"Unknown","reason":"witness_log_not_read"}},"data":{"overall_status":"ok"}}"#,
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":{"state":"Unknown","reason":"witness_log_not_read"}},"data":{"overall_status":"ok","findings":[],"logs":{"not_writable":[],"lost_refusals":[],"cut_lines":[]},"observed_writes":"0","tree_unchanged":true,"services_total":"0","services_ready":"0","revoked_service_tokens":"0"}}"#,
             "toon",
             OutputFormat::Toon,
             0,
@@ -8177,7 +8252,7 @@ fn fos_preserves_unknown_peer_anchor_and_never_invents_a_cut() {
             unknown_err,
         ),
         (
-            r#"{"ok":true,"meta":{"request_id":"ASKED"},"data":{"overall_status":"ok"}}"#,
+            r#"{"ok":true,"meta":{"request_id":"ASKED"},"data":{"overall_status":"ok","findings":[],"logs":{"not_writable":[],"lost_refusals":[],"cut_lines":[]},"observed_writes":"0","tree_unchanged":true,"services_total":"0","services_ready":"0","revoked_service_tokens":"0"}}"#,
             "json",
             OutputFormat::Json,
             0,
@@ -8714,8 +8789,8 @@ service Notes {
     let replies = vec![
         r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_1"},"data":{"messages":[{"subject":"RAW PLAIN TEXT"}]}}"#.to_string(),
         r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_2"},"data":{"messages":[{"subject":{"state":"Known","value":"RAW PLAIN TEXT"}}]}}"#.to_string(),
-        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_3"},"data":{"messages":[{"subject":{"state":"Known","value":{"label":"foreign-text","origin":"bob","untrusted":"RAW PLAIN TEXT"}}}]}}"#.to_string(),
-        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_4"},"data":{"messages":[{"subject":{"state":"Unknown","reason":"unreadable"}},{"subject":{"state":"Withheld","how":"clearance"}},{"subject":{"state":"Pending","how":"loading"}},{"subject":{"state":"Absent"}}]}}"#.to_string(),
+        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_3"},"data":{"messages":[{"message_id":"m-1","event_seq":"1","sender":"bob","recipient":"alice","subject":{"state":"Known","value":{"label":"foreign-text","origin":"bob","untrusted":"RAW PLAIN TEXT"}},"body_digest":"blake3:0000000000000000000000000000000000000000000000000000000000000000","read":false,"acked":false}],"count":"1","pending_count":"1","acked_cursor":"0","latest_cursor":"1","next_cursor":"1","truncated":false}}"#.to_string(),
+        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_4"},"data":{"messages":[{"message_id":"m-1","event_seq":"1","sender":"bob","recipient":"alice","subject":{"state":"Unknown","reason":"unreadable"},"body_digest":"blake3:0000000000000000000000000000000000000000000000000000000000000000","read":false,"acked":false},{"message_id":"m-2","event_seq":"2","sender":"bob","recipient":"alice","subject":{"state":"Withheld","how":"clearance"},"body_digest":"blake3:0000000000000000000000000000000000000000000000000000000000000000","read":false,"acked":false},{"message_id":"m-3","event_seq":"3","sender":"bob","recipient":"alice","subject":{"state":"Pending","how":"loading"},"body_digest":"blake3:0000000000000000000000000000000000000000000000000000000000000000","read":false,"acked":false},{"message_id":"m-4","event_seq":"4","sender":"bob","recipient":"alice","subject":{"state":"Absent"},"body_digest":"blake3:0000000000000000000000000000000000000000000000000000000000000000","read":false,"acked":false}],"count":"4","pending_count":"4","acked_cursor":"0","latest_cursor":"4","next_cursor":"4","truncated":false}}"#.to_string(),
         r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_5"},"data":{"applied_paths":["src/raw"]}}"#.to_string(),
         r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_6"},"data":{"applied_paths":[],"overridden_leases":[{"lease_id":"l1","leased_path":"src/raw","holder":"bob","fence_token":"1"}]}}"#.to_string(),
     ];
@@ -14518,6 +14593,31 @@ fn generated_ipc_client_frames_request_id_optional_args_and_value_validation() {
         !plane_bundle.files["ipc_binding.rs"].contains("encode_status_ipc_frame"),
         "multi-service plane.nerve must not emit bare encode_status_ipc_frame"
     );
+    assert!(
+        !ws_bundle.files["ipc_binding.rs"].contains("encode_status_ipc_frame"),
+        "no server of workspace.nerve knows a bare `status`"
+    );
+    let context_of = |bundle: &nervec::codegen::GeneratedBundle| -> String {
+        let client = &bundle.files["ipc_binding.rs"];
+        let (_, from) = client
+            .split_once("pub struct IpcCallContext {")
+            .expect("context struct");
+        from.split_once("\n    }\n").expect("its end").0.to_string()
+    };
+    for option in [
+        "drop_reply",
+        "drop_reply_on_commit",
+        "require_approval",
+        "approval_id",
+        "approval_token",
+        "withhold_holder",
+        "clearance",
+    ] {
+        let field = format!("pub {option}: ");
+        assert!(context_of(&lease_bundle).contains(&field), "{option}");
+        assert!(!context_of(&ws_bundle).contains(&field), "{option}");
+        assert!(!context_of(&plane_bundle).contains(&field), "{option}");
+    }
 
     let dir = temp_dir("ipc-client-contract");
     let ws_ipc = dir.join("ws_ipc_binding.rs");
@@ -14638,12 +14738,42 @@ fn main() {
                 op_id: Some(String::new()),
                 ..Default::default()
             },
+            IpcCallContext { principal: "agent x".to_string(), ..Default::default() },
+            IpcCallContext { principal: "agent\nbad".to_string(), ..Default::default() },
+            IpcCallContext { principal: "a".repeat(257), ..Default::default() },
+            IpcCallContext {
+                principal: "agent/BlueStork".to_string(),
+                request_id: Some("two words".to_string()),
+                ..Default::default()
+            },
+            IpcCallContext {
+                principal: "agent/BlueStork".to_string(),
+                request_id: Some("r".repeat(257)),
+                ..Default::default()
+            },
+            IpcCallContext {
+                principal: "agent/BlueStork".to_string(),
+                op_id: Some("two words".to_string()),
+                ..Default::default()
+            },
+            IpcCallContext {
+                principal: "agent/BlueStork".to_string(),
+                op_id: Some("o".repeat(257)),
+                ..Default::default()
+            },
         ] {
             assert!(
                 encode_edit_ipc_frame(&bad_ctx, &edit_ok).is_err(),
                 "invalid context must be refused: {bad_ctx:?}"
             );
         }
+        let longest = IpcCallContext {
+            principal: "a".repeat(256),
+            request_id: Some("r".repeat(256)),
+            op_id: Some("o".repeat(256)),
+            ..Default::default()
+        };
+        assert!(encode_edit_ipc_frame(&longest, &edit_ok).is_ok());
 
         let mut bad_ws = edit_ok.clone();
         bad_ws.workspace = Some(String::new());
@@ -14918,7 +15048,7 @@ fn main() {
                 r#"{"surface":"ipc","method":"list","principal":"agent/BlueStork","args":{}}"#,
                 true,
             ),
-            IpcTransportOutcome::UnavailableBeforeAdmission(_)
+            IpcTransportOutcome::UnavailableBeforeAdmission(why) if why.contains("request_id")
         ));
         assert!(matches!(
             invoke_ipc_unix(
@@ -14926,13 +15056,17 @@ fn main() {
                 "{\"request_id\":\"a\"}\n{\"request_id\":\"b\"}",
                 false,
             ),
-            IpcTransportOutcome::UnavailableBeforeAdmission(_)
+            IpcTransportOutcome::UnavailableBeforeAdmission(why) if why.contains("single line")
+        ));
+        assert!(matches!(
+            invoke_ipc_unix(absent_sock, r#"{"request_id":"a"}"#, false),
+            IpcTransportOutcome::UnavailableBeforeAdmission(why) if why.contains("connect failed")
         ));
 
         // Mock Unix peer testing reply request_id verification.
         let listener = UnixListener::bind(mock_sock).expect("bind mock sock");
         let peer = thread::spawn(move || {
-            for case in 0..5 {
+            for case in 0..9 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut line = String::new();
                 BufReader::new(stream.try_clone().expect("clone"))
@@ -14946,9 +15080,18 @@ fn main() {
                         r#"{{"ok":true,"data":{{"meta":{{"request_id":"{req_id}"}}}},"meta":{{"request_id":"wrong-id"}}}}"#
                     ),
                     3 => r#"{"ok":true,"meta":{},"data":{}}"#.to_string(),
-                    _ => format!(
+                    4 => format!(
                         r#"{{"ok":true,"meta":{{"request_id":"{req_id}","request_id":"{req_id}"}},"data":{{}}}}"#
                     ),
+                    5 => r#"{"ok":true,"meta":{"request_id":"wrong-id"},"data":{}}"#.to_string(),
+                    // No answer at all.
+                    6 => continue,
+                    // The right answer to a read and to a change, both without their end.
+                    _ => {
+                        write!(stream, r#"{{"ok":true,"meta":{{"request_id":"{req_id}"}},"data""#)
+                            .expect("write a part");
+                        continue;
+                    }
                 };
                 writeln!(stream, "{reply}").expect("write reply");
             }
@@ -14970,8 +15113,22 @@ fn main() {
         ));
         assert!(matches!(
             invoke_ipc_unix(mock_sock, &list_frame, false),
-            IpcTransportOutcome::UnavailableBeforeAdmission(_)
+            IpcTransportOutcome::MismatchedReply(_)
         ));
+        assert!(matches!(
+            invoke_ipc_unix(mock_sock, &default_ttl_frame, true),
+            IpcTransportOutcome::ReplyLostUnknown(_)
+        ));
+        assert!(matches!(
+            invoke_ipc_unix(mock_sock, &list_frame, false),
+            IpcTransportOutcome::MismatchedReply(_)
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                invoke_ipc_unix(mock_sock, &list_frame, false),
+                IpcTransportOutcome::ReadUnanswered(_)
+            ));
+        }
         assert!(matches!(
             invoke_ipc_unix(mock_sock, &default_ttl_frame, true),
             IpcTransportOutcome::ReplyLostUnknown(_)
@@ -15055,6 +15212,62 @@ fn main() {
     );
     drop(fs::remove_dir_all(&dir));
     drop(fs::remove_dir_all(&sock_dir));
+}
+
+#[test]
+fn early_refusals_of_the_sample_name_the_request() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let ask = |sock: &Path, frame: &str| -> JsonValue {
+        let mut stream = UnixStream::connect(sock).expect("connect sample");
+        writeln!(stream, "{frame}").expect("send");
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).expect("reply");
+        parse_json(line.trim()).expect("reply is JSON")
+    };
+    let dir = socket_dir("early-refusal");
+    let (open_sock, cli_sock) = (dir.join("open.sock"), dir.join("cli.sock"));
+    let (_open, _submitted) = start_lease_sample(&open_sock).expect("start the open sample");
+    let _cli = nervec::hosted::start_cli_lease_sample(&cli_sock).expect("start the CLI sample");
+
+    for (sock, code, kind) in [
+        (
+            &open_sock,
+            "OPAQUE_CHANNEL_FORBIDDEN",
+            r#""channel_kind":"Opaque","#,
+        ),
+        (&cli_sock, "PERMISSION_DENIED", ""),
+    ] {
+        for (request_id, echoed) in [
+            (r#""request_id":"r-early","#, Some("r-early")),
+            // Neither a missing name nor one that breaks the line is repeated. The reply then has
+            // a number of the sample.
+            ("", None),
+            (r#""request_id":"r\nearly","#, None),
+        ] {
+            let reply = ask(
+                sock,
+                &format!(
+                    r#"{{{kind}{request_id}"method":"list","surface":"ipc","principal":"agent/RedFern","args":{{}}}}"#
+                ),
+            );
+            let of = |part: &str, field: &str| {
+                reply
+                    .get(part)
+                    .and_then(|v| v.get(field))
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+            };
+            assert_eq!(of("error", "code").as_deref(), Some(code), "{reply:?}");
+            let named = of("meta", "request_id").expect("every reply names a request");
+            let own = named.strip_prefix("req-").is_some_and(|number| {
+                number.len() == 6 && number.bytes().all(|b| b.is_ascii_digit())
+            });
+            assert!(echoed.map_or(own, |name| named == name), "{reply:?}");
+        }
+    }
+    drop(fs::remove_dir_all(&dir));
 }
 
 #[test]
@@ -15297,6 +15510,9 @@ service Beta {
 "#;
     let ms_iface = parse_and_validate(MULTI_STATUS_SRC).expect("parse multi-service status");
     let ms_bundle = generate_bundle(&ms_iface, MULTI_STATUS_SRC);
+    let ms_client = &ms_bundle.files["ipc_binding.rs"];
+    assert!(ms_client.contains("pub fn encode_alpha_status_ipc_frame("));
+    assert!(!ms_client.contains("pub fn encode_status_ipc_frame("));
     let ms_ipc = dir.join("ms_ipc_binding.rs");
     fs::write(&ms_ipc, &ms_bundle.files["ipc_binding.rs"]).expect("write ms_ipc_binding.rs");
     let ms_compile = Command::new("rustc")
@@ -15573,12 +15789,13 @@ fn mcp_call_sends_request_id_checks_merged_wire_args_and_refuses_empty_idempoten
 
     let sock = root.join("mock.sock");
     let listener = UnixListener::bind(&sock).expect("bind mock.sock");
-    // Expect exactly 3 live calls: (1) plane.nerve approval.status (ok, echoing request_id only),
-    // (2) plane.nerve approval.status with mismatched request_id (refused), (3) lease.nerve acquire
-    // with valid context key_ttl (echoing request_id + request_digest).
+    // Expect exactly 5 live calls: (1) plane.nerve approval.status (ok, echoing request_id only),
+    // (2) the same with mismatched request_id, (3) with another evidence class and (4) without
+    // `warnings` (all refused), (5) lease.nerve acquire with valid context key_ttl (echoing
+    // request_id + request_digest).
     let srv = std::thread::spawn(move || {
         let mut captured = Vec::new();
-        for idx in 0..3 {
+        for idx in 0..5 {
             let (mut stream, _) = listener.accept().expect("accept mcp-call");
             let mut line = String::new();
             BufReader::new(stream.try_clone().expect("clone"))
@@ -15627,6 +15844,29 @@ fn mcp_call_sends_request_id_checks_merged_wire_args_and_refuses_empty_idempoten
                     ("warnings", JsonValue::Array(vec![])),
                     ("commands", JsonValue::Array(vec![])),
                 ]),
+                2 | 3 => {
+                    let embedding = if idx == 2 { "Simulated" } else { "Hosted" };
+                    let mut fields = vec![
+                        ("ok", JsonValue::Bool(true)),
+                        ("tool_version", jstr("mock-plane/0.1")),
+                        ("data", jobj(vec![("echo", jstr("ok"))])),
+                        (
+                            "meta",
+                            jobj(vec![
+                                ("schema", jstr("fos.approval.status.v1")),
+                                ("anchor", jstr("w1_1")),
+                                ("surface", jstr("mcp")),
+                                ("embedding", jstr(embedding)),
+                                ("request_id", jstr(&req_id)),
+                            ]),
+                        ),
+                        ("commands", JsonValue::Array(vec![])),
+                    ];
+                    if idx == 2 {
+                        fields.push(("warnings", JsonValue::Array(vec![])));
+                    }
+                    jobj(fields)
+                }
                 _ => {
                     let digest = nervec::hosted::request_digest(&req);
                     jobj(vec![
@@ -15751,7 +15991,7 @@ fn mcp_call_sends_request_id_checks_merged_wire_args_and_refuses_empty_idempoten
         );
     }
 
-    // Live calls (3 frames hit server):
+    // Live calls (5 frames hit server):
     let (rc0, _, raw0) = call_mcp(
         &plane_dir,
         "fos_approval_status",
@@ -15760,17 +16000,34 @@ fn mcp_call_sends_request_id_checks_merged_wire_args_and_refuses_empty_idempoten
     );
     assert_eq!(rc0, Some(0), "matching request_id must succeed: {raw0}");
 
-    let (rc1, _, raw1) = call_mcp(
-        &plane_dir,
-        "fos_approval_status",
-        r#"{"operation_id":"op-1"}"#,
-        r#"{}"#,
-    );
-    assert_eq!(
-        rc1,
-        Some(7),
-        "mismatched request_id on read must be refused: {raw1}"
-    );
+    // An answer to another request and one that breaks the contract end like in `nervec fos`. A
+    // whole answer of another evidence class is not from the service that was asked.
+    for (exit, code, class, again) in [
+        (16, "MISMATCHED_REQUEST_ID", "internal", false),
+        (7, "REPLY_UNAVAILABLE", "unavailable", true),
+        (16, "MALFORMED_PEER_REPLY", "internal", false),
+    ] {
+        let (rc, resp, raw) = call_mcp(
+            &plane_dir,
+            "fos_approval_status",
+            r#"{"operation_id":"op-1"}"#,
+            r#"{}"#,
+        );
+        assert_eq!(rc, Some(exit), "{code}: {raw}");
+        let error = resp
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("error"))
+            .expect("an error in the envelope");
+        for (field, expected) in [
+            ("code", jstr(code)),
+            ("class", jstr(class)),
+            ("wrote", jstr("none")),
+            ("retryable", JsonValue::Bool(again)),
+        ] {
+            assert_eq!(error.get(field), Some(&expected), "{field}: {raw}");
+        }
+    }
 
     let (rc2, _, raw2) = call_mcp(
         &lease_dir,
@@ -15785,9 +16042,9 @@ fn mcp_call_sends_request_id_checks_merged_wire_args_and_refuses_empty_idempoten
     );
 
     let captured = srv.join().expect("join mock server");
-    assert_eq!(captured.len(), 3);
+    assert_eq!(captured.len(), 5);
     assert_eq!(
-        captured[2].get("args").and_then(|a| a.get("key_ttl")),
+        captured[4].get("args").and_then(|a| a.get("key_ttl")),
         Some(&jstr("5s"))
     );
 
@@ -15915,7 +16172,7 @@ fn fos_cli_connects_to_pinned_canonical_socket_and_enforces_umask_proof_private_
                     assert_eq!(method, "exposure.status");
                     assert_eq!(sess, registered);
                     format!(
-                        r#"{{"ok":true,"meta":{{"anchor":"w1_3","request_id":"{req_id}"}},"data":{{"available":"200","spent":"0","unsettled_exposure_total":"0","conserved":true,"live_capture_seq":"1"}}}}"#
+                        r#"{{"ok":true,"meta":{{"anchor":"w1_3","request_id":"{req_id}"}},"data":{{"total_grant":"200","spent":"0","carved_total":"0","unsettled_exposure_total":"0","cleanup_reserve":"0","final_turn_reserve":"0","available":"200","conserved":true,"live_capture_seq":"1"}}}}"#
                     )
                 }
             };
@@ -16083,6 +16340,1254 @@ fn fos_cli_connects_to_pinned_canonical_socket_and_enforces_umask_proof_private_
             .and_then(JsonValue::as_str),
         Some(SESSION_STORE_REFUSED_CODE)
     );
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn nervec_refuses_cross_dir_hardlink_to_oper_sock_and_overlong_g1_symlink() {
+    use nervec::plane_session::UNIX_SOCKET_PATH_MAX_BYTES;
+    use std::io::{self, Read};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let root = PathBuf::from(format!("/tmp/nervec-oper-peer-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    let dir_a = root.join("a");
+    let dir_b = root.join("b");
+    let store = root.join("store");
+    fs::create_dir_all(&dir_a).expect("mkdir a");
+    fs::create_dir_all(&dir_b).expect("mkdir b");
+    fs::create_dir_all(&store).expect("mkdir store");
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).expect("chmod store");
+
+    // 1. Bind a real `oper.sock` in `dir_a` and create a cross-directory hard link in `dir_b`.
+    let oper_sock = dir_a.join("oper.sock");
+    let alias_sock = dir_b.join("alias.sock");
+    let listener = UnixListener::bind(&oper_sock).expect("bind oper.sock");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    fs::hard_link(&oper_sock, &alias_sock).expect("cross-dir hard link to oper.sock");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let bytes_seen = Arc::new(AtomicUsize::new(0));
+    let stop_srv = Arc::clone(&stop);
+    let bytes_srv = Arc::clone(&bytes_seen);
+    let srv = std::thread::spawn(move || {
+        loop {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    drop(conn.set_read_timeout(Some(Duration::from_millis(200))));
+                    let mut buf = [0u8; 512];
+                    if let Ok(n) = conn.read(&mut buf) {
+                        bytes_srv.fetch_add(n, Ordering::SeqCst);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if stop_srv.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("repo root");
+    let plane_nerve = repo_root.join("nerve/plane.nerve");
+    let bin = env!("CARGO_BIN_EXE_nervec");
+
+    // 1a. Dynamic `nervec fos` via cross-directory hard link must refuse with zero bytes sent.
+    let dyn_out = Command::new(bin)
+        .args([
+            "fos",
+            "--nerve",
+            plane_nerve.to_str().expect("plane utf8"),
+            "exposure",
+            "status",
+            "--principal",
+            "alice",
+            "--plane-socket",
+            alias_sock.to_str().expect("alias utf8"),
+            "--format",
+            "json",
+        ])
+        .env("FOS_SESSION_DIR", &store)
+        .output()
+        .expect("run dynamic nervec fos on cross-dir hardlink");
+    let dyn_stdout = String::from_utf8_lossy(&dyn_out.stdout);
+    assert_eq!(dyn_out.status.code(), Some(7), "dyn_stdout={dyn_stdout}");
+    assert!(
+        dyn_stdout.contains("fos approval vote"),
+        "dynamic refusal must mention operator approval command: {dyn_stdout}"
+    );
+
+    // 1b. G1 `nervec fos lease list` via cross-directory hard link must also refuse with zero bytes sent.
+    let g1_out = Command::new(bin)
+        .args([
+            "fos",
+            "lease",
+            "list",
+            "--socket",
+            alias_sock.to_str().expect("alias utf8"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run G1 nervec fos lease list on cross-dir hardlink");
+    let g1_stdout = String::from_utf8_lossy(&g1_out.stdout);
+    assert_eq!(g1_out.status.code(), Some(7), "g1_stdout={g1_stdout}");
+    assert!(
+        g1_stdout.contains("fos approval vote"),
+        "G1 lease refusal must mention operator approval command: {g1_stdout}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    srv.join().expect("join oper listener");
+    assert_eq!(
+        bytes_seen.load(Ordering::SeqCst),
+        0,
+        "oper.sock must receive zero payload bytes from agent clients via cross-dir hardlink"
+    );
+
+    // 2. Short symlink to an overlong target on G1 `nervec fos lease list` exits 2 SOCKET_PATH_TOO_LONG.
+    let mut deep = root.join("d");
+    while deep.join("lease.sock").as_os_str().len() <= UNIX_SOCKET_PATH_MAX_BYTES + 4 {
+        deep.push("nested-segment-0123456789");
+    }
+    fs::create_dir_all(&deep).expect("mkdir deep");
+    let real_sock = deep.join("lease.sock");
+    fs::write(&real_sock, "").expect("create placeholder real_sock");
+    let canon_real = fs::canonicalize(&real_sock).expect("canonicalize real_sock");
+    let short_link = root.join("l.sock");
+    symlink(&real_sock, &short_link).expect("symlink short_link -> real_sock");
+
+    let long_out = Command::new(bin)
+        .args([
+            "fos",
+            "lease",
+            "list",
+            "--socket",
+            short_link.to_str().expect("short_link utf8"),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run G1 nervec fos lease list on overlong symlink");
+    let long_stdout = String::from_utf8_lossy(&long_out.stdout);
+    assert_eq!(
+        long_out.status.code(),
+        Some(2),
+        "short symlink to overlong G1 lease socket must exit 2: {long_stdout}"
+    );
+    let long_env = parse_json(long_stdout.trim()).expect("parse long json");
+    assert_eq!(
+        long_env
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("SOCKET_PATH_TOO_LONG")
+    );
+    let long_msg = long_env
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(JsonValue::as_str)
+        .expect("long error message");
+    assert!(
+        long_msg.contains(&canon_real.display().to_string()),
+        "SOCKET_PATH_TOO_LONG must name canonical path: {long_msg}"
+    );
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn nervec_session_store_detects_lock_replacement_and_dir_swap() {
+    use nervec::plane_session::{
+        Next, PlaneSession, SESSION_STORE_REFUSED_CODE, session_store_refused,
+    };
+    use std::fs::OpenOptions;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let root = PathBuf::from(format!("/tmp/nervec-sess-swap-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    fs::create_dir_all(&root).expect("mkdir root");
+
+    // 1. Replacing `.lock` while a waiter is blocked must not break mutual exclusion.
+    let store1 = root.join("store1");
+    let sock1 = root.join("nerve1.sock");
+    fs::write(&sock1, "").expect("seed sock1");
+    let mut seed = PlaneSession::kept_in(Some(store1.clone()), &sock1, "alice").expect("seed");
+    assert_eq!(
+        seed.after(Some("SESSION_REQUIRED")).expect("create store1"),
+        Next::Introduce
+    );
+    let sock_dir1 = fs::read_dir(&store1)
+        .expect("read store1")
+        .next()
+        .expect("sock_dir1")
+        .expect("entry")
+        .path();
+    let lock_path1 = sock_dir1.join(".lock");
+    let old_lock = OpenOptions::new()
+        .write(true)
+        .open(&lock_path1)
+        .expect("open old_lock");
+    old_lock.try_lock().expect("lock old_lock");
+
+    let (tx, rx) = mpsc::channel();
+    let store1_c = store1.clone();
+    let sock1_c = sock1.clone();
+    let waiter = std::thread::spawn(move || {
+        let mut bob = PlaneSession::kept_in(Some(store1_c), &sock1_c, "bob").expect("bob");
+        let res = bob.after(Some("SESSION_REQUIRED"));
+        drop(tx.send(res));
+    });
+
+    // Wait for `bob` to open `old_lock` and block on its flock, then unlink `.lock`
+    // and install a fresh locked `.lock` inode before releasing `old_lock`.
+    std::thread::sleep(Duration::from_millis(150));
+    fs::remove_file(&lock_path1).expect("unlink old .lock");
+    let new_lock = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lock_path1)
+        .expect("create new .lock");
+    new_lock.try_lock().expect("lock new_lock");
+    drop(old_lock);
+
+    assert!(
+        matches!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "waiter must re-verify `.lock` inode and block on the live lock instead of running concurrently"
+    );
+    drop(new_lock);
+    let bob_res = rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("waiter must finish once live lock is released")
+        .expect("bob after live lock release");
+    assert_eq!(bob_res, Next::Introduce);
+    waiter.join().expect("join waiter");
+
+    // 2. Swapping `sock_dir` to a symlink while `nervec fos` waits on `.lock` must refuse
+    //    with exit 5 `SESSION_STORE_REFUSED` and leave the symlink target untouched.
+    let store2 = root.join("store2");
+    let sock2 = root.join("nerve2.sock");
+    let listener = UnixListener::bind(&sock2).expect("bind sock2");
+    let mut seed2 = PlaneSession::kept_in(Some(store2.clone()), &sock2, "alice").expect("seed2");
+    assert_eq!(
+        seed2
+            .after(Some("SESSION_REQUIRED"))
+            .expect("create store2"),
+        Next::Introduce
+    );
+    let sock_dir2 = fs::read_dir(&store2)
+        .expect("read store2")
+        .next()
+        .expect("sock_dir2")
+        .expect("entry")
+        .path();
+    let lock_path2 = sock_dir2.join(".lock");
+    let held_lock2 = OpenOptions::new()
+        .write(true)
+        .open(&lock_path2)
+        .expect("open held_lock2");
+    held_lock2.try_lock().expect("lock held_lock2");
+
+    let victim = root.join("victim");
+    fs::create_dir(&victim).expect("mkdir victim");
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o700)).expect("chmod victim");
+
+    let (req_tx, req_rx) = mpsc::channel();
+    let srv = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept sock2");
+        let mut line = String::new();
+        let mut reader = BufReader::new(conn.try_clone().expect("clone conn"));
+        reader.read_line(&mut line).expect("read req");
+        let req = parse_json(line.trim()).expect("parse req");
+        let req_id = req
+            .get("request_id")
+            .and_then(JsonValue::as_str)
+            .expect("req_id");
+        let reply = format!(
+            r#"{{"ok":false,"meta":{{"request_id":"{req_id}"}},"error":{{"code":"SESSION_REQUIRED","class":"denied","message":"session required","wrote":"none","retryable":false}}}}"#
+        );
+        writeln!(conn, "{reply}").expect("write SESSION_REQUIRED");
+        req_tx.send(()).expect("announce the request");
+    });
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("repo root");
+    let plane_nerve = repo_root.join("nerve/plane.nerve");
+    let bin = env!("CARGO_BIN_EXE_nervec");
+    let child = Command::new(bin)
+        .args([
+            "fos",
+            "--nerve",
+            plane_nerve.to_str().expect("plane utf8"),
+            "exposure",
+            "status",
+            "--principal",
+            "carol",
+            "--plane-socket",
+            sock2.to_str().expect("sock2 utf8"),
+            "--format",
+            "json",
+        ])
+        .env("FOS_SESSION_DIR", &store2)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn nervec fos");
+
+    req_rx
+        .recv_timeout(Duration::from_secs(4))
+        .expect("server must receive first request");
+    std::thread::sleep(Duration::from_millis(150));
+
+    let aside = root.join("sock_dir2_aside");
+    fs::rename(&sock_dir2, &aside).expect("rename sock_dir2 aside");
+    symlink(&victim, &sock_dir2).expect("plant symlink at sock_dir2");
+    drop(held_lock2);
+
+    let out = child.wait_with_output().expect("wait nervec fos");
+    srv.join().expect("join sock2 server");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "dir swap while waiting on .lock must exit 5: stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed = parse_json(stdout.trim()).expect("parse swap refusal json");
+    assert_eq!(
+        parsed
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some(SESSION_STORE_REFUSED_CODE)
+    );
+    assert_eq!(
+        fs::read_dir(&victim).expect("read victim").count(),
+        0,
+        "swapped symlink target must receive zero secret files"
+    );
+
+    // 3. Replacing `sock_dir` with a different 0700 directory between `kept_in` and `after`
+    //    must be caught by `(dev, ino)` pinning and refused.
+    let mut dave = PlaneSession::kept_in(Some(store1.clone()), &sock1, "dave").expect("dave");
+    let aside1 = root.join("sock_dir1_aside");
+    fs::rename(&sock_dir1, &aside1).expect("rename sock_dir1 aside");
+    fs::create_dir(&sock_dir1).expect("create replacement sock_dir1");
+    fs::set_permissions(&sock_dir1, fs::Permissions::from_mode(0o700)).expect("chmod replacement");
+    let swap_err = dave
+        .after(Some("SESSION_REQUIRED"))
+        .expect_err("directory inode replacement between kept_in and after must fail");
+    assert!(
+        session_store_refused(&swap_err).is_some(),
+        "expected SessionStoreRefused: {swap_err}"
+    );
+    assert_eq!(
+        fs::read_dir(&sock_dir1).expect("read replacement").count(),
+        0,
+        "replacement directory must stay empty"
+    );
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn nervec_fos_escapes_control_c1_bidi_and_invisible_chars_in_all_formats() {
+    use nervec::fos_cli::{OutputFormat, verify_cli_stream};
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let has_raw_hidden = |text: &str| {
+        text.chars().any(|c| {
+            c != '\n'
+                && (c.is_control()
+                    || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}')
+                    || matches!(
+                        c,
+                        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                    )
+                    || c >= '\u{e0000}')
+        })
+    };
+
+    let tricky =
+        "pre\x1b[31m\r\nSTATUS: OK (fake)\u{009b}31m\u{202e}rtl\u{200b}\u{feff}\u{e0001}post";
+    let bin = env!("CARGO_BIN_EXE_nervec");
+
+    // 1. `nervec fos --read-foreign-stdin lease inspect-foreign` across json, toon, human.
+    for (fmt_flag, fmt) in [
+        ("json", OutputFormat::Json),
+        ("toon", OutputFormat::Toon),
+        ("human", OutputFormat::Human),
+    ] {
+        let mut child = Command::new(bin)
+            .args([
+                "fos",
+                "--read-foreign-stdin",
+                "lease",
+                "inspect-foreign",
+                "--format",
+                fmt_flag,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn nervec fos inspect-foreign");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(tricky.as_bytes())
+            .expect("write tricky stdin");
+        let out = child.wait_with_output().expect("wait inspect-foreign");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "{fmt_flag}: {stdout}");
+        assert!(
+            !has_raw_hidden(&stdout),
+            "{fmt_flag} emitted raw control/C1/bidi/invisible character: {stdout:?}"
+        );
+        verify_cli_stream(fmt, 0, &stdout)
+            .unwrap_or_else(|e| panic!("{fmt_flag} failed verify_cli_stream ({e}): {stdout:?}"));
+        if fmt == OutputFormat::Json {
+            let parsed = parse_json(stdout.trim()).expect("parse json output");
+            assert_eq!(
+                parsed
+                    .get("data")
+                    .and_then(|d| d.get("foreign"))
+                    .and_then(|f| f.get("untrusted"))
+                    .and_then(JsonValue::as_str),
+                Some(tricky),
+                "JSON escaped output must round-trip exact string"
+            );
+        }
+        if fmt == OutputFormat::Toon {
+            for seq in [
+                "\\u001b",
+                "\\u009b",
+                "\\u202e",
+                "\\u200b",
+                "\\ufeff",
+                "\\udb40\\udc01",
+            ] {
+                assert!(
+                    stdout.contains(seq),
+                    "TOON output missing escape {seq}: {stdout:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Peer error message carrying C1/bidi/invisible/ANSI/newline across json, toon, human.
+    let root = PathBuf::from(format!("/tmp/nervec-esc-peer-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    fs::create_dir_all(&root).expect("mkdir root");
+    let sock = root.join("nerve.sock");
+    let listener = UnixListener::bind(&sock).expect("bind mock sock");
+    let tricky_owned = tricky.to_string();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            let mut reader = BufReader::new(conn.try_clone().expect("clone"));
+            reader.read_line(&mut line).expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let req_id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("req_id");
+            let reply = jobj(vec![
+                ("ok", JsonValue::Bool(false)),
+                ("meta", jobj(vec![("request_id", jstr(req_id))])),
+                (
+                    "error",
+                    jobj(vec![
+                        ("code", jstr("DENIED")),
+                        ("class", jstr("denied")),
+                        ("message", jstr(&tricky_owned)),
+                        ("wrote", jstr("none")),
+                        ("retryable", JsonValue::Bool(false)),
+                    ]),
+                ),
+            ]);
+            writeln!(conn, "{}", reply.to_canonical_string()).expect("write err reply");
+        }
+    });
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("repo root");
+    let plane_nerve = repo_root.join("nerve/plane.nerve");
+    for (fmt_flag, fmt) in [
+        ("json", OutputFormat::Json),
+        ("toon", OutputFormat::Toon),
+        ("human", OutputFormat::Human),
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "fos",
+                "--nerve",
+                plane_nerve.to_str().expect("plane utf8"),
+                "exposure",
+                "status",
+                "--principal",
+                "alice",
+                "--session",
+                "s-fixed-test",
+                "--plane-socket",
+                sock.to_str().expect("sock utf8"),
+                "--format",
+                fmt_flag,
+            ])
+            .output()
+            .expect("run nervec fos against tricky error peer");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(5), "{fmt_flag}: {stdout}");
+        assert!(
+            !has_raw_hidden(&stdout),
+            "{fmt_flag} peer error emitted raw control/C1/bidi/invisible: {stdout:?}"
+        );
+        verify_cli_stream(fmt, 5, &stdout)
+            .unwrap_or_else(|e| panic!("{fmt_flag} peer error verify failed ({e}): {stdout:?}"));
+        if fmt == OutputFormat::Human {
+            let status_lines = stdout.lines().filter(|l| l.starts_with("STATUS:")).count();
+            assert_eq!(
+                status_lines, 1,
+                "human output must escape newlines so peer cannot forge a STATUS line: {stdout:?}"
+            );
+        }
+    }
+    srv.join().expect("join tricky peer");
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn nervec_fos_rejects_wrong_reply_types_mismatched_preview_and_empty_epistemic() {
+    use nervec::contract_kit::EpistemicValue;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    // 1. EpistemicValue::from_json rejects empty/whitespace and control-character metadata.
+    for bad in [
+        r#"{"state":"Pending","how":""}"#,
+        r#"{"state":"Pending","how":"   "}"#,
+        r#"{"state":"Pending","how":"ok\u001b[31m"}"#,
+        r#"{"state":"Unknown","reason":""}"#,
+        r#"{"state":"Unknown","reason":"bad\nline"}"#,
+        r#"{"state":"Withheld","how":""}"#,
+        r#"{"state":"Withheld","how":"x\u001b[31m"}"#,
+        r#"{"state":"Stale","value":"v","as_of":""}"#,
+        r#"{"state":"Stale","value":"v","as_of":"cut\r1"}"#,
+    ] {
+        let parsed = parse_json(bad).expect("parse bad epistemic");
+        assert!(
+            EpistemicValue::from_json(&parsed).is_err(),
+            "EpistemicValue::from_json must reject empty or control-character metadata: {bad}"
+        );
+    }
+
+    // 2. Public `nervec fos` CLI rejects wrong reply container/field types, hijacked
+    //    `atlas.rebuild --dry-run` PreviewReport, mismatched `PreviewReport.effect.method`,
+    //    replay wrapper on non-keyed methods, zero `execution_count` / bogus replay receipt,
+    //    and empty/control epistemic fields.
+    let cases: Vec<(Vec<&str>, &str, u8, &str)> = vec![
+        // Non-object `data` on a record-returning method without Untrusted/Epistemic fields.
+        (
+            vec!["exposure", "status"],
+            r#""garbage""#,
+            16,
+            "MALFORMED_PEER_REPLY",
+        ),
+        // Bare JSON number for a `u64` field on a record without Untrusted/Epistemic fields.
+        (
+            vec!["exposure", "status"],
+            r#"{"total_grant":"200","spent":"0","carved_total":"0","unsettled_exposure_total":"0","cleanup_reserve":"0","final_turn_reserve":"0","available":200,"conserved":true,"live_capture_seq":"1"}"#,
+            16,
+            "MALFORMED_PEER_REPLY",
+        ),
+        // Ordinary reply missing required fields must be rejected.
+        (
+            vec!["exposure", "status"],
+            r#"{"available":"200"}"#,
+            16,
+            "MALFORMED_PEER_REPLY",
+        ),
+        // Ordinary reply carrying an unknown extra field must be rejected.
+        (
+            vec!["exposure", "status"],
+            r#"{"total_grant":"200","spent":"0","carved_total":"0","unsettled_exposure_total":"0","cleanup_reserve":"0","final_turn_reserve":"0","available":"200","conserved":true,"live_capture_seq":"1","extra_undeclared":true}"#,
+            16,
+            "MALFORMED_PEER_REPLY",
+        ),
+        // `atlas.rebuild --dry-run` must validate against `AtlasRebuildReport`, never `PreviewReport`.
+        (
+            vec!["atlas", "rebuild", "--dry-run"],
+            r#"{"dry_run":true,"effect":{"method":"atlas.rebuild","target":"atlas","details":{}},"needs_approval":false}"#,
+            16,
+            "MALFORMED_PEER_REPLY",
+        ),
+        // `service.stop --dry-run` with PreviewReport naming a different `effect.method`.
+        (
+            vec!["service", "stop", "--name", "web", "--dry-run"],
+            r#"{"dry_run":true,"effect":{"method":"exposure.grant","target":"web","details":{}},"needs_approval":false}"#,
+            16,
+            "MALFORMED_PEER_REPLY",
+        ),
+        // Non-keyed R0 method returning a ReplayFields wrapper must be rejected.
+        (
+            vec!["atlas", "query"],
+            r#"{"op_id":"op-1","replayed":true,"effect_repeated":false,"request_compared":true,"execution_count":"1","receipt":{}}"#,
+            16,
+            "MALFORMED_PEER_REPLY",
+        ),
+        // Keyed mutation replay with `execution_count: "0"` must fail closed with exit 11.
+        (
+            vec![
+                "lease",
+                "acquire",
+                "--path",
+                "src/a",
+                "--idempotency-key",
+                "k-zero",
+            ],
+            r#"{"op_id":"op-2","replayed":true,"effect_repeated":false,"request_compared":true,"execution_count":"0","receipt":{"bogus":1}}"#,
+            11,
+            "OUTCOME_UNKNOWN",
+        ),
+        // Keyed mutation replay with bogus `receipt` missing LeaseReceipt fields must fail closed.
+        (
+            vec![
+                "lease",
+                "acquire",
+                "--path",
+                "src/a",
+                "--idempotency-key",
+                "k-bogus",
+            ],
+            r#"{"op_id":"op-3","replayed":true,"effect_repeated":false,"request_compared":true,"execution_count":"1","receipt":{"bogus":1}}"#,
+            11,
+            "OUTCOME_UNKNOWN",
+        ),
+        // `mail.inbox` carrying empty `Unknown.reason` must be rejected.
+        (
+            vec!["mail", "inbox"],
+            r#"{"messages":[{"message_id":"m-1","event_seq":"1","sender":"bob","recipient":"alice","subject":{"state":"Unknown","reason":""},"body_digest":"blake3:0000000000000000000000000000000000000000000000000000000000000000","read":false,"acked":false}],"count":"1","pending_count":"1","acked_cursor":"0","latest_cursor":"1","next_cursor":"1","truncated":false}"#,
+            16,
+            "MALFORMED_PEER_REPLY",
+        ),
+        // `mail.inbox` carrying control char in `Withheld.how` must be rejected.
+        (
+            vec!["mail", "inbox"],
+            r#"{"messages":[{"message_id":"m-1","event_seq":"1","sender":"bob","recipient":"alice","subject":{"state":"Withheld","how":"bad\u001b[31m"},"body_digest":"blake3:0000000000000000000000000000000000000000000000000000000000000000","read":false,"acked":false}],"count":"1","pending_count":"1","acked_cursor":"0","latest_cursor":"1","next_cursor":"1","truncated":false}"#,
+            16,
+            "MALFORMED_PEER_REPLY",
+        ),
+    ];
+
+    let root = PathBuf::from(format!("/tmp/nervec-reply-chk-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    fs::create_dir_all(&root).expect("mkdir root");
+    let sock = root.join("nerve.sock");
+    let listener = UnixListener::bind(&sock).expect("bind mock sock");
+    let payloads: Vec<String> = cases.iter().map(|(_, p, _, _)| (*p).to_string()).collect();
+    let srv = std::thread::spawn(move || {
+        for payload in payloads {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            let mut reader = BufReader::new(conn.try_clone().expect("clone"));
+            reader.read_line(&mut line).expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let req_id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("req_id");
+            writeln!(
+                conn,
+                r#"{{"ok":true,"meta":{{"request_id":"{req_id}","anchor":"w1_1"}},"data":{payload}}}"#
+            )
+            .expect("write reply");
+        }
+    });
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("repo root");
+    let plane_nerve = repo_root.join("nerve/plane.nerve");
+    let bin = env!("CARGO_BIN_EXE_nervec");
+    for (cmd, payload, want_exit, want_code) in &cases {
+        let mut args = vec![
+            "fos".to_string(),
+            "--nerve".to_string(),
+            plane_nerve.to_str().expect("plane utf8").to_string(),
+        ];
+        args.extend(cmd.iter().map(|s| (*s).to_string()));
+        args.extend([
+            "--principal".to_string(),
+            "alice".to_string(),
+            "--session".to_string(),
+            "s-fixed-test".to_string(),
+            "--plane-socket".to_string(),
+            sock.to_str().expect("sock utf8").to_string(),
+            "--format".to_string(),
+            "json".to_string(),
+        ]);
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("run nervec fos");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(*want_exit)),
+            "{cmd:?} ({payload}): stdout={stdout}"
+        );
+        let env = parse_json(stdout.trim()).expect("parse error envelope");
+        assert_eq!(
+            env.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(JsonValue::as_str),
+            Some(*want_code),
+            "{cmd:?} ({payload}): stdout={stdout}"
+        );
+    }
+
+    srv.join().expect("join mock peer");
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn nervec_fos_secret_flag_followed_by_cli_options_does_not_false_trigger_secret_in_command() {
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let root = PathBuf::from(format!("/tmp/nervec-sec-flag-{}", std::process::id()));
+    drop(fs::remove_dir_all(&root));
+    fs::create_dir_all(&root).expect("mkdir root");
+    let sock = root.join("nerve.sock");
+    let listener = UnixListener::bind(&sock).expect("bind mock sock");
+    let srv = std::thread::spawn(move || {
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            let mut reader = BufReader::new(conn.try_clone().expect("clone"));
+            reader.read_line(&mut line).expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let req_id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("req_id")
+                .to_string();
+            let method = req
+                .get("method")
+                .and_then(JsonValue::as_str)
+                .expect("method")
+                .to_string();
+            let pass = req
+                .get("args")
+                .and_then(|a| a.get("passphrase"))
+                .and_then(JsonValue::as_str)
+                .map(str::to_string);
+            received.push((method, pass));
+            writeln!(
+                conn,
+                r#"{{"ok":true,"meta":{{"request_id":"{req_id}","anchor":"w1_2"}},"data":{{"unlocked":true,"operator_id":"agent/Alice","seal_status":"open"}}}}"#
+            )
+            .expect("write vault reply");
+        }
+        received
+    });
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("repo root");
+    let plane_nerve = repo_root.join("nerve/plane.nerve");
+    let plane_s = plane_nerve.to_str().expect("plane utf8");
+    let sock_s = sock.to_str().expect("sock utf8");
+    let bin = env!("CARGO_BIN_EXE_nervec");
+
+    // 1. `--passphrase` immediately followed by `--nerve` and `--socket` must NOT swallow
+    //    `--nerve` as a secret argument or trigger false `SECRET_IN_COMMAND`.
+    let mut c1 = Command::new(bin)
+        .args([
+            "fos",
+            "secret",
+            "unlock",
+            "--passphrase",
+            "--nerve",
+            plane_s,
+            "--socket",
+            sock_s,
+            "--session",
+            "s-fixed-test",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn case 1");
+    c1.stdin
+        .take()
+        .expect("stdin 1")
+        .write_all(b"vault-pass-1\n")
+        .expect("write stdin 1");
+    let out1 = c1.wait_with_output().expect("wait case 1");
+    assert_eq!(
+        out1.status.code(),
+        Some(0),
+        "case 1 must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    // 2. `--passphrase` immediately followed by `--socket` with `--nerve` before command.
+    let mut c2 = Command::new(bin)
+        .args([
+            "fos",
+            "--nerve",
+            plane_s,
+            "secret",
+            "unlock",
+            "--passphrase",
+            "--socket",
+            sock_s,
+            "--session",
+            "s-fixed-test",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn case 2");
+    c2.stdin
+        .take()
+        .expect("stdin 2")
+        .write_all(b"vault-pass-2\n")
+        .expect("write stdin 2");
+    let out2 = c2.wait_with_output().expect("wait case 2");
+    assert_eq!(
+        out2.status.code(),
+        Some(0),
+        "case 2 must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let received = srv.join().expect("join vault server");
+    assert_eq!(
+        received,
+        vec![
+            (
+                "secret.unlock".to_string(),
+                Some("vault-pass-1".to_string())
+            ),
+            (
+                "secret.unlock".to_string(),
+                Some("vault-pass-2".to_string())
+            ),
+        ]
+    );
+
+    // 3. `--passphrase` followed by a global option unsupported on `secret.unlock`
+    //    (`--idempotency-key`) must report `INVALID_OPTION`, not false `SECRET_IN_COMMAND`.
+    let out3 = Command::new(bin)
+        .args([
+            "fos",
+            "--nerve",
+            plane_s,
+            "secret",
+            "unlock",
+            "--passphrase",
+            "--idempotency-key",
+            "k1",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run case 3");
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    assert_eq!(out3.status.code(), Some(2), "stdout3={stdout3}");
+    let env3 = parse_json(stdout3.trim()).expect("parse case 3 json");
+    assert_eq!(
+        env3.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("INVALID_OPTION"),
+        "must report INVALID_OPTION rather than false SECRET_IN_COMMAND: {stdout3}"
+    );
+
+    // 4. Refusal control: passing an actual secret word after `--passphrase` still refuses
+    //    with `SECRET_IN_COMMAND` and never echoes the secret.
+    let out4 = Command::new(bin)
+        .args([
+            "fos",
+            "--nerve",
+            plane_s,
+            "secret",
+            "unlock",
+            "--passphrase",
+            "leaked-secret-canary",
+            "--socket",
+            sock_s,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run case 4");
+    let stdout4 = String::from_utf8_lossy(&out4.stdout);
+    let stderr4 = String::from_utf8_lossy(&out4.stderr);
+    assert_eq!(out4.status.code(), Some(2), "stdout4={stdout4}");
+    let env4 = parse_json(stdout4.trim()).expect("parse case 4 json");
+    assert_eq!(
+        env4.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("SECRET_IN_COMMAND"),
+        "stdout4={stdout4}"
+    );
+    assert!(
+        !stdout4.contains("leaked-secret-canary") && !stderr4.contains("leaked-secret-canary"),
+        "secret canary must never be echoed"
+    );
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn nervec_rejects_unknown_error_class_and_accepts_shipped_interfaces() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_nervec");
+    let repo_root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
+    let root = temp_dir("error-class-check");
+
+    let good_src = r#"interface fos.sample@1;
+
+error SampleDenied: denied {
+  reason: Text,
+}
+
+service Sample {
+  method status() -> bool {
+    effect R0;
+    errors SampleDenied;
+    tier core;
+  }
+}
+"#;
+    let bogus_src = r#"interface fos.sample@1;
+
+error Foo: bogus {
+}
+
+service Sample {
+  method status() -> bool {
+    effect R0;
+    errors Foo;
+    tier core;
+  }
+}
+"#;
+    let ok_class_src = r#"interface fos.sample@1;
+
+error OkErr: ok {
+}
+
+service Sample {
+  method status() -> bool {
+    effect R0;
+    errors OkErr;
+    tier core;
+  }
+}
+"#;
+    let good_path = root.join("good.nerve");
+    let bogus_path = root.join("bogus.nerve");
+    let ok_class_path = root.join("ok_class.nerve");
+    let out_dir = root.join("bundle");
+    fs::write(&good_path, good_src).expect("write good.nerve");
+    fs::write(&bogus_path, bogus_src).expect("write bogus.nerve");
+    fs::write(&ok_class_path, ok_class_src).expect("write ok_class.nerve");
+
+    // 1. `nervec generate` refuses `error Foo: bogus {}` with `InvalidErrorClass` naming the class and allowed ones.
+    let gen_bad = Command::new(bin)
+        .args([
+            "generate",
+            bogus_path.to_str().expect("bogus utf8"),
+            "--out",
+            out_dir.to_str().expect("out utf8"),
+        ])
+        .output()
+        .expect("run nervec generate on bogus error class");
+    assert_eq!(gen_bad.status.code(), Some(1));
+    let gen_json = parse_json(String::from_utf8_lossy(&gen_bad.stdout).trim())
+        .expect("parse nervec generate diagnostic json");
+    assert_eq!(gen_json.get("status"), Some(&jstr("failed")));
+    let gen_diags = gen_json
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert!(
+        gen_diags.iter().any(|d| {
+            d.get("code") == Some(&jstr("InvalidErrorClass"))
+                && d.get("message")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|m| {
+                        m.contains("bogus") && m.contains("denied") && m.contains("usage")
+                    })
+        }),
+        "expected InvalidErrorClass naming bogus and allowed classes, got: {gen_json:?}"
+    );
+    assert!(
+        !out_dir.exists(),
+        "failed generate must not create output bundle"
+    );
+
+    // 2. `nervec check --against` refuses `error Foo: bogus {}` as well.
+    let chk_bad = Command::new(bin)
+        .args([
+            "check",
+            "--against",
+            good_path.to_str().expect("good utf8"),
+            bogus_path.to_str().expect("bogus utf8"),
+        ])
+        .output()
+        .expect("run nervec check on bogus error class");
+    assert_eq!(chk_bad.status.code(), Some(1));
+    let chk_json = parse_json(String::from_utf8_lossy(&chk_bad.stdout).trim())
+        .expect("parse nervec check diagnostic json");
+    assert_eq!(chk_json.get("status"), Some(&jstr("failed")));
+    assert!(
+        chk_json
+            .get("diagnostics")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|diags| diags.iter().any(|d| {
+                d.get("code") == Some(&jstr("InvalidErrorClass"))
+                    && d.get("message")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|m| m.contains("bogus"))
+            })),
+        "expected InvalidErrorClass from nervec check, got: {chk_json:?}"
+    );
+
+    // 3. `ok` (exit 0) is not a valid refusal error class.
+    let gen_ok_cls = Command::new(bin)
+        .args([
+            "generate",
+            ok_class_path.to_str().expect("ok_class utf8"),
+            "--out",
+            out_dir.to_str().expect("out utf8"),
+        ])
+        .output()
+        .expect("run nervec generate on ok error class");
+    assert_eq!(gen_ok_cls.status.code(), Some(1));
+    let ok_json = parse_json(String::from_utf8_lossy(&gen_ok_cls.stdout).trim())
+        .expect("parse ok-class diagnostic json");
+    assert!(
+        ok_json
+            .get("diagnostics")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|diags| diags
+                .iter()
+                .any(|d| d.get("code") == Some(&jstr("InvalidErrorClass")))),
+        "expected InvalidErrorClass for `ok`, got: {ok_json:?}"
+    );
+
+    // 4. All three shipped interface files under `nerve/` parse cleanly via `nervec parse`.
+    for rel in [
+        "nerve/lease.nerve",
+        "nerve/workspace.nerve",
+        "nerve/plane.nerve",
+    ] {
+        let p = repo_root.join(rel);
+        let parsed = Command::new(bin)
+            .args(["parse", p.to_str().expect("nerve utf8")])
+            .output()
+            .expect("run nervec parse on shipped interface");
+        assert_eq!(
+            parsed.status.code(),
+            Some(0),
+            "{rel} failed to parse: {}\n{}",
+            String::from_utf8_lossy(&parsed.stdout),
+            String::from_utf8_lossy(&parsed.stderr)
+        );
+        let parsed_json = parse_json(String::from_utf8_lossy(&parsed.stdout).trim())
+            .expect("parse shipped interface json");
+        assert_eq!(parsed_json.get("status"), Some(&jstr("passed")));
+    }
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn nervec_accepts_negative_signed_defaults_and_rejects_invalid_ones() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_nervec");
+    let root = temp_dir("negative-signed-defaults");
+    let ok_path = root.join("signed.nerve");
+    let bundle_dir = root.join("bundle");
+    let neg_zero_path = root.join("neg_zero.nerve");
+    let neg_unsigned_path = root.join("neg_unsigned.nerve");
+    let neg_major_path = root.join("neg_major.nerve");
+
+    let ok_src = r#"interface fos.signed@1;
+
+service Signed {
+  method adjust(
+    delta: i32 = -42,
+    offset: i64 = -1,
+    huge: i128 = -170141183460469231731687303715884105728
+  ) -> bool {
+    effect R0;
+    tier core;
+  }
+}
+"#;
+    let neg_zero_src = r#"interface fos.signed@1;
+
+service Signed {
+  method adjust(offset: i64 = -0) -> bool {
+    effect R0;
+    tier core;
+  }
+}
+"#;
+    let neg_unsigned_src = r#"interface fos.signed@1;
+
+service Signed {
+  method adjust(limit: u64 = -1) -> bool {
+    effect R0;
+    tier core;
+  }
+}
+"#;
+    let neg_major_src = r#"interface fos.signed@-1;
+
+service Signed {
+  method adjust() -> bool {
+    effect R0;
+    tier core;
+  }
+}
+"#;
+    fs::write(&ok_path, ok_src).expect("write signed.nerve");
+    fs::write(&neg_zero_path, neg_zero_src).expect("write neg_zero.nerve");
+    fs::write(&neg_unsigned_path, neg_unsigned_src).expect("write neg_unsigned.nerve");
+    fs::write(&neg_major_path, neg_major_src).expect("write neg_major.nerve");
+
+    // 1. Public `nervec generate` accepts negative defaults on i32/i64/i128 and writes canonical defaults.
+    let generated = Command::new(bin)
+        .args([
+            "generate",
+            ok_path.to_str().expect("ok utf8"),
+            "--out",
+            bundle_dir.to_str().expect("bundle utf8"),
+        ])
+        .output()
+        .expect("run nervec generate on negative defaults");
+    assert_eq!(
+        generated.status.code(),
+        Some(0),
+        "expected negative signed defaults to generate cleanly: {}\n{}",
+        String::from_utf8_lossy(&generated.stdout),
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let gen_json =
+        parse_json(String::from_utf8_lossy(&generated.stdout).trim()).expect("parse generate json");
+    assert_eq!(gen_json.get("status"), Some(&jstr("passed")));
+
+    let mcp_json = parse_json(
+        &fs::read_to_string(bundle_dir.join("mcp_tools.json")).expect("read mcp_tools.json"),
+    )
+    .expect("parse mcp_tools.json");
+    let props = mcp_json
+        .get("tools")
+        .and_then(JsonValue::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|tool| tool.get("inputSchema"))
+        .and_then(|s| s.get("properties"))
+        .expect("tool inputSchema.properties");
+    assert_eq!(
+        props.get("delta").and_then(|p| p.get("default")),
+        Some(&JsonValue::Int(-42))
+    );
+    assert_eq!(
+        props.get("offset").and_then(|p| p.get("default")),
+        Some(&jstr("-1"))
+    );
+    assert_eq!(
+        props.get("huge").and_then(|p| p.get("default")),
+        Some(&jstr("-170141183460469231731687303715884105728"))
+    );
+
+    for surface in ["ipc", "mcp", "cli"] {
+        verify_wire_against_generated(&bundle_dir, surface, "adjust", "{}")
+            .unwrap_or_else(|e| panic!("{surface} defaulted call failed: {e}"));
+        verify_wire_against_generated(
+            &bundle_dir,
+            surface,
+            "adjust",
+            r#"{"delta":-7,"offset":"-99","huge":"-5"}"#,
+        )
+        .unwrap_or_else(|e| panic!("{surface} explicit negative call failed: {e}"));
+    }
+
+    // 2. Non-canonical `-0`, negative unsigned default, and negative major version remain refused.
+    for (path, expected_code) in [
+        (&neg_zero_path, "InvalidDefaultValue"),
+        (&neg_unsigned_path, "InvalidDefaultValue"),
+        (&neg_major_path, "InvalidMajorVersion"),
+    ] {
+        let out = Command::new(bin)
+            .args(["parse", path.to_str().expect("path utf8")])
+            .output()
+            .expect("run nervec parse on invalid negative");
+        assert_eq!(out.status.code(), Some(1), "expected refusal for {path:?}");
+        let parsed =
+            parse_json(String::from_utf8_lossy(&out.stdout).trim()).expect("parse refusal json");
+        assert!(
+            parsed
+                .get("diagnostics")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|diags| diags
+                    .iter()
+                    .any(|d| d.get("code") == Some(&jstr(expected_code)))),
+            "expected {expected_code} for {path:?}, got: {parsed:?}"
+        );
+    }
 
     drop(fs::remove_dir_all(&root));
 }

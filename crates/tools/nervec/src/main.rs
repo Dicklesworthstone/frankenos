@@ -30,7 +30,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -1029,8 +1029,9 @@ fn cmd_fos(args: &[String]) -> ExitCode {
                         let flag = format!("--{}", p.name.replace('_', "-"));
                         if p.ty.is_secret() {
                             dynamic_value_flags.insert(format!("{flag}-file"));
+                        } else {
+                            dynamic_value_flags.insert(flag);
                         }
-                        dynamic_value_flags.insert(flag);
                     }
                 }
             }
@@ -1243,10 +1244,10 @@ fn cmd_fos_verify_stream(args: &[String]) -> ExitCode {
 }
 
 fn send_unix_line(
-    sock_path: &PathBuf,
+    sock_path: &Path,
     payload: &JsonValue,
 ) -> Result<Result<JsonValue, String>, String> {
-    let mut stream = UnixStream::connect(sock_path)
+    let mut stream = nervec::plane_session::connect_agent_socket(sock_path, None)
         .map_err(|e| format!("connect before admission failed: {e}"))?;
     let timeout = Some(Duration::from_secs(5));
     stream
@@ -1778,7 +1779,8 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
             let corr_ok = (reply_req_id.is_some() || reply_digest.is_some())
                 && reply_req_id.is_none_or(|r| r == req_id.as_str())
                 && reply_digest.is_none_or(|d| d == expected_digest.as_str());
-            if validate_agent_envelope(&reply, &[]).is_err() || !emb_ok || !surface_ok || !corr_ok {
+            let whole = validate_agent_envelope(&reply, &[]).is_ok();
+            if !whole || !emb_ok || !surface_ok || !corr_ok {
                 if is_mutation {
                     return emit_mcp(
                         rpc_id,
@@ -1792,16 +1794,36 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
                         ),
                     );
                 }
+                // A whole reply of another evidence class or for another surface is not from the
+                // service that was asked. `nervec fos lease list` says the same about it.
+                if whole && !(emb_ok && surface_ok) {
+                    return emit_mcp(
+                        rpc_id,
+                        make_local_err(
+                            "unavailable",
+                            "REPLY_UNAVAILABLE",
+                            "could not verify read-only MCP reply",
+                            "none",
+                            true,
+                            vec![],
+                        ),
+                    );
+                }
+                // As in `nervec fos`: a peer that breaks the contract does so again on a repetition.
+                let (code, message) = if corr_ok {
+                    (
+                        "MALFORMED_PEER_REPLY",
+                        "the reply to this read breaks the interface contract",
+                    )
+                } else {
+                    (
+                        "MISMATCHED_REQUEST_ID",
+                        "the reply to this read does not name this request",
+                    )
+                };
                 return emit_mcp(
                     rpc_id,
-                    make_local_err(
-                        "unavailable",
-                        "UNVERIFIED_READ_REPLY",
-                        "untrusted or wrong-class MCP reply on read",
-                        "none",
-                        true,
-                        vec![],
-                    ),
+                    make_local_err("internal", code, message, "none", false, vec![]),
                 );
             }
             emit_mcp(rpc_id, reply)
@@ -2409,9 +2431,10 @@ record SnapshotReport {
 record ResetReceipt {
   target: RelPath,
   cleared: u64,
+  dry_run: bool,
 }
 
-error Denied: policy {
+error Denied: denied {
   reason: Text,
 }
 
@@ -2659,6 +2682,7 @@ service Telemetry {
                         .unwrap_or("req");
                     let method = req.get("method").and_then(JsonValue::as_str).unwrap_or("");
                     let args = req.get("args").cloned().unwrap_or(JsonValue::Null);
+                    let arg = |name| args.get(name).cloned().unwrap_or(JsonValue::Null);
                     let is_dry = args
                         .get("dry_run")
                         .and_then(JsonValue::as_bool)
@@ -2670,17 +2694,20 @@ service Telemetry {
                     }
                     let ignores = args.get("target").and_then(JsonValue::as_str)
                         == Some("src/ignores-dry-run");
+                    // The record that the interface declares: a client refuses any other field.
+                    let mut data = vec![("target", arg("target"))];
+                    if method == "telemetry.reset" {
+                        data.push(("cleared", jstr("42")));
+                        data.push(("dry_run", JsonValue::Bool(is_dry && !ignores)));
+                    } else {
+                        data.push(("depth", arg("depth")));
+                        data.push(("verbose", arg("verbose")));
+                        data.push(("samples", jstr("42")));
+                        data.extend(args.get("label").map(|label| ("label", label.clone())));
+                    }
                     let reply = jobj(vec![
                         ("ok", JsonValue::Bool(true)),
-                        (
-                            "data",
-                            jobj(vec![
-                                ("echo_method", jstr(method)),
-                                ("echo_args", args),
-                                ("dry_run", JsonValue::Bool(is_dry && !ignores)),
-                                ("witness_seq", jstr("42")),
-                            ]),
-                        ),
+                        ("data", jobj(data)),
                         ("meta", jobj(vec![("request_id", jstr(req_id))])),
                     ]);
                     let mut wire = reply.to_canonical_string();
@@ -2750,23 +2777,18 @@ service Telemetry {
     }
     verify_cli_stream_with_options(OutputFormat::Json, rc, &out, Some("Hosted"), None)?;
     let snap_json = parse_json(out.trim()).map_err(|e| format!("parse snap: {e:?}"))?;
-    if snap_json
-        .get("data")
-        .and_then(|d| d.get("echo_method"))
-        .and_then(JsonValue::as_str)
-        != Some("telemetry.snapshot")
-        || snap_json
-            .get("data")
-            .and_then(|d| d.get("echo_args"))
-            .and_then(|a| a.get("depth"))
-            .and_then(JsonValue::as_i64)
-            != Some(2)
-        || snap_json
-            .get("data")
-            .and_then(|d| d.get("echo_args"))
-            .and_then(|a| a.get("verbose"))
-            .and_then(JsonValue::as_bool)
-            != Some(true)
+    // What went over the wire, and what the command made of the answer.
+    let asked = observed_frames
+        .lock()
+        .ok()
+        .and_then(|frames| frames.last().cloned())
+        .unwrap_or(JsonValue::Null);
+    let sent = |name: &str| asked.get("args").and_then(|args| args.get(name));
+    let shown = |name: &str| snap_json.get("data").and_then(|data| data.get(name));
+    if asked.get("method") != Some(&jstr("telemetry.snapshot"))
+        || [sent("depth"), shown("depth")] != [Some(&JsonValue::Int(2)); 2]
+        || [sent("verbose"), shown("verbose")] != [Some(&JsonValue::Bool(true)); 2]
+        || shown("samples") != Some(&jstr("42"))
     {
         let peer = peer_guard.stop_and_join();
         return Err(format!(
@@ -2932,8 +2954,7 @@ service Telemetry {
         != Some("fos.telemetry.capture_metrics.v4")
         || v4_json
             .get("data")
-            .and_then(|d| d.get("echo_args"))
-            .and_then(|a| a.get("label"))
+            .and_then(|d| d.get("label"))
             .and_then(JsonValue::as_str)
             != Some("canary")
     {
@@ -3230,7 +3251,7 @@ service Telemetry {
     // hosted-plane `validate_agent_name` permits ASCII alphanumeric plus `-`, `_`, `.` (no `/`).
     const SUITE_B_AGENT: &str = "BlueLake";
 
-    // B5: Live `workspace carve-budget`
+    // B5: Live `workspace carve-budget`, by the agent for itself. For another one a person decides.
     let (rc, out, _) = run_nervec_fos_cmd(
         &nervec_bin,
         &[
@@ -3238,6 +3259,8 @@ service Telemetry {
             &ws_nerve_str,
             "workspace",
             "carve-budget",
+            "--principal",
+            SUITE_B_AGENT,
             "--agent",
             SUITE_B_AGENT,
             "--amount",
@@ -3290,7 +3313,7 @@ service Telemetry {
 
     // B7: Acquire lease over `nerve.sock`, execute real leased `workspace edit`, verify disk bytes,
     //     reconcile with `workspace edit-status`, then roll back via `workspace undo`!
-    //     The edit above introduced this agent, and its secret is where `nervec fos` keeps it.
+    //     B5 introduced this agent, and its secret is where `nervec fos` keeps it.
     let session = PlaneSession::of(&nerve_sock, SUITE_B_AGENT)
         .map_err(|e| format!("session of {SUITE_B_AGENT}: {e}"))?;
     let mut lease = vec![

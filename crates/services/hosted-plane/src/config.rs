@@ -610,6 +610,36 @@ impl ConfigTransactor {
         self.generated_views = render_views(&self.authority_head, &self.effective);
     }
 
+    fn has_trial_eval_approval(&self, principal: &str) -> bool {
+        self.approved_trial_eval
+            .values()
+            .any(|approved| approved == principal)
+    }
+
+    fn check_trial_eval_authorized(
+        &self,
+        principal: &str,
+        allow_revert_principal: bool,
+    ) -> Result<(), ConfigError> {
+        let is_schema_owner = self
+            .schema
+            .values()
+            .any(|spec| spec.owner_principal == principal);
+        let authorized = (allow_revert_principal && principal == TRIAL_REVERT_PRINCIPAL)
+            || principal == "admin:sys"
+            || self.trial_owner() == Some(principal)
+            || is_schema_owner
+            || self.has_trial_eval_approval(principal);
+        if authorized {
+            return Ok(());
+        }
+        Err(ConfigError::OwnerPermissionDenied {
+            key: "config.trial.eval".into(),
+            caller: principal.to_owned(),
+            owner: self.trial_owner().unwrap_or("admin:sys").to_owned(),
+        })
+    }
+
     fn consume_trial_eval_approval(&mut self, principal: &str) -> bool {
         let matched = self
             .approved_trial_eval
@@ -1222,6 +1252,7 @@ impl ConfigTransactor {
             return Ok(false);
         }
         let op_id = trial_revert_op_id(&trial.trial_id);
+        self.validate_changes(TRIAL_REVERT_PRINCIPAL, &trial.lkg_effective, false, true)?;
         self.record_batch(
             witness,
             &op_id,
@@ -1256,6 +1287,7 @@ impl ConfigTransactor {
 
         if trial.is_ended(now_ms) {
             let revert_op = trial_revert_op_id(&trial.trial_id);
+            self.validate_changes(TRIAL_REVERT_PRINCIPAL, &trial.lkg_effective, false, true)?;
             self.record_batch(
                 witness,
                 &revert_op,
@@ -1272,6 +1304,7 @@ impl ConfigTransactor {
         }
 
         if health_credited {
+            self.check_trial_eval_authorized(principal, false)?;
             let rec = witness
                 .append(
                     op_id,
@@ -1289,7 +1322,9 @@ impl ConfigTransactor {
         }
 
         // Withheld health -> append revert batch restoring LKG settings while advancing history!
+        self.check_trial_eval_authorized(principal, true)?;
         let (kind, back) = (BatchKind::GuardedTrialRevert, &trial.lkg_effective);
+        self.validate_changes(principal, back, false, true)?;
         self.record_batch(witness, op_id, principal, kind, back, None)?;
         Ok(TrialOutcome::Reverted)
     }
@@ -2654,6 +2689,110 @@ mod tests {
         assert_eq!(tx.slot_pool_capacity("trial"), None);
         assert_eq!(tx.effective("slots.trial"), None);
         assert_eq!(config_from(log.records()).unwrap(), tx);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn refused_trial_evaluation_and_expiry_write_no_record_and_preserve_replay() {
+        let (root, jail) = profile("trial-check-before-write");
+        let mut log = HostedWitness::open(&jail, "w.log").unwrap();
+        let mut tx = config_from(&[]).unwrap();
+
+        let h0 = tx.authority_head().to_owned();
+        tx.start_config_trial(
+            &mut log,
+            "trial-auth",
+            NET,
+            &h0,
+            server("10.0.0.99"),
+            10_000,
+            60_000,
+        )
+        .unwrap();
+        let seq_after_start = log.head_seq();
+
+        for (op_id, health_credited) in [("op-unauth-confirm", true), ("op-unauth-revert", false)] {
+            let err = tx
+                .evaluate_trial_cut(&mut log, op_id, "stranger", 15_000, health_credited)
+                .expect_err("unauthorized caller must be refused before writing");
+            assert!(
+                matches!(err, ConfigError::OwnerPermissionDenied { .. }),
+                "{op_id}: expected OwnerPermissionDenied, got {err:?}"
+            );
+            assert_eq!(log.head_seq(), seq_after_start, "{op_id} must not append");
+            let on_disk = HostedWitness::verify_and_read_all(&jail, "w.log").unwrap();
+            assert_eq!(config_from(&on_disk).unwrap(), tx);
+        }
+
+        // Confirm as owner, then start an early-boot trial and freeze early-boot keys.
+        assert_eq!(
+            tx.evaluate_trial_cut(&mut log, "op-owner-confirm", NET, 15_000, true)
+                .unwrap(),
+            TrialOutcome::Confirmed
+        );
+        let h1 = tx.authority_head().to_owned();
+        tx.start_config_trial(
+            &mut log,
+            "trial-early",
+            "admin:sys",
+            &h1,
+            BTreeMap::from([("boot.early.serial_baud".into(), ConfigValue::Uint(9_600))]),
+            20_000,
+            60_000,
+        )
+        .unwrap();
+        tx.set_image_trial_active(&mut log, "op-img-on", "admin:sys", true)
+            .unwrap();
+        let seq_frozen = log.head_seq();
+
+        // Manual revert, expired evaluate_trial_cut, and revert_expired_trial must all
+        // fail closed before appending while early-boot config is frozen.
+        for (label, res) in [
+            (
+                "manual revert",
+                tx.evaluate_trial_cut(&mut log, "op-rev-frozen", "admin:sys", 25_000, false)
+                    .map(|_| ()),
+            ),
+            (
+                "expired confirm",
+                tx.evaluate_trial_cut(&mut log, "op-exp-confirm", "admin:sys", 90_000, true)
+                    .map(|_| ()),
+            ),
+            (
+                "expired revert",
+                tx.evaluate_trial_cut(&mut log, "op-exp-revert", "admin:sys", 90_000, false)
+                    .map(|_| ()),
+            ),
+            (
+                "revert_expired_trial",
+                tx.revert_expired_trial(&mut log, 90_000).map(|_| ()),
+            ),
+        ] {
+            let err = res.expect_err("frozen early-boot trial revert must refuse");
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::SharedEarlyConfigFrozenDuringImageTrial(ref k)
+                        if k == "boot.early.serial_baud"
+                ),
+                "{label}: expected SharedEarlyConfigFrozenDuringImageTrial, got {err:?}"
+            );
+            assert_eq!(log.head_seq(), seq_frozen, "{label} must not append");
+            let on_disk = HostedWitness::verify_and_read_all(&jail, "w.log").unwrap();
+            assert_eq!(config_from(&on_disk).unwrap(), tx);
+        }
+
+        // Once the image trial ends, the expired trial reverts cleanly and replays.
+        tx.set_image_trial_active(&mut log, "op-img-off", "admin:sys", false)
+            .unwrap();
+        assert!(tx.revert_expired_trial(&mut log, 90_000).unwrap());
+        assert_eq!(
+            tx.effective("boot.early.serial_baud"),
+            Some(&ConfigValue::Uint(115_200))
+        );
+        let on_disk = HostedWitness::verify_and_read_all(&jail, "w.log").unwrap();
+        assert_eq!(config_from(&on_disk).unwrap(), tx);
 
         fs::remove_dir_all(&root).unwrap();
     }

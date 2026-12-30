@@ -467,11 +467,21 @@ pub(super) fn listen(
 /// remaining traffic in the kernel socket buffer so the sender blocks as before;
 /// the connection is not closed, and the price is that a cancellation queued behind
 /// that much unread data is seen only after earlier lines drain.
+/// Cap queued pipelined frames while peeking so tiny valid lines (e.g. `"\n"`)
+/// cannot grow `VecDeque` metadata unboundedly inside `MAX_FRAME_BYTES`.
+const MAX_QUEUED_FRAMES: usize = 4096;
+
+struct QueuedFrame {
+    item: io::Result<String>,
+    bytes: usize,
+}
+
 struct Inbox {
     stream: UnixStream,
     buf: Vec<u8>,
-    queued: VecDeque<io::Result<String>>,
+    queued: VecDeque<QueuedFrame>,
     queued_bytes: usize,
+    has_err: bool,
     eof: bool,
 }
 
@@ -482,6 +492,7 @@ impl Inbox {
             buf: Vec::new(),
             queued: VecDeque::new(),
             queued_bytes: 0,
+            has_err: false,
             eof: false,
         }
     }
@@ -490,24 +501,29 @@ impl Inbox {
         self.queued_bytes.saturating_add(self.buf.len())
     }
 
-    fn push_queued(&mut self, item: io::Result<String>) {
-        if let Ok(line) = &item {
-            self.queued_bytes = self.queued_bytes.saturating_add(line.len());
+    fn push_queued(&mut self, item: io::Result<String>, bytes: usize) {
+        if item.is_err() {
+            self.has_err = true;
         }
-        self.queued.push_back(item);
+        self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+        self.queued.push_back(QueuedFrame { item, bytes });
     }
 
     fn pop_queued(&mut self) -> Option<io::Result<String>> {
-        let item = self.queued.pop_front()?;
-        if let Ok(line) = &item {
-            self.queued_bytes = self.queued_bytes.saturating_sub(line.len());
+        let frame = self.queued.pop_front()?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(frame.bytes);
+        if frame.item.is_err() {
+            self.has_err = self.queued.iter().any(|queued| queued.item.is_err());
         }
-        Some(item)
+        Some(frame.item)
     }
 
     fn remove_queued(&mut self, pos: usize) {
-        if let Some(Ok(line)) = self.queued.remove(pos) {
-            self.queued_bytes = self.queued_bytes.saturating_sub(line.len());
+        if let Some(frame) = self.queued.remove(pos) {
+            self.queued_bytes = self.queued_bytes.saturating_sub(frame.bytes);
+            if frame.item.is_err() {
+                self.has_err = self.queued.iter().any(|queued| queued.item.is_err());
+            }
         }
     }
 
@@ -519,25 +535,32 @@ impl Inbox {
         &mut self.stream
     }
 
-    fn take_line(&mut self, most: usize) -> Option<io::Result<String>> {
+    fn take_line(&mut self, most: usize) -> Option<(io::Result<String>, usize)> {
         if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
-            if line.len() > most {
-                return Some(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "incomplete or oversized MCP frame",
-                )));
+            let wire_len = line.len();
+            if wire_len > most {
+                return Some((
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "incomplete or oversized MCP frame",
+                    )),
+                    most.max(1),
+                ));
             }
-            return Some(String::from_utf8(line).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 MCP frame")
-            }));
+            let item = String::from_utf8(line)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 MCP frame"));
+            return Some((item, wire_len.max(1)));
         }
         if self.buf.len() > most {
             self.buf.clear();
-            return Some(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incomplete or oversized MCP frame",
-            )));
+            return Some((
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incomplete or oversized MCP frame",
+                )),
+                most.max(1),
+            ));
         }
         None
     }
@@ -548,7 +571,7 @@ impl Inbox {
         }
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            if let Some(line) = self.take_line(most) {
+            if let Some((line, _)) = self.take_line(most) {
                 return line;
             }
             if stop.load(Ordering::SeqCst) {
@@ -580,17 +603,19 @@ impl Inbox {
     /// Non-blockingly inspect already-buffered and newly arrived lines for a
     /// `notifications/cancelled` naming `active_id`. Matching notifications are
     /// consumed; any other complete lines stay queued in order up to `most`
-    /// total bytes across `queued + buf`. Once that limit is reached, further
-    /// bytes stay in the kernel socket buffer so the peer backpressures as
-    /// before; a cancellation behind that much unread data is seen late.
+    /// total bytes across `queued + buf`. Once that limit, `MAX_QUEUED_FRAMES`,
+    /// or a framing/UTF-8 error is reached, further bytes stay in the kernel
+    /// socket buffer so the peer backpressures instead of queuing unboundedly.
     fn poll_cancel(
         &mut self,
         active_id: &J,
         most: usize,
         #[cfg(test)] lines: &turn::Lines,
     ) -> bool {
-        if let Some(pos) = self.queued.iter().position(|item| {
-            item.as_ref()
+        if let Some(pos) = self.queued.iter().position(|frame| {
+            frame
+                .item
+                .as_ref()
                 .ok()
                 .and_then(|line| parse_json(line).ok())
                 .is_some_and(|msg| cancel_target(&msg) == Some(active_id))
@@ -600,7 +625,12 @@ impl Inbox {
             lines.note_mcp_inbox_poll(self.held_bytes());
             return true;
         }
-        if !self.eof && self.held_bytes() < most && self.stream.set_nonblocking(true).is_ok() {
+        if !self.eof
+            && !self.has_err
+            && self.held_bytes() < most
+            && self.queued.len() < MAX_QUEUED_FRAMES
+            && self.stream.set_nonblocking(true).is_ok()
+        {
             let mut chunk = [0_u8; super::SOCKET_READ_CHUNK_BYTES];
             loop {
                 let room = most.saturating_sub(self.held_bytes());
@@ -625,16 +655,24 @@ impl Inbox {
             let _ = self.stream.set_nonblocking(false);
         }
         let mut matched = false;
-        while let Some(item) = self.take_line(most) {
-            let is_match = item
-                .as_ref()
-                .ok()
-                .and_then(|line| parse_json(line).ok())
-                .is_some_and(|msg| cancel_target(&msg) == Some(active_id));
+        while !self.has_err && self.queued.len() < MAX_QUEUED_FRAMES {
+            let Some((item, bytes)) = self.take_line(most) else {
+                break;
+            };
+            let is_match = match &item {
+                Ok(line) => parse_json(line)
+                    .ok()
+                    .is_some_and(|msg| cancel_target(&msg) == Some(active_id)),
+                Err(_) => {
+                    self.push_queued(item, bytes);
+                    self.buf.clear();
+                    break;
+                }
+            };
             if is_match && !matched {
                 matched = true;
             } else {
-                self.push_queued(item);
+                self.push_queued(item, bytes);
             }
         }
         #[cfg(test)]
@@ -2262,23 +2300,16 @@ fn reply_from_watching(
     limit: Duration,
     stop_on_cancel: bool,
 ) -> Result<J, ReadOutcome> {
-    let deadline = Instant::now() + limit;
+    let deadline = Instant::now()
+        .checked_add(limit)
+        .unwrap_or_else(Instant::now);
     #[expect(
         clippy::let_underscore_must_use,
         reason = "socket read timeout best-effort; errors surface on read"
     )]
     let _ = peer.get_ref().set_read_timeout(Some(turn::LOOK_EVERY));
     let mut raw = Vec::new();
-    let mut chunk = [0_u8; super::SOCKET_READ_CHUNK_BYTES];
     loop {
-        if let Some(pos) = raw.iter().position(|b| *b == b'\n') {
-            let line =
-                std::str::from_utf8(&raw[..=pos]).map_err(|e| ReadOutcome::Lost(interrupted(e)))?;
-            return parse_json(line).map_err(|e| ReadOutcome::Lost(interrupted(e)));
-        }
-        if raw.len() > MAX_REPLY_FRAME_BYTES {
-            return Err(ReadOutcome::Lost(interrupted("oversized MCP frame")));
-        }
         if stop_on_cancel
             && shared
                 .lock()
@@ -2304,8 +2335,8 @@ fn reply_from_watching(
                 "timed out waiting for MCP reply",
             )));
         }
-        match peer.read(&mut chunk) {
-            Ok(0) => {
+        let (take, done, exceeded) = match peer.fill_buf() {
+            Ok([]) => {
                 if stop_on_cancel
                     && shared
                         .lock()
@@ -2320,7 +2351,25 @@ fn reply_from_watching(
                     "incomplete or oversized MCP frame",
                 )));
             }
-            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Ok(avail) => {
+                if let Some(pos) = avail.iter().position(|b| *b == b'\n') {
+                    let take = pos + 1;
+                    if raw.len().saturating_add(take) > MAX_REPLY_FRAME_BYTES {
+                        (take, false, true)
+                    } else {
+                        raw.extend_from_slice(&avail[..take]);
+                        (take, true, false)
+                    }
+                } else {
+                    let take = avail.len();
+                    if raw.len().saturating_add(take) > MAX_REPLY_FRAME_BYTES {
+                        (take, false, true)
+                    } else {
+                        raw.extend_from_slice(avail);
+                        (take, false, false)
+                    }
+                }
+            }
             Err(e) if turn::is_pause(&e) => continue,
             Err(e) => {
                 if stop_on_cancel
@@ -2335,6 +2384,14 @@ fn reply_from_watching(
                 }
                 return Err(ReadOutcome::Lost(interrupted(e)));
             }
+        };
+        peer.consume(take);
+        if exceeded {
+            return Err(ReadOutcome::Lost(interrupted("oversized MCP frame")));
+        }
+        if done {
+            let line = std::str::from_utf8(&raw).map_err(|e| ReadOutcome::Lost(interrupted(e)))?;
+            return parse_json(line).map_err(|e| ReadOutcome::Lost(interrupted(e)));
         }
     }
 }
@@ -2744,15 +2801,16 @@ where
                 operation = name_operation(who, request);
             }
         }
-        let open_limit = request
+        let deadline_meta = request
             .as_ref()
             .and_then(|req| req.get("params"))
             .and_then(|p| p.get("_meta"))
-            .and_then(|m| m.get(DEADLINE_KEY))
-            .and_then(J::as_u64)
-            .map(Duration::from_millis)
-            .unwrap_or(turn::USUAL_LIMIT);
-        let open_deadline = Instant::now() + open_limit;
+            .and_then(|m| m.get(DEADLINE_KEY));
+        let validated_limit = turn::limit_of(deadline_meta).ok();
+        let open_limit = validated_limit.unwrap_or(turn::USUAL_LIMIT);
+        let open_deadline = Instant::now()
+            .checked_add(open_limit)
+            .unwrap_or_else(Instant::now);
 
         let mut peer = match open_channel(
             socket,
@@ -2880,13 +2938,8 @@ where
             }
         }
 
-        let reply_limit = request
-            .as_ref()
-            .and_then(|req| req.get("params"))
-            .and_then(|p| p.get("_meta"))
-            .and_then(|m| m.get(DEADLINE_KEY))
-            .and_then(J::as_u64)
-            .map(|ms| Duration::from_millis(ms).saturating_add(Duration::from_secs(5)))
+        let reply_limit = validated_limit
+            .map(|d| d.saturating_add(Duration::from_secs(5)))
             .map_or(Duration::from_secs(30), |d| d.max(Duration::from_secs(30)));
 
         let received = reply_from_watching(&mut peer, &shared, reply_limit, false);
@@ -3085,7 +3138,9 @@ fn opened_with_timeout(
 ) -> Result<BufReader<UnixStream>, PlaneError> {
     check_unix_socket_path(socket)?;
     let stream = UnixStream::connect(socket).map_err(interrupted)?;
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
     let mut peer = BufReader::new(stream);
     for message in opening {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3127,9 +3182,8 @@ fn reply_from_bounded(
     peer.get_ref()
         .set_read_timeout(Some(slice))
         .map_err(interrupted)?;
-    let raw =
-        crate::confinement::read_bounded_line_limited(peer, MAX_REPLY_FRAME_BYTES, timeout, None)
-            .map_err(|(_, e)| e)?;
+    let raw = crate::confinement::read_bounded_line_buf(peer, MAX_REPLY_FRAME_BYTES, timeout, None)
+        .map_err(|(_, e)| e)?;
     let line = std::str::from_utf8(&raw).map_err(interrupted)?;
     parse_json(line).map_err(interrupted)
 }
@@ -15565,6 +15619,332 @@ mod tests {
             log_before,
             "whois calls must append zero Witness records"
         );
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    #[test]
+    fn mcp_inbox_bounds_invalid_utf8_flood_while_waiting() {
+        let (root, ws, server, secret) = start_workspace_plane("inbox-invalid-utf8-bound");
+        let mut guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(server),
+        };
+        let server = guard.server.as_ref().unwrap();
+        let mut peer = UnixStream::connect(server.mcp_socket()).unwrap();
+        let timeout = Some(Duration::from_secs(30));
+        peer.set_read_timeout(timeout).unwrap();
+        peer.set_write_timeout(timeout).unwrap();
+        let mut reader = BufReader::new(peer.try_clone().unwrap());
+
+        let init = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(1)),
+            ("method", text("initialize")),
+            (
+                "params",
+                J::obj(vec![
+                    ("protocolVersion", text(LEGACY)),
+                    ("capabilities", J::obj(vec![])),
+                    (
+                        "clientInfo",
+                        J::obj(vec![("name", text("bad-utf8")), ("version", text("1"))]),
+                    ),
+                    (
+                        "_meta",
+                        J::obj(vec![(SESSION_KEY, session_of("ann", &secret, true))]),
+                    ),
+                ]),
+            ),
+        ]);
+        writeln!(peer, "{}", init.to_canonical_string()).unwrap();
+        peer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(parse_json(line.trim_end()).unwrap().get("result").is_some());
+        writeln!(
+            peer,
+            "{}",
+            J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("method", text("notifications/initialized")),
+            ])
+            .to_canonical_string()
+        )
+        .unwrap();
+        writeln!(peer, "{}", ping_msg(2, false).to_canonical_string()).unwrap();
+        peer.flush().unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(
+            parse_json(line.trim_end()).unwrap().get("id"),
+            Some(&J::Int(2))
+        );
+
+        let state_arc = Arc::clone(server.state());
+        let busy = state_arc.lock().unwrap();
+        let bob_secret = FosUnixClient::new(server.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        let nerve_sock = server.nerve_socket().to_owned();
+        let blocker_req = J::obj(vec![
+            ("request_id", text("hold-utf8-flood")),
+            ("surface", text("fos")),
+            ("principal", text("bob")),
+            ("session", text(&bob_secret)),
+            ("tool_participating", J::Bool(true)),
+            ("op_id", text("op-hold-utf8-flood")),
+            ("method", text("workspace.lease.list")),
+            ("args", J::obj(vec![])),
+        ]);
+        let blocker = thread::spawn(move || roundtrip_unix(&nerve_sock, &blocker_req).unwrap());
+        wait_until("blocker holds turn #0", || server.lines.turn_waiters() == 1);
+
+        writeln!(
+            peer,
+            "{}",
+            call_msg(10, "op-utf8-flood", false, false).to_canonical_string()
+        )
+        .unwrap();
+        peer.flush().unwrap();
+        wait_until("mcp call queued as waiter #1", || {
+            server.lines.turn_waiters() == 2
+        });
+
+        let mut writer_stream = peer.try_clone().unwrap();
+        writer_stream
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let written_bytes = Arc::new(AtomicUsize::new(0));
+        let writer_stalls = Arc::new(AtomicUsize::new(0));
+        let stop_writer = Arc::new(AtomicBool::new(false));
+        let written_bg = Arc::clone(&written_bytes);
+        let stalls_bg = Arc::clone(&writer_stalls);
+        let stop_bg = Arc::clone(&stop_writer);
+        let writer = thread::spawn(move || {
+            const MAX_FLOOD: usize = 4 * 1024 * 1024;
+            let mut bad_chunk = Vec::with_capacity(4096);
+            for _ in 0..2048 {
+                bad_chunk.push(0xff);
+                bad_chunk.push(b'\n');
+            }
+            while !stop_bg.load(Ordering::SeqCst) && written_bg.load(Ordering::SeqCst) < MAX_FLOOD {
+                match writer_stream.write(&bad_chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        written_bg.fetch_add(n, Ordering::SeqCst);
+                    }
+                    Err(e) if turn::is_pause(&e) => {
+                        stalls_bg.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        wait_until("invalid UTF-8 writer started sending", || {
+            written_bytes.load(Ordering::SeqCst) > 0
+        });
+        let polls_after_write = server.lines.mcp_inbox_polls();
+        wait_until("invalid UTF-8 flood backpressured or exceeded cap", || {
+            server.lines.mcp_inbox_polls() >= polls_after_write + 3
+                && (writer_stalls.load(Ordering::SeqCst) >= 3
+                    || written_bytes.load(Ordering::SeqCst) >= 2 * 1024 * 1024)
+        });
+        let bytes_after_stall = written_bytes.load(Ordering::SeqCst);
+        let polls_after_stall = server.lines.mcp_inbox_polls();
+        wait_until(
+            "poll_cancel observed invalid UTF-8 flood across ticks",
+            || server.lines.mcp_inbox_polls() >= polls_after_stall + 8,
+        );
+        let bytes_later = written_bytes.load(Ordering::SeqCst);
+        let peak_bytes = server.lines.mcp_max_inbox_bytes();
+
+        stop_writer.store(true, Ordering::SeqCst);
+        drop(busy);
+        assert_eq!(blocker.join().unwrap().get("ok"), Some(&J::Bool(true)));
+        writer.join().unwrap();
+
+        assert!(
+            bytes_later < 2 * 1024 * 1024,
+            "server drained {bytes_later} bytes of invalid UTF-8 while call waited instead of backpressuring"
+        );
+        assert_eq!(
+            bytes_later, bytes_after_stall,
+            "poll_cancel kept draining invalid UTF-8 lines across ticks ({bytes_after_stall} -> {bytes_later})"
+        );
+        assert!(
+            peak_bytes <= MAX_FRAME_BYTES,
+            "Inbox peak bytes {peak_bytes} exceeded MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+        );
+
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let first = parse_json(line.trim_end()).unwrap();
+        assert_eq!(first.get("id"), Some(&J::Int(10)), "{first:?}");
+        assert!(first.get("result").is_some(), "{first:?}");
+
+        line.clear();
+        let after = reader.read_line(&mut line).unwrap();
+        assert_eq!(
+            after, 0,
+            "connection must close cleanly on the queued invalid-UTF-8 frame, got: {line:?}"
+        );
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    #[test]
+    fn mcp_stdio_bridge_clamps_out_of_range_deadlines_without_overflow() {
+        let (root, ws, server, secret) = start_workspace_plane("stdio-deadline-clamp");
+        let mut guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(server),
+        };
+        let sock = guard.server.as_ref().unwrap().mcp_socket().to_path_buf();
+        let mut bridge = HarnessBridge::start(sock, "ann", &secret, BridgeHooks::default(), false);
+
+        // 1. `fos/deadline_ms: 0` is outside 1..=86_400_000: bridge must not expire its own
+        //    connect timer at 0ms before forwarding; server rejects it with -32602.
+        let zero_list = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(2)),
+            ("method", text("tools/list")),
+            (
+                "params",
+                J::obj(vec![("_meta", J::obj(vec![(DEADLINE_KEY, J::Int(0))]))]),
+            ),
+        ]);
+        bridge.write_json(&zero_list);
+        let zero_rep = bridge.read_json();
+        assert_eq!(
+            jsonrpc_error_code(&zero_rep),
+            Some(-32602),
+            "zero deadline should reach server and return -32602, got: {zero_rep:?}"
+        );
+        assert!(
+            zero_rep
+                .get("error")
+                .and_then(|e| string(e, "message"))
+                .is_some_and(|m| m.contains("86400000")),
+            "{zero_rep:?}"
+        );
+
+        // 2. Huge `fos/deadline_ms: u64::MAX` must never overflow Instant arithmetic and must
+        //    reach the server and return -32602 / INVALID_ARGUMENT.
+        let huge_list = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(3)),
+            ("method", text("tools/list")),
+            (
+                "params",
+                J::obj(vec![(
+                    "_meta",
+                    J::obj(vec![(DEADLINE_KEY, J::Wide(u64::MAX))]),
+                )]),
+            ),
+        ]);
+        bridge.write_json(&huge_list);
+        let huge_rep = bridge.read_json();
+        assert_eq!(
+            jsonrpc_error_code(&huge_rep),
+            Some(-32602),
+            "huge deadline must return server -32602 without overflow, got: {huge_rep:?}"
+        );
+
+        let mut huge_call = call_msg(4, "op-huge-deadline", false, false);
+        in_meta(&mut huge_call, DEADLINE_KEY, J::Wide(u64::MAX));
+        bridge.write_json(&huge_call);
+        let huge_call_rep = bridge.read_json();
+        assert_eq!(
+            huge_call_rep.get("result").and_then(|r| r.get("isError")),
+            Some(&J::Bool(true)),
+            "{huge_call_rep:?}"
+        );
+        assert_eq!(
+            huge_call_rep
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|s| s.get("error"))
+                .and_then(|e| string(e, "code")),
+            Some("INVALID_ARGUMENT"),
+            "{huge_call_rep:?}"
+        );
+
+        // 3. Bridge remains healthy for subsequent normal requests.
+        let ok_list = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(5)),
+            ("method", text("tools/list")),
+            ("params", J::obj(vec![])),
+        ]);
+        bridge.write_json(&ok_list);
+        let ok_rep = bridge.read_json();
+        assert!(
+            ok_rep
+                .get("result")
+                .and_then(|r| r.get("tools"))
+                .and_then(J::as_array)
+                .is_some(),
+            "{ok_rep:?}"
+        );
+
+        bridge.finish().unwrap();
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    #[test]
+    fn mcp_reply_from_bounded_preserves_pipelined_replies_on_reused_bufreader() {
+        let (root, ws, server, secret) = start_workspace_plane("mcp-pipelined-bufread");
+        let mut guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(server),
+        };
+        let sock = guard.server.as_ref().unwrap().mcp_socket().to_path_buf();
+        let init = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("id", J::Int(1)),
+            ("method", text("initialize")),
+            (
+                "params",
+                J::obj(vec![
+                    ("protocolVersion", text(LEGACY)),
+                    ("capabilities", J::obj(vec![])),
+                    (
+                        "clientInfo",
+                        J::obj(vec![("name", text("pipe")), ("version", text("1"))]),
+                    ),
+                    (
+                        "_meta",
+                        J::obj(vec![(SESSION_KEY, session_of("ann", &secret, true))]),
+                    ),
+                ]),
+            ),
+        ]);
+        let ready = J::obj(vec![
+            ("jsonrpc", text("2.0")),
+            ("method", text("notifications/initialized")),
+        ]);
+        let mut peer = opened(&sock, &[init, ready]).unwrap();
+
+        let batch = format!(
+            "{}\n{}\n",
+            ping_msg(10, false).to_canonical_string(),
+            ping_msg(11, false).to_canonical_string()
+        );
+        peer.get_mut().write_all(batch.as_bytes()).unwrap();
+        peer.get_mut().flush().unwrap();
+        // Give the server a moment so both replies sit in the socket buffer together
+        // before the first read pulls into `BufReader`.
+        thread::sleep(Duration::from_millis(50));
+
+        let r1 =
+            reply_from_bounded(&mut peer, Duration::from_secs(2)).expect("first pipelined reply");
+        let r2 =
+            reply_from_bounded(&mut peer, Duration::from_secs(2)).expect("second pipelined reply");
+        assert_eq!(r1.get("id"), Some(&J::Int(10)), "{r1:?}");
+        assert_eq!(r2.get("id"), Some(&J::Int(11)), "{r2:?}");
         assert!(guard.server.take().unwrap().shutdown().unwrap());
     }
 }

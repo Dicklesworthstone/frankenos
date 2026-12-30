@@ -1408,6 +1408,47 @@ fn check_evicted_floor_capacity(
     }
 }
 
+/// The table of harvested records as the harvest of one more would leave it.
+struct AfterHarvest {
+    order: VecDeque<String>,
+    floors: BTreeMap<String, Vec<(u64, u64)>>,
+    /// The oldest ones, for which there is no more room.
+    dropped: Vec<String>,
+}
+
+fn after_harvest(
+    order: &VecDeque<String>,
+    floors: &BTreeMap<String, Vec<(u64, u64)>>,
+    id: &str,
+) -> Result<AfterHarvest, CrashError> {
+    check_evicted_floor_capacity(floors, &evicted_harvest_key(id))?;
+    let mut order = order.clone();
+    order.retain(|existing| existing != id);
+    order.push_back(id.to_owned());
+    let mut floors = floors.clone();
+    let mut dropped = Vec::new();
+    while order.len() > MAX_RETAINED_CRASH_RECORDS {
+        if let Some(oldest) = order.pop_front() {
+            let key = evicted_harvest_key(&oldest);
+            check_evicted_floor_capacity(&floors, &key)?;
+            match key {
+                EvictedHarvestKey::Numbered { key, seq } => {
+                    ranges_insert(floors.entry(key).or_default(), seq)?;
+                }
+                EvictedHarvestKey::Literal { key } => {
+                    floors.entry(key).or_default();
+                }
+            }
+            dropped.push(oldest);
+        }
+    }
+    Ok(AfterHarvest {
+        order,
+        floors,
+        dropped,
+    })
+}
+
 fn push_bounded_harvest(
     harvested_sealed: &mut BTreeMap<String, (BootSlot, SealedCrashBlob)>,
     harvested_order: &mut VecDeque<String>,
@@ -1418,37 +1459,16 @@ fn push_bounded_harvest(
     blob: SealedCrashBlob,
 ) -> Result<(), CrashError> {
     let id = blob.crash_id.clone();
-    let incoming_key = evicted_harvest_key(&id);
-    check_evicted_floor_capacity(evicted_harvest_floors, &incoming_key)?;
-    let mut next_order = harvested_order.clone();
-    next_order.retain(|existing| existing != &id);
-    next_order.push_back(id.clone());
-    let mut next_floors = evicted_harvest_floors.clone();
-    let mut evicted = Vec::new();
-    while next_order.len() > MAX_RETAINED_CRASH_RECORDS {
-        if let Some(oldest) = next_order.pop_front() {
-            let key = evicted_harvest_key(&oldest);
-            check_evicted_floor_capacity(&next_floors, &key)?;
-            match key {
-                EvictedHarvestKey::Numbered { key, seq } => {
-                    ranges_insert(next_floors.entry(key).or_default(), seq)?;
-                }
-                EvictedHarvestKey::Literal { key } => {
-                    next_floors.entry(key).or_default();
-                }
-            }
-            evicted.push(oldest);
-        }
-    }
-    for oldest in evicted {
+    let after = after_harvest(harvested_order, evicted_harvest_floors, &id)?;
+    for oldest in after.dropped {
         harvested_sealed.remove(&oldest);
         harvested_ids.remove(&oldest);
         *evicted_harvested = evicted_harvested.saturating_add(1);
     }
     harvested_ids.insert(id.clone());
     harvested_sealed.insert(id, (active_slot, blob));
-    *harvested_order = next_order;
-    *evicted_harvest_floors = next_floors;
+    *harvested_order = after.order;
+    *evicted_harvest_floors = after.floors;
     Ok(())
 }
 
@@ -2153,7 +2173,11 @@ impl LocalCrashStore {
             ));
         };
         if self.dirty_local {
-            self.persist()?;
+            // The sealed record is not touched yet, so nobody has to ask what became of it.
+            self.persist().map_err(|e| match e {
+                CrashError::OutcomeUnknown(why) => CrashError::Io(why),
+                e => e,
+            })?;
         }
         let part_path = resolve_crash_path(&jail, CRASH_PARTITION_FILE)?;
         let encoded = Self::encode_partition_blob(&blob);
@@ -2192,6 +2216,13 @@ impl LocalCrashStore {
         self.pending_partition.is_some()
     }
 
+    /// The harvested record that the harvest of this one would drop, because no more are kept.
+    pub(crate) fn harvest_would_drop(&self, crash_id: &str) -> Option<String> {
+        let floors = &self.evicted_harvest_floors;
+        let after = after_harvest(&self.harvested_order, floors, crash_id).ok()?;
+        after.dropped.into_iter().next()
+    }
+
     /// Returns the crash ID in `crash_partition.sealed` if harvesting it would fail
     /// because the evicted harvest history table is full. Used so a full harvest
     /// history table never permanently blocks `crash.seal-core`.
@@ -2204,20 +2235,8 @@ impl LocalCrashStore {
         ) {
             return None;
         }
-        let mut sim_sealed = BTreeMap::new();
-        let mut sim_order = self.harvested_order.clone();
-        let mut sim_ids = self.harvested_ids.clone();
-        let mut sim_evicted = self.evicted_harvested;
-        let mut sim_floors = self.evicted_harvest_floors.clone();
-        match push_bounded_harvest(
-            &mut sim_sealed,
-            &mut sim_order,
-            &mut sim_ids,
-            &mut sim_evicted,
-            &mut sim_floors,
-            BootSlot::SlotA,
-            blob.clone(),
-        ) {
+        let floors = &self.evicted_harvest_floors;
+        match after_harvest(&self.harvested_order, floors, &blob.crash_id) {
             Err(CrashError::HarvestHistoryFull(_)) => Some(&blob.crash_id),
             _ => None,
         }

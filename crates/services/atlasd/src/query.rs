@@ -23,12 +23,12 @@ use hosted_plane::witness::{GENESIS_HASH, HostedWitness, PlaneError, ProfileJail
 
 use crate::hosted::{self, AssembleError, Scope};
 use crate::project::ProjectError;
-use crate::store::{Cut, Row, Store, StoreError, hex};
+use crate::store::{Cut, Row, Step, Store, StoreError, hex};
 use crate::verify::{self, Receipt, ReceiptHeader};
 
 pub const USAGE: &str = "atlasd query --profile DIR [--as PRINCIPAL [--session ID]] \
     [--at SEQ_OR_POS] [--min-anchor ANCHOR] [--wait SECONDS] [--rows N] [--seconds N] \
-    [--params JSON] [--verifiable] \"SELECT ...\" \
+    [--params JSON] [--verifiable] [--] \"SELECT ...\" \
     (--as authenticates nobody; whoever runs atlasd can read the profile anyway)";
 
 const REPLY_SCHEMA: &str = "fos.atlas.query.v1";
@@ -75,7 +75,11 @@ impl MinAnchor {
         {
             return Err(bad());
         }
-        let seq = seq_str.parse::<usize>().map_err(|_| bad())?;
+        let seq = seq_str
+            .parse::<i64>()
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(bad)?;
         let hex = hash_str.strip_prefix("blake3:").ok_or_else(bad)?;
         if !matches!(hex.len(), 25 | 64) || !is_hex(hex) {
             return Err(bad());
@@ -241,6 +245,32 @@ impl QueryError {
         }
     }
 
+    /// Safe refusal message for scoped callers (`FOS-INV-32`): never discloses raw
+    /// Witness sequence numbers, BLAKE3 record/chain hashes, or hidden-row diagnostics.
+    pub(crate) fn scoped_message(&self) -> String {
+        match self {
+            Self::Usage(_)
+            | Self::Syntax(_)
+            | Self::NotOneSelect(_)
+            | Self::DisallowedTableFunction(_)
+            | Self::NoSuchCut { .. }
+            | Self::WriterPublishing
+            | Self::Late(_)
+            | Self::Store(StoreError::Engine(_)) => self.to_string(),
+            Self::AnchorNotReached { .. } | Self::AnchorDiverged { .. } => {
+                "the required --min-anchor is not in the log yet".to_owned()
+            }
+            Self::Profile(PlaneError::LivePathForbidden(_)) => {
+                "profile path is not allowed".to_owned()
+            }
+            Self::Profile(PlaneError::ChainTampered(_)) | Self::Log(_) => {
+                "witness log integrity check failed".to_owned()
+            }
+            Self::Profile(_) => "could not read profile witness log".to_owned(),
+            Self::Store(_) => "scoped Atlas view could not be assembled".to_owned(),
+        }
+    }
+
     /// Structured refusal evidence. Never discloses the raw log length for scoped callers.
     pub fn evidence(&self) -> JsonValue {
         match self {
@@ -249,8 +279,14 @@ impl QueryError {
                 held,
                 scoped: false,
             } => JsonValue::obj(vec![
-                ("wanted_seq", JsonValue::Int(*wanted as i64)),
-                ("held_seq", JsonValue::Int(*held as i64)),
+                (
+                    "wanted_seq",
+                    JsonValue::Int(i64::try_from(*wanted).unwrap_or(i64::MAX)),
+                ),
+                (
+                    "held_seq",
+                    JsonValue::Int(i64::try_from(*held).unwrap_or(i64::MAX)),
+                ),
             ]),
             _ => JsonValue::Null,
         }
@@ -320,82 +356,14 @@ pub(crate) fn is_pending_publication(err: &PlaneError) -> bool {
     )
 }
 
-fn check_allowed_table_functions(select: &SelectStatement) -> Result<(), QueryError> {
-    if let Some(with) = &select.with {
-        for cte in &with.ctes {
-            check_allowed_table_functions(&cte.query)?;
-        }
-    }
-    check_core_table_functions(&select.body.select)?;
-    for (_, core) in &select.body.compounds {
-        check_core_table_functions(core)?;
-    }
-    for term in &select.order_by {
-        check_expr_table_functions(&term.expr)?;
-    }
-    if let Some(limit) = &select.limit {
-        check_expr_table_functions(&limit.limit)?;
-        if let Some(offset) = &limit.offset {
-            check_expr_table_functions(offset)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_core_table_functions(core: &SelectCore) -> Result<(), QueryError> {
-    match core {
-        SelectCore::Select {
-            columns,
-            from,
-            where_clause,
-            group_by,
-            having,
-            windows,
-            ..
-        } => {
-            for col in columns {
-                if let ResultColumn::Expr { expr, .. } = col {
-                    check_expr_table_functions(expr)?;
-                }
-            }
-            if let Some(from) = from {
-                check_from_table_functions(from)?;
-            }
-            if let Some(expr) = where_clause {
-                check_expr_table_functions(expr)?;
-            }
-            for expr in group_by {
-                check_expr_table_functions(expr)?;
-            }
-            if let Some(expr) = having {
-                check_expr_table_functions(expr)?;
-            }
-            for win in windows {
-                check_window_table_functions(&win.spec)?;
-            }
-            Ok(())
-        }
-        SelectCore::Values(values) => {
-            for row in values.rows() {
-                for expr in row {
-                    check_expr_table_functions(expr)?;
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-fn check_from_table_functions(from: &FromClause) -> Result<(), QueryError> {
-    check_table_source_allowed(&from.source)?;
-    for join in &from.joins {
-        check_table_source_allowed(&join.table)?;
-        if let Some(JoinConstraint::On(expr)) = &join.constraint {
-            check_expr_table_functions(expr)?;
-        }
-    }
-    Ok(())
-}
+pub const MAX_SQL_BYTES: usize = 64 * 1024;
+/// The deepest expression that FrankenSQLite's parser takes, and how deep queries may stand inside
+/// each other.
+pub const MAX_AST_DEPTH: usize = fsqlite_types::limits::MAX_EXPR_DEPTH as usize;
+/// The stack of a thread that checks and runs a client's statement. The engine and the checks of
+/// `verify.rs` call themselves once a level, and [`MAX_AST_DEPTH`] levels do not fit on each thread
+/// that asks.
+pub(crate) const STACK: usize = 64 << 20;
 
 fn is_disallowed_bare_table_function(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -406,85 +374,85 @@ fn is_disallowed_bare_table_function(name: &str) -> bool {
         )
 }
 
-fn check_table_source_allowed(src: &TableOrSubquery) -> Result<(), QueryError> {
-    match src {
-        TableOrSubquery::Table { name, .. } => {
-            if is_disallowed_bare_table_function(&name.name) {
-                return Err(QueryError::DisallowedTableFunction(name.name.clone()));
-            }
-            Ok(())
+enum WalkNode<'a> {
+    Select(&'a SelectStatement),
+    Core(&'a SelectCore),
+    From(&'a FromClause),
+    Source(&'a TableOrSubquery),
+    Window(&'a WindowSpec),
+    Expr(&'a Expr),
+}
+
+/// How deep a node stands. `exprs` counts each expression once. The parser counts some forms
+/// differently, such as `NOT IN` or `LIMIT`, and has a limit of its own. It begins again in some
+/// places, such as a row value, a `FROM` or a `FILTER`, and `exprs` goes on there. It has no limit
+/// for queries in a `FROM` or a `WITH`, so those have a count of their own.
+#[derive(Clone, Copy, Default)]
+struct Depth {
+    exprs: usize,
+    queries: usize,
+}
+
+impl Depth {
+    /// The depth of `node`, which stands directly below `self`.
+    fn below(self, node: &WalkNode<'_>) -> Self {
+        match node {
+            WalkNode::Expr(_) => Self {
+                exprs: self.exprs + 1,
+                ..self
+            },
+            WalkNode::Select(_) | WalkNode::Source(TableOrSubquery::ParenJoin(_)) => Self {
+                queries: self.queries + 1,
+                ..self
+            },
+            _ => self,
         }
-        TableOrSubquery::Subquery { query, .. } => check_allowed_table_functions(query),
-        TableOrSubquery::TableFunction { name, args, .. } => {
-            let lower = name.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "json_each" | "json_tree") {
-                return Err(QueryError::DisallowedTableFunction(name.clone()));
-            }
-            for arg in args {
-                check_expr_table_functions(arg)?;
-            }
-            Ok(())
-        }
-        TableOrSubquery::ParenJoin(inner) => check_from_table_functions(inner),
     }
 }
 
-fn check_window_table_functions(spec: &WindowSpec) -> Result<(), QueryError> {
-    for expr in &spec.partition_by {
-        check_expr_table_functions(expr)?;
-    }
-    for term in &spec.order_by {
-        check_expr_table_functions(&term.expr)?;
-    }
-    if let Some(frame) = &spec.frame {
-        if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = &frame.start {
-            check_expr_table_functions(expr)?;
-        }
-        if let Some(FrameBound::Preceding(expr) | FrameBound::Following(expr)) = &frame.end {
-            check_expr_table_functions(expr)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_expr_table_functions(expr: &Expr) -> Result<(), QueryError> {
+fn push_expr_children<'a>(
+    expr: &'a Expr,
+    next_depth: Depth,
+    check_table_functions: bool,
+    stack: &mut Vec<(WalkNode<'a>, Depth)>,
+) -> Result<(), QueryError> {
     match expr {
         Expr::Literal(_, _)
         | Expr::BoundOuterValue { .. }
         | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => Ok(()),
+        | Expr::Placeholder(_, _) => {}
         Expr::BinaryOp { left, right, .. } => {
-            check_expr_table_functions(left)?;
-            check_expr_table_functions(right)
+            stack.push((WalkNode::Expr(right), next_depth));
+            stack.push((WalkNode::Expr(left), next_depth));
         }
         Expr::UnaryOp { expr, .. }
         | Expr::Cast { expr, .. }
         | Expr::Collate { expr, .. }
-        | Expr::IsNull { expr, .. } => check_expr_table_functions(expr),
+        | Expr::IsNull { expr, .. } => {
+            stack.push((WalkNode::Expr(expr), next_depth));
+        }
         Expr::Between {
             expr, low, high, ..
         } => {
-            check_expr_table_functions(expr)?;
-            check_expr_table_functions(low)?;
-            check_expr_table_functions(high)
+            stack.push((WalkNode::Expr(high), next_depth));
+            stack.push((WalkNode::Expr(low), next_depth));
+            stack.push((WalkNode::Expr(expr), next_depth));
         }
         Expr::In { expr, set, .. } => {
-            check_expr_table_functions(expr)?;
             match set {
                 InSet::List(xs) => {
-                    for x in xs {
-                        check_expr_table_functions(x)?;
+                    for x in xs.iter().rev() {
+                        stack.push((WalkNode::Expr(x), next_depth));
                     }
-                    Ok(())
                 }
-                InSet::Subquery(q) => check_allowed_table_functions(q),
+                InSet::Subquery(q) => stack.push((WalkNode::Select(q), next_depth)),
                 InSet::Table(name) => {
-                    if is_disallowed_bare_table_function(&name.name) {
+                    if check_table_functions && is_disallowed_bare_table_function(&name.name) {
                         return Err(QueryError::DisallowedTableFunction(name.name.clone()));
                     }
-                    Ok(())
                 }
             }
+            stack.push((WalkNode::Expr(expr), next_depth));
         }
         Expr::Like {
             expr,
@@ -492,12 +460,11 @@ fn check_expr_table_functions(expr: &Expr) -> Result<(), QueryError> {
             escape,
             ..
         } => {
-            check_expr_table_functions(expr)?;
-            check_expr_table_functions(pattern)?;
             if let Some(esc) = escape {
-                check_expr_table_functions(esc)?;
+                stack.push((WalkNode::Expr(esc), next_depth));
             }
-            Ok(())
+            stack.push((WalkNode::Expr(pattern), next_depth));
+            stack.push((WalkNode::Expr(expr), next_depth));
         }
         Expr::Case {
             operand,
@@ -505,20 +472,19 @@ fn check_expr_table_functions(expr: &Expr) -> Result<(), QueryError> {
             else_expr,
             ..
         } => {
-            if let Some(op) = operand {
-                check_expr_table_functions(op)?;
-            }
-            for (w, t) in whens {
-                check_expr_table_functions(w)?;
-                check_expr_table_functions(t)?;
-            }
             if let Some(el) = else_expr {
-                check_expr_table_functions(el)?;
+                stack.push((WalkNode::Expr(el), next_depth));
             }
-            Ok(())
+            for (w, t) in whens.iter().rev() {
+                stack.push((WalkNode::Expr(t), next_depth));
+                stack.push((WalkNode::Expr(w), next_depth));
+            }
+            if let Some(op) = operand {
+                stack.push((WalkNode::Expr(op), next_depth));
+            }
         }
         Expr::Exists { subquery, .. } | Expr::Subquery(subquery, _) => {
-            check_allowed_table_functions(subquery)
+            stack.push((WalkNode::Select(subquery), next_depth));
         }
         Expr::FunctionCall {
             args,
@@ -527,44 +493,189 @@ fn check_expr_table_functions(expr: &Expr) -> Result<(), QueryError> {
             over,
             ..
         } => {
-            if let FunctionArgs::List(xs) = args {
-                for x in xs {
-                    check_expr_table_functions(x)?;
-                }
-            }
-            for term in order_by {
-                check_expr_table_functions(&term.expr)?;
+            if let Some(w) = over {
+                stack.push((WalkNode::Window(w), next_depth));
             }
             if let Some(f) = filter {
-                check_expr_table_functions(f)?;
+                stack.push((WalkNode::Expr(f), next_depth));
             }
-            if let Some(w) = over {
-                check_window_table_functions(w)?;
+            for term in order_by.iter().rev() {
+                stack.push((WalkNode::Expr(&term.expr), next_depth));
             }
-            Ok(())
+            if let FunctionArgs::List(xs) = args {
+                for x in xs.iter().rev() {
+                    stack.push((WalkNode::Expr(x), next_depth));
+                }
+            }
         }
         Expr::Raise { message, .. } => {
             if let Some(m) = message {
-                check_expr_table_functions(m)?;
+                stack.push((WalkNode::Expr(m), next_depth));
             }
-            Ok(())
         }
         Expr::JsonAccess { expr, path, .. } => {
-            check_expr_table_functions(expr)?;
-            check_expr_table_functions(path)
+            stack.push((WalkNode::Expr(path), next_depth));
+            stack.push((WalkNode::Expr(expr), next_depth));
         }
         Expr::RowValue(xs, _) => {
-            for x in xs {
-                check_expr_table_functions(x)?;
+            for x in xs.iter().rev() {
+                stack.push((WalkNode::Expr(x), next_depth));
             }
-            Ok(())
         }
     }
+    Ok(())
 }
 
-/// Parses `sql` and returns its AST iff it is exactly one `SELECT` (`WITH` and `VALUES` included)
-/// with no disallowed table functions (`pragma_*`, etc.).
+fn walk_select_ast(
+    select: &SelectStatement,
+    check_table_functions: bool,
+) -> Result<(), QueryError> {
+    let mut stack = vec![(WalkNode::Select(select), Depth::default())];
+    while let Some((node, above)) = stack.pop() {
+        let next = above.below(&node);
+        if next.exprs.max(next.queries) > MAX_AST_DEPTH {
+            return Err(QueryError::Usage(format!(
+                "SQL nesting depth exceeds maximum of {MAX_AST_DEPTH}"
+            )));
+        }
+        match node {
+            WalkNode::Select(s) => {
+                if let Some(limit) = &s.limit {
+                    if let Some(offset) = &limit.offset {
+                        stack.push((WalkNode::Expr(offset), next));
+                    }
+                    stack.push((WalkNode::Expr(&limit.limit), next));
+                }
+                for term in s.order_by.iter().rev() {
+                    stack.push((WalkNode::Expr(&term.expr), next));
+                }
+                for (_, core) in s.body.compounds.iter().rev() {
+                    stack.push((WalkNode::Core(core), next));
+                }
+                stack.push((WalkNode::Core(&s.body.select), next));
+                if let Some(with) = &s.with {
+                    for cte in with.ctes.iter().rev() {
+                        stack.push((WalkNode::Select(&cte.query), next));
+                    }
+                }
+            }
+            WalkNode::Core(core) => match core {
+                SelectCore::Select {
+                    columns,
+                    from,
+                    where_clause,
+                    group_by,
+                    having,
+                    windows,
+                    ..
+                } => {
+                    for win in windows.iter().rev() {
+                        stack.push((WalkNode::Window(&win.spec), next));
+                    }
+                    if let Some(expr) = having {
+                        stack.push((WalkNode::Expr(expr), next));
+                    }
+                    for expr in group_by.iter().rev() {
+                        stack.push((WalkNode::Expr(expr), next));
+                    }
+                    if let Some(expr) = where_clause {
+                        stack.push((WalkNode::Expr(expr), next));
+                    }
+                    if let Some(from) = from {
+                        stack.push((WalkNode::From(from), next));
+                    }
+                    for col in columns.iter().rev() {
+                        if let ResultColumn::Expr { expr, .. } = col {
+                            stack.push((WalkNode::Expr(expr), next));
+                        }
+                    }
+                }
+                SelectCore::Values(values) => {
+                    for row in values.rows().iter().rev() {
+                        for expr in row.iter().rev() {
+                            stack.push((WalkNode::Expr(expr), next));
+                        }
+                    }
+                }
+            },
+            WalkNode::From(from) => {
+                for join in from.joins.iter().rev() {
+                    if let Some(JoinConstraint::On(expr)) = &join.constraint {
+                        stack.push((WalkNode::Expr(expr), next));
+                    }
+                    stack.push((WalkNode::Source(&join.table), next));
+                }
+                stack.push((WalkNode::Source(&from.source), next));
+            }
+            WalkNode::Source(src) => match src {
+                TableOrSubquery::Table { name, .. } => {
+                    if check_table_functions && is_disallowed_bare_table_function(&name.name) {
+                        return Err(QueryError::DisallowedTableFunction(name.name.clone()));
+                    }
+                }
+                TableOrSubquery::Subquery { query, .. } => {
+                    stack.push((WalkNode::Select(query), next));
+                }
+                TableOrSubquery::TableFunction { name, args, .. } => {
+                    if check_table_functions {
+                        let lower = name.to_ascii_lowercase();
+                        if !matches!(lower.as_str(), "json_each" | "json_tree") {
+                            return Err(QueryError::DisallowedTableFunction(name.clone()));
+                        }
+                    }
+                    for arg in args.iter().rev() {
+                        stack.push((WalkNode::Expr(arg), next));
+                    }
+                }
+                TableOrSubquery::ParenJoin(inner) => {
+                    stack.push((WalkNode::From(inner), next));
+                }
+            },
+            WalkNode::Window(spec) => {
+                if let Some(frame) = &spec.frame {
+                    if let Some(FrameBound::Preceding(expr) | FrameBound::Following(expr)) =
+                        &frame.end
+                    {
+                        stack.push((WalkNode::Expr(expr), next));
+                    }
+                    if let FrameBound::Preceding(expr) | FrameBound::Following(expr) = &frame.start
+                    {
+                        stack.push((WalkNode::Expr(expr), next));
+                    }
+                }
+                for term in spec.order_by.iter().rev() {
+                    stack.push((WalkNode::Expr(&term.expr), next));
+                }
+                for expr in spec.partition_by.iter().rev() {
+                    stack.push((WalkNode::Expr(expr), next));
+                }
+            }
+            WalkNode::Expr(expr) => {
+                push_expr_children(expr, next, check_table_functions, &mut stack)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_allowed_table_functions(select: &SelectStatement) -> Result<(), QueryError> {
+    walk_select_ast(select, true)
+}
+
+/// Checks iteratively (with O(1) native stack) that `select` stays within [`MAX_AST_DEPTH`].
+pub(crate) fn check_select_depth(select: &SelectStatement) -> Result<(), usize> {
+    walk_select_ast(select, false).map_err(|_| MAX_AST_DEPTH)
+}
+
+/// Parses `sql` and returns its AST iff it is within [`MAX_SQL_BYTES`] and [`MAX_AST_DEPTH`] and
+/// is exactly one `SELECT` (`WITH` and `VALUES` included) with no disallowed table functions
+/// (`pragma_*`, etc.).
 pub(crate) fn parse_select(sql: &str) -> Result<SelectStatement, QueryError> {
+    if sql.len() > MAX_SQL_BYTES {
+        return Err(QueryError::Usage(format!(
+            "SQL exceeds maximum size of {MAX_SQL_BYTES} bytes"
+        )));
+    }
     if sql.contains('\0') {
         // The engine stops reading there, and so it would not run what was checked here.
         return Err(QueryError::Syntax("it holds a NUL character".to_owned()));
@@ -693,14 +804,13 @@ pub(crate) fn size(value: &SqliteValue) -> usize {
 }
 
 pub(crate) fn open_profile_jail(profile: &Path) -> Result<ProfileJail, QueryError> {
-    // The plane makes a profile that is not there and repairs the rights of one that is. A question
-    // must change neither.
-    let found = fs::metadata(profile).map(|m| (m.is_dir(), m.permissions().mode() & 0o777));
-    if !matches!(found, Ok((true, 0o700))) || !profile.join(WITNESS_FILE).is_file() {
+    // A question makes no profile and changes no rights, so one that nobody can write is as good.
+    let found = fs::metadata(profile).map(|m| (m.is_dir(), m.permissions().mode() & 0o077));
+    if !matches!(found, Ok((true, 0))) || !profile.join(WITNESS_FILE).is_file() {
         let why = format!("{} is no profile of the hosted plane", profile.display());
         return Err(QueryError::Usage(why));
     }
-    ProfileJail::open(profile).map_err(QueryError::Profile)
+    ProfileJail::open_existing(profile).map_err(QueryError::Profile)
 }
 
 fn load_records_unscoped(
@@ -813,8 +923,15 @@ fn load_scoped_store(
                 }
                 MinAnchor::Operation(reference) => {
                     let full = project_records(&records)?;
-                    let end = end_of_operation(&full, scope, reference);
-                    end.map_err(QueryError::Store)?.map(|seq| (full, seq))
+                    let end = end_of_operation(&full, scope, reference).map_err(|err| {
+                        QueryError::Store(match err {
+                            StoreError::Engine(why) => {
+                                StoreError::Unusable(format!("operation lookup failed: {why}"))
+                            }
+                            other => other,
+                        })
+                    })?;
+                    end.map(|seq| (full, seq))
                 }
             };
             if let Some((full, seq)) = found {
@@ -835,6 +952,25 @@ fn load_scoped_store(
     }
 }
 
+fn map_projection_store_error(from: &Cut, steps: &[Step], err: StoreError) -> QueryError {
+    match err {
+        StoreError::Missed { seq, rows } => QueryError::Log(ProjectError::Invalid {
+            seq,
+            why: format!("record {seq} is about one row, and {rows} fit it"),
+        }),
+        StoreError::Engine(engine) => {
+            let seq = steps
+                .first()
+                .map_or(from.seq.saturating_add(1), |s| s.cut.seq);
+            QueryError::Log(ProjectError::Invalid {
+                seq,
+                why: format!("FrankenSQLite: {engine}"),
+            })
+        }
+        other => QueryError::Store(other),
+    }
+}
+
 pub(crate) fn project_records(records: &[WitnessRecord]) -> Result<Store, QueryError> {
     let mut store = Store::new(&hosted::SCHEMA).map_err(QueryError::Store)?;
     let mut projector = hosted::Projector::new();
@@ -843,7 +979,7 @@ pub(crate) fn project_records(records: &[WitnessRecord]) -> Result<Store, QueryE
         let steps = projector.project(batch).map_err(QueryError::Log)?;
         store
             .apply(&from, &steps, |_, _| {})
-            .map_err(QueryError::Store)?;
+            .map_err(|err| map_projection_store_error(&from, &steps, err))?;
     }
     store.verify(projector.cut()).map_err(QueryError::Store)?;
     Ok(store)
@@ -877,6 +1013,9 @@ fn map_assemble_error(err: AssembleError) -> QueryError {
             held: 0,
             scoped: true,
         },
+        AssembleError::Store(StoreError::Engine(err)) => QueryError::Store(StoreError::Unusable(
+            format!("scoped assembly failed: {err}"),
+        )),
         AssembleError::Store(err) => QueryError::Store(err),
     }
 }
@@ -918,9 +1057,19 @@ impl Question {
         ) = (
             None, None, None, None, None, None, None, None, None, false, None,
         );
+        let mut after_double_dash = false;
         let mut args = args.iter();
         while let Some(arg) = args.next() {
-            let Some(flag) = arg.strip_prefix("--") else {
+            if !after_double_dash && arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            let flag = if after_double_dash || arg.bytes().any(|b| b.is_ascii_whitespace()) {
+                None
+            } else {
+                arg.strip_prefix("--")
+            };
+            let Some(flag) = flag else {
                 if sql.replace(arg.clone()).is_some() {
                     return Err(usage("the SQL has to be one argument".to_owned()));
                 }
@@ -1114,8 +1263,31 @@ impl Question {
     }
 }
 
+/// Runs `work` on a thread of its own with [`STACK`], and waits for it. A panic goes on here.
+pub(crate) fn on_deep_stack<T: Send>(work: impl FnOnce() -> T + Send) -> Result<T, QueryError> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("atlas-query".to_owned())
+            .stack_size(STACK)
+            .spawn_scoped(scope, work)
+            .map_err(|error| {
+                QueryError::Store(StoreError::Unusable(format!("no thread: {error}")))
+            })?;
+        Ok(thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
 /// The reply to `atlasd query ARGS`, in the one shape of all replies (plan Appendix D.1).
 pub fn command(args: &[String]) -> JsonValue {
+    on_deep_stack(|| ask(args)).unwrap_or_else(|error| {
+        let meta = meta(reply::ERROR_SCHEMA, None, None);
+        reply::refusal(meta, error.code(), &error.to_string(), error.evidence())
+    })
+}
+
+fn ask(args: &[String]) -> JsonValue {
     let question = match Question::read(args) {
         Ok(question) => question,
         Err(error) => {
@@ -1133,11 +1305,14 @@ pub fn command(args: &[String]) -> JsonValue {
             data(answer),
         ),
         Err(error) => {
-            let m = match &question.scope {
-                Some(scope) => scoped_meta(reply::ERROR_SCHEMA, scope, None, None),
-                None => meta(reply::ERROR_SCHEMA, None, None),
+            let (m, msg) = match &question.scope {
+                Some(scope) => (
+                    scoped_meta(reply::ERROR_SCHEMA, scope, None, None),
+                    error.scoped_message(),
+                ),
+                None => (meta(reply::ERROR_SCHEMA, None, None), error.to_string()),
             };
-            reply::refusal(m, error.code(), &error.to_string(), error.evidence())
+            reply::refusal(m, error.code(), &msg, error.evidence())
         }
     }
 }

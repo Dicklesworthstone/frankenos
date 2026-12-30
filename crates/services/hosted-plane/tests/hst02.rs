@@ -3214,12 +3214,12 @@ fn fos_7gco_operational_workspace_workflow() {
         with(args, "final_turn_reserve", reserve)
     };
     for agent in [alpha, beta] {
-        plane.done("operator", "workspace.budget.carve", carve(agent, 60, 10));
+        plane.done(agent, "workspace.budget.carve", carve(agent, 60, 10));
     }
     let more = carve("agent-gamma", 10, 0);
     plane.refused(
         "BUDGET_EXCEEDED",
-        "operator",
+        "agent-gamma",
         "workspace.budget.carve",
         more,
     );
@@ -3296,14 +3296,19 @@ fn fos_7gco_operational_workspace_workflow() {
     // An undo out of order is refused, and one of a file that somebody else changed.
     let of_alpha = text_args(&[("agent", alpha)]);
     plane.refused("UNDO_ORDER_CONFLICT", alpha, "workspace.undo", of_alpha);
+    // Nobody is asked to approve one that a lease forbids. The holder itself does not undo what
+    // somebody changed by hand after it, and then none of its files.
     fs::write(ws.join(app), "human out-of-band edit\n").unwrap();
+    plane.refused("LEASE_CONFLICT", "operator", "workspace.undo", no_args());
+    let of_beta = text_args(&[("agent", beta)]);
     plane.refused(
         "EXTERNAL_MODIFICATION_CONFLICT",
-        "operator",
+        beta,
         "workspace.undo",
-        no_args(),
+        of_beta,
     );
     assert_eq!(read(app), "human out-of-band edit\n");
+    assert_eq!(read(note), text);
     fs::write(ws.join(app), v2).unwrap();
 
     // The view that is built again from the log is the same (`FOS-INV-15`).

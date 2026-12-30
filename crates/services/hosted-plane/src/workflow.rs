@@ -2422,8 +2422,10 @@ pub fn workspace_budget_carve<'a>(
     cleanup_reserve: u64,
     final_turn_reserve: u64,
 ) -> Result<JsonValue, WorkflowError> {
-    carve_in(
-        &mut WorkspaceWriter::new(profile.into(), workspace_root),
+    workspace_budget_carve_by(
+        profile,
+        workspace_root,
+        "operator",
         agent,
         amount,
         cleanup_reserve,
@@ -2431,13 +2433,70 @@ pub fn workspace_budget_carve<'a>(
     )
 }
 
-fn carve_in(
-    writer: &mut WorkspaceWriter<'_, '_>,
+/// Register an agent and carve a bounded child budget, recording `actor` as the
+/// Witness principal that initiated the carve.
+pub(crate) fn workspace_budget_carve_by<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
+    workspace_root: &Path,
+    actor: &str,
     agent: &str,
     amount: u64,
     cleanup_reserve: u64,
     final_turn_reserve: u64,
 ) -> Result<JsonValue, WorkflowError> {
+    carve_in(
+        &mut WorkspaceWriter::new(profile.into(), workspace_root),
+        actor,
+        agent,
+        amount,
+        cleanup_reserve,
+        final_turn_reserve,
+    )
+}
+
+/// What `workspace.budget.carve` would do now, binding `agent`, `amount`, and both
+/// reserves so an approval for one carve cannot be applied to another.
+pub(crate) fn budget_carve_effect(
+    workspace: &WorkspaceProjection,
+    agent: &str,
+    amount: u64,
+    cleanup_reserve: u64,
+    final_turn_reserve: u64,
+) -> Result<Effect, WorkflowError> {
+    validate_agent_name(agent)?;
+    check_witness_u64(amount, "amount")?;
+    check_witness_u64(cleanup_reserve, "cleanup_reserve")?;
+    check_witness_u64(final_turn_reserve, "final_turn_reserve")?;
+    let _ = BudgetLedger::new(amount, cleanup_reserve, final_turn_reserve).map_err(budget_err)?;
+    let mut root_probe = workspace.root_budget.clone().ok_or_else(|| {
+        WorkflowError::new(
+            "WORKSPACE_NOT_INITIALIZED",
+            "missing root budget",
+            JsonValue::Null,
+        )
+    })?;
+    let _ = root_probe.carve_child(agent, amount).map_err(budget_err)?;
+    Ok(Effect {
+        method: "workspace.budget.carve".into(),
+        target: agent.to_owned(),
+        details: JsonValue::obj(vec![
+            ("agent", JsonValue::str_val(agent)),
+            ("amount", JsonValue::from(amount)),
+            ("cleanup_reserve", JsonValue::from(cleanup_reserve)),
+            ("final_turn_reserve", JsonValue::from(final_turn_reserve)),
+        ]),
+    })
+}
+
+fn carve_in(
+    writer: &mut WorkspaceWriter<'_, '_>,
+    actor: &str,
+    agent: &str,
+    amount: u64,
+    cleanup_reserve: u64,
+    final_turn_reserve: u64,
+) -> Result<JsonValue, WorkflowError> {
+    // `actor` is any principal, also one with a name that no agent of a workspace can have.
     validate_agent_name(agent)?;
     check_witness_u64(amount, "amount")?;
     check_witness_u64(cleanup_reserve, "cleanup_reserve")?;
@@ -2489,7 +2548,7 @@ fn carve_in(
     witness
         .append(
             &op_id,
-            "operator",
+            actor,
             WitnessKind::OpIntent,
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("budget.carve")),
@@ -2501,7 +2560,7 @@ fn carve_in(
     let rec = witness
         .append(
             &op_id,
-            "operator",
+            actor,
             WitnessKind::OpCommit,
             JsonValue::obj(vec![
                 ("method", JsonValue::str_val("budget.carve")),
@@ -2755,8 +2814,22 @@ fn overridden_leases<'p>(
     paths: impl IntoIterator<Item = &'p str>,
     force: bool,
 ) -> Result<JsonValue, WorkflowError> {
+    overridden_leases_authored(
+        leases,
+        agent,
+        paths.into_iter().map(|path| (path, author)),
+        force,
+    )
+}
+
+fn overridden_leases_authored<'p>(
+    leases: &LeaseView<'_>,
+    agent: &str,
+    paths: impl IntoIterator<Item = (&'p str, &'p str)>,
+    force: bool,
+) -> Result<JsonValue, WorkflowError> {
     let mut named = BTreeMap::new();
-    for path in paths {
+    for (path, author) in paths {
         let others = leases.against(agent, path)?;
         if let (Some(nearest), false) = (others.last(), force) {
             return Err(lease_conflict(path, author, nearest));
@@ -4207,11 +4280,11 @@ fn undo_in(
             return Err(WorkflowError::new(
                 "UNDO_ORDER_CONFLICT",
                 format!(
-                    "cannot undo `{}` on `{}` while later edit `{}` by `{}` remains active",
-                    target.op_id, target.path, blocker.op_id, blocker.agent
+                    "cannot undo `{}` while later edit `{}` by `{}` remains active. `evidence.path` names the file",
+                    target.op_id, blocker.op_id, blocker.agent
                 ),
                 JsonValue::obj(vec![
-                    ("path", JsonValue::str_val(&target.path)),
+                    ("path", reply::untrusted(&target.path, &target.agent)),
                     ("target_op_id", JsonValue::str_val(&target.op_id)),
                     ("blocking_op_id", JsonValue::str_val(&blocker.op_id)),
                     ("blocking_agent", JsonValue::str_val(&blocker.agent)),
@@ -4234,7 +4307,13 @@ fn undo_in(
     let mut checked_paths: BTreeSet<String> = BTreeSet::new();
     let mut plan: Vec<PlannedRestore> = Vec::with_capacity(targets.len());
     for edit in targets {
-        let (_norm, phys_path) = ws.resolve_rel(&edit.path)?;
+        let (_norm, phys_path) = ws.resolve_rel(&edit.path).map_err(|e| {
+            WorkflowError::new(
+                e.code,
+                "a target of undo has no place in the workspace. `evidence.path` names it",
+                JsonValue::obj(vec![("path", reply::untrusted(&edit.path, &edit.agent))]),
+            )
+        })?;
         if !force && checked_paths.insert(edit.path.clone()) {
             if edit.post_digest == "absent" {
                 if let Ok(meta) = fs::symlink_metadata(&phys_path) {
@@ -4246,12 +4325,9 @@ fn undo_in(
                     if !cleared_by_prior_undo {
                         return Err(WorkflowError::new(
                             "EXTERNAL_MODIFICATION_CONFLICT",
-                            format!(
-                                "file `{}` reappeared on disk after recorded removal",
-                                edit.path
-                            ),
+                            "a file reappeared on disk after recorded removal. `evidence.path` names it",
                             JsonValue::obj(vec![
-                                ("path", JsonValue::str_val(&edit.path)),
+                                ("path", reply::untrusted(&edit.path, &edit.agent)),
                                 ("expected_digest", JsonValue::str_val("absent")),
                             ]),
                         ));
@@ -4263,19 +4339,22 @@ fn undo_in(
                     Err(RegularReadError::NotRegular(_)) => {
                         return Err(WorkflowError::new(
                             "WORKSPACE_ESCAPE_REFUSED",
-                            format!("file `{}` is not a regular file before undo", edit.path),
-                            JsonValue::obj(vec![("path", JsonValue::str_val(&edit.path))]),
+                            "a target is not a regular file before undo. `evidence.path` names it",
+                            JsonValue::obj(vec![(
+                                "path",
+                                reply::untrusted(&edit.path, &edit.agent),
+                            )]),
                         ));
                     }
                     Err(RegularReadError::Io(_)) => {
                         return Err(WorkflowError::new(
                             "EXTERNAL_MODIFICATION_CONFLICT",
                             format!(
-                                "file `{}` missing on disk before undo (expected {})",
-                                edit.path, edit.post_digest
+                                "a file is missing on disk before undo (expected {}). `evidence.path` names it",
+                                edit.post_digest
                             ),
                             JsonValue::obj(vec![
-                                ("path", JsonValue::str_val(&edit.path)),
+                                ("path", reply::untrusted(&edit.path, &edit.agent)),
                                 ("expected_digest", JsonValue::str_val(&edit.post_digest)),
                             ]),
                         ));
@@ -4286,11 +4365,11 @@ fn undo_in(
                     return Err(WorkflowError::new(
                         "EXTERNAL_MODIFICATION_CONFLICT",
                         format!(
-                            "file `{}` was modified outside the hosted plane (expected {}, observed {})",
-                            edit.path, edit.post_digest, observed
+                            "a file was modified outside the hosted plane (expected {}, observed {}). `evidence.path` names it",
+                            edit.post_digest, observed
                         ),
                         JsonValue::obj(vec![
-                            ("path", JsonValue::str_val(&edit.path)),
+                            ("path", reply::untrusted(&edit.path, &edit.agent)),
                             ("expected_digest", JsonValue::str_val(&edit.post_digest)),
                             ("observed_digest", JsonValue::str_val(&observed)),
                         ]),
@@ -4324,10 +4403,13 @@ fn undo_in(
     }
 
     let leases = LeaseView::new(&proj.active_leases, Some(&ws), now);
-    let paths = || plan.iter().map(|step| step.edit.path.as_str());
-    let overridden = overridden_leases(&leases, actor, actor, paths(), force)?;
+    let authored = || {
+        plan.iter()
+            .map(|step| (step.edit.path.as_str(), step.edit.agent.as_str()))
+    };
+    let overridden = overridden_leases_authored(&leases, actor, authored(), force)?;
     // Before the first file changes, because a change gives its name a new file.
-    let against = paths().map(|path| overridden_leases(&leases, actor, actor, [path], true));
+    let against = authored().map(|pair| overridden_leases_authored(&leases, actor, [pair], true));
     let against = against.collect::<Result<Vec<JsonValue>, WorkflowError>>()?;
 
     let mut undo_op_ids = Vec::with_capacity(plan.len());
@@ -4839,7 +4921,15 @@ pub(crate) fn live_swarm(
             ]),
         )
         .map_err(|_| swarm_unknown(None, 0))?;
-    let steps = swarm_steps(&mut writer, run_id, &names, &files, budget as u64, epoch);
+    let steps = swarm_steps(
+        &mut writer,
+        actor,
+        run_id,
+        &names,
+        &files,
+        budget as u64,
+        epoch,
+    );
     let result = steps.and_then(|()| {
         if undo {
             undo_in(&mut writer, actor, None, Some(before), false)?;
@@ -4869,6 +4959,7 @@ pub(crate) fn live_swarm(
 
 fn swarm_steps(
     writer: &mut WorkspaceWriter<'_, '_>,
+    actor: &str,
     run_id: &str,
     agents: &[String],
     files: &[String],
@@ -4876,7 +4967,7 @@ fn swarm_steps(
     epoch: u64,
 ) -> Result<(), WorkflowError> {
     for name in agents {
-        carve_in(writer, name, budget, 1, 1)?;
+        carve_in(writer, actor, name, budget, 1, 1)?;
     }
     let shared = &files[0];
     let token = |reply: JsonValue| {
@@ -5459,13 +5550,60 @@ pub(crate) fn workspace_fork_from(
 }
 
 /// Apply a guarded, budgeted, Witness-audited edit strictly inside an isolated candidate fork
-/// branch without touching the primary workspace.
+/// branch without touching the primary workspace. Only the branch owner or the operator may edit.
 #[allow(clippy::too_many_arguments)]
 pub fn workspace_fork_edit(
     profile: WorkspaceProfile<'_>,
     workspace_root: &Path,
     branch: &str,
     agent: &str,
+    rel_path: &str,
+    new_bytes: &[u8],
+    cost: u64,
+) -> Result<JsonValue, WorkflowError> {
+    workspace_fork_edit_inner(
+        profile,
+        workspace_root,
+        branch,
+        agent,
+        agent == "operator",
+        rel_path,
+        new_bytes,
+        cost,
+    )
+}
+
+/// Server entry for `workspace.fork.edit`: derives operator authority from `caller.operator`
+/// rather than trusting a self-chosen principal name over an agent socket.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn workspace_fork_edit_for(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    branch: &str,
+    caller: &Caller,
+    rel_path: &str,
+    new_bytes: &[u8],
+    cost: u64,
+) -> Result<JsonValue, WorkflowError> {
+    workspace_fork_edit_inner(
+        profile,
+        workspace_root,
+        branch,
+        &caller.principal,
+        caller.operator,
+        rel_path,
+        new_bytes,
+        cost,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn workspace_fork_edit_inner(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    branch: &str,
+    agent: &str,
+    is_operator: bool,
     rel_path: &str,
     new_bytes: &[u8],
     cost: u64,
@@ -5496,6 +5634,20 @@ pub fn workspace_fork_edit(
             JsonValue::obj(vec![("branch", JsonValue::str_val(branch))]),
         ));
     };
+    if br.agent != agent && !is_operator {
+        return Err(WorkflowError::new(
+            "PERMISSION_DENIED",
+            format!(
+                "fork branch `{branch}` belongs to `{}`; only its owner or the operator may edit it",
+                br.agent
+            ),
+            JsonValue::obj(vec![
+                ("branch", JsonValue::str_val(branch)),
+                ("owner", JsonValue::str_val(&br.agent)),
+                ("caller", JsonValue::str_val(agent)),
+            ]),
+        ));
+    }
     if br.status != BranchStatus::Active {
         return Err(WorkflowError::new(
             "BRANCH_NOT_ACTIVE",
@@ -5948,13 +6100,25 @@ fn named_changes(mut files: Vec<JsonValue>) -> Vec<(&'static str, JsonValue)> {
     ]
 }
 
-/// What an undo would take back now.
+/// What an undo would take back now, including the live leases of other agents
+/// that a forced undo would override. Without `force`, any live conflicting lease
+/// refuses here just as execution does.
 pub(crate) fn undo_effect(
     workspace: &WorkspaceProjection,
+    workspace_root: Option<&Path>,
+    actor: &str,
     agent: Option<&str>,
     to_seq: Option<u64>,
     force: bool,
-) -> Effect {
+    now_ms: u64,
+) -> Result<Effect, WorkflowError> {
+    let ws = workspace_root.map(WorkspaceJail::open).transpose()?;
+    let leases = LeaseView::new(&workspace.active_leases, ws.as_ref(), now_ms);
+    let to_undo: Vec<&CommittedEdit> = workspace.edits_to_undo(agent, to_seq).collect();
+    let authored = to_undo
+        .iter()
+        .map(|edit| (edit.path.as_str(), edit.agent.as_str()));
+    let overridden = overridden_leases_authored(&leases, actor, authored, force)?;
     let row = |edit: &CommittedEdit| {
         JsonValue::obj(vec![
             ("path", JsonValue::str_val(&edit.path)),
@@ -5962,14 +6126,16 @@ pub(crate) fn undo_effect(
             ("edit", JsonValue::str_val(&edit.op_id)),
         ])
     };
-    let edits = workspace.edits_to_undo(agent, to_seq).map(row);
-    let mut details = named_changes(edits.collect());
-    details.push(("force", JsonValue::Bool(force)));
-    Effect {
+    let mut details = named_changes(to_undo.into_iter().map(row).collect());
+    details.extend([
+        ("force", JsonValue::Bool(force)),
+        ("overridden_leases", overridden),
+    ]);
+    Ok(Effect {
         method: "workspace.undo".into(),
         target: agent.unwrap_or("every agent").into(),
         details: JsonValue::obj(details),
-    }
+    })
 }
 
 /// What a compaction makes the workspace forget now: the keys, whose edits nobody can then
@@ -7072,7 +7238,7 @@ mod tests {
         let files = swarm_files("sw-late", 2);
         let names = vec!["sw-late-agent-1".to_string(), "sw-late-agent-2".to_string()];
         let mut writer = WorkspaceWriter::new(WorkspaceProfile::offline(&root), &ws);
-        let err = swarm_steps(&mut writer, "sw-late", &names, &files, 10, 0)
+        let err = swarm_steps(&mut writer, "ann", "sw-late", &names, &files, 10, 0)
             .expect_err("protected agent-2 file must refuse edit");
         assert_eq!(err.code, "EXFIL_REFUSED");
         let records = writer.stores().unwrap().1.records().to_vec();
@@ -7092,7 +7258,7 @@ mod tests {
         let inv_files = swarm_files("sw-inv", 2);
         let mut w_inv = WorkspaceWriter::new(WorkspaceProfile::offline(&root), &ws);
         fail_after(3, &[View]);
-        let inv_err = swarm_steps(&mut w_inv, "sw-inv", &inv_names, &inv_files, 10, 0)
+        let inv_err = swarm_steps(&mut w_inv, "ann", "sw-inv", &inv_names, &inv_files, 10, 0)
             .expect_err("non-conflict error during contention check must trip invariant guard");
         let inv_hit = all_failed();
         fail(&[]);

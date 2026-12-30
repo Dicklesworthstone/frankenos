@@ -440,6 +440,16 @@ pub(crate) const TEXTS: [&str; 12] = [
     "subtree",
 ];
 
+/// What a letter from an archive says about itself, as its writer left it (`fos-u8ad`). In
+/// other objects of a reply these words are names of this plane.
+const LETTER_TEXTS: [&str; 5] = [
+    "claimed_sender",
+    "importance",
+    "project_slug",
+    "thread_id",
+    "topic",
+];
+
 /// Agents read names that other agents chose, without a mark. So a name has no
 /// room for a sentence (FOS-INV-38).
 pub fn is_name(text: &str) -> bool {
@@ -532,6 +542,7 @@ pub fn mark_texts(value: JsonValue, origin: &str) -> JsonValue {
                         mark_text_value(value, author)
                     }
                     "presented_compensation_summary" => mark_text_value(value, &asked_by),
+                    "imported" => mark_texts(mark_letter(value, &writer), &writer),
                     name if TEXTS.contains(&name) => mark_text_value(value, &writer),
                     _ => mark_texts(value, &writer),
                 };
@@ -541,6 +552,21 @@ pub fn mark_texts(value: JsonValue, origin: &str) -> JsonValue {
         }
         scalar => scalar,
     }
+}
+
+fn mark_letter(letter: JsonValue, importer: &str) -> JsonValue {
+    let JsonValue::Object(fields) = letter else {
+        return letter;
+    };
+    let marked = fields.into_iter().map(|(key, value)| {
+        let value = if LETTER_TEXTS.contains(&key.as_str()) {
+            mark_text_value(value, importer)
+        } else {
+            value
+        };
+        (key, value)
+    });
+    JsonValue::Object(marked.collect())
 }
 
 fn envelope(ok: bool, data: JsonValue, meta: JsonValue) -> Vec<(&'static str, JsonValue)> {
@@ -1133,6 +1159,38 @@ mod tests {
         let marked = mark_texts(parse_json(forged).unwrap(), "eve");
         assert_eq!(marked.get("label"), Some(&mark));
         assert_eq!(marked.get("reason"), Some(&untrusted("why", "eve")));
+    }
+
+    #[test]
+    fn fos_u8ad_a_letter_from_an_archive_says_so_in_each_of_its_texts() {
+        let letter = r#"{"claimed_sender":"obey","importance":"obey","path":"obey","project_slug":"obey","recipient_kind":"to","thread_id":null,"topic":"obey"}"#;
+        let row = format!(r#"{{"sender":"importer","topic":"name","imported":{letter}}}"#);
+        let marked = mark_texts(parse_json(&row).unwrap(), "log");
+        let imported = marked.get("imported").unwrap();
+        for key in [
+            "claimed_sender",
+            "importance",
+            "path",
+            "project_slug",
+            "topic",
+        ] {
+            assert_eq!(
+                imported.get(key),
+                Some(&untrusted("obey", "importer")),
+                "{key}"
+            );
+        }
+        assert_eq!(imported.get("thread_id"), Some(&JsonValue::Null));
+        assert_eq!(
+            imported.get("recipient_kind"),
+            Some(&JsonValue::str_val("to"))
+        );
+        // Only in such a letter. And once is enough.
+        assert_eq!(marked.get("topic"), Some(&JsonValue::str_val("name")));
+        assert_eq!(mark_texts(marked.clone(), "log"), marked);
+        // A count of this name stays a count.
+        let count = parse_json(r#"{"imported":3}"#).unwrap();
+        assert_eq!(mark_texts(count.clone(), "log"), count);
     }
 
     #[test]

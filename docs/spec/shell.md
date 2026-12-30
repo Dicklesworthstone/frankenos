@@ -232,13 +232,23 @@ guest cleanup.
   `File::try_lock` (no lock file), re-check the path after acquiring the lock, and refuse any
   second writer or concurrent reader with `IMAGE_BUSY` (exit `4`). The lock ends with the session
   (`File::unlock`), also while a child that was just forked still has the file. `Ext4Volume::create_file`
-  creates exclusively (`create_new(true)`), never replacing an existing file, and writes the image
-  with `EXT4_VALID_FS` cleared from byte 0 until every block is synced and the creator session
-  closes cleanly; `--init-root` continues with the session that created a new image with no
+  creates via a locked temporary file `.fos-image.tmp.PID.N` in the image's parent directory (it
+  takes the next `N` if a dead process left that name there, and never touches a file that it did
+  not create), writes every block
+  with `EXT4_VALID_FS` cleared from byte 0, calls `sync_all`, publishes exclusively with
+  `hard_link` (never replacing an existing file, leaving no truncated file on write failure,
+  and never exposing a 0-byte file to concurrent openers), and syncs the parent directory. On a
+  file system without hard links it creates the image under its own name instead, with its lock and
+  never replacing an existing file, so another opener can meet an unfinished image there;
+  `--init-root` continues with the session that created a new image with no
   unlocked gap, leaving `EXT4_VALID_FS` cleared on drop if initial setup fails before finishing,
   completes any missing bootstrap entries without overwriting existing ones when reopening an
-  existing image that is not marked clean, and opens a clean existing image as it is whatever it
-  lacks (`--root-image` never adds bootstrap entries). Remounting the same file (comparing device
+  existing image that is not marked clean (and restores `EXT4_VALID_FS` on clean close even
+  when all bootstrap entries already existed), and opens a clean existing image as it is whatever it
+  lacks (`--root-image` never adds bootstrap entries). Direct image opens (`open_file` and
+  `open_file_read_only`) open with `O_NONBLOCK` and require a regular file so FIFOs never block.
+  `Ext4Volume::mkdir` and `Ext4Volume::rename` refuse `u16` parent directory link-count overflow
+  with `EMLINK` before modifying any block. Remounting the same file (comparing device
   and inode regardless of path spelling) reuses the held session without updating the session's
   stored path until the mount succeeds. A writer clears `EXT4_VALID_FS` (`s_state` bit `0x0001` at
   superblock offset `0x3A`) and syncs before its first write, persists each mutation in three
@@ -279,11 +289,18 @@ guest cleanup.
   `i_extra_isize`, and unset `EXT4_ERROR_FS`/`EXT4_ORPHAN_FS`. Inodes with external extended
   attribute blocks (`i_file_acl_lo != 0`, which add a block to `i_blocks_lo`) and non-extent
   (block-mapped) slow symlinks are refused because this ext4 implementation does not model external
-  EA blocks or legacy block maps. Overwriting a zone on ext4 checks
+  EA blocks or legacy block maps. Host-zone redirections re-verify zone confinement on commit and
+  open the target with `O_NOFOLLOW | O_NONBLOCK` on regular files, and host-zone `mv` refuses
+  moving escaping or dangling symlinks. Creating a zone without `--overwrite` never moves or
+  deletes an existing zone directory or dangling symlink that appears between pre-check and swap
+  (refusing with `ZONE_DIR_EXISTS`, exit `4`). Overwriting a zone on ext4 checks
   the existing zone tree and any leftover `.new.NAME`/`.old.NAME` trees for unremovable entries
-  before the first write so every byte stays untouched on refusal; it persists `/var/lib/fos/zones.state`
+  before the first write so every byte stays untouched on refusal; on `ffsd`, zone table updates
+  (`create`, `exec`, `destroy`) coordinate under an `ffsd` path lease on `/var/lib/fos/zones.state`
+  and merge against a fresh read before persisting. `fos zone create` persists `/var/lib/fos/zones.state`
   on the same handle right after the new tree replaces `/zones/NAME` and before removing `.old.NAME`,
-  rolling back `/zones/NAME` if saving `zones.state` fails while the image is healthy so the zone
+  rolling back `/zones/NAME` only when saving `zones.state` fails with a definite refusal while the
+  image is healthy (never rolling back on an uncertain `ffsd` outcome such as `OUTCOME_UNKNOWN`) so the zone
   table and files never contradict each other. Each failure step reports what is on disk at that
   moment (or says disk state is unknown when a rename or `zones.state` write breaks off mid-sync),
   never claiming no zone was created when a swap may have landed or claiming the old zone moved to
@@ -296,7 +313,29 @@ guest cleanup.
   An answer of `ffsd` says that a path names nothing only by its
   code `NOT_FOUND`, `IO_TIMEOUT` exits `8` (`deadline`), and `ACTIVATION_CANCELLED` exits `94`
   (`terminate`, while a lost mutating reply whose retry returns `ACTIVATION_CANCELLED` keeps `11`
-  `OUTCOME_UNKNOWN`). An image whose superblock names a feature that the shell's formatter does not set,
+  `OUTCOME_UNKNOWN`). File commands and redirections use these three codes too, with `4` for
+  `LEASE_CONFLICT` and the codes of a busy (`4`) or unclean (`14`) image. After any other refusal of
+  `ffsd` they exit `1`, as in any shell (`grep` exits `2`). A single write to a `--root-image` that
+  breaks off before the metadata has changed nothing. From then on it is `OUTCOME_UNKNOWN` (`11`).
+  `fos zone create` exits `11` if a step that changes `/zones/NAME` or the zone table ended with
+  `OUTCOME_UNKNOWN` and a look at the volume does not settle it. After another failure it exits with
+  the code of that refusal or with `16`. `fos zone exec` keeps the code of
+  the command that ran, or `16` instead of `0`, and says that its count in the zone table was not
+  written or that this is not known. If a
+  redirected output cannot be written, that failure gives the exit code, but an `11` of the command
+  itself stays, and what was meant for standard error goes to that of the shell. `FfsdClient` mixes a per-session random nonce into every
+  `op_id`, refuses
+  `lease_acquire` replies with `live: false` (`LEASE_CONFLICT`, exit `4`), and recreated `ffsd`
+  zones advance a persisted `incarnation` counter in `zones.state` so their scoped client activation
+  does not reuse a cancelled zone's id. Importing a host directory into ext4 refuses a symlinked
+  root directory and opens files with `O_NOFOLLOW | O_NONBLOCK` plus regular-file verification.
+  Unknown `fos` `--opt=VALUE` options omit `=VALUE` from usage errors (and secret/crash commands
+  omit unknown option tokens completely); fixed-arity `fos watch register/poll` and `fos fs-lease acquire`
+  preserve arguments behind `--` as positionals rather than options. Interactive completion replaces
+  the full quote-aware trailing shell word so completions cannot break out of quotes, history
+  redaction protects `--`-prefixed values, values behind `--`, escaped-quote subshells, and
+  backslash-escaped scripts, and `$(...)` scanning respects `${...}` parameter expansions and
+  comments after any shell delimiter. An image whose superblock names a feature that the shell's formatter does not set,
   such as a journal or metadata checksums, is refused;
   `fos-sh --run01-self-test` requires `--nerve-dir <dir>` (exit `2` if omitted) with no inline
   mock `.nerve` schema.

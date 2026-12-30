@@ -8,7 +8,8 @@
 
 use nervec::plane_session::{
     Deadline, Next, OPERATOR_SOCK, PlaneSession, SessionStoreRefused, SocketPathTooLong,
-    check_unix_socket_path, session_store_refused, socket_path_too_long, unique,
+    check_unix_socket_path, connect_agent_socket, session_store_refused, socket_path_too_long,
+    unique,
 };
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -999,8 +1000,22 @@ pub fn how_to_ask(raw_envelope: &str, principal: &str, op_id: &str) -> Option<St
     let effect = reply.get("error")?.get("evidence")?;
     let method = effect.get("effect_method")?.as_str()?;
     let args = effect.get("effect_args")?.as_str()?;
-    let one_line = |text: &str| !text.chars().any(char::is_control);
-    if !(is_plain_word(method) && is_plain_word(op_id) && one_line(args) && one_line(principal)) {
+    let hides = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}')
+            || matches!(
+                c,
+                '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            )
+            || c >= '\u{e0000}'
+    };
+    let one_line = |text: &str| !text.chars().any(hides);
+    if !(is_plain_word(method)
+        && is_plain_word(op_id)
+        && !principal.is_empty()
+        && one_line(args)
+        && one_line(principal))
+    {
         return None;
     }
     let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
@@ -1443,7 +1458,7 @@ impl PlaneClient {
         let op_id = format!("fos-sh-op-{pid}-{}-{op_seq}", self.client_tag);
         // The session of a person is written nowhere, so no file names another socket.
         drop(self.exchange(
-            &self.sock_path,
+            None,
             principal,
             secret,
             &op_id,
@@ -1455,17 +1470,7 @@ impl PlaneClient {
     /// The secret of a session of `principal` that the server knows, for a program
     /// that speaks to the server itself.
     pub fn secret_for(&mut self, principal: &str) -> Result<String, PlaneError> {
-        self.call(principal, "service.list", JsonVal::obj(vec![]))?;
-        let session = PlaneSession::of(&self.sock_path, principal).map_err(|e| {
-            if let Some(too_long) = socket_path_too_long(&e) {
-                PlaneError::SocketPathTooLong(too_long.clone())
-            } else if let Some(refused) = session_store_refused(&e) {
-                PlaneError::SessionStoreRefused(refused.clone())
-            } else {
-                PlaneError::BeforeDispatch(e.to_string())
-            }
-        })?;
-        let secret = session.secret().map(str::to_string);
+        let (_, secret) = self.call_with_secret(principal, "service.list", JsonVal::obj(vec![]))?;
         secret.ok_or_else(|| PlaneError::BeforeDispatch("the session was not kept".into()))
     }
 
@@ -1475,6 +1480,16 @@ impl PlaneClient {
         method: &str,
         args: JsonVal,
     ) -> Result<PlaneReply, PlaneError> {
+        self.call_with_secret(principal, method, args)
+            .map(|(reply, _)| reply)
+    }
+
+    fn call_with_secret(
+        &mut self,
+        principal: &str,
+        method: &str,
+        args: JsonVal,
+    ) -> Result<(PlaneReply, Option<String>), PlaneError> {
         check_unix_socket_path(&self.sock_path).map_err(PlaneError::SocketPathTooLong)?;
         let op_seq = self.next_op.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
@@ -1534,9 +1549,9 @@ impl PlaneClient {
                 });
             }
         }
-        let target_sock = session
-            .socket()
-            .map(Path::to_path_buf)
+        let resolved_target = session.socket().map(Path::to_path_buf);
+        let target_sock = resolved_target
+            .clone()
             .unwrap_or_else(|| self.sock_path.clone());
         check_unix_socket_path(&target_sock).map_err(PlaneError::SocketPathTooLong)?;
         self.last_op.clone_from(&op_id);
@@ -1544,7 +1559,7 @@ impl PlaneClient {
         loop {
             let secret = session.secret();
             let reply = self.exchange(
-                &target_sock,
+                resolved_target.as_deref(),
                 principal,
                 secret,
                 &op_id,
@@ -1577,6 +1592,7 @@ impl PlaneClient {
                             | "SESSION_ENDED"
                     )
                 );
+                let kept_secret = session.secret().map(str::to_string);
                 if !session_absent {
                     match reply {
                         Ok(rep) => {
@@ -1585,7 +1601,7 @@ impl PlaneClient {
                                 let kept = session.registered();
                                 kept.map_err(|e| map_session_err("a session with", e))?;
                             }
-                            return Ok(rep);
+                            return Ok((rep, kept_secret));
                         }
                         Err(err @ PlaneError::Remote { .. }) => {
                             self.heard = true;
@@ -1642,7 +1658,7 @@ impl PlaneClient {
                         Err(err) => return Err(err),
                     }
                 }
-                return reply;
+                return reply.map(|rep| (rep, kept_secret));
             }
             let own_op = format!("fos-sh-session-{:016x}", unique());
             let limit = session
@@ -1651,7 +1667,7 @@ impl PlaneClient {
             let reg_args = JsonVal::obj(limit.into_iter().collect());
             let secret = session.secret();
             let known = self.exchange(
-                &target_sock,
+                resolved_target.as_deref(),
                 principal,
                 secret,
                 &own_op,
@@ -1737,15 +1753,18 @@ impl PlaneClient {
         (req_id, req, wire)
     }
 
+    /// Send one request and read its reply. `target` is the socket that the session file
+    /// names, if it names one.
     fn exchange(
         &self,
-        sock: &Path,
+        target: Option<&Path>,
         principal: &str,
         secret: Option<&str>,
         op_id: &str,
         method: &str,
         args: JsonVal,
     ) -> Result<PlaneReply, PlaneError> {
+        let sock = target.unwrap_or(&self.sock_path);
         check_unix_socket_path(sock).map_err(PlaneError::SocketPathTooLong)?;
         let req_seq = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (req_id, req, wire) =
@@ -1757,8 +1776,19 @@ impl PlaneClient {
             });
         }
 
-        let mut stream = UnixStream::connect(sock)
-            .map_err(|e| PlaneError::BeforeDispatch(format!("connect {}: {e}", sock.display())))?;
+        let mut stream = if self.own_session.is_some() {
+            UnixStream::connect(sock).map_err(|e| {
+                PlaneError::BeforeDispatch(format!("connect {}: {e}", sock.display()))
+            })?
+        } else {
+            connect_agent_socket(sock, target).map_err(|e| {
+                if let Some(too_long) = socket_path_too_long(&e) {
+                    PlaneError::SocketPathTooLong(too_long.clone())
+                } else {
+                    PlaneError::BeforeDispatch(format!("connect {}: {e}", sock.display()))
+                }
+            })?
+        };
         stream
             .set_read_timeout(Some(self.deadline.patience()))
             .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))

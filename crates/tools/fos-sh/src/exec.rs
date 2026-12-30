@@ -21,6 +21,8 @@ use nervec::secret_input;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -351,7 +353,72 @@ fn is_ext4_not_found(err: &str) -> bool {
 #[derive(Clone, PartialEq, Eq)]
 enum RedirFileTarget {
     Ext4(String),
+    HostZone(String),
     Host(PathBuf),
+}
+
+#[cfg(unix)]
+fn open_no_follow_nonblock_flags() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0004 | 0x0100 // O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        0x0800 | 0x20000 // O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        0x0800 | 0x8000 // O_NONBLOCK | O_NOFOLLOW
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64")
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(target_os = "macos")]
+const ERRNO_ELOOP: Option<i32> = Some(62);
+#[cfg(target_os = "linux")]
+const ERRNO_ELOOP: Option<i32> = Some(40);
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+const ERRNO_ELOOP: Option<i32> = None;
+
+fn write_host_zone_file(path: &Path, append: bool, data: &[u8]) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true);
+    if append {
+        opts.append(true);
+    }
+    #[cfg(unix)]
+    opts.custom_flags(open_no_follow_nonblock_flags());
+    let mut file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if let Some(eloop) = ERRNO_ELOOP
+            && e.raw_os_error() == Some(eloop)
+        {
+            return format!(
+                "PERMISSION_DENIED: refusing to follow symlink at `{}`",
+                path.display()
+            );
+        }
+        e.to_string()
+    })?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "PERMISSION_DENIED: refusing to write non-regular file `{}`",
+            path.display()
+        ));
+    }
+    if !append {
+        file.set_len(0).map_err(|e| e.to_string())?;
+    }
+    file.write_all(data).map_err(|e| e.to_string())
 }
 
 #[derive(Clone)]
@@ -402,6 +469,17 @@ pub struct ZoneRecord {
     pub host_root: Option<String>,
     /// What the hosted plane made the files from. The fixture has none.
     pub image_digest: Option<String>,
+    /// Incremented each time a closed zone name is recreated so its `ffsd` scoped activation
+    /// never collides with a previously cancelled activation on the same mount generation.
+    pub incarnation: u64,
+}
+
+fn zone_ffsd_scope(name: &str, incarnation: u64) -> String {
+    if incarnation == 0 {
+        format!("zone:{name}")
+    } else {
+        format!("zone:{name}:g{incarnation}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -435,16 +513,30 @@ impl ZoneRegistryState {
                     return Err(format!("zones.state `{field}` contains control character"));
                 }
             }
-            out.push_str(&format!(
-                "ZONE2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{hr}\t{digest}\n",
-                rec.name,
-                rec.image,
-                rec.root_path,
-                rec.rights,
-                rec.state,
-                rec.exec_count,
-                rec.last_exec_mode,
-            ));
+            if rec.incarnation == 0 {
+                out.push_str(&format!(
+                    "ZONE2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{hr}\t{digest}\n",
+                    rec.name,
+                    rec.image,
+                    rec.root_path,
+                    rec.rights,
+                    rec.state,
+                    rec.exec_count,
+                    rec.last_exec_mode,
+                ));
+            } else {
+                out.push_str(&format!(
+                    "ZONE2\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{hr}\t{digest}\t{}\n",
+                    rec.name,
+                    rec.image,
+                    rec.root_path,
+                    rec.rights,
+                    rec.state,
+                    rec.exec_count,
+                    rec.last_exec_mode,
+                    rec.incarnation,
+                ));
+            }
         }
         Ok(out)
     }
@@ -466,7 +558,7 @@ impl ZoneRegistryState {
                         return Err("invalid ZREVOKED token".into());
                     }
                 }
-                Some("ZONE2") if (9..=10).contains(&parts.len()) => {
+                Some("ZONE2") if (9..=11).contains(&parts.len()) => {
                     let name = parts[1];
                     validate_zone_name(name)?;
                     let image = parts[2];
@@ -504,6 +596,12 @@ impl ZoneRegistryState {
                     if let Some(digest) = image_digest.filter(|digest| !is_digest(digest)) {
                         return Err(format!("invalid ZONE image_digest `{digest}`"));
                     }
+                    let incarnation = match parts.get(10).copied() {
+                        None => 0,
+                        Some(raw) => raw
+                            .parse::<u64>()
+                            .map_err(|_| format!("bad ZONE incarnation `{raw}`"))?,
+                    };
                     zones.insert(
                         name.to_string(),
                         ZoneRecord {
@@ -516,6 +614,7 @@ impl ZoneRegistryState {
                             last_exec_mode: parts[7].to_string(),
                             host_root,
                             image_digest: image_digest.map(str::to_string),
+                            incarnation,
                         },
                     );
                 }
@@ -580,6 +679,7 @@ impl ZoneRegistryState {
                             last_exec_mode: parts[9].to_string(),
                             host_root,
                             image_digest: image_digest.map(str::to_string),
+                            incarnation: 0,
                         },
                     );
                 }
@@ -652,6 +752,9 @@ pub struct ShellState {
     /// Optional override for `io::stdout().is_terminal()` (used in deterministic tests).
     stdout_is_terminal: Option<bool>,
     commands_on_stdin: bool,
+    /// The removal of a leftover `.old.NAME` fails before the zones are swapped, or after it.
+    #[cfg(test)]
+    host_zone_preclean_fail: bool,
     #[cfg(test)]
     host_zone_cleanup_fail: bool,
 }
@@ -732,6 +835,8 @@ impl ShellState {
             stdout_captured: false,
             stdout_is_terminal: None,
             commands_on_stdin: false,
+            #[cfg(test)]
+            host_zone_preclean_fail: false,
             #[cfg(test)]
             host_zone_cleanup_fail: false,
         }
@@ -833,19 +938,19 @@ impl ShellState {
             (*hook)(0, session, vol)?;
         }
         vol.mkdir_p("/etc")
-            .map_err(|e| format!("mkdir /etc: {e}"))?;
+            .map_err(|e| format!("{e} (mkdir /etc)"))?;
         #[cfg(test)]
         if let Some(hook) = step_hook.as_mut() {
             (*hook)(1, session, vol)?;
         }
         vol.mkdir_p("/home/agent")
-            .map_err(|e| format!("mkdir /home/agent: {e}"))?;
+            .map_err(|e| format!("{e} (mkdir /home/agent)"))?;
         #[cfg(test)]
         if let Some(hook) = step_hook.as_mut() {
             (*hook)(2, session, vol)?;
         }
         vol.mkdir_p("/var/lib/fos")
-            .map_err(|e| format!("mkdir /var/lib/fos: {e}"))?;
+            .map_err(|e| format!("{e} (mkdir /var/lib/fos)"))?;
         #[cfg(test)]
         if let Some(hook) = step_hook.as_mut() {
             (*hook)(3, session, vol)?;
@@ -857,9 +962,9 @@ impl ShellState {
                     "/etc/os-release",
                     b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\nID=frankenos\n",
                 )
-                .map_err(|e| format!("write /etc/os-release: {e}"))?;
+                .map_err(|e| format!("{e} (write /etc/os-release)"))?;
             }
-            Err(e) => return Err(format!("stat /etc/os-release: {e}")),
+            Err(e) => return Err(format!("{e} (stat /etc/os-release)")),
         }
         #[cfg(test)]
         if let Some(hook) = step_hook.as_mut() {
@@ -917,6 +1022,9 @@ impl ShellState {
                         )?;
                         let mut sh = Self::new();
                         sh.finish_mount_ext4(path, Arc::clone(&session), vol)?;
+                        // Even if all bootstrap entries already existed (zero writes), clean close
+                        // must restore `EXT4_VALID_FS` after verified recovery.
+                        session.mark_needs_clean_close();
                         Ok(sh)
                     })();
                     match setup {
@@ -1283,7 +1391,7 @@ impl ShellState {
             Ok(())
         } else if self.zone_host_root.is_some() {
             let p = self.resolve_host_zone_path(target)?;
-            fs::write(&p, data).map_err(|e| e.to_string())
+            write_host_zone_file(&p, false, data)
         } else {
             self.check_host_fs_allowed()?;
             fs::write(target, data).map_err(|e| e.to_string())
@@ -1318,7 +1426,8 @@ impl ShellState {
                 append,
             })
         } else if self.zone_host_root.is_some() {
-            let p = self.resolve_host_zone_path(raw)?;
+            let (logical, _) = self.resolve_logical_and_physical(raw)?;
+            let p = self.resolve_host_zone_path(&logical)?;
             if p.is_dir() {
                 return Err(format!("`{raw}` is a directory"));
             }
@@ -1329,7 +1438,7 @@ impl ShellState {
                 return Err(format!("parent directory for `{raw}` does not exist"));
             }
             Ok(RedirDest::File {
-                target: RedirFileTarget::Host(p),
+                target: RedirFileTarget::HostZone(logical),
                 append,
             })
         } else {
@@ -1372,6 +1481,13 @@ impl ShellState {
                     vol.write_file(p, data)?;
                 }
                 Ok(())
+            }
+            RedirFileTarget::HostZone(logical) => {
+                let p = self.resolve_host_zone_path(logical)?;
+                if p.is_dir() {
+                    return Err(format!("`{logical}` is a directory"));
+                }
+                write_host_zone_file(&p, append, data)
             }
             RedirFileTarget::Host(p) => {
                 if append {
@@ -1424,35 +1540,123 @@ impl ShellState {
     fn reload_zones_if_mounted(&mut self) -> Result<(), String> {
         if self.has_ext4_root() {
             let vol = self.open_ext4()?;
-            match vol.read_file(ZONES_STATE_PATH) {
-                Ok(raw) => {
-                    let text = std::str::from_utf8(&raw)
-                        .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: non-utf8: {e}"))?;
-                    self.zones = ZoneRegistryState::decode(text)
-                        .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: {e}"))?;
-                }
-                Err(e) if is_ext4_not_found(&e) => {
-                    self.zones = ZoneRegistryState::empty();
-                }
-                Err(e) => {
-                    return Err(if ext4_error_exit_code(&e).is_some() {
-                        e
-                    } else {
-                        format!("read {ZONES_STATE_PATH}: {e}")
-                    });
-                }
-            }
+            self.zones = read_zones_state_from_vol(&vol)?;
         }
         Ok(())
     }
 
-    fn persist_zones_if_mounted(&self) -> Result<(), String> {
-        if self.has_ext4_root() {
-            let encoded = self.zones.encode()?;
-            let mut vol = self.open_ext4()?;
-            vol.mkdir_p("/var/lib/fos")?;
-            vol.write_file(ZONES_STATE_PATH, encoded.as_bytes())?;
+    fn acquire_zones_state_lease_if_ffsd(&self) -> Result<Option<FfsdZonesLeaseGuard>, String> {
+        let Some(client) = self.ffsd_client.as_ref() else {
+            return Ok(None);
+        };
+        for attempt in 0..25 {
+            match client.lease_acquire(ZONES_STATE_PATH, Some("fos-zone-table")) {
+                Ok(lease) => {
+                    return Ok(Some(FfsdZonesLeaseGuard {
+                        client: client.clone(),
+                        lease_id: lease.lease_id,
+                    }));
+                }
+                Err(e) if e.starts_with("LEASE_CONFLICT:") && attempt < 24 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
         }
+        Err("LEASE_CONFLICT: timed out waiting for zones.state lease".into())
+    }
+
+    fn ext4_zone_err_exit(&self, err: &str) -> i32 {
+        if let Some(code) = ext4_error_exit_code(err) {
+            return code;
+        }
+        if self.ffsd_client.is_some()
+            && matches!(
+                err.split(':').next().unwrap_or_default().trim(),
+                "OUTCOME_UNKNOWN"
+                    | "BAD_REQUEST"
+                    | "FRAME_TOO_LARGE"
+                    | "SOCKET_PATH_TOO_LONG"
+                    | "NOT_FOUND"
+                    | "LEASE_NOT_FOUND"
+                    | "WATCH_NOT_FOUND"
+                    | "IDEMPOTENCY_CONFLICT"
+                    | "IMAGE_BUSY"
+                    | "LEASE_CONFLICT"
+                    | "STALE_MOUNT_GEN"
+                    | "EACCES"
+                    | "PERMISSION_DENIED"
+                    | "LEASE_LIMIT_EXCEEDED"
+                    | "WATCH_LIMIT_EXCEEDED"
+                    | "IO_TIMEOUT"
+                    | "FS_ERROR"
+                    | "IO_ERROR"
+                    | "IMAGE_UNCLEAN"
+                    | "PROTOCOL_ERROR"
+                    | "PROTOCOL_MISMATCH"
+                    | "TRACE_UNAVAILABLE"
+                    | "UNKNOWN_OP"
+                    | "ACTIVATION_CANCELLED"
+            )
+        {
+            return ffsd_exit(err);
+        }
+        INTERNAL
+    }
+
+    /// The exit code of a read that failed, for a command that has written nothing yet. Even an
+    /// `OUTCOME_UNKNOWN` of a stopped `ffsd` is no unknown change then.
+    fn ext4_read_err_exit(&self, err: &str) -> i32 {
+        match self.ext4_zone_err_exit(err) {
+            UNKNOWN_OUTCOME => INTERNAL,
+            code => code,
+        }
+    }
+
+    /// The exit code of a `fos zone create` that broke off. If one of its steps or the step back
+    /// has an unknown outcome, so has the command.
+    fn ext4_zone_fill_exit(&self, err: &Ext4ZoneFillError) -> i32 {
+        let (why, step_back) = match err {
+            Ext4ZoneFillError::BeforeWrite(why) => return self.ext4_read_err_exit(why),
+            Ext4ZoneFillError::RemovingEmptyUncertain { why, .. }
+            | Ext4ZoneFillError::MovingOldUncertain { why, .. } => (why, None),
+            Ext4ZoneFillError::PlacingNewFailed {
+                why,
+                disk_unknown: true,
+                stranded,
+                ..
+            } => (why, stranded.as_ref().map(|zone| &zone.restore_err)),
+            Ext4ZoneFillError::PersistFailed {
+                why, rollback_err, ..
+            } => (why, Some(rollback_err)),
+            _ => return INTERNAL,
+        };
+        match step_back.map(|e| self.ext4_zone_err_exit(e)) {
+            Some(UNKNOWN_OUTCOME) => UNKNOWN_OUTCOME,
+            _ => self.ext4_zone_err_exit(why),
+        }
+    }
+
+    fn update_zones_on_ext4(
+        &mut self,
+        mutate: impl FnOnce(&mut ZoneRegistryState) -> Result<(), (i32, String)>,
+    ) -> Result<(), (i32, String)> {
+        let _lease = self
+            .acquire_zones_state_lease_if_ffsd()
+            .map_err(|e| (self.ext4_read_err_exit(&e), format!("persist failed: {e}")))?;
+        let mut vol = self
+            .open_ext4()
+            .map_err(|e| (self.ext4_read_err_exit(&e), format!("persist failed: {e}")))?;
+        let mut fresh = read_zones_state_from_vol(&vol)
+            .map_err(|e| (self.ext4_read_err_exit(&e), format!("persist failed: {e}")))?;
+        mutate(&mut fresh)?;
+        let encoded = fresh
+            .encode()
+            .map_err(|e| (INTERNAL, format!("persist failed: {e}")))?;
+        vol.mkdir_p("/var/lib/fos")
+            .and_then(|_| vol.write_file(ZONES_STATE_PATH, encoded.as_bytes()))
+            .map_err(|e| (self.ext4_zone_err_exit(&e), format!("persist failed: {e}")))?;
+        self.zones = fresh;
         Ok(())
     }
 
@@ -1767,7 +1971,7 @@ impl ShellState {
                         };
                         if let Err(e) = res {
                             stderr.push_str(&format!("fos-sh: {target}: {}\n", visible(&e)));
-                            let code = ext4_error_exit_code(&e).unwrap_or(1);
+                            let code = file_error_exit(&e);
                             self.last_status = code;
                             return code;
                         }
@@ -1807,7 +2011,7 @@ impl ShellState {
                             Err(e) => {
                                 stderr.push_str(&format!("fos-sh: {target}: {}\n", visible(&e)));
                                 restore_vars(&mut self.vars, saved_vars);
-                                let code = ext4_error_exit_code(&e).unwrap_or(1);
+                                let code = file_error_exit(&e);
                                 self.last_status = code;
                                 return code;
                             }
@@ -1823,7 +2027,7 @@ impl ShellState {
                                     stderr
                                         .push_str(&format!("fos-sh: {target}: {}\n", visible(&e)));
                                     restore_vars(&mut self.vars, saved_vars);
-                                    let code = ext4_error_exit_code(&e).unwrap_or(1);
+                                    let code = file_error_exit(&e);
                                     self.last_status = code;
                                     return code;
                                 }
@@ -1836,7 +2040,7 @@ impl ShellState {
                                     visible(&e)
                                 ));
                                 restore_vars(&mut self.vars, saved_vars);
-                                let code = ext4_error_exit_code(&e).unwrap_or(1);
+                                let code = file_error_exit(&e);
                                 self.last_status = code;
                                 return code;
                             }
@@ -1853,7 +2057,7 @@ impl ShellState {
                                     stderr
                                         .push_str(&format!("fos-sh: {target}: {}\n", visible(&e)));
                                     restore_vars(&mut self.vars, saved_vars);
-                                    let code = ext4_error_exit_code(&e).unwrap_or(1);
+                                    let code = file_error_exit(&e);
                                     self.last_status = code;
                                     return code;
                                 }
@@ -1892,20 +2096,22 @@ impl ShellState {
                 {
                     local_out.push_str(&local_err);
                     if let Err(e) = self.commit_redir_file(t1, *a1, local_out.as_bytes()) {
+                        stderr.push_str(&local_err);
                         stderr
                             .push_str(&format!("fos-sh: redirect write failed: {}\n", visible(&e)));
-                        status = ext4_error_exit_code(&e).unwrap_or(1);
+                        status = lost_output_exit(status, &e);
                     }
                 } else {
                     if let Err(e) = self.write_redir_dest(&fd1, &local_out, stdout, stderr) {
                         stderr
                             .push_str(&format!("fos-sh: redirect write failed: {}\n", visible(&e)));
-                        status = ext4_error_exit_code(&e).unwrap_or(1);
+                        status = lost_output_exit(status, &e);
                     }
                     if let Err(e) = self.write_redir_dest(&fd2, &local_err, stdout, stderr) {
+                        stderr.push_str(&local_err);
                         stderr
                             .push_str(&format!("fos-sh: redirect write failed: {}\n", visible(&e)));
-                        status = ext4_error_exit_code(&e).unwrap_or(1);
+                        status = lost_output_exit(status, &e);
                     }
                 }
                 self.last_status = status;
@@ -2151,7 +2357,7 @@ impl ShellState {
                             Ok(s) => stdout.push_str(&s),
                             Err(e) => {
                                 stderr.push_str(&format!("cat: {}: {}\n", visible(p), visible(&e)));
-                                return ext4_error_exit_code(&e).unwrap_or(1);
+                                return file_error_exit(&e);
                             }
                         }
                     }
@@ -2624,7 +2830,7 @@ impl ShellState {
                 }
                 Err(e) => {
                     stderr.push_str(&format!("cd: {}: {}\n", visible(&target), visible(&e)));
-                    ext4_error_exit_code(&e).unwrap_or(1)
+                    file_error_exit(&e)
                 }
             }
         } else if self.zone_host_root.is_some() {
@@ -2720,7 +2926,7 @@ impl ShellState {
                     Ok(v) => v,
                     Err(e) => {
                         stderr.push_str(&format!("ls: {}: {}\n", visible(p), visible(&e)));
-                        status = ext4_error_exit_code(&e).unwrap_or(1);
+                        status = file_error_exit(&e);
                         continue;
                     }
                 };
@@ -2728,7 +2934,7 @@ impl ShellState {
                     Ok(s) => s,
                     Err(e) => {
                         stderr.push_str(&format!("ls: {}: {}\n", visible(p), visible(&e)));
-                        status = 1;
+                        status = file_error_exit(&e);
                         continue;
                     }
                 };
@@ -2958,7 +3164,7 @@ impl ShellState {
             });
             if let Err(e) = res {
                 stderr.push_str(&format!("mkdir: {}: {}\n", visible(d), visible(&e)));
-                return ext4_error_exit_code(&e).unwrap_or(1);
+                return file_error_exit(&e);
             }
         }
         0
@@ -3039,7 +3245,7 @@ impl ShellState {
                 && !(force && is_missing)
             {
                 stderr.push_str(&format!("rm: {}: {}\n", visible(f), visible(&e)));
-                return ext4_error_exit_code(&e).unwrap_or(1);
+                return file_error_exit(&e);
             }
         }
         0
@@ -3068,7 +3274,7 @@ impl ShellState {
             });
             if let Err(e) = res {
                 stderr.push_str(&format!("rmdir: {}: {}\n", visible(d), visible(&e)));
-                return ext4_error_exit_code(&e).unwrap_or(1);
+                return file_error_exit(&e);
             }
         }
         0
@@ -3105,12 +3311,12 @@ impl ShellState {
                         // empty it, and nothing appended leaves its bytes as they are.
                         if let Err(w) = client.append_file(&p, b"") {
                             stderr.push_str(&format!("touch: {}: {}\n", visible(f), visible(&w)));
-                            return 1;
+                            return file_error_exit(&w);
                         }
                     }
                     Err(e) => {
                         stderr.push_str(&format!("touch: {}: {}\n", visible(f), visible(&e)));
-                        return 1;
+                        return file_error_exit(&e);
                     }
                 }
                 continue;
@@ -3139,7 +3345,7 @@ impl ShellState {
             };
             if let Err(e) = res {
                 stderr.push_str(&format!("touch: {}: {}\n", visible(f), visible(&e)));
-                return ext4_error_exit_code(&e).unwrap_or(1);
+                return file_error_exit(&e);
             }
         }
         0
@@ -3154,7 +3360,7 @@ impl ShellState {
             Ok(b) => b,
             Err(e) => {
                 stderr.push_str(&format!("cp: {}: {}\n", visible(&args[0]), visible(&e)));
-                return ext4_error_exit_code(&e).unwrap_or(1);
+                return file_error_exit(&e);
             }
         };
         let mut dst = args[1].clone();
@@ -3226,7 +3432,7 @@ impl ShellState {
         }
         if let Err(e) = self.fs_write_bytes(&dst, &data) {
             stderr.push_str(&format!("cp: {}: {}\n", visible(&dst), visible(&e)));
-            return ext4_error_exit_code(&e).unwrap_or(1);
+            return file_error_exit(&e);
         }
         0
     }
@@ -3262,6 +3468,9 @@ impl ShellState {
                 let (src_log, _) = self.resolve_logical_and_physical(&args[0])?;
                 let (dst_log, _) = self.resolve_logical_and_physical(&args[1])?;
                 let src = self.resolve_host_zone_entry_path(&args[0], false)?;
+                if fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink()) {
+                    self.resolve_host_zone_path(&args[0])?;
+                }
                 let dst = match self.resolve_host_zone_path(&args[1]) {
                     Ok(existing_dir) if existing_dir.is_dir() => {
                         if let Some(base) = src_log.rsplit('/').next().filter(|s| !s.is_empty()) {
@@ -3293,7 +3502,7 @@ impl ShellState {
         });
         if let Err(e) = res {
             stderr.push_str(&format!("mv: {}\n", visible(&e)));
-            return ext4_error_exit_code(&e).unwrap_or(1);
+            return file_error_exit(&e);
         }
         0
     }
@@ -3415,7 +3624,7 @@ impl ShellState {
                     }
                     Err(e) => {
                         stderr.push_str(&format!("stat: {}: {}\n", visible(p), visible(&e)));
-                        return ext4_error_exit_code(&e).unwrap_or(1);
+                        return file_error_exit(&e);
                     }
                 }
             } else {
@@ -3505,17 +3714,18 @@ impl ShellState {
             && let Err(e) = self.reload_zones_if_mounted()
         {
             let msg = format!("fos: state reload failed: {e}");
-            let (code, class) = match ext4_error_exit_code(&e) {
-                Some(14) => ("IMAGE_UNCLEAN", "integrity"),
-                Some(4) => ("IMAGE_BUSY", "conflict"),
-                _ => ("STATE_RELOAD_FAILED", "internal"),
+            // It only reads, so even an `OUTCOME_UNKNOWN` of a stopped `ffsd` is no unknown change.
+            let (exit, code, class) = match ext4_error_exit_code(&e) {
+                Some(INTEGRITY) => (INTEGRITY, "IMAGE_UNCLEAN", "integrity"),
+                Some(CONFLICT) => (CONFLICT, "IMAGE_BUSY", "conflict"),
+                _ => (INTERNAL, "STATE_RELOAD_FAILED", "internal"),
             };
             if want_json {
                 emit_json_line(stdout, &refusal(code, class, &msg, "none", false, None));
             } else {
                 stderr.push_str(&format!("{}\n", visible(&msg)));
             }
-            return ext4_error_exit_code(&e).unwrap_or(INTERNAL);
+            return exit;
         }
         match sub.as_str() {
             "situation" => self.builtin_fos_situation(rest, want_json, stdout, stderr),
@@ -3743,10 +3953,15 @@ impl ShellState {
         };
         match action.as_str() {
             "register" => {
-                let mut path: Option<String> = None;
+                let Some(raw_path) = tail.first() else {
+                    stderr.push_str(
+                        "usage: fos watch register <path> [--recursive] [--capacity <N>] [--json]\n",
+                    );
+                    return 2;
+                };
                 let mut recursive = false;
                 let mut capacity: Option<u64> = None;
-                let mut i = 0;
+                let mut i = 1;
                 while i < tail.len() {
                     match tail[i].as_str() {
                         "--recursive" | "-r" => {
@@ -3775,25 +3990,16 @@ impl ShellState {
                             capacity = Some(val);
                         }
                         other => {
-                            if path.is_some() {
-                                stderr.push_str(&format!(
-                                    "fos watch register: unexpected argument `{other}`\n"
-                                ));
-                                return 2;
-                            }
-                            path = Some(other.to_owned());
+                            stderr.push_str(&format!(
+                                "fos watch register: unexpected argument `{other}`\n"
+                            ));
+                            return 2;
                         }
                     }
                     i += 1;
                 }
-                let Some(raw_path) = path else {
-                    stderr.push_str(
-                        "usage: fos watch register <path> [--recursive] [--capacity <N>] [--json]\n",
-                    );
-                    return 2;
-                };
                 // Enforce confined zone jail (`FOS-INV-10` / Doctrine C12) and resolve against cwd.
-                let (logical, physical) = match self.resolve_logical_and_physical(&raw_path) {
+                let (logical, physical) = match self.resolve_logical_and_physical(raw_path) {
                     Ok(pair) => pair,
                     Err(e) => {
                         stderr.push_str(&format!("fos watch register: {}\n", visible(&e)));
@@ -3840,9 +4046,16 @@ impl ShellState {
                 }
             }
             "poll" => {
-                let mut watch_id: Option<u64> = None;
+                let Some(wid_raw) = tail.first() else {
+                    stderr.push_str("usage: fos watch poll <watch_id> [--max <N>] [--json]\n");
+                    return 2;
+                };
+                let Some(wid) = wid_raw.parse::<u64>().ok().filter(|v| *v > 0) else {
+                    stderr.push_str(&format!("fos watch poll: invalid watch_id `{wid_raw}`\n"));
+                    return 2;
+                };
                 let mut max_events: Option<u64> = None;
-                let mut i = 0;
+                let mut i = 1;
                 while i < tail.len() {
                     match tail[i].as_str() {
                         "--max" | "--max-events" => {
@@ -3864,27 +4077,14 @@ impl ShellState {
                             max_events = Some(val);
                         }
                         other => {
-                            if watch_id.is_some() {
-                                stderr.push_str(&format!(
-                                    "fos watch poll: unexpected argument `{other}`\n"
-                                ));
-                                return 2;
-                            }
-                            let Some(wid) = other.parse::<u64>().ok().filter(|v| *v > 0) else {
-                                stderr.push_str(&format!(
-                                    "fos watch poll: invalid watch_id `{other}`\n"
-                                ));
-                                return 2;
-                            };
-                            watch_id = Some(wid);
+                            stderr.push_str(&format!(
+                                "fos watch poll: unexpected argument `{other}`\n"
+                            ));
+                            return 2;
                         }
                     }
                     i += 1;
                 }
-                let Some(wid) = watch_id else {
-                    stderr.push_str("usage: fos watch poll <watch_id> [--max <N>] [--json]\n");
-                    return 2;
-                };
                 match client.watch_poll(wid, max_events) {
                     Ok(mut poll) => {
                         if self.zone_jail_root.is_some()
@@ -4124,9 +4324,14 @@ impl ShellState {
         };
         match action.as_str() {
             "acquire" => {
-                let mut path: Option<String> = None;
+                let Some(raw_path) = tail.first() else {
+                    stderr.push_str(
+                        "usage: fos fs-lease acquire <path> [--reason <text>] [--json]\n",
+                    );
+                    return 2;
+                };
                 let mut reason: Option<String> = None;
-                let mut i = 0;
+                let mut i = 1;
                 while i < tail.len() {
                     match tail[i].as_str() {
                         "--reason" => {
@@ -4142,28 +4347,19 @@ impl ShellState {
                             reason = Some(r.clone());
                         }
                         other => {
-                            if path.is_some() {
-                                stderr.push_str(&format!(
-                                    "fos fs-lease acquire: unexpected argument `{other}`\n"
-                                ));
-                                return 2;
-                            }
-                            path = Some(other.to_owned());
+                            stderr.push_str(&format!(
+                                "fos fs-lease acquire: unexpected argument `{other}`\n"
+                            ));
+                            return 2;
                         }
                     }
                     i += 1;
                 }
-                let Some(raw_path) = path else {
-                    stderr.push_str(
-                        "usage: fos fs-lease acquire <path> [--reason <text>] [--json]\n",
-                    );
-                    return 2;
-                };
                 if let Err(e) = self.check_zone_writable() {
                     stderr.push_str(&format!("fos fs-lease acquire: {}\n", visible(&e)));
                     return ffsd_exit(&e);
                 }
-                let (logical, physical) = match self.resolve_logical_and_physical(&raw_path) {
+                let (logical, physical) = match self.resolve_logical_and_physical(raw_path) {
                     Ok(pair) => pair,
                     Err(e) => {
                         stderr.push_str(&format!("fos fs-lease acquire: {}\n", visible(&e)));
@@ -6560,17 +6756,18 @@ impl ShellState {
         if dry_run_mode.is_some() {
             recovery_ctx.dry_run = true;
         }
-        let call_wrote = if only_reads_call(method, &recovery_ctx) {
-            "none"
-        } else {
-            "unknown"
-        };
+        let call_may_write = !only_reads_call(method, &recovery_ctx);
         let rep = match self
             .call_hosted_plane_defer(principal, method, args, want_json, stdout, stderr)
         {
             Ok(rep) => rep,
             Err(code) => return code,
         };
+        let op_id = self
+            .plane_client
+            .as_ref()
+            .map(|c| c.last_op_id().to_string())
+            .unwrap_or_default();
         if let Some(mode) = dry_run_mode {
             if req_bool(&rep.data, "dry_run") != Ok(true) {
                 return emit_malformed_reply(
@@ -6627,14 +6824,21 @@ impl ShellState {
             CheckedOutcome::Ok(text) => (0, text),
             CheckedOutcome::WithExit { code, text } => (code, text),
             CheckedOutcome::Malformed(field) => {
-                return emit_malformed_reply(
-                    cmd,
-                    &format!("missing or invalid field `{field}`"),
-                    call_wrote,
-                    want_json,
-                    stdout,
-                    stderr,
-                );
+                let detail = format!("missing or invalid field `{field}`");
+                if call_may_write {
+                    return self.emit_uncertain_reply(
+                        cmd,
+                        principal,
+                        method,
+                        &recovery_ctx,
+                        &op_id,
+                        &detail,
+                        want_json,
+                        stdout,
+                        stderr,
+                    );
+                }
+                return emit_malformed_reply(cmd, &detail, "none", want_json, stdout, stderr);
             }
             CheckedOutcome::Refused {
                 code,
@@ -6651,6 +6855,56 @@ impl ShellState {
             stdout.push_str(&text);
         }
         code
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_uncertain_reply(
+        &self,
+        cmd: &str,
+        principal: &str,
+        method: &str,
+        recovery_ctx: &RecoveryContext,
+        op_id: &str,
+        detail: &str,
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+    ) -> i32 {
+        let reason = format!("{cmd}: plane reply {detail}");
+        let plan = recovery_plan(principal, method, recovery_ctx, op_id);
+        let (message, fixes) = match plan {
+            RecoveryPlan::Queries(fixes) => {
+                let message = if let Some(retry_note) = self.mail_retry_cmd.as_deref() {
+                    format!("no valid reply ({reason}). The change may have happened. {retry_note}")
+                } else {
+                    format!(
+                        "no valid reply ({reason}). The change may have happened. Do not repeat it"
+                    )
+                };
+                (message, fixes)
+            }
+            RecoveryPlan::NoQuery(why) => (
+                format!("no valid reply ({reason}). The change may have happened, and {why}"),
+                Vec::new(),
+            ),
+        };
+        let envelope = refusal_with_fixes(
+            "OUTCOME_UNKNOWN",
+            "unknown_outcome",
+            &message,
+            "unknown",
+            false,
+            &fixes,
+        );
+        if want_json {
+            emit_json_line(stdout, &envelope);
+        } else {
+            let mut line = format!("OUTCOME_UNKNOWN: {}", visible(&message));
+            append_fixes(&mut line, &fixes_in(&envelope));
+            stderr.push_str(&line);
+            stderr.push('\n');
+        }
+        exit_for_class("unknown_outcome")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7262,7 +7516,7 @@ impl ShellState {
             "budget" => {
                 if filtered.first().map(String::as_str) != Some("carve") || filtered.len() < 3 {
                     stderr.push_str(
-                        "usage: fos budget carve <agent> <amount> [--cleanup <n>] [--final <n>] [--json]\n",
+                        "usage: fos budget carve <agent> <amount> [--cleanup <n>] [--final <n>] [--require-approval <op_id>] [--dry-run] [--json]\n",
                     );
                     return 2;
                 }
@@ -9401,7 +9655,7 @@ impl ShellState {
                     "seal-core" => {
                         let Some((crash_id, more)) = crargs.split_first() else {
                             stderr.push_str(
-                                "usage: fos crash seal-core <crash_id> [--json]. Choose a captured ID from fos crash list.\n",
+                                "usage: fos crash seal-core <crash_id> [--require-approval <op_id>] [--dry-run] [--json]. Choose a captured ID from fos crash list.\n",
                             );
                             return 2;
                         };
@@ -10058,24 +10312,37 @@ impl ShellState {
                         if let Some(ep) = epoch {
                             fields.push(("epoch", JsonVal::wide(ep)));
                         }
-                        self.call_hosted_plane_checked(
-                            "fos identity auth",
-                            "operator",
-                            "identity.auth",
-                            JsonVal::obj(fields),
-                            want_json,
-                            stdout,
-                            stderr,
-                            |rep| {
-                                let sid = req_str(&rep.data, "session_id")?;
-                                let ep = req_i64(&rep.data, "auth_epoch")?;
-                                Ok(format!(
-                                    "identity authenticated session={} key={} epoch={ep}\n",
-                                    visible(sid),
-                                    visible(kid)
-                                ))
-                            },
-                        )
+                        let ask = |sh: &mut Self, out: &mut String, err: &mut String| {
+                            sh.call_hosted_plane_checked(
+                                "fos identity auth",
+                                "operator",
+                                "identity.auth",
+                                JsonVal::obj(fields),
+                                want_json,
+                                out,
+                                err,
+                                |rep| {
+                                    let sid = req_str(&rep.data, "session_id")?;
+                                    let ep = req_i64(&rep.data, "auth_epoch")?;
+                                    Ok(format!(
+                                        "identity authenticated session={} key={} epoch={ep}\n",
+                                        visible(sid),
+                                        visible(kid)
+                                    ))
+                                },
+                            )
+                        };
+                        if transport == "local-console" {
+                            self.at_a_terminal(
+                                "operator",
+                                want_json,
+                                stdout,
+                                stderr,
+                                |sh, _, out, err| ask(sh, out, err),
+                            )
+                        } else {
+                            ask(self, stdout, stderr)
+                        }
                     }
                     "bind-agent" => {
                         if idargs.len() < 3 {
@@ -11888,14 +12155,16 @@ impl ShellState {
                 // absent or invalid (Doctrine C8).
                 let mut next_zones_to_commit: Option<ZoneRegistryState> = None;
                 if image != FIXTURE {
+                    let mat_args = JsonVal::obj(vec![
+                        ("image", JsonVal::s(&image)),
+                        ("zone", JsonVal::s(name)),
+                        ("overwrite", JsonVal::Bool(overwrite)),
+                    ]);
+                    let mat_ctx = RecoveryContext::from_call("oci.materialize", &mat_args);
                     let rep = match self.call_hosted_plane(
                         "operator",
                         "oci.materialize",
-                        JsonVal::obj(vec![
-                            ("image", JsonVal::s(&image)),
-                            ("zone", JsonVal::s(name)),
-                            ("overwrite", JsonVal::Bool(overwrite)),
-                        ]),
+                        mat_args,
                         false,
                         stdout,
                         stderr,
@@ -11903,21 +12172,32 @@ impl ShellState {
                         Ok(r) => r,
                         Err(code) => return code,
                     };
+                    let mat_op_id = self
+                        .plane_client
+                        .as_ref()
+                        .map(|c| c.last_op_id().to_string())
+                        .unwrap_or_default();
                     let Some(zroot) = rep.data.get("zone_root").and_then(JsonVal::as_str) else {
-                        return emit_malformed_reply(
+                        return self.emit_uncertain_reply(
                             "fos zone create",
+                            "operator",
+                            "oci.materialize",
+                            &mat_ctx,
+                            &mat_op_id,
                             "oci.materialize missing or invalid field `zone_root`",
-                            "unknown",
                             false,
                             stdout,
                             stderr,
                         );
                     };
                     if let Err(e) = validate_zone_host_root(zroot) {
-                        return emit_malformed_reply(
+                        return self.emit_uncertain_reply(
                             "fos zone create",
+                            "operator",
+                            "oci.materialize",
+                            &mat_ctx,
+                            &mat_op_id,
                             &format!("oci.materialize returned invalid `zone_root`: {e}"),
-                            "unknown",
                             false,
                             stdout,
                             stderr,
@@ -11925,10 +12205,13 @@ impl ShellState {
                     }
                     let digest = rep.data.get("tree_digest").and_then(JsonVal::as_str);
                     let Some(digest) = digest.filter(|digest| is_digest(digest)) else {
-                        return emit_malformed_reply(
+                        return self.emit_uncertain_reply(
                             "fos zone create",
+                            "operator",
+                            "oci.materialize",
+                            &mat_ctx,
+                            &mat_op_id,
                             "oci.materialize missing or invalid field `tree_digest`",
-                            "unknown",
                             false,
                             stdout,
                             stderr,
@@ -11939,71 +12222,7 @@ impl ShellState {
                     if self.has_ext4_root() {
                         // Once imported into the ext4 root, the ext4 subtree is authoritative;
                         // do NOT retain a live host_root fallback.
-                        let mut next_zones = self.zones.clone();
-                        next_zones.zones.insert(
-                            name.clone(),
-                            ZoneRecord {
-                                name: name.clone(),
-                                image: image.clone(),
-                                root_path: root_path.clone(),
-                                rights: rights.clone(),
-                                state: "open".into(),
-                                exec_count: 0,
-                                last_exec_mode: "none".into(),
-                                host_root: None,
-                                image_digest: image_digest.clone(),
-                            },
-                        );
-                        let encoded_zones = match next_zones.encode() {
-                            Ok(s) => s,
-                            Err(e) => {
-                                stderr.push_str(&format!(
-                                    "fos zone create: no zone was created; invalid zone record: {}\nThe plane still has its copy in {}. The next try needs --overwrite\n",
-                                    visible(&e),
-                                    visible(zroot)
-                                ));
-                                return INTERNAL;
-                            }
-                        };
-                        let from = Path::new(zroot);
-                        let copied = self.fill_ext4_zone_with_state(
-                            &root_path,
-                            Some(encoded_zones.as_bytes()),
-                            |vol, stage| import_host_dir_into_ext4(from, vol, stage),
-                        );
-                        match copied {
-                            Ok(()) => next_zones_to_commit = Some(next_zones),
-                            Err(
-                                ref err @ Ext4ZoneFillError::AfterSwapCleanup {
-                                    zones_persisted: true,
-                                    ..
-                                },
-                            ) => {
-                                self.zones = next_zones;
-                                stderr.push_str(&format_ext4_zone_fill_error(
-                                    name,
-                                    Some((image.as_str(), zroot)),
-                                    err,
-                                ));
-                                return INTERNAL;
-                            }
-                            Err(e) => {
-                                stderr.push_str(&format_ext4_zone_fill_error(
-                                    name,
-                                    Some((image.as_str(), zroot)),
-                                    &e,
-                                ));
-                                return INTERNAL;
-                            }
-                        }
-                    } else {
-                        host_root = Some(zroot.to_string());
-                    }
-                } else if self.has_ext4_root() {
-                    let mut next_zones = self.zones.clone();
-                    next_zones.zones.insert(
-                        name.clone(),
-                        ZoneRecord {
+                        let new_rec = ZoneRecord {
                             name: name.clone(),
                             image: image.clone(),
                             root_path: root_path.clone(),
@@ -12012,22 +12231,76 @@ impl ShellState {
                             exec_count: 0,
                             last_exec_mode: "none".into(),
                             host_root: None,
-                            image_digest: None,
-                        },
-                    );
-                    let encoded_zones = match next_zones.encode() {
-                        Ok(s) => s,
-                        Err(e) => {
-                            stderr.push_str(&format!(
-                                "fos zone create: no zone was created; invalid zone record: {}\n",
-                                visible(&e)
-                            ));
-                            return INTERNAL;
+                            image_digest: image_digest.clone(),
+                            incarnation: 0,
+                        };
+                        let mut committed_zones: Option<ZoneRegistryState> = None;
+                        let from = Path::new(zroot);
+                        let copied = self.fill_ext4_zone_inner(
+                            &root_path,
+                            overwrite,
+                            ZoneStateCommit::Insert(Box::new(new_rec)),
+                            &mut committed_zones,
+                            |vol, stage| import_host_dir_into_ext4(from, vol, stage),
+                        );
+                        match copied {
+                            Ok(()) => next_zones_to_commit = committed_zones,
+                            Err(ref err @ Ext4ZoneFillError::ZoneExists(_)) => {
+                                stderr.push_str(&format_ext4_zone_fill_error(
+                                    name,
+                                    Some((image.as_str(), zroot)),
+                                    err,
+                                ));
+                                return CONFLICT;
+                            }
+                            Err(
+                                ref err @ Ext4ZoneFillError::AfterSwapCleanup {
+                                    zones_persisted: true,
+                                    ..
+                                },
+                            ) => {
+                                if let Some(next_zones) = committed_zones {
+                                    self.zones = next_zones;
+                                }
+                                stderr.push_str(&format_ext4_zone_fill_error(
+                                    name,
+                                    Some((image.as_str(), zroot)),
+                                    err,
+                                ));
+                                return INTERNAL;
+                            }
+                            Err(e) => {
+                                let code = self.ext4_zone_fill_exit(&e);
+                                stderr.push_str(&format_ext4_zone_fill_error(
+                                    name,
+                                    Some((image.as_str(), zroot)),
+                                    &e,
+                                ));
+                                return code;
+                            }
                         }
+                    } else {
+                        host_root = Some(zroot.to_string());
+                    }
+                } else if self.has_ext4_root() {
+                    let new_rec = ZoneRecord {
+                        name: name.clone(),
+                        image: image.clone(),
+                        root_path: root_path.clone(),
+                        rights: rights.clone(),
+                        state: "open".into(),
+                        exec_count: 0,
+                        last_exec_mode: "none".into(),
+                        host_root: None,
+                        image_digest: None,
+                        incarnation: 0,
                     };
-                    let seed_res = self.fill_ext4_zone_with_state(
+                    let mut committed_zones: Option<ZoneRegistryState> = None;
+                    let seed_res = self.fill_ext4_zone_inner(
                         &root_path,
-                        Some(encoded_zones.as_bytes()),
+                        overwrite,
+                        ZoneStateCommit::Insert(Box::new(new_rec)),
+                        &mut committed_zones,
                         |vol, stage| {
                             for sub in ["etc", "home/agent", "bin", "tmp"] {
                                 vol.mkdir_p(&format!("{stage}/{sub}"))?;
@@ -12040,20 +12313,27 @@ impl ShellState {
                         },
                     );
                     match seed_res {
-                        Ok(()) => next_zones_to_commit = Some(next_zones),
+                        Ok(()) => next_zones_to_commit = committed_zones,
+                        Err(ref err @ Ext4ZoneFillError::ZoneExists(_)) => {
+                            stderr.push_str(&format_ext4_zone_fill_error(name, None, err));
+                            return CONFLICT;
+                        }
                         Err(
                             ref err @ Ext4ZoneFillError::AfterSwapCleanup {
                                 zones_persisted: true,
                                 ..
                             },
                         ) => {
-                            self.zones = next_zones;
+                            if let Some(next_zones) = committed_zones {
+                                self.zones = next_zones;
+                            }
                             stderr.push_str(&format_ext4_zone_fill_error(name, None, err));
                             return INTERNAL;
                         }
                         Err(e) => {
+                            let code = self.ext4_zone_fill_exit(&e);
                             stderr.push_str(&format_ext4_zone_fill_error(name, None, &e));
-                            return INTERNAL;
+                            return code;
                         }
                     }
                 } else {
@@ -12075,6 +12355,11 @@ impl ShellState {
                             old,
                             why,
                         }) => {
+                            let next_incarnation = self
+                                .zones
+                                .zones
+                                .get(name)
+                                .map_or(0, |z| z.incarnation.saturating_add(1));
                             self.zones.zones.insert(
                                 name.clone(),
                                 ZoneRecord {
@@ -12087,6 +12372,7 @@ impl ShellState {
                                     last_exec_mode: "none".into(),
                                     host_root: Some(dir.clone()),
                                     image_digest: None,
+                                    incarnation: next_incarnation,
                                 },
                             );
                             stderr.push_str(&format!(
@@ -12103,6 +12389,11 @@ impl ShellState {
                 if let Some(next_zones) = next_zones_to_commit {
                     self.zones = next_zones;
                 } else {
+                    let next_incarnation = self
+                        .zones
+                        .zones
+                        .get(name)
+                        .map_or(0, |z| z.incarnation.saturating_add(1));
                     self.zones.zones.insert(
                         name.clone(),
                         ZoneRecord {
@@ -12115,6 +12406,7 @@ impl ShellState {
                             last_exec_mode: "none".into(),
                             host_root: host_root.clone(),
                             image_digest: image_digest.clone(),
+                            incarnation: next_incarnation,
                         },
                     );
                 }
@@ -12257,14 +12549,14 @@ impl ShellState {
                             "fos zone install-elf: ext4 write failed: {}\n",
                             visible(&e)
                         ));
-                        return INTERNAL;
+                        return self.ext4_zone_err_exit(&e);
                     }
                 } else if rec.host_root.is_some() {
                     let res = child.resolve_host_zone_path(zone_dst).and_then(|hp| {
                         if let Some(parent) = hp.parent() {
                             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                         }
-                        fs::write(&hp, &bytes).map_err(|e| e.to_string())
+                        write_host_zone_file(&hp, false, &bytes)
                     });
                     if let Err(e) = res {
                         stderr.push_str(&format!(
@@ -12349,14 +12641,31 @@ impl ShellState {
                     child.dispatch_command(eff_cmd, eff_args, "", stdout, stderr)
                 };
 
-                if let Some(zm) = self.zones.zones.get_mut(name) {
+                if self.has_ext4_root() {
+                    if let Err((code, msg)) = self.update_zones_on_ext4(|zones| {
+                        if let Some(zm) = zones.zones.get_mut(name) {
+                            zm.exec_count = zm.exec_count.saturating_add(1);
+                            zm.last_exec_mode = "confined_builtin".into();
+                        }
+                        Ok(())
+                    }) {
+                        let count = if code == UNKNOWN_OUTCOME {
+                            "it is not known whether its count in the zone table was written"
+                        } else if status == 0 {
+                            "only its count in the zone table was not written"
+                        } else {
+                            "its count in the zone table was not written"
+                        };
+                        let but = if status == 0 { "but" } else { "and" };
+                        stderr.push_str(&format!(
+                            "fos zone exec: command ran and exited {status}, {but} {count}: {}\n",
+                            visible(&msg)
+                        ));
+                        return if status == 0 { INTERNAL } else { status };
+                    }
+                } else if let Some(zm) = self.zones.zones.get_mut(name) {
                     zm.exec_count = zm.exec_count.saturating_add(1);
                     zm.last_exec_mode = "confined_builtin".into();
-                }
-                if let Err(e) = self.persist_zones_if_mounted() {
-                    stderr.push_str(&format!("fos zone exec: persist failed: {}\n", visible(&e)));
-                    // What the command itself says about a failure comes first.
-                    return if status == 0 { INTERNAL } else { status };
                 }
                 status
             }
@@ -12365,34 +12674,51 @@ impl ShellState {
                     stderr.push_str("usage: fos zone destroy <name>\n");
                     return 2;
                 };
-                let was_open = {
-                    let Some(rec) = self.zones.zones.get(name) else {
+                if self.has_ext4_root() {
+                    let ffsd_client = self.ffsd_client.clone();
+                    if let Err((code, msg)) = self.update_zones_on_ext4(|zones| {
+                        let Some(rec) = zones.zones.get_mut(name) else {
+                            return Err((
+                                NOT_FOUND,
+                                format!("ZONE_NOT_FOUND: `{}`", visible(name)),
+                            ));
+                        };
+                        if rec.state == "open"
+                            && let Some(ref client) = ffsd_client
+                        {
+                            let zone_cid = format!(
+                                "{}:{}",
+                                client.client_id(),
+                                zone_ffsd_scope(name, rec.incarnation)
+                            );
+                            if let Err(e) = client.cancel_client(&zone_cid) {
+                                return Err((
+                                    ffsd_exit(&e),
+                                    format!(
+                                        "fos zone destroy: ffsd cancel_client failed: {}",
+                                        visible(&e)
+                                    ),
+                                ));
+                            }
+                        }
+                        rec.state = "closed".into();
+                        Ok(())
+                    }) {
+                        if msg.starts_with("ZONE_NOT_FOUND:")
+                            || msg.starts_with("fos zone destroy:")
+                        {
+                            stderr.push_str(&format!("{msg}\n"));
+                        } else {
+                            stderr.push_str(&format!("fos zone destroy: {}\n", visible(&msg)));
+                        }
+                        return code;
+                    }
+                } else {
+                    let Some(rec) = self.zones.zones.get_mut(name) else {
                         stderr.push_str(&format!("ZONE_NOT_FOUND: `{}`\n", visible(name)));
                         return NOT_FOUND;
                     };
-                    rec.state == "open"
-                };
-                if was_open && let Some(ref client) = self.ffsd_client {
-                    let zone_cid = format!("{}:zone:{name}", client.client_id());
-                    if let Err(e) = client.cancel_client(&zone_cid) {
-                        stderr.push_str(&format!(
-                            "fos zone destroy: ffsd cancel_client failed: {}\n",
-                            visible(&e)
-                        ));
-                        return ffsd_exit(&e);
-                    }
-                }
-                let Some(rec) = self.zones.zones.get_mut(name) else {
-                    stderr.push_str(&format!("ZONE_NOT_FOUND: `{}`\n", visible(name)));
-                    return NOT_FOUND;
-                };
-                rec.state = "closed".into();
-                if let Err(e) = self.persist_zones_if_mounted() {
-                    stderr.push_str(&format!(
-                        "fos zone destroy: persist failed: {}\n",
-                        visible(&e)
-                    ));
-                    return INTERNAL;
+                    rec.state = "closed".into();
                 }
                 stdout.push_str(&format!("destroyed={}\n", visible(name)));
                 0
@@ -12440,7 +12766,7 @@ impl ShellState {
         })?;
         let target = base.join(name);
         let target_disp = visible(&target.display().to_string());
-        if target.exists() && !overwrite {
+        if fs::symlink_metadata(&target).is_ok() && !overwrite {
             return Err(HostZoneFillError::ZoneExists(format!(
                 "ZONE_DIR_EXISTS: {target_disp} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
             )));
@@ -12457,11 +12783,13 @@ impl ShellState {
             )));
         }
         let remove_if_present = |p: &Path| -> Result<(), String> {
-            match fs::remove_dir_all(p) {
-                Ok(()) => Ok(()),
+            match fs::symlink_metadata(p) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(p),
+                Ok(_) => fs::remove_file(p),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("remove `{}`: {e}", p.display())),
+                Err(e) => Err(e),
             }
+            .map_err(|e| format!("remove `{}`: {e}", p.display()))
         };
         let stage = base.join(format!(".new.{name}"));
         let old = base.join(format!(".old.{name}"));
@@ -12473,11 +12801,21 @@ impl ShellState {
                 visible(&e)
             )));
         }
-        if let Err(e) = remove_if_present(&old) {
-            return Err(HostZoneFillError::BeforeSwap(format!(
-                "fos zone create: no zone was created; clearing leftover {old_disp} failed: {}; {target_disp} was not changed, though {old_disp} may be partially removed",
-                visible(&e)
-            )));
+        if overwrite {
+            #[cfg(test)]
+            let cleared = if self.host_zone_preclean_fail {
+                Err(format!("remove `{}`: injected failure", old.display()))
+            } else {
+                remove_if_present(&old)
+            };
+            #[cfg(not(test))]
+            let cleared = remove_if_present(&old);
+            if let Err(e) = cleared {
+                return Err(HostZoneFillError::BeforeSwap(format!(
+                    "fos zone create: no zone was created; clearing leftover {old_disp} failed: {}; {target_disp} was not changed, though {old_disp} may be partially removed",
+                    visible(&e)
+                )));
+            }
         }
         let stage_res: Result<(), String> = (|| {
             for sub in ["etc", "home/agent", "bin", "tmp"] {
@@ -12504,7 +12842,19 @@ impl ShellState {
             }
             return Err(HostZoneFillError::BeforeSwap(msg));
         }
-        let had_target = target.exists();
+        if !overwrite && fs::symlink_metadata(&target).is_ok() {
+            let mut msg = format!(
+                "ZONE_DIR_EXISTS: {target_disp} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
+            );
+            if let Err(ce) = remove_if_present(&stage) {
+                msg.push_str(&format!(
+                    "; {stage_disp} may be left over: {}",
+                    visible(&ce)
+                ));
+            }
+            return Err(HostZoneFillError::ZoneExists(msg));
+        }
+        let had_target = overwrite && fs::symlink_metadata(&target).is_ok();
         if had_target && let Err(e) = fs::rename(&target, &old) {
             let mut msg = format!(
                 "fos zone create: no zone was created; moving existing {target_disp} to {old_disp} failed: {}; {target_disp} was not changed",
@@ -12519,6 +12869,18 @@ impl ShellState {
             return Err(HostZoneFillError::BeforeSwap(msg));
         }
         if let Err(e) = fs::rename(&stage, &target) {
+            if !had_target && !overwrite && fs::symlink_metadata(&target).is_ok() {
+                let mut msg = format!(
+                    "ZONE_DIR_EXISTS: {target_disp} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
+                );
+                if let Err(ce) = remove_if_present(&stage) {
+                    msg.push_str(&format!(
+                        "; {stage_disp} may be left over: {}",
+                        visible(&ce)
+                    ));
+                }
+                return Err(HostZoneFillError::ZoneExists(msg));
+            }
             if had_target {
                 match fs::rename(&old, &target) {
                     Ok(()) => {
@@ -12645,7 +13007,7 @@ impl ShellState {
         child.ffsd_client = self
             .ffsd_client
             .as_ref()
-            .map(|c| c.with_scoped_client_id(&format!("zone:{}", rec.name)));
+            .map(|c| c.with_scoped_client_id(&zone_ffsd_scope(&rec.name, rec.incarnation)));
         child.zone_jail_root = Some(rec.root_path.clone());
         child.zone_host_root = if self.has_ext4_root() {
             None
@@ -12799,13 +13161,29 @@ impl ShellState {
         root: &str,
         fill: impl FnOnce(&mut Ext4Backend, &str) -> Result<(), String>,
     ) -> Result<(), Ext4ZoneFillError> {
-        self.fill_ext4_zone_with_state(root, None, fill)
+        let mut ignored = None;
+        self.fill_ext4_zone_inner(root, true, ZoneStateCommit::None, &mut ignored, fill)
     }
 
+    #[cfg(test)]
     fn fill_ext4_zone_with_state(
         &self,
         root: &str,
         zones_state: Option<&[u8]>,
+        fill: impl FnOnce(&mut Ext4Backend, &str) -> Result<(), String>,
+    ) -> Result<(), Ext4ZoneFillError> {
+        let commit =
+            zones_state.map_or(ZoneStateCommit::None, |b| ZoneStateCommit::Raw(b.to_vec()));
+        let mut ignored = None;
+        self.fill_ext4_zone_inner(root, true, commit, &mut ignored, fill)
+    }
+
+    fn fill_ext4_zone_inner(
+        &self,
+        root: &str,
+        overwrite: bool,
+        state_commit: ZoneStateCommit,
+        committed_zones_out: &mut Option<ZoneRegistryState>,
         fill: impl FnOnce(&mut Ext4Backend, &str) -> Result<(), String>,
     ) -> Result<(), Ext4ZoneFillError> {
         let (zones, name) = root
@@ -12815,10 +13193,60 @@ impl ShellState {
             format!("{zones}/.new.{name}"),
             format!("{zones}/.old.{name}"),
         );
+        let zone_dir_exists = || {
+            Ext4ZoneFillError::ZoneExists(format!(
+                "ZONE_DIR_EXISTS: {root} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
+            ))
+        };
+        let _lease_guard = self
+            .acquire_zones_state_lease_if_ffsd()
+            .map_err(Ext4ZoneFillError::BeforeWrite)?;
         let mut vol = self.open_ext4().map_err(Ext4ZoneFillError::BeforeWrite)?;
-        check_removable_ext4_tree(&vol, root, 0).map_err(Ext4ZoneFillError::BeforeWrite)?;
+        let state_bytes: Option<(Option<ZoneRegistryState>, Vec<u8>)> = match state_commit {
+            #[cfg(test)]
+            ZoneStateCommit::None => None,
+            #[cfg(test)]
+            ZoneStateCommit::Raw(bytes) => Some((None, bytes)),
+            ZoneStateCommit::Insert(mut rec) => {
+                let mut fresh =
+                    read_zones_state_from_vol(&vol).map_err(Ext4ZoneFillError::BeforeWrite)?;
+                if let Some(prev) = fresh.zones.get(&rec.name) {
+                    if prev.state == "open" {
+                        return Err(Ext4ZoneFillError::ZoneExists(format!(
+                            "ZONE_EXISTS: zone `{}` is already open",
+                            rec.name
+                        )));
+                    }
+                    rec.incarnation = prev.incarnation.saturating_add(1);
+                }
+                fresh.zones.insert(rec.name.clone(), *rec);
+                let encoded = fresh.encode().map_err(|e| {
+                    Ext4ZoneFillError::BeforeWrite(format!("invalid zone record: {e}"))
+                })?;
+                Some((Some(fresh), encoded.into_bytes()))
+            }
+        };
+        if overwrite {
+            check_removable_ext4_tree(&vol, root, 0).map_err(Ext4ZoneFillError::BeforeWrite)?;
+            check_removable_ext4_tree(&vol, &old, 0).map_err(Ext4ZoneFillError::BeforeWrite)?;
+        } else {
+            match vol.stat(root) {
+                Ok(st) => {
+                    let occupied = st.kind != EntryKind::Directory
+                        || vol
+                            .list_dir(root)
+                            .map_err(Ext4ZoneFillError::BeforeWrite)?
+                            .iter()
+                            .any(|e| e.name != "." && e.name != "..");
+                    if occupied {
+                        return Err(zone_dir_exists());
+                    }
+                }
+                Err(e) if is_ext4_not_found(&e) => {}
+                Err(e) => return Err(Ext4ZoneFillError::BeforeWrite(e)),
+            }
+        }
         check_removable_ext4_tree(&vol, &stage, 0).map_err(Ext4ZoneFillError::BeforeWrite)?;
-        check_removable_ext4_tree(&vol, &old, 0).map_err(Ext4ZoneFillError::BeforeWrite)?;
 
         if let Err(why) = remove_ext4_tree(&mut vol, &stage, 0) {
             return Err(Ext4ZoneFillError::PreCleanLeftover {
@@ -12827,7 +13255,7 @@ impl ShellState {
                 why,
             });
         }
-        if let Err(why) = remove_ext4_tree(&mut vol, &old, 0) {
+        if overwrite && let Err(why) = remove_ext4_tree(&mut vol, &old, 0) {
             return Err(Ext4ZoneFillError::PreCleanLeftover {
                 root: root.to_string(),
                 leftover: old,
@@ -12845,15 +13273,74 @@ impl ShellState {
             });
         }
 
-        let had_old = match vol.rename(root, &old) {
-            Ok(()) => true,
-            Err(e) if is_ext4_not_found(&e) => false,
-            Err(why) => {
-                // Only when the volume is still healthy and confirms `root` is intact and
-                // `old` is absent do we know nothing moved.
-                let confirmed_unmoved = vol.stat(root).is_ok()
-                    && vol.stat(&old).err().is_some_and(|e| is_ext4_not_found(&e));
-                if confirmed_unmoved {
+        let mut removed_empty = false;
+        let had_old = if overwrite {
+            match vol.rename(root, &old) {
+                Ok(()) => true,
+                Err(e) if is_ext4_not_found(&e) => false,
+                Err(why) => {
+                    // Only when the volume is still healthy and confirms `root` is intact and
+                    // `old` is absent do we know nothing moved.
+                    let confirmed_unmoved = vol.stat(root).is_ok()
+                        && vol.stat(&old).err().is_some_and(|e| is_ext4_not_found(&e));
+                    if confirmed_unmoved {
+                        let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
+                        return Err(Ext4ZoneFillError::BeforeSwap {
+                            root: root.to_string(),
+                            stage,
+                            why,
+                            stage_left,
+                        });
+                    }
+                    return Err(Ext4ZoneFillError::MovingOldUncertain {
+                        root: root.to_string(),
+                        old,
+                        stage,
+                        why,
+                    });
+                }
+            }
+        } else {
+            match vol.stat(root) {
+                Ok(st) => {
+                    if st.kind != EntryKind::Directory {
+                        let mut msg = format!(
+                            "ZONE_DIR_EXISTS: {root} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
+                        );
+                        if let Err(ce) = remove_ext4_tree(&mut vol, &stage, 0) {
+                            msg.push_str(&format!("; {stage} may be left over: {ce}"));
+                        }
+                        return Err(Ext4ZoneFillError::ZoneExists(msg));
+                    }
+                    if let Err(why) = vol.rmdir(root)
+                        && !is_ext4_not_found(&why)
+                    {
+                        match vol.stat(root) {
+                            Ok(_) => {
+                                let mut msg = format!(
+                                    "ZONE_DIR_EXISTS: {root} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
+                                );
+                                if let Err(ce) = remove_ext4_tree(&mut vol, &stage, 0) {
+                                    msg.push_str(&format!("; {stage} may be left over: {ce}"));
+                                }
+                                return Err(Ext4ZoneFillError::ZoneExists(msg));
+                            }
+                            // It is gone, and only the answer was lost.
+                            Err(e) if is_ext4_not_found(&e) => {}
+                            Err(_) => {
+                                return Err(Ext4ZoneFillError::RemovingEmptyUncertain {
+                                    root: root.to_string(),
+                                    stage,
+                                    why,
+                                });
+                            }
+                        }
+                    }
+                    removed_empty = true;
+                    false
+                }
+                Err(e) if is_ext4_not_found(&e) => false,
+                Err(why) => {
                     let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
                     return Err(Ext4ZoneFillError::BeforeSwap {
                         root: root.to_string(),
@@ -12862,16 +13349,12 @@ impl ShellState {
                         stage_left,
                     });
                 }
-                return Err(Ext4ZoneFillError::MovingOldUncertain {
-                    root: root.to_string(),
-                    old,
-                    stage,
-                    why,
-                });
             }
         };
 
-        if let Err(why) = vol.rename(&stage, root) {
+        if let Err(why) = vol.rename(&stage, root)
+            && !(is_ffsd_uncertain_write_err(&why) && has_moved(&vol, &stage, root))
+        {
             if had_old {
                 match vol.rename(&old, root) {
                     Ok(()) => {
@@ -12908,15 +13391,19 @@ impl ShellState {
                     }
                 }
             }
+            if !overwrite && vol.stat(&stage).is_ok() && vol.stat(root).is_ok() {
+                let mut msg = format!(
+                    "ZONE_DIR_EXISTS: {root} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
+                );
+                if let Err(ce) = remove_ext4_tree(&mut vol, &stage, 0) {
+                    msg.push_str(&format!("; {stage} may be left over: {ce}"));
+                }
+                return Err(Ext4ZoneFillError::ZoneExists(msg));
+            }
             let confirmed_absent = vol.stat(root).err().is_some_and(|e| is_ext4_not_found(&e));
             if confirmed_absent {
                 let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
-                return Err(Ext4ZoneFillError::BeforeSwap {
-                    root: root.to_string(),
-                    stage,
-                    why,
-                    stage_left,
-                });
+                return Err(zone_taken_back(root, stage, why, stage_left, removed_empty));
             }
             return Err(Ext4ZoneFillError::PlacingNewFailed {
                 root: root.to_string(),
@@ -12930,11 +13417,22 @@ impl ShellState {
         // Persist `zones.state` on the same healthy handle BEFORE removing `old`, so the zone
         // table and `/zones/<name>` never contradict each other while the image is healthy.
         let mut zones_persisted = false;
-        if let Some(encoded) = zones_state {
+        if let Some((fresh_zones, encoded)) = state_bytes {
             if let Err(why) = vol
                 .mkdir_p("/var/lib/fos")
-                .and_then(|_| vol.write_file(ZONES_STATE_PATH, encoded))
+                .and_then(|_| vol.write_file(ZONES_STATE_PATH, &encoded))
             {
+                if matches!(vol, Ext4Backend::FfsdSocket(_)) && is_ffsd_uncertain_write_err(&why) {
+                    return Err(Ext4ZoneFillError::PersistFailed {
+                        root: root.to_string(),
+                        old: had_old.then_some(old),
+                        stage,
+                        why,
+                        moved_new_back_to_stage: false,
+                        rollback_err:
+                            "skipped rollback because on-disk zones.state outcome is unknown".into(),
+                    });
+                }
                 match vol.rename(root, &stage) {
                     Ok(()) => {
                         if had_old {
@@ -12963,14 +13461,10 @@ impl ShellState {
                             }
                         }
                         let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
-                        return Err(Ext4ZoneFillError::BeforeSwap {
-                            root: root.to_string(),
-                            stage,
-                            why: format!(
-                                "save {ZONES_STATE_PATH} failed ({why}); removed new zone files"
-                            ),
-                            stage_left,
-                        });
+                        let why = format!(
+                            "save {ZONES_STATE_PATH} failed ({why}); removed new zone files"
+                        );
+                        return Err(zone_taken_back(root, stage, why, stage_left, removed_empty));
                     }
                     Err(rollback_err) => {
                         return Err(Ext4ZoneFillError::PersistFailed {
@@ -12984,6 +13478,9 @@ impl ShellState {
                     }
                 }
             }
+            if let Some(zones) = fresh_zones {
+                *committed_zones_out = Some(zones);
+            }
             zones_persisted = true;
         }
 
@@ -12996,6 +13493,86 @@ impl ShellState {
         }
         Ok(())
     }
+}
+
+struct FfsdZonesLeaseGuard {
+    client: FfsdClient,
+    lease_id: u64,
+}
+
+impl Drop for FfsdZonesLeaseGuard {
+    fn drop(&mut self) {
+        drop(self.client.lease_release(self.lease_id));
+    }
+}
+
+enum ZoneStateCommit {
+    #[cfg(test)]
+    None,
+    #[cfg(test)]
+    Raw(Vec<u8>),
+    Insert(Box<ZoneRecord>),
+}
+
+fn read_zones_state_from_vol(vol: &Ext4Backend) -> Result<ZoneRegistryState, String> {
+    match vol.read_file(ZONES_STATE_PATH) {
+        Ok(raw) => {
+            let text = std::str::from_utf8(&raw)
+                .map_err(|e| format!("corrupt {ZONES_STATE_PATH}: non-utf8: {e}"))?;
+            ZoneRegistryState::decode(text).map_err(|e| format!("corrupt {ZONES_STATE_PATH}: {e}"))
+        }
+        Err(e) if is_ext4_not_found(&e) => Ok(ZoneRegistryState::empty()),
+        Err(e) => Err(
+            if ext4_error_exit_code(&e).is_some() || matches!(vol, Ext4Backend::FfsdSocket(_)) {
+                e
+            } else {
+                format!("read {ZONES_STATE_PATH}: {e}")
+            },
+        ),
+    }
+}
+
+/// The new files are gone again and nothing stands at `root`. That was so before too, unless an
+/// empty directory had to make room for them.
+fn zone_taken_back(
+    root: &str,
+    stage: String,
+    why: String,
+    stage_left: Option<String>,
+    removed_empty: bool,
+) -> Ext4ZoneFillError {
+    let root = root.to_string();
+    if !removed_empty {
+        return Ext4ZoneFillError::BeforeSwap {
+            root,
+            stage,
+            why,
+            stage_left,
+        };
+    }
+    let why = match stage_left {
+        Some(e) => format!("{why}; {stage} may be left over: {e}"),
+        None => why,
+    };
+    Ext4ZoneFillError::PlacingNewFailed {
+        root,
+        stage,
+        why,
+        disk_unknown: false,
+        stranded: None,
+    }
+}
+
+/// True if `from` stands at `to` now, so a rename without an answer did its work.
+fn has_moved(vol: &Ext4Backend, from: &str, to: &str) -> bool {
+    vol.stat(to).is_ok() && vol.stat(from).err().is_some_and(|e| is_ext4_not_found(&e))
+}
+
+fn is_ffsd_uncertain_write_err(why: &str) -> bool {
+    matches!(
+        why.split(':').next().unwrap_or_default().trim(),
+        "OUTCOME_UNKNOWN" | "PROTOCOL_MISMATCH" | "STALE_MOUNT_GEN" | "ACTIVATION_CANCELLED"
+    )
 }
 
 enum HostZoneFillError {
@@ -13019,6 +13596,9 @@ struct StrandedZone {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Ext4ZoneFillError {
+    /// Refused because an existing open zone or occupied zone directory must not be replaced
+    /// without `--overwrite`.
+    ZoneExists(String),
     /// Refused before any byte was written (`open_ext4`, pre-scan, or invalid root path).
     BeforeWrite(String),
     /// Failed while removing a pre-existing `.new.<name>` or `.old.<name>` leftover.
@@ -13034,6 +13614,12 @@ enum Ext4ZoneFillError {
         stage: String,
         why: String,
         stage_left: Option<String>,
+    },
+    /// Removing the empty directory at `root` failed, and the volume cannot say whether it is gone.
+    RemovingEmptyUncertain {
+        root: String,
+        stage: String,
+        why: String,
     },
     /// `rename(root, &old)` failed and the volume session can no longer confirm disk state.
     MovingOldUncertain {
@@ -13072,7 +13658,7 @@ enum Ext4ZoneFillError {
 impl std::fmt::Display for Ext4ZoneFillError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::BeforeWrite(why) => f.write_str(why),
+            Self::ZoneExists(why) | Self::BeforeWrite(why) => f.write_str(why),
             Self::PreCleanLeftover { leftover, why, .. } => {
                 write!(f, "clearing leftover {leftover} failed: {why}")
             }
@@ -13088,6 +13674,10 @@ impl std::fmt::Display for Ext4ZoneFillError {
                 }
                 Ok(())
             }
+            Self::RemovingEmptyUncertain { root, stage, why } => write!(
+                f,
+                "removing the empty {root} failed: {why}; it may be gone; {stage} remains staged"
+            ),
             Self::MovingOldUncertain {
                 root,
                 old,
@@ -13136,6 +13726,19 @@ impl std::fmt::Display for Ext4ZoneFillError {
     }
 }
 
+/// Where the previous files of a zone are after moving them back from `old` to `root` failed.
+fn previous_files_place(old: &str, root: &str, unknown: bool) -> String {
+    if unknown {
+        format!(
+            "may lie in {} or be back at {}",
+            visible(old),
+            visible(root)
+        )
+    } else {
+        format!("lie in {}", visible(old))
+    }
+}
+
 fn format_ext4_zone_fill_error(
     name: &str,
     from_image: Option<(&str, &str)>,
@@ -13151,6 +13754,7 @@ fn format_ext4_zone_fill_error(
         format!(" from `{}`", visible(image))
     });
     match err {
+        Ext4ZoneFillError::ZoneExists(e) => format!("{}{tail}\n", visible(e)),
         Ext4ZoneFillError::BeforeWrite(e) => match from_image {
             Some((image, _)) => format!(
                 "fos zone create: no zone was created, because the volume did not take the files of `{}`: {}{tail}\n",
@@ -13201,6 +13805,12 @@ fn format_ext4_zone_fill_error(
             }
             format!("{msg}{tail}\n")
         }
+        Ext4ZoneFillError::RemovingEmptyUncertain { root, stage, why } => format!(
+            "fos zone create: no zone was created; removing the empty {} failed: {}; it may be gone, {} remains staged and {ZONES_STATE_PATH} was not changed{tail}\n",
+            visible(root),
+            visible(why),
+            visible(stage)
+        ),
         Ext4ZoneFillError::MovingOldUncertain {
             root,
             old,
@@ -13240,9 +13850,11 @@ fn format_ext4_zone_fill_error(
                 )
             };
             if let Some(zone) = stranded {
+                // If nothing stands at `root`, they did not get there.
+                let unknown = *disk_unknown && is_ffsd_uncertain_write_err(&zone.restore_err);
                 msg.push_str(&format!(
-                    "; the previous files lie in {} (restore failed: {})",
-                    visible(&zone.old),
+                    "; the previous files {} (restore failed: {})",
+                    previous_files_place(&zone.old, root, unknown),
                     visible(&zone.restore_err)
                 ));
                 if let Some(se) = &zone.stage_err {
@@ -13274,18 +13886,25 @@ fn format_ext4_zone_fill_error(
                     visible(root)
                 )
             } else {
+                let place = if is_ffsd_uncertain_write_err(rollback_err) {
+                    format!("may be at {} or back in {}", visible(root), visible(stage))
+                } else {
+                    format!("are already at {}", visible(root))
+                };
                 format!(
-                    "fos zone create: new files{from_label} are already at {}, but saving {ZONES_STATE_PATH} failed: {} (rollback failed: {}); on-disk {ZONES_STATE_PATH} may be unchanged or updated and the in-memory zone table was not updated",
-                    visible(root),
+                    "fos zone create: new files{from_label} {place}, but saving {ZONES_STATE_PATH} failed: {} (rollback failed: {}); on-disk {ZONES_STATE_PATH} may be unchanged or updated and the in-memory zone table was not updated",
                     visible(why),
                     visible(rollback_err)
                 )
             };
             if let Some(old_path) = old {
-                msg.push_str(&format!(
-                    "; the previous files lie in {}",
-                    visible(old_path)
-                ));
+                // The step back reaches them only after the new files have left their place.
+                let place = if *moved_new_back_to_stage {
+                    previous_files_place(old_path, root, is_ffsd_uncertain_write_err(rollback_err))
+                } else {
+                    format!("lie in {}", visible(old_path))
+                };
+                msg.push_str(&format!("; the previous files {place}"));
             }
             format!("{msg}{tail}\n")
         }
@@ -13404,6 +14023,7 @@ const DENIED: i32 = 5;
 const UNAVAILABLE: i32 = 7;
 const DEADLINE: i32 = 8;
 const PARTIAL: i32 = 10;
+const UNKNOWN_OUTCOME: i32 = 11;
 const FINDINGS: i32 = 13;
 const INTEGRITY: i32 = 14;
 const UNSUPPORTED: i32 = 15;
@@ -13602,6 +14222,33 @@ pub(crate) fn ffsd_exit(refusal: &str) -> i32 {
     }
 }
 
+/// The exit code of a file command or a redirection that failed. It is 1, as in any shell, except
+/// where a script has to tell the reason from a plain failure: the change may have happened, somebody
+/// else has the lease or the image, the time was over, or the activation has ended.
+fn file_error_exit(err: &str) -> i32 {
+    match err.split(':').next().unwrap_or_default() {
+        "OUTCOME_UNKNOWN" | "LEASE_CONFLICT" | "IO_TIMEOUT" | "ACTIVATION_CANCELLED" => {
+            ffsd_exit(err)
+        }
+        _ => ext4_error_exit_code(err).unwrap_or(1),
+    }
+}
+
+/// The exit code of `grep` for a file that it cannot read. There 1 says that no line matched.
+fn grep_exit(code: i32) -> i32 {
+    if code == 1 { 2 } else { code }
+}
+
+/// The exit code of a command whose redirected output could not be written. That failure takes the
+/// place of its own code, except that nobody may take an unknown outcome for a known one.
+fn lost_output_exit(status: i32, err: &str) -> i32 {
+    if status == UNKNOWN_OUTCOME {
+        status
+    } else {
+        file_error_exit(err)
+    }
+}
+
 fn word_parts_have_background(parts: &[WordPart]) -> bool {
     parts.iter().any(|part| match part {
         WordPart::DoubleQuoted(inner) => word_parts_have_background(inner),
@@ -13792,13 +14439,18 @@ fn validate_fos_command(
         FosLookup::UnknownAction { sub, usage } => {
             let bad = args.get(1).map(String::as_str).unwrap_or("");
             let want_json = args.iter().any(|t| t == "--json");
-            let kind = if bad.starts_with('-') {
-                "option"
+            let msg = if bad.starts_with('-') {
+                if matches!(sub, "secret" | "crash") {
+                    format!("fos {sub}: unknown option")
+                } else {
+                    let shown = bad.split_once('=').map_or(bad, |(opt, _)| opt);
+                    format!("fos {sub}: unknown option `{shown}`")
+                }
             } else {
-                "action"
+                format!("fos {sub}: unknown action `{bad}`")
             };
             return Err(emit_fos_usage_error(
-                &format!("fos {sub}: unknown {kind} `{bad}`"),
+                &msg,
                 Some(usage),
                 want_json,
                 stdout,
@@ -13808,13 +14460,14 @@ fn validate_fos_command(
         FosLookup::UnknownSubcommand => {
             let bad = args[0].as_str();
             let want_json = args.iter().any(|t| t == "--json");
-            let kind = if bad.starts_with('-') {
-                "option"
+            let msg = if bad.starts_with('-') {
+                let shown = bad.split_once('=').map_or(bad, |(opt, _)| opt);
+                format!("fos: unknown option `{shown}`")
             } else {
-                "subcommand"
+                format!("fos: unknown subcommand `{bad}`")
             };
             return Err(emit_fos_usage_error(
-                &format!("fos: unknown {kind} `{bad}`"),
+                &msg,
                 Some(fos_parent_usage("")),
                 want_json,
                 stdout,
@@ -14277,8 +14930,14 @@ fn validate_fos_command(
             && (spec.numeric_pos_mask & (1u8 << pos_count)) != 0
             && looks_like_negative_number(tok);
         if tok.starts_with('-') && !is_numeric_pos {
+            let msg = if spec.secret_positional_guard.is_some() {
+                format!("{cmd_name}: unknown option")
+            } else {
+                let shown = tok.split_once('=').map_or(tok, |(opt, _)| opt);
+                format!("{cmd_name}: unknown option `{shown}`")
+            };
             return Err(emit_fos_usage_error(
-                &format!("{cmd_name}: unknown option `{tok}`"),
+                &msg,
                 Some(spec.usage),
                 want_json_for_err,
                 stdout,
@@ -15047,6 +15706,26 @@ fn emit_malformed_reply(
     stderr: &mut String,
 ) -> i32 {
     let msg = format!("{cmd}: plane reply {detail}");
+    if wrote != "none" {
+        let full =
+            format!("no valid reply ({msg}). The change may have happened. Do not repeat it");
+        if want_json {
+            emit_json_line(
+                stdout,
+                &refusal(
+                    "OUTCOME_UNKNOWN",
+                    "unknown_outcome",
+                    &full,
+                    wrote,
+                    false,
+                    None,
+                ),
+            );
+        } else {
+            stderr.push_str(&format!("OUTCOME_UNKNOWN: {}\n", visible(&full)));
+        }
+        return exit_for_class("unknown_outcome");
+    }
     if want_json {
         emit_json_line(
             stdout,
@@ -15482,7 +16161,7 @@ impl ShellState {
                 Ok(s) => combined.push_str(&s),
                 Err(e) => {
                     stderr.push_str(&format!("{cmd}: {}: {}\n", visible(f), visible(&e)));
-                    return Err(1);
+                    return Err(file_error_exit(&e));
                 }
             }
         }
@@ -15575,7 +16254,7 @@ impl ShellState {
                     Ok(s) => s,
                     Err(e) => {
                         stderr.push_str(&format!("wc: {}: {}\n", visible(f), visible(&e)));
-                        return 1;
+                        return file_error_exit(&e);
                     }
                 }
             };
@@ -15630,7 +16309,7 @@ impl ShellState {
         if files.len() <= 1 {
             let text = match self.collect_text_inputs(files, stdin, "grep", stderr) {
                 Ok(t) => t,
-                Err(_) => return 2,
+                Err(code) => return grep_exit(code),
             };
             let mut matches = 0usize;
             for (idx, line) in text.lines().enumerate() {
@@ -15673,7 +16352,7 @@ impl ShellState {
                         Ok(s) => s,
                         Err(e) => {
                             stderr.push_str(&format!("grep: {}: {}\n", visible(f), visible(&e)));
-                            return 2;
+                            return grep_exit(file_error_exit(&e));
                         }
                     }
                 };
@@ -15940,7 +16619,7 @@ impl ShellState {
                 }
                 Err(e) => {
                     stderr.push_str(&format!("sha256sum: {}: {}\n", visible(path), visible(&e)));
-                    return ext4_error_exit_code(&e).unwrap_or(1);
+                    return file_error_exit(&e);
                 }
             }
         }
@@ -16030,7 +16709,7 @@ impl ShellState {
                 Ok(v) => v,
                 Err(e) => {
                     stderr.push_str(&format!("find: {}\n", visible(&e)));
-                    return ext4_error_exit_code(&e).unwrap_or(1);
+                    return file_error_exit(&e);
                 }
             };
             let mut stack = vec![(resolved, root_arg.clone())];
@@ -16045,7 +16724,7 @@ impl ShellState {
                             return 1;
                         }
                         stderr.push_str(&format!("find: {}: {}\n", visible(&disp), visible(&e)));
-                        return ext4_error_exit_code(&e).unwrap_or(1);
+                        return file_error_exit(&e);
                     }
                 };
                 let is_dir = st.kind == EntryKind::Directory;
@@ -16067,7 +16746,7 @@ impl ShellState {
                                 visible(&disp),
                                 visible(&e)
                             ));
-                            return ext4_error_exit_code(&e).unwrap_or(1);
+                            return file_error_exit(&e);
                         }
                     };
                     ents.sort_by(|a, b| b.name.cmp(&a.name));
@@ -16203,11 +16882,45 @@ impl ShellState {
     }
 }
 
+fn read_host_regular_file_no_follow(path: &Path) -> Result<Vec<u8>, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(open_no_follow_nonblock_flags());
+    let mut file = opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if let Some(eloop) = ERRNO_ELOOP
+            && e.raw_os_error() == Some(eloop)
+        {
+            return format!(
+                "{} is a link or a device, and the volume holds only files and directories",
+                path.display()
+            );
+        }
+        e.to_string()
+    })?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "{} is a link or a device, and the volume holds only files and directories",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 fn import_host_dir_into_ext4(
     src_dir: &Path,
     vol: &mut Ext4Backend,
     dst_root: &str,
 ) -> Result<(), String> {
+    let dir_meta = fs::symlink_metadata(src_dir).map_err(|e| e.to_string())?;
+    if !dir_meta.file_type().is_dir() {
+        let what = "is a link or a device, and the volume holds only files and directories";
+        return Err(format!("{} {what}", src_dir.display()));
+    }
     vol.mkdir_p(dst_root)?;
     let entries = fs::read_dir(src_dir).map_err(|e| e.to_string())?;
     let entries: Result<Vec<PathBuf>, _> = entries.map(|e| e.map(|e| e.path())).collect();
@@ -16223,10 +16936,10 @@ fn import_host_dir_into_ext4(
             format!("{dst_root}/{name}")
         };
         let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if meta.is_dir() {
+        if meta.file_type().is_dir() {
             import_host_dir_into_ext4(&path, vol, &dst)?;
-        } else if meta.is_file() {
-            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+        } else if meta.file_type().is_file() {
+            let bytes = read_host_regular_file_no_follow(&path)?;
             vol.write_file(&dst, &bytes)?;
         } else {
             let what = "is a link or a device, and the volume holds only files and directories";
@@ -16882,6 +17595,7 @@ mod zone_confinement_tests {
             last_exec_mode: "none".into(),
             host_root: Some(files.display().to_string()),
             image_digest: digest.map(str::to_string),
+            incarnation: 0,
         }
     }
 
@@ -17008,10 +17722,16 @@ mod zone_confinement_tests {
         assert!(filled > 0);
         drop(vol);
         sh.ext4_root_path = Some(full);
-        for (cmd, code) in [("true", INTERNAL), ("false", 1)] {
+        for (cmd, code, said) in [
+            ("true", INTERNAL, "exited 0, but only its count"),
+            ("false", 1, "exited 1, and its count"),
+        ] {
             let (status, _, err) = told(&mut sh, &format!("fos zone exec dev --builtin -- {cmd}"));
             assert_eq!(status, code, "{cmd}: {err}");
-            assert!(err.contains("fos zone exec: persist failed: "), "{err}");
+            let said = format!(
+                "fos zone exec: command ran and {said} in the zone table was not written: persist failed: "
+            );
+            assert!(err.contains(&said), "{err}");
         }
         let kept = Ext4Volume::open_file(sh.ext4_root_path.as_ref().unwrap()).unwrap();
         assert_eq!(kept.read_file(ZONES_STATE_PATH).unwrap(), table.as_bytes());
@@ -17443,6 +18163,7 @@ mod zone_confinement_tests {
                 last_exec_mode: "none".to_string(),
                 host_root: None,
                 image_digest: None,
+                incarnation: 0,
             },
         );
         assert!(bad_state.encode().is_err());
@@ -17565,16 +18286,21 @@ mod zone_confinement_tests {
         let rm_dir_f = sh.eval_script("rm -f /sub").expect("rm -f dir");
         assert_ne!(rm_dir_f.exit_code, 0, "rm -f on directory must fail closed");
 
-        //  (b3) Secret/crash CLI errors never echo unknown option tokens back to stderr.
-        let secret_err = host_sh
-            .eval_script("fos secret unlock p1 --bogus-secret-canary")
-            .expect("secret unlock bad opt");
-        assert_eq!(secret_err.exit_code, 2);
-        assert!(
-            !secret_err.stderr.contains("bogus-secret-canary"),
-            "unknown option leaked into stderr: {}",
-            secret_err.stderr
-        );
+        //  (b3) Secret/crash CLI errors never echo unknown option tokens or `=VALUE` secrets.
+        for bad_cmd in [
+            "fos secret unlock --bogus-secret-canary",
+            "fos secret unlock --passphrase=bogus-secret-canary",
+            "fos secret unlock p1 --bogus-secret-canary",
+            "fos config set --token=bogus-secret-canary",
+        ] {
+            let secret_err = host_sh.eval_script(bad_cmd).expect("secret/opt bad opt");
+            assert_eq!(secret_err.exit_code, 2, "{bad_cmd}: {}", secret_err.stderr);
+            assert!(
+                !secret_err.stderr.contains("bogus-secret-canary"),
+                "unknown option or value leaked into stderr for `{bad_cmd}`: {}",
+                secret_err.stderr
+            );
+        }
         let crash_extra = host_sh
             .eval_script("fos crash unlock-vault k1 extra-token-canary")
             .expect("crash unlock extra arg");
@@ -17592,6 +18318,7 @@ mod zone_confinement_tests {
             last_exec_mode: "none".into(),
             host_root: Some(zone_dir.display().to_string()),
             image_digest: None,
+            incarnation: 0,
         };
         let ext4_child = ext4_host_sh.make_confined_zone_shell(&rec_with_hr);
         assert!(
@@ -17793,6 +18520,101 @@ mod zone_confinement_tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    /// A write to the image that breaks off before the metadata has changed nothing. Later the
+    /// change may be there, and the exit code says so, also when the message about it cannot be
+    /// written to the file that it was sent to.
+    #[test]
+    fn a_broken_write_to_the_image_says_whether_the_change_may_be_there() {
+        let base = std::env::temp_dir().join(format!("fos-sh-broken-{}", std::process::id()));
+        fs::create_dir_all(&base).expect("base");
+        // Which write fails: the first block, or the last `sync_all`, when the metadata is there.
+        for (name, script, first_block, exit, seed_left) in [
+            ("data", "echo x > /new.txt", true, 1, true),
+            ("gone", "rm /seed.txt", false, UNKNOWN_OUTCOME, false),
+            (
+                "out",
+                "rm /seed.txt > /out.txt",
+                false,
+                UNKNOWN_OUTCOME,
+                false,
+            ),
+            (
+                "lost",
+                "rm /seed.txt 2> /err.txt",
+                false,
+                UNKNOWN_OUTCOME,
+                false,
+            ),
+            (
+                "both",
+                "rm /seed.txt > /all.txt 2>&1",
+                false,
+                UNKNOWN_OUTCOME,
+                false,
+            ),
+        ] {
+            let img = base.join(format!("{name}.ext4"));
+            {
+                let mut vol = Ext4Volume::create_file(&img, 64, "broken").expect("create ext4");
+                vol.write_file("/seed.txt", b"seed\n").expect("seed");
+            }
+            let mut sh = ShellState::with_ext4_root(img.clone()).expect("mount ext4");
+            let session = Arc::clone(sh.ext4_root_session.as_ref().expect("session"));
+            if first_block {
+                session.set_fail_after_blocks(Some(0));
+            } else {
+                session.set_fail_on_block_sync(true);
+            }
+            let res = sh.eval_script(script).expect("eval");
+            assert_eq!(res.exit_code, exit, "{name}: {:?}", res.stderr);
+            let unknown = exit == UNKNOWN_OUTCOME;
+            assert_eq!(
+                res.stderr.contains("OUTCOME_UNKNOWN: "),
+                unknown,
+                "{name}: {:?}",
+                res.stderr
+            );
+            drop((session, sh));
+            let after = Ext4Volume::open_file_read_only(&img).expect("reopen");
+            assert_eq!(after.stat("/seed.txt").is_ok(), seed_left, "{name}");
+            assert!(after.stat("/new.txt").is_err(), "{name}");
+        }
+
+        // The same in a zone, where a program is installed or its runs are counted.
+        let elf = base.join("tool");
+        fs::write(&elf, [b"\x7fELF".as_slice(), &[0; 60]].concat()).expect("elf");
+        let install = format!("fos zone install-elf dev /bin/tool {}", elf.display());
+        let not_known = "it is not known whether its count in the zone table was written";
+        for (name, script, exit, says) in [
+            ("elf", install.as_str(), UNKNOWN_OUTCOME, "OUTCOME_UNKNOWN"),
+            ("count", "fos zone exec dev -- true", INTERNAL, not_known),
+            ("count-false", "fos zone exec dev -- false", 1, not_known),
+        ] {
+            let img = base.join(format!("{name}.ext4"));
+            drop(Ext4Volume::create_file(&img, 64, "broken").expect("create ext4"));
+            let mut sh = ShellState::with_ext4_root(img).expect("mount ext4");
+            let made = sh.eval_script("fos zone create dev").expect("create");
+            assert_eq!(made.exit_code, 0, "{:?}", made.stderr);
+            let session = Arc::clone(sh.ext4_root_session.as_ref().expect("session"));
+            session.set_fail_on_block_sync(true);
+            let res = sh.eval_script(script).expect("eval");
+            assert_eq!(res.exit_code, exit, "{name}: {:?}", res.stderr);
+            assert!(res.stderr.contains(says), "{name}: {:?}", res.stderr);
+        }
+
+        // And while `--init-root` fills a new image.
+        let mut broken = |step: usize, session: &Arc<Ext4ImageSession>, _: &mut Ext4Volume| {
+            session.set_fail_on_block_sync(step == 1);
+            Ok(())
+        };
+        let img = base.join("init.ext4");
+        let err =
+            ShellState::init_or_open_ext4_root_impl(img, Some(&mut broken)).expect_err("init");
+        assert!(err.contains("mkdir /home/agent"), "{err}");
+        assert_eq!(ext4_error_exit_code(&err), Some(UNKNOWN_OUTCOME), "{err}");
+        drop(fs::remove_dir_all(&base));
+    }
+
     /// In one shell session, after command 1 fails mid-write,
     /// command 2 (`touch`, `cat`, `fos sync`, `fos fsck`) must all refuse with `IMAGE_UNCLEAN`
     /// (exit 14) stating an earlier write broke off, never healing `write_failed`; clean shell
@@ -17818,7 +18640,7 @@ mod zone_confinement_tests {
         // Command 1: fails mid-write after Phase 1 data block + Phase 2 block 0 (superblock
         // counters) hit disk.
         let cmd1 = sh.eval_script("echo half > /half.txt").expect("eval cmd1");
-        assert_ne!(cmd1.exit_code, 0, "cmd1 must fail mid-write");
+        assert_eq!(cmd1.exit_code, UNKNOWN_OUTCOME, "cmd1 broke off mid-write");
         assert!(
             cmd1.stderr.contains("injected I/O error"),
             "cmd1 stderr={:?}",
@@ -17837,6 +18659,11 @@ mod zone_confinement_tests {
         for script in [
             "touch /seed.txt",
             "cat /seed.txt",
+            "head /seed.txt",
+            "wc /seed.txt",
+            "wc /seed.txt /seed.txt",
+            "grep seed /seed.txt",
+            "grep seed /seed.txt /seed.txt",
             "fos sync",
             "fos fsck",
             "fos zone list",
@@ -18674,6 +19501,7 @@ mod zone_confinement_tests {
                     last_exec_mode: "none".into(),
                     host_root: None,
                     image_digest: None,
+                    incarnation: 0,
                 },
             );
             let encoded = next.encode().expect("encode");
@@ -18695,6 +19523,7 @@ mod zone_confinement_tests {
                     matches!(err, Ext4ZoneFillError::MovingOldUncertain { .. }),
                     "expected MovingOldUncertain, got {err:?}"
                 );
+                assert_eq!(sh.ext4_zone_fill_exit(&err), UNKNOWN_OUTCOME, "{err}");
                 let msg = format_ext4_zone_fill_error(
                     "dev",
                     Some(("demo:v1", "/tmp/\u{9b}31m\u{202e}zroot")),
@@ -18714,6 +19543,105 @@ mod zone_confinement_tests {
             let ro = Ext4Volume::open_file_read_only(&img).expect("reopen move_old");
             assert!(ro.stat("/zones/dev").is_err());
             assert_eq!(ro.read_file("/zones/.old.dev/old.txt").unwrap(), b"old-d");
+        }
+
+        // D2. Without `--overwrite`, removing the empty `/zones/dev` breaks off: it may be gone.
+        {
+            let img = base.join("remove_empty_sync.ext4");
+            {
+                let mut vol = Ext4Volume::create_file(&img, 64, "zempty").expect("create");
+                vol.mkdir_p("/zones/dev").expect("mkdir dev");
+            }
+            {
+                let sh = ShellState::with_ext4_root(img.clone()).expect("mount");
+                let session = Arc::clone(sh.ext4_root_session.as_ref().expect("session"));
+                let err = sh
+                    .fill_ext4_zone_inner(
+                        "/zones/dev",
+                        false,
+                        ZoneStateCommit::Raw(Vec::new()),
+                        &mut None,
+                        |vol, stage| {
+                            vol.write_file(&format!("{stage}/new.txt"), b"new-d2")?;
+                            session.set_fail_on_block_sync(true);
+                            Ok(())
+                        },
+                    )
+                    .expect_err("rmdir sync failure must fail");
+                assert!(
+                    matches!(err, Ext4ZoneFillError::RemovingEmptyUncertain { .. }),
+                    "expected RemovingEmptyUncertain, got {err:?}"
+                );
+                assert_eq!(sh.ext4_zone_fill_exit(&err), UNKNOWN_OUTCOME, "{err}");
+                let msg = format_ext4_zone_fill_error("dev", None, &err);
+                assert!(
+                    msg.contains("no zone was created")
+                        && msg.contains("it may be gone")
+                        && !msg.contains("previous state"),
+                    "unexpected RemovingEmptyUncertain msg: {msg:?}"
+                );
+                // A step back that breaks off after a plain refusal leaves the disk unknown too.
+                let step_back = |rollback_err: &str| Ext4ZoneFillError::PersistFailed {
+                    root: "/zones/dev".into(),
+                    old: None,
+                    stage: "/zones/.new.dev".into(),
+                    why: "no space left".into(),
+                    moved_new_back_to_stage: false,
+                    rollback_err: rollback_err.into(),
+                };
+                let cut = "OUTCOME_UNKNOWN: the change may be on the image: cut";
+                let not_restored =
+                    |restore_err: &str, disk_unknown| Ext4ZoneFillError::PlacingNewFailed {
+                        root: "/zones/dev".into(),
+                        stage: "/zones/.new.dev".into(),
+                        why: "no space left".into(),
+                        disk_unknown,
+                        stranded: Some(Box::new(StrandedZone {
+                            old: "/zones/.old.dev".into(),
+                            restore_err: restore_err.into(),
+                            stage_err: None,
+                        })),
+                    };
+                for (err, exit, says) in [
+                    (
+                        step_back(cut),
+                        UNKNOWN_OUTCOME,
+                        "new files may be at /zones/dev or back in /zones/.new.dev",
+                    ),
+                    (
+                        step_back("refused"),
+                        INTERNAL,
+                        "new files are already at /zones/dev",
+                    ),
+                    (
+                        not_restored(cut, true),
+                        UNKNOWN_OUTCOME,
+                        "the previous files may lie in /zones/.old.dev or be back at /zones/dev",
+                    ),
+                    (
+                        not_restored("refused", true),
+                        INTERNAL,
+                        "the previous files lie in /zones/.old.dev",
+                    ),
+                    (
+                        not_restored(cut, false),
+                        INTERNAL,
+                        "the previous files lie in /zones/.old.dev",
+                    ),
+                ] {
+                    assert_eq!(sh.ext4_zone_fill_exit(&err), exit, "{err:?}");
+                    let msg = format_ext4_zone_fill_error("dev", None, &err);
+                    assert!(msg.contains(says), "{msg:?}");
+                }
+                // Before the first write nothing can be unknown.
+                for (why, exit) in [(cut, INTERNAL), ("IMAGE_UNCLEAN: cut", INTEGRITY)] {
+                    let err = Ext4ZoneFillError::BeforeWrite(why.into());
+                    assert_eq!(sh.ext4_zone_fill_exit(&err), exit, "{err:?}");
+                }
+            }
+            let ro = Ext4Volume::open_file_read_only(&img).expect("reopen remove_empty");
+            assert!(ro.stat("/zones/dev").is_err());
+            assert_eq!(ro.read_file("/zones/.new.dev/new.txt").unwrap(), b"new-d2");
         }
 
         // E. `rename(stage, root)` Phase-2 `sync_all` failure: disk already has new files,
@@ -18744,6 +19672,7 @@ mod zone_confinement_tests {
                     ),
                     "expected PlacingNewFailed(disk_unknown=true), got {err:?}"
                 );
+                assert_eq!(sh.ext4_zone_fill_exit(&err), UNKNOWN_OUTCOME, "{err}");
                 let msg = format_ext4_zone_fill_error("dev", None, &err);
                 assert!(
                     !msg.contains("no zone was created")
@@ -18822,6 +19751,7 @@ mod zone_confinement_tests {
                 vol.mkdir_p("/var/lib/fos").expect("mkdir var");
                 vol.write_file(ZONES_STATE_PATH, old_state.as_bytes())
                     .expect("write old state");
+                vol.mkdir_p("/zones/empty").expect("mkdir empty");
                 let free = vol.fsck_validate().expect("fsck").free_blocks as usize;
                 assert!(free >= 2, "need at least 2 free blocks, got {free}");
                 // Leave exactly 1 free block: enough for `mkdir("/zones/.new.dev")`, zero left
@@ -18864,6 +19794,35 @@ mod zone_confinement_tests {
                     old_state.as_bytes()
                 );
                 assert!(vol.fsck_validate().expect("fsck healthy rollback").valid);
+                drop(vol);
+
+                // The empty `/zones/empty` made room for the new files and is gone after the step
+                // back. Its block is free then, so the zone table has to need two.
+                let err = sh
+                    .fill_ext4_zone_inner(
+                        "/zones/empty",
+                        false,
+                        ZoneStateCommit::Raw(vec![b'#'; BLOCK_SIZE * 2]),
+                        &mut None,
+                        |vol, stage| {
+                            vol.write_file(&format!("{stage}/empty"), b"")?;
+                            Ok(())
+                        },
+                    )
+                    .expect_err("no space for the zone table");
+                let msg = format_ext4_zone_fill_error("empty", None, &err);
+                assert!(
+                    msg.contains("/zones/empty is now absent") && !msg.contains("previous state"),
+                    "{msg:?}"
+                );
+                assert_eq!(sh.ext4_zone_fill_exit(&err), INTERNAL);
+                let vol = sh.open_ext4().expect("session stays healthy");
+                assert!(vol.stat("/zones/empty").is_err());
+                assert!(vol.stat("/zones/.new.empty").is_err());
+                assert_eq!(
+                    vol.read_file(ZONES_STATE_PATH).unwrap(),
+                    old_state.as_bytes()
+                );
             }
         }
 
@@ -18957,12 +19916,14 @@ mod zone_confinement_tests {
             );
             assert_eq!(hsh.zones.zones["hdev"].state, "closed");
 
-            // H1: regular file at `.old.hdev` makes `remove_dir_all` fail `ENOTDIR` even as root.
-            let blocking_old = hbase.join(".old.hdev");
-            fs::write(&blocking_old, b"not-a-dir").expect("write blocking file");
+            // H1: what is left over at `.old.hdev` cannot be removed.
+            let leftover = hbase.join(".old.hdev");
+            fs::write(&leftover, b"not-a-dir").expect("write leftover file");
+            hsh.host_zone_preclean_fail = true;
             let pre = hsh
                 .eval_script("fos zone create hdev --overwrite")
                 .expect("eval host preclean fail");
+            hsh.host_zone_preclean_fail = false;
             assert_eq!(pre.exit_code, INTERNAL, "stderr={:?}", pre.stderr);
             assert!(
                 pre.stderr.contains("no zone was created")
@@ -18973,9 +19934,10 @@ mod zone_confinement_tests {
             );
             assert_eq!(hsh.zones.zones["hdev"].state, "closed");
             assert_eq!(fs::read(hroot.join("old_marker.txt")).unwrap(), b"from-old");
-            fs::remove_file(&blocking_old).expect("remove blocking file");
+            assert_eq!(fs::read(&leftover).unwrap(), b"not-a-dir");
 
             // H2: after-swap cleanup failure updates `self.zones` to match the new host directory.
+            // A leftover that is a plain file is cleared first, and the old zone takes its place.
             hsh.host_zone_cleanup_fail = true;
             let after = hsh
                 .eval_script("fos zone create hdev --overwrite")

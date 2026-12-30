@@ -478,8 +478,8 @@ pub const FOS_COMMANDS: &[FosCommandSpec] = &[
         "budget", Some("carve"),
         opts: &[val("--cleanup"), val("--final")],
         pos: pos_exact(2),
-        json: true, approval: false, dry_run: DryRunSupport::None, plane: true,
-        usage: "usage: fos budget carve <agent> <amount> [--cleanup <n>] [--final <n>] [--json]",
+        json: true, approval: true, dry_run: DryRunSupport::EffectPreview, plane: true,
+        usage: "usage: fos budget carve <agent> <amount> [--cleanup <n>] [--final <n>] [--require-approval <op_id>] [--dry-run] [--json]",
         numeric_pos: 1 << 1
     ),
     fos_cmd!(
@@ -795,8 +795,8 @@ pub const FOS_COMMANDS: &[FosCommandSpec] = &[
         "crash", Some("seal-core"),
         opts: &[],
         pos: pos_exact(1),
-        json: true, approval: false, dry_run: DryRunSupport::None, plane: true,
-        usage: "usage: fos crash seal-core <crash_id> [--json]",
+        json: true, approval: true, dry_run: DryRunSupport::EffectPreview, plane: true,
+        usage: "usage: fos crash seal-core <crash_id> [--require-approval <op_id>] [--dry-run] [--json]",
         secret_guard: "fos crash seal-core <crash_id>"
     ),
     fos_cmd!(
@@ -1046,7 +1046,7 @@ pub fn fos_parent_usage(sub: &str) -> &'static str {
         "op" => "usage: fos op status <principal> <op_id> [--json]",
         "atlas" => "usage: fos atlas <query|rebuild> [args...] [--json]",
         "budget" => {
-            "usage: fos budget carve <agent> <amount> [--cleanup <n>] [--final <n>] [--json]"
+            "usage: fos budget carve <agent> <amount> [--cleanup <n>] [--final <n>] [--require-approval <op_id>] [--dry-run] [--json]"
         }
         "lease" => {
             "usage: fos lease <acquire <agent> <path> [--reason <r>]|release <agent> <path>|list> [--json]"
@@ -1328,17 +1328,14 @@ pub fn complete_line(
     nerve_specs: &[NerveMethodSpec],
     path_candidates: &[&str],
 ) -> Vec<CompletionCandidate> {
-    let trailing_space = line.ends_with(' ');
-    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let word_start = trailing_word_start(line);
+    let prior_tokens: Vec<&str> = line[..word_start].split_whitespace().collect();
+    let prefix_owned = plain_word(&line[word_start..]);
+    let prefix = prefix_owned.as_str();
     let mut out = Vec::new();
 
-    if tokens.first().copied() == Some("fos") {
-        let prefix = if trailing_space {
-            ""
-        } else {
-            tokens.last().copied().unwrap_or("")
-        };
-        if tokens.len() <= 2 && !(tokens.len() == 2 && trailing_space) {
+    if prior_tokens.first().copied() == Some("fos") {
+        if prior_tokens.len() == 1 {
             let mut seen = Vec::new();
             for cmd in FOS_COMMANDS {
                 if cmd.sub.starts_with(prefix) && !seen.iter().any(|s| s == cmd.sub) {
@@ -1370,8 +1367,8 @@ pub fn complete_line(
             }
             return out;
         }
-        let svc_token = tokens.get(1).copied().unwrap_or("");
-        if (tokens.len() == 2 && trailing_space) || (tokens.len() == 3 && !trailing_space) {
+        let svc_token = prior_tokens.get(1).copied().unwrap_or("");
+        if prior_tokens.len() == 2 {
             let mut seen = Vec::new();
             for cmd in FOS_COMMANDS {
                 if cmd.sub != svc_token {
@@ -1414,15 +1411,11 @@ pub fn complete_line(
         }
         // Complete flags from `FOS_COMMANDS` first, then any `.nerve` schema parameters.
         let mut seen = Vec::new();
-        let lookup_tokens = if trailing_space {
-            &tokens[1..]
-        } else {
-            &tokens[1..tokens.len().saturating_sub(1)]
-        };
+        let lookup_tokens = &prior_tokens[1..];
         if let FosLookup::Found { spec, .. } = lookup_fos_command(lookup_tokens) {
             push_fos_spec_flags(spec, prefix, &mut out, &mut seen);
         }
-        let method_token = tokens.get(2).copied().unwrap_or("");
+        let method_token = prior_tokens.get(2).copied().unwrap_or("");
         for spec in nerve_specs {
             if spec.service.eq_ignore_ascii_case(svc_token) && spec.method == method_token {
                 for p in &spec.params {
@@ -1454,11 +1447,6 @@ pub fn complete_line(
     }
 
     // Argument/path completion — always shell-quoted safely!
-    let prefix = if trailing_space {
-        ""
-    } else {
-        tokens.last().copied().unwrap_or("")
-    };
     for &cand in path_candidates {
         if cand.starts_with(prefix) {
             out.push(CompletionCandidate {
@@ -1470,6 +1458,75 @@ pub fn complete_line(
         }
     }
     out
+}
+
+/// Byte index where the trailing shell word in `buf` begins, respecting single quotes,
+/// double quotes, nested `$(...)`, and backslash escapes so accepting a completion never
+/// truncates inside a quote or leaves a dangling backslash before `insert_text`.
+fn trailing_word_start(buf: &str) -> usize {
+    let bytes = buf.as_bytes();
+    let mut word_start = 0usize;
+    let mut in_word = false;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match (quote, b) {
+            (Some(b'\''), b'\'') => {
+                quote = None;
+                i += 1;
+            }
+            (Some(b'\''), _) => {
+                i += 1;
+            }
+            (Some(b'"'), b'\\') => {
+                let step = buf[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + step;
+            }
+            (Some(b'"'), b'$') if bytes.get(i + 1) == Some(&b'(') => {
+                i = end_of_open(buf, i + 2, b')').0;
+            }
+            (Some(b'"'), b'"') => {
+                quote = None;
+                i += 1;
+            }
+            (Some(_), _) => {
+                i += 1;
+            }
+            (None, b'\\') => {
+                if !in_word {
+                    word_start = i;
+                    in_word = true;
+                }
+                let step = buf[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + step;
+            }
+            (None, b'\'' | b'"') => {
+                if !in_word {
+                    word_start = i;
+                    in_word = true;
+                }
+                quote = Some(b);
+                i += 1;
+            }
+            (None, b)
+                if b.is_ascii_whitespace()
+                    || matches!(b, b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')') =>
+            {
+                in_word = false;
+                word_start = i + 1;
+                i += 1;
+            }
+            (None, _) => {
+                if !in_word {
+                    word_start = i;
+                    in_word = true;
+                }
+                i += 1;
+            }
+        }
+    }
+    word_start
 }
 
 /// Interactive line editor buffer supporting completion acceptance and history redaction.
@@ -1487,17 +1544,12 @@ impl LineEditor {
         }
     }
 
-    /// Accept a completion candidate by replacing the trailing partial token with
+    /// Accept a completion candidate by replacing the trailing partial shell word with
     /// the safely quoted `insert_text`.
     pub fn accept_completion(&mut self, cand: &CompletionCandidate) -> String {
-        if self.buffer.ends_with(' ') || self.buffer.is_empty() {
-            self.buffer.push_str(&cand.insert_text);
-        } else if let Some(last_sp) = self.buffer.rfind(' ') {
-            self.buffer.truncate(last_sp + 1);
-            self.buffer.push_str(&cand.insert_text);
-        } else {
-            self.buffer = cand.insert_text.clone();
-        }
+        let start = trailing_word_start(&self.buffer);
+        self.buffer.truncate(start);
+        self.buffer.push_str(&cand.insert_text);
         self.buffer.clone()
     }
 
@@ -1675,9 +1727,13 @@ fn end_of_open(text: &str, from: usize, closing: u8) -> (usize, bool) {
         && i < bytes.len()
     {
         match bytes[i] {
-            b'\\' => i += 1,
+            b'\\' => i += text[i + 1..].chars().next().map_or(0, char::len_utf8),
             b'$' if bytes.get(i + 1) == Some(&b'(') => {
                 open.push(b')');
+                i += 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                open.push(b'}');
                 i += 1;
             }
             b if b == closing => {
@@ -1717,11 +1773,14 @@ fn end_of_word(line: &str, from: usize) -> usize {
     let mut i = from;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 1,
+            b'\\' => i += line[i + 1..].chars().next().map_or(0, char::len_utf8),
             b'\'' => i = end_of_single_quote(line, i + 1).0 - 1,
             b'"' => i = end_of_open(line, i + 1, b'"').0 - 1,
             b'$' if bytes.get(i + 1) == Some(&b'(') => {
                 i = end_of_open(line, i + 2, b')').0 - 1;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = end_of_open(line, i + 2, b'}').0 - 1;
             }
             b if b.is_ascii_whitespace() || ends_command(bytes, i) => return i,
             b'&' if i > from && !matches!(bytes[i - 1], b'<' | b'>') => return i,
@@ -1756,6 +1815,37 @@ fn plain_word(tok: &str) -> String {
     plain
 }
 
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(next @ ('"' | '\\' | '$' | '`')) => out.push(next),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn escape_for_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '"') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The word with each script in it read as one: what is in `$(…)` and what is in quotes, because the word can
 /// be one for `sh -c`, `ssh` or `env`.
 fn redact_scripts_in_word(tok: &str, depth: usize) -> String {
@@ -1764,14 +1854,17 @@ fn redact_scripts_in_word(tok: &str, depth: usize) -> String {
     let mut copied = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        let (from, (end, closed)) = match bytes[i] {
+        let (is_dquote, from, (end, closed)) = match bytes[i] {
             b'\\' => {
-                i += 2;
+                let step = tok[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += 1 + step;
                 continue;
             }
-            b'\'' => (i + 1, end_of_single_quote(tok, i + 1)),
-            b'"' => (i + 1, end_of_open(tok, i + 1, b'"')),
-            b'$' if bytes.get(i + 1) == Some(&b'(') => (i + 2, end_of_open(tok, i + 2, b')')),
+            b'\'' => (false, i + 1, end_of_single_quote(tok, i + 1)),
+            b'"' => (true, i + 1, end_of_open(tok, i + 1, b'"')),
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                (false, i + 2, end_of_open(tok, i + 2, b')'))
+            }
             _ => {
                 i += 1;
                 continue;
@@ -1779,9 +1872,29 @@ fn redact_scripts_in_word(tok: &str, depth: usize) -> String {
         };
         let to = end - usize::from(closed);
         out.push_str(&tok[copied..from]);
-        out.push_str(&redact_history_tokens(&tok[from..to], depth + 1));
+        let inner = &tok[from..to];
+        if is_dquote && inner.contains("\\\"") {
+            let unescaped = unescape_double_quoted(inner);
+            let redacted_unesc = redact_history_tokens(&unescaped, depth + 1);
+            if redacted_unesc != unescaped {
+                out.push_str(&escape_for_double_quoted(&redacted_unesc));
+            } else {
+                out.push_str(&redact_history_tokens(inner, depth + 1));
+            }
+        } else {
+            out.push_str(&redact_history_tokens(inner, depth + 1));
+        }
         copied = to;
         i = end;
+    }
+    if copied == 0 && tok.contains('\\') {
+        let plain = plain_word(tok);
+        if plain.bytes().any(|b| b.is_ascii_whitespace()) {
+            let redacted = redact_history_tokens(&plain, depth + 1);
+            if redacted != plain {
+                return redacted;
+            }
+        }
     }
     out.push_str(&tok[copied..]);
     out
@@ -1829,7 +1942,20 @@ struct CommandSoFar {
     option_value_next: bool,
     redirect_target_next: bool,
     secret_next: bool,
+    secret_rest: bool,
     after_auth_header: bool,
+}
+
+fn is_known_non_secret_opt(name: &str) -> bool {
+    matches!(
+        name,
+        "--actor"
+            | "--role"
+            | "--expected-version"
+            | "--require-approval"
+            | "--deadline"
+            | "--clearance"
+    )
 }
 
 impl CommandSoFar {
@@ -1847,17 +1973,18 @@ impl CommandSoFar {
             let (name, value) = word
                 .split_once('=')
                 .map_or((word, None), |(name, value)| (name, Some(value)));
-            match name {
-                "--json" | "--dry-run" | "--key" if value.is_none() => return false,
-                "--actor" | "--role" | "--expected-version" | "--require-approval"
-                | "--deadline" | "--clearance" => {
-                    self.option_value_next = value.is_none();
-                    return false;
-                }
-                _ => {}
+            if matches!(name, "--json" | "--dry-run" | "--key") && value.is_none() {
+                return false;
+            }
+            if is_known_non_secret_opt(name) {
+                self.option_value_next = value.is_none();
+                return false;
             }
         }
         if let Some(from) = self.secret_from {
+            if !self.options_ended && word.starts_with('-') && word.contains('=') {
+                return false;
+            }
             self.arguments += 1;
             return self.arguments > from;
         }
@@ -1871,19 +1998,39 @@ impl CommandSoFar {
     /// The word as it goes into the history when its place says nothing.
     fn show(&mut self, tok: &str, word: &str, depth: usize) -> String {
         let after_auth_header = std::mem::take(&mut self.after_auth_header);
-        if std::mem::take(&mut self.secret_next) && !word.starts_with("--") {
+        if self.secret_rest {
+            return REDACTED.to_string();
+        }
+        if self.secret_next {
+            if word == "--" {
+                // Keep `secret_next` armed across `--` so `--token -- SECRET` redacts `SECRET`.
+                return tok.to_string();
+            }
+            self.secret_next = false;
             return REDACTED.to_string();
         }
         let shown = redact_scripts_in_word(tok, depth);
         if let Some((name, _)) = shown.split_once('=') {
-            if names_a_secret(name) {
+            if names_a_secret(name)
+                || (self.secret_from.is_some()
+                    && !self.options_ended
+                    && word.starts_with('-')
+                    && !is_known_non_secret_opt(name))
+            {
                 return format!("{name}={REDACTED}");
             }
-        } else if ((word.starts_with("--") || word.ends_with(':')) && names_a_secret(word))
+        } else if (word.starts_with("--")
+            && names_a_secret(word)
+            && !(self.secret_from.is_some() && word == "--key"))
+            || (word.ends_with(':') && names_a_secret(word))
             || word.eq_ignore_ascii_case("bearer")
             || (after_auth_header && word.eq_ignore_ascii_case("basic"))
         {
-            self.secret_next = true;
+            if depth > 0 && word.ends_with(':') && names_a_secret(word) {
+                self.secret_rest = true;
+            } else {
+                self.secret_next = true;
+            }
         } else {
             self.after_auth_header = word.to_ascii_lowercase().ends_with("authorization:");
         }

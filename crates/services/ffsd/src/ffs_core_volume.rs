@@ -31,6 +31,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 
 const ROOT: InodeNumber = InodeNumber(2);
 const SEAL_DOMAIN: &str = "frankenos 2026-12-22 ffsd hosted publication seal v1";
@@ -96,16 +97,21 @@ impl<'a> Change<'a> {
 #[derive(Debug)]
 #[must_use = "until its verdict, a preparation keeps the blocks that it changes"]
 pub struct Prepared {
+    /// Whose it is. The keys of two volumes are the same numbers.
+    volume: Arc<()>,
     frozen: FrozenPreparation,
     /// The inode that each change made or wrote to.
     inodes: Vec<u32>,
 }
 
 pub struct FfsCoreVolume {
+    /// Tells this open volume from every other one.
+    identity: Arc<()>,
     fs: OpenFs,
     runtime: Runtime,
     label: String,
     blocks: u32,
+    block_size: u32,
     requests: u64,
     /// Why nothing is served any more.
     stopped: Option<String>,
@@ -148,6 +154,12 @@ impl FfsCoreVolume {
             .ok_or_else(|| FfsdError::CorruptSuperblock("not an ext4 filesystem".into()))?;
         let (lineage, label) = (sb.uuid, sb.volume_name.clone());
         let blocks = narrow("block count", sb.blocks_count)?;
+        let block_size = sb.block_size;
+        if block_size < 1024 || !block_size.is_power_of_two() {
+            return Err(FfsdError::CorruptSuperblock(format!(
+                "invalid ext4 block size {block_size}"
+            )));
+        }
         fs.enable_writes(&cx).map_err(opening)?;
         if !fs.attach_ext4_internal_jbd2_writer(&cx).map_err(opening)? {
             return Err(FfsdError::CorruptJournal(
@@ -163,10 +175,12 @@ impl FfsCoreVolume {
             .map_err(|e| refusal("open", e))?;
         fs.reclaim_deferred_ext4_orphans(&cx).map_err(opening)?;
         let mut volume = Self {
+            identity: Arc::new(()),
             fs,
             runtime,
             label,
             blocks,
+            block_size,
             requests: 0,
             stopped: None,
         };
@@ -181,6 +195,7 @@ impl FfsCoreVolume {
 
     /// The log sequence number of the last published change, and of the last durable one.
     pub fn published_and_durable(&self) -> Result<(u64, u64), FfsdError> {
+        self.running()?;
         let lsn = |e| refusal("watermark", e);
         Ok((
             self.fs.publication_watermark().map_err(lsn)?.lsn,
@@ -188,9 +203,9 @@ impl FfsCoreVolume {
         ))
     }
 
-    /// The maximum regular-file size this volume allows (`blocks * 4096`).
+    /// The maximum regular-file size this volume allows (`blocks * block_size`).
     pub fn max_file_bytes(&self) -> u64 {
-        u64::from(self.blocks) * (crate::device::BLOCK_SIZE as u64)
+        u64::from(self.blocks) * u64::from(self.block_size)
     }
 
     /// Stage a regular-file truncation to `len` bytes for one verdict.
@@ -231,6 +246,7 @@ impl FfsCoreVolume {
             .prepare_publication(cx, scope, key, &[])
             .map_err(|e| refusal(path, e))?;
         Ok(Prepared {
+            volume: Arc::clone(&self.identity),
             frozen,
             inodes: vec![ino],
         })
@@ -274,13 +290,18 @@ impl FfsCoreVolume {
             .fs
             .prepare_publication(cx, scope, key, &[])
             .map_err(|e| refusal(batch, e))?;
-        Ok(Prepared { frozen, inodes })
+        Ok(Prepared {
+            volume: Arc::clone(&self.identity),
+            frozen,
+            inodes,
+        })
     }
 
     /// The verdict that `prepared` happens. Readers see it when this returns. A crash can still
     /// undo it until [`Self::sync`]. Returns the inode of each change.
     pub fn publish(&mut self, prepared: Prepared) -> Result<Vec<u32>, FfsdError> {
         self.running()?;
+        self.owns(&prepared)?;
         let cx = self.request_cx();
         let applied = self.fs.publication_watermark().and_then(|last| {
             let decision = CommittedDecision {
@@ -299,9 +320,22 @@ impl FfsCoreVolume {
     /// The verdict that `prepared` never happened.
     pub fn abort(&mut self, prepared: Prepared) -> Result<(), FfsdError> {
         self.running()?;
+        self.owns(&prepared)?;
         self.fs
             .discard_publication(prepared.frozen.key)
             .map_err(|e| refusal("abort", e))
+    }
+
+    /// Refuse the verdict on a preparation of another volume, and touch nothing here. That
+    /// volume keeps the blocks of the preparation until it is closed.
+    fn owns(&self, prepared: &Prepared) -> Result<(), FfsdError> {
+        if Arc::ptr_eq(&self.identity, &prepared.volume) {
+            return Ok(());
+        }
+        Err(FfsdError::TxNotFound(format!(
+            "preparation {} belongs to another volume",
+            prepared.frozen.key.request_id
+        )))
     }
 
     fn running(&self) -> Result<(), FfsdError> {
@@ -511,6 +545,13 @@ impl ServedVolume for FfsCoreVolume {
         let attr = self.find(&cx, path)?;
         if attr.kind != FileType::RegularFile {
             return Err(FfsdError::Io(format!("`{path}` is not a regular file")));
+        }
+        let limit = self.max_file_bytes();
+        if attr.size > limit {
+            return Err(FfsdError::Io(format!(
+                "`{path}` size {} exceeds volume limit {limit}",
+                attr.size
+            )));
         }
         let size: usize = narrow("size", attr.size)?;
         let mut data = Vec::new();
@@ -729,5 +770,171 @@ fn refusal(what: &str, error: impl Into<PublicationError>) -> FfsdError {
             FfsdError::ActivationCancelled(what.to_owned())
         }
         e => FfsdError::Io(format!("{what}: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ext4_fs::Ext4Volume;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("ffsd-vol-{tag}-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    #[test]
+    fn read_file_refuses_sparse_file_exceeding_volume_limit() {
+        let scratch = ScratchDir::new("sparse-read-cap");
+        let image = scratch.path("sparse.ext4");
+        Ext4Volume::create_journaled_file(&image, 4096, 1024, "SPARSE").expect("format image");
+
+        let limit = {
+            let mut vol = FfsCoreVolume::open_file(&image, 1).expect("open mount 1");
+            vol.write_file("/small.bin", b"hello").expect("write small");
+            vol.write_file("/oversize.bin", b"x")
+                .expect("write oversize");
+            vol.write_file("/huge_sparse.bin", b"y")
+                .expect("write huge");
+            let limit = vol.max_file_bytes();
+            assert_eq!(limit, 4096 * 4096);
+            limit
+        };
+
+        // Expand two files beyond the volume byte capacity directly through OpenFs so the
+        // image holds valid sparse regular files whose i_size exceeds max_file_bytes().
+        {
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            let dev = FileByteDevice::open_regular_read_write(&image).expect("open raw dev");
+            let options = OpenOptions {
+                ext4_journal_replay_mode: Ext4JournalReplayMode::Apply,
+                ext4_data_mode: Some(Ext4DataMode::Journal),
+                ..OpenOptions::default()
+            };
+            let mut raw_fs = OpenFs::from_device(&cx, Box::new(dev), &options).expect("open raw");
+            raw_fs.enable_writes(&cx).expect("enable writes");
+            assert!(
+                raw_fs
+                    .attach_ext4_internal_jbd2_writer(&cx)
+                    .expect("attach journal")
+            );
+            for (name, new_size) in [
+                ("oversize.bin", limit + 4096),
+                ("huge_sparse.bin", 1_u64 << 40),
+            ] {
+                let entry = raw_fs
+                    .lookup(&cx, ROOT, OsStr::new(name))
+                    .expect("lookup sparse target");
+                raw_fs
+                    .setattr(
+                        &cx,
+                        entry.ino,
+                        &SetAttrRequest {
+                            size: Some(new_size),
+                            ..SetAttrRequest::default()
+                        },
+                    )
+                    .expect("set sparse size");
+            }
+            raw_fs.sync_all_to_device(&cx).expect("sync raw fs");
+        }
+
+        let vol = FfsCoreVolume::open_file(&image, 2).expect("open mount 2");
+        assert_eq!(
+            vol.read_file("/small.bin")
+                .expect("small file stays readable"),
+            b"hello"
+        );
+        for path in ["/oversize.bin", "/huge_sparse.bin"] {
+            let err = vol
+                .read_file(path)
+                .expect_err("oversized sparse file read must be refused");
+            match err {
+                FfsdError::Io(msg) => assert!(
+                    msg.contains("exceeds volume limit"),
+                    "unexpected error for {path}: {msg}"
+                ),
+                other => panic!("expected FfsdError::Io for {path}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn max_file_bytes_uses_superblock_block_size_on_smaller_block_images() {
+        let scratch = ScratchDir::new("small-block-size");
+        for (block_size, journal_mb, label) in [(1024_u32, "2", "BS1K"), (2048_u32, "4", "BS2K")] {
+            let image = scratch.path(&format!("img_{block_size}.ext4"));
+            let file = fs::File::create(&image).expect("create image");
+            file.set_len(16 << 20).expect("size 16 MiB image");
+            drop(file);
+
+            let out = Command::new("mkfs.ext4")
+                .args([
+                    "-q",
+                    "-F",
+                    "-b",
+                    &block_size.to_string(),
+                    "-I",
+                    "256",
+                    "-J",
+                    &format!("size={journal_mb}"),
+                    "-L",
+                    label,
+                ])
+                .arg(&image)
+                .output()
+                .expect("mkfs.ext4 must execute");
+            assert!(
+                out.status.success(),
+                "mkfs.ext4 -b {block_size} failed: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+
+            let mut vol = FfsCoreVolume::open_file(&image, 1).expect("open smaller-block image");
+            let expected = u64::from(vol.block_count()) * u64::from(block_size);
+            assert_eq!(
+                vol.max_file_bytes(),
+                expected,
+                "max_file_bytes must use superblock block_size={block_size}, not hardcoded 4096"
+            );
+            assert!(expected > 0 && expected <= (16 << 20));
+            assert!(expected < u64::from(vol.block_count()) * 4096);
+
+            vol.write_file("/probe.bin", b"ok").expect("write probe");
+            let err = vol
+                .truncate("/probe.bin", expected + 1)
+                .expect_err("truncate past true blocks * block_size limit must be refused");
+            match err {
+                FfsdError::Io(msg) => assert!(
+                    msg.contains("exceeds volume limit"),
+                    "unexpected truncate error for block_size={block_size}: {msg}"
+                ),
+                other => panic!("expected FfsdError::Io, got {other:?}"),
+            }
+        }
     }
 }

@@ -1241,103 +1241,17 @@ pub fn assemble_scoped_with_cut(
         }
     }
 
-    // 2. Collect per-operation operator flags from `request.done` and `anchor.capture`
-    //    events so operator receipts (and legacy `atlas.rebuild` records without `"operator"`)
-    //    stay hidden even when an agent shares the operator's principal name (`#59697` point 6).
-    let mut op_operator: HashMap<String, Option<bool>> = HashMap::new();
-    full.stream(
-        "SELECT op_id, kind, payload FROM events \
-         WHERE (kind = 'SessionEvent' AND event = 'request.done') OR kind = 'OpCommit' \
-         ORDER BY seq",
-        &[],
-        |row| {
-            let op_id = col_str(&row[0], "events.op_id")?;
-            let kind = col_str(&row[1], "events.kind")?;
-            let payload = col_str(&row[2], "events.payload")?;
-            if kind == "SessionEvent" {
-                if let Some(flag) = json_bool_field(payload, "operator") {
-                    op_operator.insert(op_id.to_owned(), Some(flag));
-                } else {
-                    op_operator.entry(op_id.to_owned()).or_insert(None);
-                }
-            } else if kind == "OpCommit"
-                && json_str_field(payload, "method").as_deref() == Some("anchor.capture")
-            {
-                let is_op = json_str_field(payload, "scoped_principal").is_none();
-                op_operator.insert(op_id.to_owned(), Some(is_op));
-            }
-            Ok(())
-        },
-    )?;
-
-    // 3. Stream `operations` once; consult the plane's shared `request_done_visibility_policy`
-    //    table (excluding operator-only `system/archive-importer`, `OperatorOnly`, foreign
-    //    `PrincipalOnly`, operator-owned `PrincipalOnly` receipts, and foreign `MailSession`
-    //    rows) without buffering hidden rows.
-    let mut visible_ops: Vec<Row> = Vec::new();
-    full.stream(
-        "SELECT op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
-                valid_from_seq, valid_to_seq \
-         FROM operations ORDER BY op_id, valid_from_seq",
-        &[],
-        |row| {
-            let principal = col_str(&row[1], "operations.principal")?;
-            if principal == ARCHIVE_IMPORTER_PRINCIPAL {
-                return Ok(());
-            }
-            let op_id = col_str(&row[0], "operations.op_id")?;
-            let method = col_str(&row[2], "operations.method")?;
-            let operator = op_operator.get(op_id).copied().flatten();
-            match request_done_visibility_policy(method, operator) {
-                VisibilityPolicy::Public => {}
-                VisibilityPolicy::OperatorOnly => return Ok(()),
-                VisibilityPolicy::PrincipalOnly => {
-                    if principal != scope.principal {
-                        return Ok(());
-                    }
-                }
-                VisibilityPolicy::MailSession => {
-                    if visible_mail_ops.is_empty() && visible_mail_ids.is_empty() {
-                        return Ok(());
-                    }
-                    let owns = match &row[7] {
-                        SqliteValue::Text(receipt) => json_str_field(receipt, "message_id")
-                            .is_some_and(|mid| visible_mail_ids.contains(&mid)),
-                        SqliteValue::Null => visible_mail_ops.contains(op_id),
-                        _ => false,
-                    };
-                    if !owns {
-                        return Ok(());
-                    }
-                }
-                VisibilityPolicy::ContactPair => {
-                    let allowed = match &row[7] {
-                        SqliteValue::Text(receipt) => parse_json(receipt)
-                            .ok()
-                            .as_ref()
-                            .and_then(contact_pair_participants)
-                            .is_some_and(|(from, to)| {
-                                scope.principal == from || scope.principal == to
-                            }),
-                        _ => false,
-                    };
-                    if !allowed {
-                        return Ok(());
-                    }
-                }
-            }
-            visible_ops.push(row.to_vec());
-            Ok(())
-        },
-    )?;
-
-    // 4. Stream `events` once in `seq` order; consult the plane's shared
-    //    `method_visibility_policy` and `event_visibility_policy_with_operator` tables, keep
-    //    only visible records, and assign dense visible positions `1, 2, 3, ...` without
-    //    buffering hidden rows.
+    // 2. Stream `events` once in `seq` order; update per-operation operator flags strictly
+    //    online as `request.done` and `anchor.capture` records arrive, keep only visible
+    //    records without buffering hidden rows, and retroactively hide earlier `PrincipalOnly`
+    //    records of an operation once a later record declares it operator-owned.
+    let mut op_operator: HashMap<String, bool> = HashMap::new();
+    let mut op_operator_events: Vec<(i64, String, bool)> = Vec::new();
+    let mut tentative_by_op: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut retroactively_hidden_ops: BTreeSet<String> = BTreeSet::new();
     let mut visible_raw_seqs: Vec<i64> = Vec::new();
-    let mut seq_to_pos: HashMap<i64, i64> = HashMap::new();
-    let mut visible_events: Vec<Row> = Vec::new();
+    let mut visible_events: Vec<(i64, Row)> = Vec::new();
+    let mut permanent_buffered: usize = 0;
     let mut admission_intent_seq: HashMap<String, i64> = HashMap::new();
     let mut admission_alloc_seq: HashMap<String, i64> = HashMap::new();
     full.stream(
@@ -1366,17 +1280,36 @@ pub fn assemble_scoped_with_cut(
                 WitnessKind::OpIntent | WitnessKind::OpCommit => {
                     match json_str_field(payload, "method").as_deref() {
                         None => VisibilityPolicy::OperatorOnly,
-                        Some("anchor.capture")
-                            if wkind == WitnessKind::OpCommit
-                                && json_str_field(payload, "scoped_principal").is_none() =>
-                        {
-                            VisibilityPolicy::OperatorOnly
+                        Some("anchor.capture") if wkind == WitnessKind::OpCommit => {
+                            let prior_op = op_operator.get(op_id).copied() == Some(true);
+                            let is_op =
+                                prior_op || json_str_field(payload, "scoped_principal").is_none();
+                            if !prior_op {
+                                op_operator.insert(op_id.to_owned(), is_op);
+                                op_operator_events.push((raw_seq, op_id.to_owned(), is_op));
+                            }
+                            if is_op {
+                                if let Some(hidden_seqs) = tentative_by_op.remove(op_id) {
+                                    visible_raw_seqs.retain(|s| !hidden_seqs.contains(s));
+                                    visible_events.retain(|(s, _)| !hidden_seqs.contains(s));
+                                    retroactively_hidden_ops.insert(op_id.to_owned());
+                                }
+                                VisibilityPolicy::OperatorOnly
+                            } else {
+                                if let Some(confirmed_seqs) = tentative_by_op.remove(op_id)
+                                    && let Some(&(last_buf, _)) = visible_events.last()
+                                {
+                                    permanent_buffered += confirmed_seqs
+                                        .iter()
+                                        .filter(|&&s| s <= last_buf)
+                                        .count();
+                                }
+                                VisibilityPolicy::PrincipalOnly
+                            }
                         }
-                        // A person can have the name of an agent, and only the end of the
-                        // operation says that it was a person.
                         Some(m) => match method_visibility_policy(m) {
                             VisibilityPolicy::PrincipalOnly
-                                if op_operator.get(op_id).copied().flatten() == Some(true) =>
+                                if op_operator.get(op_id).copied() == Some(true) =>
                             {
                                 VisibilityPolicy::OperatorOnly
                             }
@@ -1394,17 +1327,52 @@ pub fn assemble_scoped_with_cut(
                     } else {
                         None
                     };
-                    let operator = if payload.contains("\"operator\"") {
+                    let explicit_operator = if payload.contains("\"operator\"") {
                         json_bool_field(payload, "operator")
                     } else {
                         None
                     };
                     // As in `record_policy`: without a word of its own, a finished request is
-                    // what the earlier records of its operation say.
-                    let operator = operator.or(op_operator.get(op_id).copied().flatten());
-                    ev_name.map_or(VisibilityPolicy::OperatorOnly, |ev| {
+                    // what the earlier records of its operation say. Once an operation is marked
+                    // operator-owned (`true`), a later `false` cannot downgrade it.
+                    let prior_operator = op_operator.get(op_id).copied();
+                    let operator = if prior_operator == Some(true) {
+                        Some(true)
+                    } else {
+                        explicit_operator.or(prior_operator)
+                    };
+                    let ev_policy = ev_name.map_or(VisibilityPolicy::OperatorOnly, |ev| {
                         event_visibility_policy_with_operator(ev, method.as_deref(), operator)
-                    })
+                    });
+                    if ev_name == Some("request.done") {
+                        if let Some(flag) = explicit_operator
+                            && prior_operator != Some(true)
+                        {
+                            op_operator.insert(op_id.to_owned(), flag);
+                            op_operator_events.push((raw_seq, op_id.to_owned(), flag));
+                            if flag {
+                                if let Some(hidden_seqs) = tentative_by_op.remove(op_id) {
+                                    visible_raw_seqs.retain(|s| !hidden_seqs.contains(s));
+                                    visible_events.retain(|(s, _)| !hidden_seqs.contains(s));
+                                    retroactively_hidden_ops.insert(op_id.to_owned());
+                                }
+                            } else if let Some(confirmed_seqs) = tentative_by_op.remove(op_id)
+                                && let Some(&(last_buf, _)) = visible_events.last()
+                            {
+                                permanent_buffered += confirmed_seqs
+                                    .iter()
+                                    .filter(|&&s| s <= last_buf)
+                                    .count();
+                            }
+                        } else if ev_policy == VisibilityPolicy::OperatorOnly
+                            && let Some(hidden_seqs) = tentative_by_op.remove(op_id)
+                        {
+                            visible_raw_seqs.retain(|s| !hidden_seqs.contains(s));
+                            visible_events.retain(|(s, _)| !hidden_seqs.contains(s));
+                            retroactively_hidden_ops.insert(op_id.to_owned());
+                        }
+                    }
+                    ev_policy
                 }
             };
             let visible = match policy {
@@ -1438,17 +1406,32 @@ pub fn assemble_scoped_with_cut(
             if !visible {
                 return Ok(());
             }
-            let pos = (visible_raw_seqs.len() as i64) + 1;
+            let is_tentative = policy == VisibilityPolicy::PrincipalOnly
+                && op_operator.get(op_id).copied() != Some(false)
+                && (matches!(wkind, WitnessKind::OpIntent | WitnessKind::OpCommit)
+                    || (wkind == WitnessKind::SessionEvent
+                        && matches!(&row[4], SqliteValue::Text(ev) if **ev == *"request.done")));
             visible_raw_seqs.push(raw_seq);
-            seq_to_pos.insert(raw_seq, pos);
-            if wkind == WitnessKind::OpIntent && visible_mail_ops.contains(op_id) {
-                admission_intent_seq.insert(op_id.to_owned(), raw_seq);
-            } else if wkind == WitnessKind::MailIntent && visible_mail_ops.contains(op_id) {
-                admission_alloc_seq.insert(op_id.to_owned(), raw_seq);
+            if is_tentative {
+                tentative_by_op
+                    .entry(op_id.to_owned())
+                    .or_default()
+                    .push(raw_seq);
             }
-            if at.is_none_or(|wanted| (pos as usize) <= wanted) {
+            if policy == VisibilityPolicy::MailSession && visible_mail_ops.contains(op_id) {
+                if wkind == WitnessKind::OpIntent {
+                    admission_intent_seq
+                        .entry(op_id.to_owned())
+                        .or_insert(raw_seq);
+                } else if wkind == WitnessKind::MailIntent {
+                    admission_alloc_seq
+                        .entry(op_id.to_owned())
+                        .or_insert(raw_seq);
+                }
+            }
+            if at.is_none_or(|wanted| permanent_buffered < wanted) {
                 let mut ev = Vec::with_capacity(7);
-                ev.push(SqliteValue::Integer(pos));
+                ev.push(SqliteValue::Integer(0));
                 ev.extend_from_slice(&row[1..6]);
                 let may_strip = (principal != scope.principal
                     && (wkind == WitnessKind::LeaseAcquire
@@ -1469,11 +1452,19 @@ pub fn assemble_scoped_with_cut(
                     row[6].clone()
                 };
                 ev.push(scoped_payload);
-                visible_events.push(ev);
+                visible_events.push((raw_seq, ev));
+                if !is_tentative {
+                    permanent_buffered += 1;
+                }
             }
             Ok(())
         },
     )?;
+
+    let mut seq_to_pos: HashMap<i64, i64> = HashMap::with_capacity(visible_raw_seqs.len());
+    for (idx, &raw_seq) in visible_raw_seqs.iter().enumerate() {
+        seq_to_pos.insert(raw_seq, (idx as i64) + 1);
+    }
 
     // Check anchor visibility before `NoSuchCut`/`AtBeforeAnchor` so a matching hash of a
     // hidden record is indistinguishable from an unreached or mismatched anchor (`FOS-INV-32`).
@@ -1506,6 +1497,10 @@ pub fn assemble_scoped_with_cut(
     } else {
         visible_raw_seqs[wanted - 1]
     };
+    visible_events.truncate(wanted);
+    for (idx, (_, ev)) in visible_events.iter_mut().enumerate() {
+        ev[0] = SqliteValue::Integer((idx as i64) + 1);
+    }
 
     // 4. Fetch remaining visible tables clipped to `cut_raw_seq`, using primary-key lookups for
     //    `mail` so hidden rows of other sessions are never scanned.
@@ -1645,18 +1640,79 @@ pub fn assemble_scoped_with_cut(
             }
             scoped_admissions.push(row);
         }
-        for mut row in visible_ops {
-            let valid_from = col_i64(&row[8], "operations.valid_from_seq")?;
-            if valid_from > cut_raw_seq {
-                continue;
+        // Stream `operations` clipped to `cut_raw_seq`, resolving operator flags strictly from
+        // records up to `cut_raw_seq` (plus any operation whose earlier events were retroactively
+        // hidden as operator-owned) so earlier `--at` cuts never read future records.
+        let mut op_operator_at_cut: HashMap<&str, bool> = HashMap::new();
+        for (seq, op_id, is_op) in &op_operator_events {
+            if *seq <= cut_raw_seq {
+                let entry = op_operator_at_cut.entry(op_id.as_str()).or_insert(*is_op);
+                if *is_op {
+                    *entry = true;
+                }
             }
-            let replacement: Option<SqliteValue> = {
+        }
+        for op_id in &retroactively_hidden_ops {
+            op_operator_at_cut.insert(op_id.as_str(), true);
+        }
+        full.stream(
+            "SELECT op_id, principal, method, state, intent_seq, commit_seq, executions, receipt, \
+                    valid_from_seq, valid_to_seq \
+             FROM operations WHERE valid_from_seq <= ?1 \
+             ORDER BY op_id, valid_from_seq",
+            &[SqliteValue::Integer(cut_raw_seq)],
+            |row| {
                 let op_principal = col_str(&row[1], "operations.principal")?;
-                if let SqliteValue::Text(receipt_text) = &row[7]
+                if op_principal == ARCHIVE_IMPORTER_PRINCIPAL {
+                    return Ok(());
+                }
+                let op_id = col_str(&row[0], "operations.op_id")?;
+                let method = col_str(&row[2], "operations.method")?;
+                let operator = op_operator_at_cut.get(op_id).copied();
+                match request_done_visibility_policy(method, operator) {
+                    VisibilityPolicy::Public => {}
+                    VisibilityPolicy::OperatorOnly => return Ok(()),
+                    VisibilityPolicy::PrincipalOnly => {
+                        if op_principal != scope.principal {
+                            return Ok(());
+                        }
+                    }
+                    VisibilityPolicy::MailSession => {
+                        if visible_mail_ops.is_empty() && visible_mail_ids.is_empty() {
+                            return Ok(());
+                        }
+                        let owns = match &row[7] {
+                            SqliteValue::Text(receipt) => json_str_field(receipt, "message_id")
+                                .is_some_and(|mid| visible_mail_ids.contains(&mid)),
+                            SqliteValue::Null => visible_mail_ops.contains(op_id),
+                            _ => false,
+                        };
+                        if !owns {
+                            return Ok(());
+                        }
+                    }
+                    VisibilityPolicy::ContactPair => {
+                        let allowed = match &row[7] {
+                            SqliteValue::Text(receipt) => parse_json(receipt)
+                                .ok()
+                                .as_ref()
+                                .and_then(contact_pair_participants)
+                                .is_some_and(|(from, to)| {
+                                    scope.principal == from || scope.principal == to
+                                }),
+                            _ => false,
+                        };
+                        if !allowed {
+                            return Ok(());
+                        }
+                    }
+                }
+                let mut row = row.to_vec();
+                let replacement: Option<SqliteValue> = if let SqliteValue::Text(receipt_text) =
+                    &row[7]
                     && ((op_principal != scope.principal && may_hold_request_fields(receipt_text))
                         || receipt_text.contains("\"of_request\""))
                 {
-                    let op_id = col_str(&row[0], "operations.op_id")?;
                     let parsed = parse_json(receipt_text).map_err(|e| {
                         StoreError::Unusable(format!(
                             "invalid operation receipt JSON for `{op_id}`: {e}"
@@ -1667,23 +1723,25 @@ pub fn assemble_scoped_with_cut(
                     Some(shortened.to_canonical_string().as_str().into())
                 } else {
                     None
+                };
+                if let Some(val) = replacement {
+                    row[7] = val;
                 }
-            };
-            if let Some(val) = replacement {
-                row[7] = val;
-            }
-            row[4] = remap_seq(&seq_to_pos, &row[4], "operations.intent_seq")?;
-            row[5] = remap_opt_seq(&seq_to_pos, &row[5], "operations.commit_seq")?;
-            row[8] = remap_seq(&seq_to_pos, &row[8], "operations.valid_from_seq")?;
-            row[9] = remap_end_seq(&seq_to_pos, &row[9], cut_raw_seq, "operations.valid_to_seq")?;
-            scoped_ops.push(row);
-        }
+                row[4] = remap_seq(&seq_to_pos, &row[4], "operations.intent_seq")?;
+                row[5] = remap_opt_seq(&seq_to_pos, &row[5], "operations.commit_seq")?;
+                row[8] = remap_seq(&seq_to_pos, &row[8], "operations.valid_from_seq")?;
+                row[9] =
+                    remap_end_seq(&seq_to_pos, &row[9], cut_raw_seq, "operations.valid_to_seq")?;
+                scoped_ops.push(row);
+                Ok(())
+            },
+        )?;
     }
 
     // 5. Materialize a brand-new scoped copy in one transaction; hidden rows never touch it.
     let mut scoped = Store::new_scoped(&SCOPED_SCHEMA)?;
     scoped.populate_scoped(wanted as i64, |w| {
-        for row in &visible_events {
+        for (_, row) in &visible_events {
             w.insert(INSERT_SCOPED_EVENT, row)?;
         }
         for row in &scoped_sessions {

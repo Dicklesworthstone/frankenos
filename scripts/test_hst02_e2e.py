@@ -138,8 +138,8 @@ REPO, PLANE = Path(__file__).resolve().parents[1], "crates/services/hosted-plane
 PLANE_SOURCE = REPO / PLANE / "src/bus.rs"
 # All that the socket for people serves.
 FOR_PEOPLE = {"approval.list", "approval.status", "approval.vote", "atlas.query", "atlas.rebuild",
-              "audit.cert.non-use", "audit.cert.use", "audit.checkpoint", "plane.doctor", "session.end",
-              "session.register"}
+              "audit.cert.non-use", "audit.cert.use", "audit.checkpoint", "identity.auth", "plane.doctor",
+              "session.end", "session.register"}
 # A process at a terminal of its own, which this test did not start, because the first one ends at once.
 DETACHED = """
 import fcntl, os, termios, time
@@ -519,7 +519,8 @@ def shared_profile(binary, root, seed, steps):
             requests("ann", lambda n: (None, "workspace.edit", {
                 "path": "ann", "content": str(n), "idempotency_key": str(n)})),
             requests("bob", lambda n: (None, f"workspace.lease.{'release' if n % 2 == 0 else 'acquire'}", {"path": "bob"})),
-            requests("cat", lambda n: (None, "workspace.budget.carve", {"agent": f"child{n}", "amount": 5})),
+            [(f"child{n}", None, lambda n=n: request(f"child{n}", f"cat-{n}", "workspace.budget.carve",
+                                                     agent=f"child{n}", amount=5)) for n in range(SHARED_OPS)],
             requests("dan", lambda n: ("LeaseAcquire", "lease.acquire", {"path": f"dan{n}"})),
             requests("fay", lambda n: ("MailDeliver", "mail.send", {
                 "recipient": "ann", "idempotency_key": str(n), "subject": "s", "body": "b"})),
