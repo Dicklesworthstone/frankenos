@@ -4520,6 +4520,26 @@ fn fos_gmu0o_3_3_a_reverse_walk_finds_what_was_split_or_joined() {
     let step = w.vm.reverse_walk_step(&mut seen, ReverseAction::Unmap);
     assert!(matches!(step, Ok(ReverseStepOutcome::SkippedStale { .. })));
     assert_eq!(w.vm.census(), Ok(()));
+
+    // Moved across root slots (and split) AFTER reverse_walk_begin MUST NOT escape revocation!
+    let far = (2 << 39) + 4 * PAGE;
+    w.vm.vm_map(root, w.anon, req(from, 4, Perm::RW, w.owner), &mut alloc())
+        .unwrap();
+    let mut moved_walk = walk(&mut w);
+    w.vm.vm_move(root, from, root, far, 4 * PAGE, &mut alloc())
+        .unwrap();
+    w.vm.vm_protect(root, far + 2 * PAGE, 2 * PAGE, Perm::R, &mut alloc())
+        .unwrap();
+    let step =
+        w.vm.reverse_walk_step(&mut moved_walk, ReverseAction::Unmap);
+    assert!(matches!(step, Ok(ReverseStepOutcome::Applied { .. })));
+    assert!(
+        w.vm.object_reverse_entries(w.anon.object)
+            .unwrap()
+            .is_empty(),
+        "vm_move + split must not escape in-flight reverse_walk Unmap"
+    );
+    assert_eq!(w.vm.census(), Ok(()));
 }
 
 fn discard(w: &mut World, first: u64, pages: u64) -> Result<usize, VmError> {

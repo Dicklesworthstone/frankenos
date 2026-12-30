@@ -282,9 +282,12 @@ pub struct Mapping {
     pub region: RegionId,
     /// Monotonic generation assigned at creation/move/split for execute-publication invalidation (`fos-5z37`).
     pub generation: u64,
-    /// Stable pre-split origin generation assigned at creation/move so middle-split `vm_unmap`
-    /// preserves reverse-walk coverage of surviving split halves.
+    /// Stable pre-split origin generation assigned at creation so middle-split `vm_unmap`,
+    /// `vm_protect`, and `vm_move` preserve reverse-walk coverage of surviving pieces.
     pub origin_gen: u64,
+    /// True once relocated by `vm_move`, so an in-flight reverse walk still finds this
+    /// mapping (and any later split piece) at its new address.
+    pub moved: bool,
     /// When set, `as_clone` replaces this mapping with a fresh zero-filled object (`fos-urkl`).
     pub wipe_on_clone: bool,
 }
@@ -1178,6 +1181,7 @@ impl Vm {
                     region: req.region,
                     generation,
                     origin_gen,
+                    moved: false,
                     wipe_on_clone,
                 }),
                 alloc,
@@ -1303,7 +1307,7 @@ impl Vm {
                 slot.start = dst_range.0;
                 slot.end = dst_range.1;
                 slot.generation = next_gen;
-                slot.origin_gen = next_gen;
+                slot.moved = true;
             }
             let rev_lock = LockKind::ObjectReverse(m.object);
             self.locks.acquire(rev_lock);
@@ -1317,7 +1321,6 @@ impl Vm {
                 e.start = dst_range.0;
                 e.end = dst_range.1;
                 e.generation = next_gen;
-                e.origin_gen = next_gen;
             }
             self.locks.release(rev_lock);
             let _ = dst_splits;

@@ -30,10 +30,11 @@ pub struct ReverseEntry {
 }
 
 impl ReverseEntry {
-    /// Whether this mapping still has a page of what was listed here.
-    fn is_part(&self, object: ObjectId, m: &Mapping) -> bool {
+    /// Whether this mapping still has a page of what was listed here (including after
+    /// `vm_move`, `vm_protect`, or middle-split `vm_unmap`).
+    fn is_part(&self, object: ObjectId, id: MappingId, m: &Mapping) -> bool {
         (m.space, m.object, m.origin_gen) == (self.space, object, self.origin_gen)
-            && overlaps((m.start, m.end), (self.start, self.end))
+            && (m.moved || id == self.mapping || overlaps((m.start, m.end), (self.start, self.end)))
     }
 }
 
@@ -224,10 +225,10 @@ impl Vm {
         walk.cursor += 1;
 
         self.locks.begin_op();
-        // A `vm_protect` can have split what the walk saw, and joined it to other parts.
+        // A `vm_protect` or `vm_move` can have split, joined, or relocated what the walk saw.
         let (mut start, mut end) = (entry.start, entry.end);
-        for (_, m) in self.mappings() {
-            if entry.is_part(walk.object, m) {
+        for (mid, m) in self.mappings() {
+            if entry.is_part(walk.object, mid, m) {
                 (start, end) = (start.min(m.start), end.max(m.end));
             }
         }
@@ -291,10 +292,11 @@ impl Vm {
             }
         } else {
             // Safe path: revalidate space, object, and pre-split `origin_gen` across all
-            // surviving pieces that meet `[entry.start, entry.end)`. All of them are locked.
-            // A concurrent trim, split or join preserves `origin_gen`, so no page of the
-            // entry can escape `Unmap`, `WriteProtect`, or `InvalidateTranslations`, while
-            // same-address replacements or `vm_move` targets mint a new `origin_gen`.
+            // surviving pieces that match this entry (including after `vm_move`). All of
+            // them are locked in ascending root-slot order. A concurrent trim, split, join,
+            // or `vm_move` preserves `origin_gen`, so no page can escape `Unmap`,
+            // `WriteProtect`, or `InvalidateTranslations`, while same-address replacements
+            // mint a new `origin_gen`.
             let mut first_applied: Option<(MappingId, SpaceId, u64)> = None;
             let total_mappings = self.mappings.len();
             for i in 0..total_mappings {
@@ -302,7 +304,7 @@ impl Vm {
                 let Some(m) = self.mapping(mid).copied() else {
                     continue;
                 };
-                if !entry.is_part(walk.object, &m) {
+                if !entry.is_part(walk.object, mid, &m) {
                     continue;
                 }
                 match action {

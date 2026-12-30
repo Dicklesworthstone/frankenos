@@ -1616,5 +1616,67 @@ mod batch4_audit_tests {
         fw.release_quarantined_slot(1).unwrap();
         fw.release_quarantined_slot(2).unwrap();
         assert_eq!(fw.dma_slot(2).unwrap().owner, SlotOwner::Allocator);
+
+        // Regression: direct `on_topology_change()` while a function owns an active `Device` DMA
+        // slot (no prior `crash_and_quarantine`) must quarantine domain peers + driver-held slots
+        // and still allow trusted reset, slot release, and re-admission even after an earlier
+        // epoch already completed a reset!
+        let tg2 = fw.topology_gen();
+        fw.admit_isolation_group(&[1, 2], tg2).unwrap();
+        fw.alloc_dma_slot(3, 1, 0x300, &mut alloc).unwrap();
+        fw.alloc_dma_slot(4, 2, 0x400, &mut alloc).unwrap();
+        fw.cpu_write_slot(3, 1, *b"topo-dma").unwrap();
+        fw.sync_for_device(3, 1, DmaDir::ToDevice).unwrap();
+        let tg3 = fw.on_topology_change();
+        assert!(fw.function(1).unwrap().quarantined);
+        assert!(fw.function(2).unwrap().quarantined);
+        assert!(matches!(
+            fw.dma_slot(3).unwrap().owner,
+            SlotOwner::Quarantined { func_id: 1, .. }
+        ));
+        assert!(matches!(
+            fw.dma_slot(4).unwrap().owner,
+            SlotOwner::Quarantined { func_id: 2, .. }
+        ));
+        assert_eq!(
+            fw.admit_isolation_group(&[2], tg3),
+            Err(DrvError::RetirementNotProven)
+        );
+        assert_eq!(
+            fw.trusted_reset_and_restore_routing(1, true, true, false, true, true, &mut alloc),
+            Err(DrvError::RetirementNotProven)
+        );
+        assert_eq!(
+            fw.trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc),
+            Err(DrvError::TopologyStale)
+        );
+        assert_eq!(
+            fw.trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc),
+            Err(DrvError::InvalidConfig)
+        );
+        fw.release_quarantined_slot(3).unwrap();
+        fw.release_quarantined_slot(4).unwrap();
+        assert_eq!(fw.dma_slot(3).unwrap().owner, SlotOwner::Allocator);
+        assert_eq!(fw.dma_slot(4).unwrap().owner, SlotOwner::Allocator);
+        fw.admit_isolation_group(&[1, 2], tg3).unwrap();
+        fw.verify_invariants().unwrap();
+
+        // Also verify fresh direct topology-change quarantine with zero prior drain records!
+        let mut fw2 = DriverFramework::new();
+        fw2.discover_function(1, 10, 1, 1, true, 3, &mut alloc)
+            .unwrap();
+        let tg0 = fw2.topology_gen();
+        fw2.admit_isolation_group(&[1], tg0).unwrap();
+        fw2.alloc_dma_slot(1, 1, 0x100, &mut alloc).unwrap();
+        fw2.cpu_write_slot(1, 1, *b"freshdma").unwrap();
+        fw2.sync_for_device(1, 1, DmaDir::ToDevice).unwrap();
+        let tg1 = fw2.on_topology_change();
+        assert_eq!(
+            fw2.trusted_reset_and_restore_routing(1, true, true, true, true, true, &mut alloc),
+            Err(DrvError::TopologyStale)
+        );
+        fw2.release_quarantined_slot(1).unwrap();
+        fw2.admit_isolation_group(&[1], tg1).unwrap();
+        fw2.verify_invariants().unwrap();
     }
 }

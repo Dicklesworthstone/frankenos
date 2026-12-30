@@ -2884,6 +2884,99 @@ fn fos_gmu0o_3_11_others_do_not_hold_up_a_cleanup() {
         Err(ObjectError::RegionClosing)
     );
     assert!(mgr.table(1).is_err(), "there is still one table");
+
+    // Out-of-bounds caller-crafted CleanupPlace values must never panic in clean_region.
+    for mut bad_place in [
+        CleanupPlace::Handle {
+            table: 99,
+            slot: 0,
+            slots: 4,
+            end: 100,
+        },
+        CleanupPlace::Cell { next: 99, end: 100 },
+        CleanupPlace::Consumer {
+            next: 99,
+            end: 100,
+            busy: None,
+        },
+        CleanupPlace::Consumer {
+            next: 100,
+            end: 100,
+            busy: Some(99),
+        },
+    ] {
+        assert_eq!(
+            mgr.clean_region(&mut ledger, ends, &mut bad_place, 8, &mut budget),
+            Ok(Cleanup::Retired)
+        );
+    }
+
+    // Normal retirement (closing the sole handle without revocation) must NOT count as live_objects.
+    let before_census = mgr.census();
+    let h_retire = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            other,
+            CreateOptions::memory_object(9001, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(mgr.census().live_objects, before_census.live_objects + 1);
+    mgr.release(&mut ledger, table, h_retire, &mut budget)
+        .unwrap();
+    let after_census = mgr.census();
+    assert_eq!(after_census.live_objects, before_census.live_objects);
+    assert_eq!(
+        after_census.retired_objects,
+        before_census.retired_objects + 1
+    );
+
+    // Derived handle carrying Rights::REVOKE on an active revocation cell must be able
+    // to resume whole-object drain after quiesce_consumer_dma.
+    let h_orig = mgr
+        .create_object(
+            &mut ledger,
+            table,
+            other,
+            CreateOptions::memory_object(9002, 0),
+            None,
+            &mut budget,
+        )
+        .unwrap();
+    let (h_der_rev, _cell_rev) = mgr
+        .derive_revocable(
+            &mut ledger,
+            table,
+            h_orig,
+            Rights::READ.union(Rights::REVOKE),
+            DeriveOptions { unmaps: false },
+            &mut budget,
+        )
+        .unwrap();
+    let stalled_c = mgr
+        .register_consumer(
+            &mut ledger,
+            ConsumerSpec {
+                table_id: table,
+                handle: h_orig,
+                consumer_region: other,
+                kind: ConsumerKind::DeviceDma,
+                dma_stalled: true,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(
+        mgr.revoke_whole_object(&mut ledger, table, h_der_rev, 8, &mut budget),
+        Ok(RevokeOutcome::Draining)
+    );
+    mgr.quiesce_consumer_dma(stalled_c).unwrap();
+    assert_eq!(
+        mgr.revoke_whole_object(&mut ledger, table, h_der_rev, 8, &mut budget),
+        Ok(RevokeOutcome::Retired)
+    );
 }
 
 /// `fos-gmu0o.3.11`: a region cleaned in slices ends like one that is cleaned at once. A slice

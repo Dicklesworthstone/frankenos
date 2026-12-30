@@ -268,9 +268,9 @@ pub struct DriverFramework {
     irqs: FallibleVec<SequencedIrq>,
     drains: FallibleVec<ResetDrainState>,
     proofs: FallibleVec<RetirementProof>,
-    /// Tracks `(func_id, domain_id)` captured on quarantine so a subsequent
-    /// `on_topology_change()` cannot orphan multi-function domain peers.
-    quarantined_domains: FallibleVec<(u32, u64)>,
+    /// Tracks the `domain_id` captured on quarantine (1:1 with `functions`) so a subsequent
+    /// `on_topology_change()` cannot orphan multi-function domain peers and requires no allocation.
+    quarantined_domains: FallibleVec<Option<u64>>,
 }
 
 impl DriverFramework {
@@ -348,6 +348,12 @@ impl DriverFramework {
             return Err(DrvError::InvalidConfig);
         }
         self.functions
+            .try_reserve(1, budget)
+            .map_err(|_| DrvError::OutOfMemory)?;
+        self.quarantined_domains
+            .try_reserve(1, budget)
+            .map_err(|_| DrvError::OutOfMemory)?;
+        self.functions
             .try_push(
                 DeviceFunction {
                     func_id,
@@ -366,6 +372,9 @@ impl DriverFramework {
                 },
                 budget,
             )
+            .map_err(|_| DrvError::OutOfMemory)?;
+        self.quarantined_domains
+            .try_push(None, budget)
             .map_err(|_| DrvError::OutOfMemory)
     }
 
@@ -464,7 +473,45 @@ impl DriverFramework {
                 }
             }
         }
+        // Propagate quarantine across every peer sharing an active domain with a quarantined
+        // function BEFORE clearing `domain_id`, so multi-function peers cannot be re-admitted
+        // while shared DMA hardware is still un-drained (`FOS-INV-24`).
         for i in 0..self.functions.len() {
+            let f = self.functions.as_slice()[i];
+            if !f.quarantined
+                && let Some(dom) = f.domain_id
+                && self
+                    .functions
+                    .as_slice()
+                    .iter()
+                    .any(|other| other.quarantined && other.domain_id == Some(dom))
+                && let Some(fm) = self.functions.get_mut(i)
+            {
+                fm.quarantined = true;
+            }
+        }
+        // Quarantine driver-held DMA slots for every quarantined function so none stay Driver-owned
+        // once `domain_id` is cleared.
+        for i in 0..self.slots.len() {
+            if let SlotOwner::Driver { func_id } = self.slots.as_slice()[i].owner
+                && let Some(f) = self.function(func_id)
+                && f.quarantined
+                && let Some(sm) = self.slots.get_mut(i)
+            {
+                sm.owner = SlotOwner::Quarantined {
+                    func_id,
+                    epoch: f.active_epoch,
+                };
+            }
+        }
+        for i in 0..self.functions.len() {
+            let f = self.functions.as_slice()[i];
+            if f.quarantined
+                && f.domain_id.is_some()
+                && let Some(qdom) = self.quarantined_domains.get_mut(i)
+            {
+                *qdom = f.domain_id;
+            }
             if let Some(fm) = self.functions.get_mut(i) {
                 fm.bus_mastering = false;
                 fm.domain_id = None;
@@ -1006,27 +1053,15 @@ impl DriverFramework {
         }
 
         let old_dom = self.functions.as_slice()[fpos].domain_id;
-        if let Some(dom) = old_dom {
-            let group_members = self
-                .functions
-                .as_slice()
-                .iter()
-                .filter(|m| m.func_id == func_id || m.domain_id == Some(dom))
-                .count();
-            self.quarantined_domains
-                .try_reserve(group_members, budget)
-                .map_err(|_| DrvError::OutOfMemory)?;
-        }
         for i in 0..self.functions.len() {
             let m = self.functions.as_slice()[i];
             let matches_group =
                 m.func_id == func_id || (old_dom.is_some() && m.domain_id == old_dom);
             if matches_group {
-                if let Some(dom) = old_dom {
-                    self.quarantined_domains.retain(|&(fid, _)| fid != m.func_id);
-                    self.quarantined_domains
-                        .try_push((m.func_id, dom), budget)
-                        .map_err(|_| DrvError::OutOfMemory)?;
+                if let Some(dom) = old_dom
+                    && let Some(qdom) = self.quarantined_domains.get_mut(i)
+                {
+                    *qdom = Some(dom);
                 }
                 if let Some(fm) = self.functions.get_mut(i) {
                     fm.quarantined = true;
@@ -1121,17 +1156,71 @@ impl DriverFramework {
         iotlb_invalidated: bool,
         budget: &mut AllocBudget,
     ) -> Result<u64, DrvError> {
-        let Some(dpos) = self
+        let Some(fpos) = self
+            .functions
+            .as_slice()
+            .iter()
+            .position(|f| f.func_id == func_id)
+        else {
+            return Err(DrvError::DeviceNotFound);
+        };
+        let f = self.functions.as_slice()[fpos];
+        let dpos = if let Some(existing) = self
             .drains
             .as_slice()
             .iter()
             .position(|d| d.func_id == func_id)
-        else {
+        {
+            if self.drains.as_slice()[existing].retirement_proven {
+                // Allow trusted reset after a later `on_topology_change()` quarantined this
+                // function in a strictly newer epoch without an intervening `crash_and_quarantine`.
+                if f.quarantined
+                    && f.domain_id.is_none()
+                    && self.drains.as_slice()[existing].quarantined_epoch < f.active_epoch
+                {
+                    if let Some(dm) = self.drains.get_mut(existing) {
+                        *dm = ResetDrainState {
+                            func_id,
+                            quarantined_epoch: f.active_epoch,
+                            bus_master_cleared: false,
+                            dma_drained: false,
+                            atc_invalidated: false,
+                            status_zero_verified: false,
+                            iotlb_invalidated: false,
+                            routing_restored: false,
+                            retirement_proven: false,
+                        };
+                    }
+                    existing
+                } else {
+                    return Err(DrvError::InvalidConfig);
+                }
+            } else {
+                existing
+            }
+        } else if f.quarantined && f.domain_id.is_none() {
+            // Topology change quarantined an active-DMA function directly without a crash record.
+            let new_idx = self.drains.len();
+            self.drains
+                .try_push(
+                    ResetDrainState {
+                        func_id,
+                        quarantined_epoch: f.active_epoch,
+                        bus_master_cleared: false,
+                        dma_drained: false,
+                        atc_invalidated: false,
+                        status_zero_verified: false,
+                        iotlb_invalidated: false,
+                        routing_restored: false,
+                        retirement_proven: false,
+                    },
+                    budget,
+                )
+                .map_err(|_| DrvError::OutOfMemory)?;
+            new_idx
+        } else {
             return Err(DrvError::DeviceNotFound);
         };
-        if self.drains.as_slice()[dpos].retirement_proven {
-            return Err(DrvError::InvalidConfig);
-        }
         let old_epoch = self.drains.as_slice()[dpos].quarantined_epoch;
         if let Some(dm) = self.drains.get_mut(dpos) {
             dm.bus_master_cleared = bus_master_cleared;
@@ -1149,15 +1238,6 @@ impl DriverFramework {
             return Err(DrvError::RetirementNotProven);
         }
 
-        let Some(fpos) = self
-            .functions
-            .as_slice()
-            .iter()
-            .position(|f| f.func_id == func_id)
-        else {
-            return Err(DrvError::DeviceNotFound);
-        };
-        let f = self.functions.as_slice()[fpos];
         let old_dom = f.domain_id;
         let exhausted = f.faulted_permanently || f.restart_count > f.max_restarts;
 
@@ -1166,23 +1246,13 @@ impl DriverFramework {
         // unquarantines cleanly WITHOUT silently restoring bus_mastering or splitting the group!
         if old_dom.is_none() {
             let n = self.functions.len();
-            let qdom = self
-                .quarantined_domains
-                .as_slice()
-                .iter()
-                .find(|&&(fid, _)| fid == func_id)
-                .map(|&(_, d)| d);
+            let qdom = self.quarantined_domains.as_slice()[fpos];
             let mut in_closure =
                 FallibleVec::try_with_capacity(n, budget).map_err(|_| DrvError::OutOfMemory)?;
             for i in 0..n {
-                let fid = self.functions.as_slice()[i].func_id;
                 let same_qdom = qdom.is_some()
                     && self.functions.as_slice()[i].quarantined
-                    && self
-                        .quarantined_domains
-                        .as_slice()
-                        .iter()
-                        .any(|&(qf, qd)| qf == fid && Some(qd) == qdom);
+                    && self.quarantined_domains.as_slice()[i] == qdom;
                 in_closure
                     .try_push(i == fpos || same_qdom, budget)
                     .map_err(|_| DrvError::OutOfMemory)?;
@@ -1238,8 +1308,9 @@ impl DriverFramework {
             }
             for i in 0..n {
                 if in_closure.as_slice()[i] {
-                    let fid = self.functions.as_slice()[i].func_id;
-                    self.quarantined_domains.retain(|&(qf, _)| qf != fid);
+                    if let Some(qdom) = self.quarantined_domains.get_mut(i) {
+                        *qdom = None;
+                    }
                     if let Some(fm) = self.functions.get_mut(i) {
                         fm.bus_mastering = false;
                         fm.domain_id = None;
@@ -1295,11 +1366,16 @@ impl DriverFramework {
             for i in 0..self.functions.len() {
                 let matches_group = self.functions.as_slice()[i].func_id == func_id
                     || (old_dom.is_some() && self.functions.as_slice()[i].domain_id == old_dom);
-                if matches_group && let Some(fm) = self.functions.get_mut(i) {
-                    fm.bus_mastering = false;
-                    fm.domain_id = None;
-                    fm.quarantined = false;
-                    fm.faulted_permanently = true;
+                if matches_group {
+                    if let Some(qdom) = self.quarantined_domains.get_mut(i) {
+                        *qdom = None;
+                    }
+                    if let Some(fm) = self.functions.get_mut(i) {
+                        fm.bus_mastering = false;
+                        fm.domain_id = None;
+                        fm.quarantined = false;
+                        fm.faulted_permanently = true;
+                    }
                 }
             }
             return Err(DrvError::RestartLimitExceeded);
@@ -1310,11 +1386,16 @@ impl DriverFramework {
         for i in 0..self.functions.len() {
             let matches_group = self.functions.as_slice()[i].func_id == func_id
                 || (old_dom.is_some() && self.functions.as_slice()[i].domain_id == old_dom);
-            if matches_group && let Some(fm) = self.functions.get_mut(i) {
-                fm.quarantined = false;
-                fm.active_epoch = fm.active_epoch.saturating_add(1);
-                fm.domain_id = Some(new_domain);
-                fm.bus_mastering = true;
+            if matches_group {
+                if let Some(qdom) = self.quarantined_domains.get_mut(i) {
+                    *qdom = None;
+                }
+                if let Some(fm) = self.functions.get_mut(i) {
+                    fm.quarantined = false;
+                    fm.active_epoch = fm.active_epoch.saturating_add(1);
+                    fm.domain_id = Some(new_domain);
+                    fm.bus_mastering = true;
+                }
             }
         }
         // Rebuild interrupt routing for EVERY function in the group under function mask!

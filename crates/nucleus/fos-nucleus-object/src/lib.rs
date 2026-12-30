@@ -2683,7 +2683,11 @@ impl ObjectManager {
             && obj.active_consumers > 0
             && obj.kind != ObjectKind::Revoker
             && entry.object_generation.0.checked_add(1) == Some(obj.generation.0)
-            && entry.revocation_chain.is_empty()
+            && entry.revocation_chain.as_slice().iter().all(|&cid| {
+                self.cells
+                    .get(cid)
+                    .is_some_and(|cell| cell.state == CellDrainState::Active)
+            })
             && entry.rights.contains(Rights::REVOKE)
         {
             for region in [entry.owner, obj.home] {
@@ -3183,15 +3187,23 @@ impl ObjectManager {
                     slot,
                     slots,
                     end,
-                } if table < end && slot >= slots => self.first_slot(table + 1, end),
+                } if table < end.min(self.tables.len())
+                    && slot >= slots.min(self.tables.get(table).map_or(0, |t| t.slots.len())) =>
+                {
+                    self.first_slot(table + 1, end.min(self.tables.len()))
+                }
                 CleanupPlace::Handle {
                     table,
                     slot,
                     slots,
                     end,
-                } if table < end => {
-                    let state = self.tables.as_slice()[table].slots.get(slot);
-                    if let Some(SlotState::Occupied(entry)) = state.map(|slot| slot.state)
+                } if table < end.min(self.tables.len()) => {
+                    let state = self
+                        .tables
+                        .get(table)
+                        .and_then(|t| t.slots.get(slot))
+                        .map(|s| s.state);
+                    if let Some(SlotState::Occupied(entry)) = state
                         && entry.owner == region
                     {
                         self.drop_handle(accounting, table, slot, &entry, budget)?;
@@ -3200,33 +3212,35 @@ impl ObjectManager {
                         table,
                         slot: slot + 1,
                         slots,
-                        end,
+                        end: end.min(self.tables.len()),
                     }
                 }
                 CleanupPlace::Handle { .. } => CleanupPlace::Object {
                     next: 0,
                     end: self.objects.len(),
                 },
-                CleanupPlace::Object { next, end } if next < end => {
+                CleanupPlace::Object { next, end } if next < end.min(self.objects.len()) => {
                     if self.is_home(region, next) {
                         self.void_handles_to(next, budget)?;
                     }
                     CleanupPlace::Object {
                         next: next + 1,
-                        end,
+                        end: end.min(self.objects.len()),
                     }
                 }
                 CleanupPlace::Object { .. } => CleanupPlace::Cell {
                     next: 0,
                     end: self.cells.len(),
                 },
-                CleanupPlace::Cell { next, end } if next < end => {
-                    if self.is_home(region, self.cells.as_slice()[next].object_id) {
+                CleanupPlace::Cell { next, end } if next < end.min(self.cells.len()) => {
+                    if let Some(cell) = self.cells.get(next)
+                        && self.is_home(region, cell.object_id)
+                    {
                         self.fence_cell(next);
                     }
                     CleanupPlace::Cell {
                         next: next + 1,
-                        end,
+                        end: end.min(self.cells.len()),
                     }
                 }
                 CleanupPlace::Cell { .. } => CleanupPlace::Consumer {
@@ -3234,8 +3248,12 @@ impl ObjectManager {
                     end: self.consumers.len(),
                     busy: None,
                 },
-                CleanupPlace::Consumer { next, end, busy } if next < end => {
-                    let consumer = &self.consumers.as_slice()[next];
+                CleanupPlace::Consumer { next, end, busy }
+                    if next < end.min(self.consumers.len()) =>
+                {
+                    let Some(consumer) = self.consumers.get(next) else {
+                        return Ok(Cleanup::More);
+                    };
                     let own = consumer.consumer_region == region;
                     let ends = consumer.active && (own || self.is_home(region, consumer.object_id));
                     let stalled = ends && consumer.dma_stalled;
@@ -3249,7 +3267,7 @@ impl ObjectManager {
                     }
                     CleanupPlace::Consumer {
                         next: next + 1,
-                        end,
+                        end: end.min(self.consumers.len()),
                         busy: busy.or(stalled.then_some(next)),
                     }
                 }
@@ -3258,17 +3276,21 @@ impl ObjectManager {
                     busy: Some(first),
                     ..
                 } => {
-                    *place = CleanupPlace::Consumer {
-                        next: first,
-                        end,
-                        busy: None,
-                    };
-                    let consumer = &self.consumers.as_slice()[first];
-                    if consumer.active && consumer.dma_stalled {
-                        return Ok(Cleanup::InUse);
+                    let bound = end.min(self.consumers.len());
+                    if let Some(consumer) = self.consumers.get(first) {
+                        *place = CleanupPlace::Consumer {
+                            next: first,
+                            end: bound,
+                            busy: None,
+                        };
+                        if consumer.active && consumer.dma_stalled {
+                            return Ok(Cleanup::InUse);
+                        }
+                        // The device has finished since then.
+                        *place
+                    } else {
+                        CleanupPlace::Clean
                     }
-                    // The device has finished since then.
-                    *place
                 }
                 CleanupPlace::Consumer { .. } => CleanupPlace::Clean,
                 CleanupPlace::Clean => break,
@@ -3384,7 +3406,7 @@ impl ObjectManager {
             }
             if obj.revoked {
                 revoked_objects += 1;
-            } else {
+            } else if !obj.retired {
                 live_objects += 1;
             }
         }
