@@ -361,6 +361,7 @@ ISOLATED = {
                 "fos_twuo4_lab_a_call_fits_into_every_gap_of_another",
                 "fos_twuo4_lab_short_slices_get_past_what_is_in_use",
                 "fos_twuo4_lab_what_can_be_worked_out_by_hand_comes_out_so",
+                "fos_24zq_lab_what_never_leaves_is_ended_within_the_bound",
                 "fos_nljx8_lab_life_after_life_leaves_nothing_behind",
                 "fos_twuo4_lab_regions_side_by_side_share_no_lock",
             ],

@@ -7,7 +7,7 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -50,6 +50,8 @@ enum What {
     SpendCleanup(MemberKey, u64),
     Enter(MemberKey, RegionKey),
     Leave(GuestKey),
+    /// The kernel ends the stay, because the time of the region is up.
+    CutShort(GuestKey),
     Reserve(MemberKey, ObligationKind, u64),
     Settle(PermitKey, bool),
     Queue(Payer),
@@ -60,6 +62,9 @@ enum What {
     /// Somebody else goes on with the walk.
     Tell(RegionKey, usize),
     Drain(RegionKey, Option<u64>),
+    /// The thread that lets a region drain is ended before it has told anybody that there is no
+    /// time.
+    BeginDrain(RegionKey, Option<u64>),
     Expire(RegionKey),
     Finish(MemberKey),
     Exit(MemberKey),
@@ -115,6 +120,7 @@ impl What {
             Self::SpendCleanup(..) => "spend cleanup",
             Self::Enter(..) => "enter",
             Self::Leave(_) => "leave",
+            Self::CutShort(_) => "cut a stay short",
             Self::Reserve(..) => "reserve",
             Self::Settle(..) => "settle",
             Self::Queue(_) => "queue a turn",
@@ -123,6 +129,7 @@ impl What {
             Self::BeginCancel(..) => "begin to cancel",
             Self::Tell(..) => "go on with a cancel",
             Self::Drain(..) => "drain",
+            Self::BeginDrain(..) => "begin to drain",
             Self::Expire(_) => "expire",
             Self::Finish(_) => "finish",
             Self::Exit(_) => "exit",
@@ -247,6 +254,13 @@ struct World {
     /// What each region has to pass on to those below it. Its own deadline is not among that.
     passed_on: BTreeMap<usize, Told>,
     woken: BTreeMap<u64, u64>,
+    /// The same for those that have to enter the kernel, because the time of a region is up.
+    called_up: BTreeMap<u64, u64>,
+    /// Those that were in a region when its time was up. The kernel calls up nobody else.
+    out_of_time: BTreeSet<u64>,
+    /// Regions that had heard that there is no time before they began to drain, as long as nobody
+    /// has finished their walk.
+    began_late: BTreeSet<usize>,
     events: u64,
     tally: BTreeMap<&'static str, u64>,
     fault: Option<String>,
@@ -700,6 +714,7 @@ impl World {
             traffic_spent: traffic_back(account.traffic_spent),
             leaked,
             leaked_below: below.sum(),
+            forced: self.model.forced(id),
         }
     }
 
@@ -820,6 +835,11 @@ impl World {
                 self.model.leave(self.guest(guest)?)?;
                 Got::Done
             }
+            What::CutShort(guest) => {
+                self.model.cut_short(self.guest(guest)?)?;
+                self.owe_forced(cpu, guest.region, guest.home, Some(guest));
+                Got::Done
+            }
             What::Reserve(who, kind, amount) => {
                 if kind == ObligationKind::ServiceTurn {
                     return Err(Refusal::Denied);
@@ -866,12 +886,17 @@ impl World {
                 self.model.drain(self.region(region)?, until)?;
                 Got::Done
             }
+            What::BeginDrain(region, until) => {
+                let id = self.region(region)?;
+                self.model.drain(id, until)?;
+                Got::Told(!self.model.is_over(id))
+            }
             What::Expire(region) => {
                 let id = self.region(region)?;
                 if self.model.is_gone(id) {
                     return Err(Refusal::NoRegion);
                 }
-                self.model.step(Op::ExpireDrain(id))?;
+                self.model.expire(id)?;
                 Got::Done
             }
             What::Finish(who) => {
@@ -879,7 +904,11 @@ impl World {
                 Got::Done
             }
             What::Exit(who) => {
-                self.model.exit(self.member(who)?)?;
+                let member = self.member(who)?;
+                self.model.exit(member)?;
+                if self.model.is_over(member.region) {
+                    self.owe_forced(cpu, who.region, who, None);
+                }
                 Got::Leaked(0)
             }
             What::Finalize(region) => {
@@ -892,12 +921,8 @@ impl World {
                 if self.model.is_gone(id) {
                     return Err(Refusal::NoRegion);
                 }
-                let account = &self.model.state().accounts[id];
-                let cutoff = match account.cleanup {
-                    model::Cleanup::PendingUntil(at) | model::Cleanup::GuestsUntil(at) => Some(at),
-                    _ => None,
-                };
-                let ends = [Some(account.grant.deadline), cutoff];
+                let deadline = self.model.state().accounts[id].grant.deadline;
+                let ends = [Some(deadline), self.model.cutoff(id)];
                 let ends = ends.into_iter().flatten().filter(|&end| end != u64::MAX);
                 let next = ends.filter(|&end| self.model.turns_at(id, end)).min();
                 Got::NextLook(next)
@@ -989,6 +1014,25 @@ impl World {
         }
     }
 
+    /// The model has just ended this thread, or its stay, because the time of `region` is up.
+    fn owe_forced(
+        &mut self,
+        cpu: usize,
+        region: RegionKey,
+        who: MemberKey,
+        stay: Option<GuestKey>,
+    ) {
+        let member = self.members.iter().find(|(key, ..)| *key == who);
+        self.owed[cpu] = member.map(|&(_, _, thread)| Evidence::Forced {
+            region,
+            thread,
+            stay,
+        });
+        if self.owed[cpu].is_none() {
+            self.blame(|| format!("CPU {cpu}: a forced end of a thread that nobody knows"));
+        }
+    }
+
     /// A step of `cpu` has left a record.
     fn record(&mut self, cpu: usize, evidence: &Evidence) {
         if self.locks[cpu].hold_count() != 0 {
@@ -1000,6 +1044,8 @@ impl World {
         }
         self.count(match evidence {
             Evidence::Leaked { .. } => "a leak on record",
+            Evidence::Forced { stay: None, .. } => "a thread ended by force on record",
+            Evidence::Forced { stay: Some(_), .. } => "a stay cut short on record",
             Evidence::Closed { .. } => "a close on record",
         });
     }
@@ -1011,9 +1057,20 @@ impl World {
         }
     }
 
-    /// A region hears of a cancel, and all below it have to hear of that, too.
+    /// A region hears of a cancel, and all below it have to hear of that, too. That the time is
+    /// up concerns its own threads only when it drains ([`Self::hear_the_time`]).
     fn heard(&mut self, id: usize, told: Told) {
-        self.knows(id, told);
+        self.knows(
+            id,
+            Told {
+                over: false,
+                ..told
+            },
+        );
+        self.pass_on(id, told);
+    }
+
+    fn pass_on(&mut self, id: usize, told: Told) {
         let below = told.below();
         let passed_on = self.passed_on.entry(id).or_insert(below);
         *passed_on = passed_on.join(below);
@@ -1048,12 +1105,82 @@ impl World {
         }
     }
 
+    /// The threads that are in a region, its own and those of others. The call that has brought one
+    /// there may still be on its way back.
+    fn threads_in(&self, id: usize, counts: impl Fn(Life) -> bool) -> Vec<u64> {
+        let calls = || {
+            let calls = self.calls.iter().flatten();
+            calls.filter(|call| matches!(call.answer, Some(Ok(_))))
+        };
+        let joined = calls().filter_map(|call| match call.what {
+            What::Join(region, thread) => {
+                let region = self.region(region).ok()?;
+                let index = call.made;
+                Some((Member { region, index }, thread))
+            }
+            _ => None,
+        });
+        let own = self.members.iter().map(|&(_, who, thread)| (who, thread));
+        let own = own.chain(joined);
+        let own = own.filter(|(who, _)| who.region == id && counts(self.model.life(*who)));
+        let mut threads = own.map(|(_, thread)| thread).collect::<Vec<_>>();
+
+        let entered = calls().filter_map(|call| match call.what {
+            What::Enter(home, _) => Some((home, GuestId(call.made))),
+            _ => None,
+        });
+        let guests = self.guests.iter().map(|&(key, guest)| (key.home, guest));
+        for (home, guest) in guests.chain(entered) {
+            let guest = self.model.state().guests[guest.0];
+            if guest.active && guest.region == id {
+                let home = self.members.iter().find(|(who, ..)| *who == home);
+                threads.extend(home.map(|(.., thread)| *thread));
+            }
+        }
+        threads
+    }
+
+    /// The time of some regions is up now, or the cutoff has passed of one whose own threads have
+    /// all gone. Everybody there and below has to hear of it. If no walk has brought the news,
+    /// somebody has to begin one.
+    fn hear_the_time(&mut self, by_a_walk: bool) {
+        for id in 0..self.model.state().accounts.len() {
+            let heard = self.history.get(&id).and_then(|history| history.last());
+            let over = self.model.is_over(id);
+            let below = self.model.is_late(id) && !self.model.children(id).is_empty();
+            if !(over || below) || heard.is_some_and(|(_, heard)| heard.over) {
+                continue;
+            }
+            let cause = self.model.state().accounts[id].active_cancel();
+            let Some(cause) = cause else {
+                return self.blame(|| format!("region {id} drains, and nobody has cancelled it"));
+            };
+            let told = Told {
+                over: true,
+                ..Told::new(cause)
+            };
+            if over {
+                self.count("the time of a region is up");
+                let threads = self.threads_in(id, |life| life != Life::Gone);
+                self.out_of_time.extend(threads);
+            } else {
+                self.count("a cutoff counts only for those below");
+            }
+            self.knows(id, told);
+            self.pass_on(id, told);
+            if !by_a_walk {
+                self.walks.push((self.key(id), told, self.events));
+            }
+        }
+    }
+
     fn effect(&mut self, cpu: usize, now: u64, step: Step, done: Result<(), RegionError>) {
         self.nothing_owed(cpu);
         if let Err(refusal) = self.model.step(Op::AdvanceTo(now)) {
             return self.blame(|| format!("the clock went back: {refusal:?}"));
         }
         self.hear_deadlines();
+        self.hear_the_time(false);
         if self.alone && self.calls[cpu].is_none() {
             return;
         }
@@ -1107,11 +1234,18 @@ impl World {
                         works: true,
                     });
                 }
-                if let What::Drain(region, _) = what
+                if let What::Drain(region, _) | What::BeginDrain(region, _) = what
                     && done.is_ok()
                     && let Ok(id) = self.region(region)
                     && let Some(&(_, told)) = self.history.get(&id).and_then(|told| told.last())
                 {
+                    if self.model.told(id).is_some_and(|told| told.over) {
+                        self.count("a drain without any time");
+                        self.began_late.insert(id);
+                        if matches!(what, What::BeginDrain(..)) {
+                            self.count("a drain without any time is left to others");
+                        }
+                    }
                     // Whoever may still act there knows of the latest cancel.
                     self.check_here(id, told);
                     if let Some(&passed_on) = self.passed_on.get(&id) {
@@ -1203,6 +1337,11 @@ impl World {
                 done
             }
         };
+        self.hear_the_time(matches!(step, Step::Heard(_)));
+        if let (Step::Call, What::Drain(..), Some(call)) = (step, what, &mut self.calls[cpu]) {
+            // Up to here everybody has been told. If there is no time, the drain tells them now.
+            call.began = self.events;
+        }
         if expected != done {
             self.blame(|| {
                 format!("CPU {cpu}: {what:?}, {step:?} gave {done:?} and not {expected:?}")
@@ -1233,27 +1372,37 @@ impl World {
         if account.phase == Phase::Closed {
             return;
         }
+        // The threads of a region that is still Closing hear of the time when it drains. Whoever
+        // has finished before needs no time any more.
+        let has_time = match account.phase {
+            Phase::Closing => self.model.told(id).is_none_or(|told| !told.over),
+            Phase::Draining => !matches!(
+                account.cleanup,
+                model::Cleanup::Finished | model::Cleanup::Expired
+            ),
+            _ => account.phase == Phase::Open,
+        };
+        if told.over && has_time {
+            return self.blame(|| format!("the time above is up, and region {id} has some left"));
+        }
+        // If a region has heard of it before its drain, that has a walk of its own.
+        let told = Told {
+            over: told.over && self.model.is_over(id) && !self.began_late.contains(&id),
+            ..told
+        };
         let history = self.history.get(&id);
         let mut history = history.into_iter().flatten();
         let first = history.find(|(_, heard)| heard.join(told) == *heard);
         let Some(&(since, _)) = first else {
             return self.blame(|| format!("a cancel returns, and region {id} never heard of it"));
         };
-        let mut threads = Vec::new();
-        for (_, who, thread) in &self.members {
-            if who.region == id && self.model.life(*who) == Life::Here {
-                threads.push(*thread);
-            }
-        }
-        for (key, guest) in &self.guests {
-            let guest = self.model.state().guests[guest.0];
-            if guest.active && guest.region == id {
-                let home = self.members.iter().find(|(who, ..)| *who == key.home);
-                threads.extend(home.map(|(.., thread)| *thread));
-            }
-        }
-        for thread in threads {
-            let woken = self.woken.get(&thread).copied();
+        for thread in self.threads_in(id, |life| life == Life::Here) {
+            let calls = if told.over {
+                &self.called_up
+            } else {
+                &self.woken
+            };
+            let woken = calls.get(&thread).copied();
             if woken.is_none_or(|at| at < since) {
                 let state = self.model.state();
                 let (now, due) = (state.now, state.accounts[id].grant.deadline);
@@ -1268,8 +1417,9 @@ impl World {
     }
 
     /// A slice that began at `began` has found nobody below this region who is left to be
-    /// told. A cancel that came later can still have its walk before it.
-    fn walk_is_over(&mut self, region: RegionKey, began: u64) {
+    /// told. A cancel that came later can still have its walk before it. The answer is whether
+    /// somebody waited for that.
+    fn walk_is_over(&mut self, region: RegionKey, began: u64) -> bool {
         let mut over = Vec::new();
         self.walks.retain(|&(top, told, since)| {
             let done = top == region && since <= began;
@@ -1278,13 +1428,16 @@ impl World {
             }
             !done
         });
-        let Ok(id) = self.region(region) else {
-            return;
-        };
-        for told in over {
-            self.count("a walk that somebody else finished");
-            self.check_told(id, told);
+        let waited = !over.is_empty();
+        if let Ok(id) = self.region(region) {
+            if over.iter().any(|told| told.over) {
+                self.began_late.remove(&id);
+            }
+            for told in over {
+                self.check_told(id, told);
+            }
         }
+        waited
     }
 
     /// The call of `cpu` has returned with `got`.
@@ -1313,8 +1466,9 @@ impl World {
                     self.count(what.class());
                     if let What::Tell(region, _) = what
                         && *done
+                        && self.walk_is_over(region, call.began)
                     {
-                        self.walk_is_over(region, call.began);
+                        self.count("a walk that somebody else finished");
                     }
                 }
                 _ if matches!(what, What::Clean(..)) => {}
@@ -1385,6 +1539,9 @@ impl World {
                 let told = Told::new(to_model(request));
                 self.walks.push((region, told, self.events));
             }
+            (What::Drain(region, _), Ok(_)) => {
+                self.walk_is_over(region, call.began);
+            }
             _ => {}
         }
     }
@@ -1418,6 +1575,17 @@ impl Host for Board {
         let at = world.events;
         world.woken.insert(thread, at);
         world.count("a thread is woken");
+    }
+
+    fn time_is_up(&self, cpu: usize, thread: u64) {
+        self.wake(cpu, thread);
+        let mut world = self.world();
+        let at = world.events;
+        world.called_up.insert(thread, at);
+        world.count("a thread is called up");
+        if !world.out_of_time.contains(&thread) {
+            world.blame(|| format!("thread {thread} is called up, and it has time"));
+        }
     }
 
     fn record(&self, cpu: usize, evidence: &Evidence) {
@@ -1647,6 +1815,7 @@ impl Script<'_> {
             What::SpendCleanup(who, cpu) => done(tree.spend_cleanup(at, who, cpu)),
             What::Enter(who, region) => tree.enter(at, who, region, alloc).map(Got::Guest),
             What::Leave(guest) => done(tree.leave(at, guest)),
+            What::CutShort(guest) => done(tree.cut_short(at, guest)),
             What::Reserve(who, kind, amount) => {
                 tree.reserve(at, who, kind, amount, alloc).map(Got::Permit)
             }
@@ -1658,6 +1827,7 @@ impl Script<'_> {
             What::Tell(region, most) => Ok(Got::Told(tree.tell(at, region, most))),
             What::NextLook(region) => tree.next_look(at, region).map(Got::NextLook),
             What::Drain(region, until) => done(tree.drain(at, region, until)),
+            What::BeginDrain(region, until) => tree.begin_drain(at, region, until).map(Got::Told),
             What::Expire(region) => done(tree.expire_drain(at, region)),
             What::Finish(who) => done(tree.finish(at, who)),
             What::Exit(who) => tree.exit(at, who).map(Got::Leaked),
@@ -1862,6 +2032,22 @@ impl Script<'_> {
     /// A thread does something. The answer is whether it still exists.
     fn work(&mut self, worker: &mut Worker) -> bool {
         let who = worker.who;
+        // Often it is the kernel that acts, because the time of a region is up.
+        let (home, stay) = {
+            let world = self.world();
+            let over = |key| world.region(key).is_ok_and(|id| world.model.is_over(id));
+            let stay = worker.guests.last().copied();
+            (over(who.region), stay.filter(|stay| over(stay.region)))
+        };
+        if (home || stay.is_some()) && self.one_in(2) {
+            if let Some(stay) = stay.filter(|_| !home || self.one_in(4)) {
+                if self.call(What::CutShort(stay)).is_ok() && !self.one_in(4) {
+                    worker.guests.pop();
+                }
+                return true;
+            }
+            return self.call(What::Exit(who)).is_err() || self.one_in(4);
+        }
         if self.one_in(2) || self.calm && self.one_in(2) {
             self.use_objects(who);
             return true;
@@ -1910,7 +2096,12 @@ impl Script<'_> {
                 if let Some(&guest) = worker.guests.last() {
                     let outer = worker.guests[0];
                     let guest = if self.one_in(6) { outer } else { guest };
-                    if self.call(What::Leave(guest)).is_ok() && !self.one_in(4) {
+                    let what = if self.one_in(6) {
+                        What::CutShort(guest)
+                    } else {
+                        What::Leave(guest)
+                    };
+                    if self.call(what).is_ok() && !self.one_in(4) {
                         worker.guests.pop();
                     }
                 }
@@ -2403,7 +2594,11 @@ impl Script<'_> {
             2 => {
                 let now = self.world().clock;
                 let until = (!self.one_in(4)).then(|| now + self.below(300));
-                self.call(What::Drain(region, until)).ok();
+                if self.one_in(3) {
+                    self.call(What::BeginDrain(region, until)).ok();
+                } else {
+                    self.call(What::Drain(region, until)).ok();
+                }
             }
             3 => {
                 self.call(What::Finalize(region)).ok();
@@ -2475,8 +2670,8 @@ impl Script<'_> {
         true
     }
 
-    /// All regions end, on one CPU. A region whose time was up keeps itself and those above
-    /// it, because nobody can force it yet (`NUC.20`).
+    /// All regions end, on one CPU. What does not go by itself has no time any more in the second
+    /// round, and then the kernel ends it.
     fn wind_down(&mut self) {
         let (mut regions, members, guests) = {
             let world = self.world();
@@ -2495,10 +2690,22 @@ impl Script<'_> {
         if !self.end_walks() {
             return;
         }
-        for guest in guests.into_iter().rev() {
+        for &guest in guests.iter().rev() {
+            if self.one_in(2) {
+                self.call(What::CutShort(guest)).ok();
+            }
             self.call(What::Leave(guest)).ok();
         }
-        let turns = mem::take(&mut self.slots().turns);
+        // Also those that no script has kept.
+        let turns = {
+            let world = self.world();
+            let tickets = &world.model.state().tickets;
+            let turns = world.permits.iter().filter(|(turn, id)| {
+                turn.kind == ObligationKind::ServiceTurn
+                    && tickets[*id].decision == model::Decision::Reserved
+            });
+            turns.map(|(turn, _)| *turn).collect::<Vec<_>>()
+        };
         for turn in turns {
             self.call(What::EndTurn(turn, true)).ok();
         }
@@ -2507,20 +2714,52 @@ impl Script<'_> {
             self.call(What::Cancel(region, request)).ok();
             self.call(What::Drain(region, Some(u64::MAX))).ok();
         }
-        for who in members {
+        for &who in &members {
             if who.region != RegionKey::ROOT {
                 self.call(What::Exit(who)).ok();
             }
         }
-        for (id, region) in regions.into_iter().rev() {
-            self.call(What::Finalize(region)).ok();
-            self.clean_up(id, region);
-            if self.call(What::Close(region)).is_ok() {
-                self.world().count("a region closed at the end");
+        for by_force in [false, true] {
+            // Who belongs to the root cannot go back there when its time is up.
+            if by_force && self.world().model.is_over(model::ROOT) {
+                for &who in members.iter().filter(|who| who.region == RegionKey::ROOT) {
+                    self.call(What::Exit(who)).ok();
+                }
             }
-            if self.one_in(2) {
-                self.call(What::GiveUp(region)).ok();
+            for &(id, region) in regions.iter().rev() {
+                if self.world().model.state().accounts[id].phase == Phase::Closed {
+                    continue;
+                }
+                if by_force {
+                    self.call(What::Expire(region)).ok();
+                    for &guest in guests.iter().rev().filter(|guest| guest.region == region) {
+                        self.call(What::CutShort(guest)).ok();
+                    }
+                    for &who in members.iter().filter(|who| who.region == region) {
+                        self.call(What::Exit(who)).ok();
+                    }
+                }
+                self.call(What::Finalize(region)).ok();
+                self.clean_up(id, region);
+                if self.call(What::Close(region)).is_ok() {
+                    self.world().count(if by_force {
+                        "a region closed by force at the end"
+                    } else {
+                        "a region closed at the end"
+                    });
+                }
+                if self.one_in(2) {
+                    self.call(What::GiveUp(region)).ok();
+                }
             }
+        }
+        // Nobody can keep a region open.
+        let mut world = self.world();
+        let accounts = world.model.state().accounts.iter().enumerate().skip(1);
+        let open = accounts.filter(|(_, account)| account.phase != Phase::Closed);
+        let open = open.map(|(id, _)| id).collect::<Vec<_>>();
+        if world.fault.is_none() && !open.is_empty() {
+            world.blame(|| format!("regions {open:?} never close"));
         }
     }
 
@@ -2585,6 +2824,9 @@ fn machine(cpus: usize, seed: u64, grant: Budget) -> Result<Board, String> {
         history: BTreeMap::new(),
         passed_on: BTreeMap::new(),
         woken: BTreeMap::new(),
+        called_up: BTreeMap::new(),
+        out_of_time: BTreeSet::new(),
+        began_late: BTreeSet::new(),
         events: 0,
         tally: BTreeMap::new(),
         fault: None,
@@ -2864,7 +3106,7 @@ fn every_right() -> Rights {
 const LATE: u64 = 1_000_000;
 
 /// How far the regions have come before the two calls.
-pub const STAGES: usize = 14;
+pub const STAGES: usize = 19;
 
 impl Cast {
     fn new(script: &mut Script<'_>) -> Result<Self, String> {
@@ -3070,6 +3312,43 @@ impl Cast {
                     script.call(What::Drain(region, Some(u64::MAX))).ok();
                 }
             }
+            // The time of `region` is up. First only that region knows it, and then all do.
+            14 | 15 => {
+                script.call(What::Cancel(self.region, user)).ok();
+                for region in all {
+                    script.call(What::Drain(region, Some(u64::MAX))).ok();
+                }
+                script.call(What::Expire(self.region)).ok();
+                if stage == 15 {
+                    script.call(What::Tell(self.region, usize::MAX)).ok();
+                }
+            }
+            // The same, and what lies below it does not drain yet.
+            16 => {
+                script.call(What::Cancel(self.region, user)).ok();
+                script.call(What::Drain(self.region, Some(u64::MAX))).ok();
+                script.call(What::Expire(self.region)).ok();
+                script.call(What::Tell(self.region, usize::MAX)).ok();
+            }
+            // The threads of `region` have all gone in time, and those below have more of it. The
+            // cutoff of `region` comes with the next steps, or all know that it has passed.
+            17 | 18 => {
+                script.call(What::Leave(self.guest)).ok();
+                script.call(What::Cancel(self.region, user)).ok();
+                script.call(What::Drain(self.region, Some(LATE / 2))).ok();
+                for region in [self.child, self.side] {
+                    script.call(What::Drain(region, Some(u64::MAX))).ok();
+                }
+                for who in [self.first, self.here, self.away] {
+                    script.call(What::Exit(who)).ok();
+                }
+                if stage == 17 {
+                    script.world().clock = LATE / 2 - 2;
+                } else {
+                    script.world().clock = LATE / 2;
+                    script.call(What::Tell(self.region, usize::MAX)).ok();
+                }
+            }
             _ => {
                 script.call(What::Leave(self.guest)).ok();
                 script.call(What::Cancel(self.region, user)).ok();
@@ -3181,6 +3460,7 @@ impl Cast {
             What::Open(self.here, 91, small, None),
             What::Open(self.inner, 92, small, Some(1)),
             What::Leave(self.guest),
+            What::CutShort(self.guest),
             What::SpendAsGuest(self.guest, 1, Traffic::ZERO),
             What::Queue(Payer::Guest(self.guest)),
             What::Settle(self.permit, true),
@@ -3334,6 +3614,21 @@ impl Cast {
                 What::Tell(self.region, most),
             ]
         }));
+        // The same when the time is up, and a child that begins to drain only then.
+        others.extend((1..=6).map(|most| {
+            vec![
+                What::Expire(self.region),
+                What::Tell(self.region, most),
+                What::Drain(self.child, Some(u64::MAX)),
+            ]
+        }));
+        // Nobody goes on for a thread that lets the child drain and is ended.
+        others.push(vec![
+            What::Expire(self.region),
+            What::Tell(self.region, usize::MAX),
+            What::BeginDrain(self.child, Some(u64::MAX)),
+            What::Tell(self.region, usize::MAX),
+        ]);
         others
     }
 }
@@ -3413,6 +3708,7 @@ pub struct Pairs {
     pub calls: usize,
     pub runs: u64,
     pub in_the_middle: u64,
+    pub tally: BTreeMap<&'static str, u64>,
     pub fault: Option<String>,
 }
 
@@ -3440,7 +3736,12 @@ pub fn pairs(stages: Range<usize>, from: u64, share: u64) -> Result<Pairs, Strin
     let mut take = |stage, one, other: Option<(usize, usize)>| {
         let ran = catch_unwind(AssertUnwindSafe(|| pair(stage, one, other)));
         let (moments, fault) = match ran {
-            Ok(Ok((moments, outcome))) => (moments, outcome.fault),
+            Ok(Ok((moments, outcome))) => {
+                for (class, count) in outcome.tally {
+                    *done.tally.entry(class).or_default() += count;
+                }
+                (moments, outcome.fault)
+            }
             Ok(Err(fault)) => (0, Some(fault)),
             Err(point) => (0, Some(said(point.as_ref()))),
         };
@@ -3836,6 +4137,237 @@ pub fn worked_out_by_hand() -> Result<(), RegionError> {
     a_handle_that_goes_meanwhile(&host)?;
     an_entry_that_two_move_up(&host)?;
     two_that_clean(&host)
+}
+
+/// A kernel whose threads never leave by themselves. It counts what the end by force takes.
+#[derive(Default)]
+struct Enders {
+    steps: Cell<u64>,
+    /// How often each thread was called up.
+    called: RefCell<BTreeMap<u64, u64>>,
+    /// Forced ends on record.
+    forced: Cell<u64>,
+}
+
+impl Host for Enders {
+    type Mask = AtomicIrqMask;
+
+    fn now(&self, _cpu: usize) -> u64 {
+        0
+    }
+
+    fn wake(&self, _cpu: usize, _thread: u64) {}
+
+    fn time_is_up(&self, _cpu: usize, thread: u64) {
+        *self.called.borrow_mut().entry(thread).or_default() += 1;
+    }
+
+    fn record(&self, _cpu: usize, evidence: &Evidence) {
+        let forced = matches!(evidence, Evidence::Forced { .. });
+        self.forced.set(self.forced.get() + u64::from(forced));
+    }
+
+    fn took_effect(&self, _cpu: usize, _now: u64, _step: Step, _done: Result<(), RegionError>) {
+        self.steps.set(self.steps.get() + 1);
+    }
+}
+
+/// `levels` regions lie one below the other. Each has so many threads with so many permits, and
+/// each thread is a guest in up to two regions below its own. One more thread of each region is a
+/// guest in a region beside them, and a thread of the root is a guest in each region. The time of
+/// the highest one is up, and nobody leaves. All of them have to close, in no more steps than
+/// `docs/spec/nucleus-objects.md` allows ("When the time is up"). The answer is how many it were.
+pub fn ended_by_force(levels: usize, threads: u64, permits: u64) -> Result<u64, RegionError> {
+    let alloc = &mut AllocBudget::unlimited();
+    let host = Enders::default();
+    let mask = AtomicIrqMask::new(false);
+    let at = &At {
+        cpu: 0,
+        host: &host,
+        mask: &mask,
+        hook: &NoWait,
+    };
+    let size = |level: usize| {
+        let left = (levels + 1 - level) as u64;
+        Budget {
+            cost: 10_000 * left,
+            cpu: 10_000 * left,
+            memory_guarantee: 10 * left,
+            memory_limit: 10_000,
+            ..SMALL
+        }
+    };
+    let tree = &RegionTree::try_new(0, size(0), true, alloc)?;
+    let mut last = 0;
+    let mut thread = || {
+        last += 1;
+        last
+    };
+    let mut regions = Vec::new();
+    let mut members = Vec::new();
+    let mut above = MemberKey::first(RegionKey::ROOT);
+    for level in 1..=levels {
+        let region = tree.open(at, above, thread(), size(level), None, alloc)?;
+        regions.push(region);
+        above = MemberKey::first(region);
+        members.push((level, above));
+        for _ in 1..threads {
+            members.push((level, tree.join(at, region, thread(), alloc)?));
+        }
+    }
+    let mut stays = 0;
+    for &(level, who) in &members {
+        for _ in 0..permits {
+            tree.reserve(at, who, ObligationKind::Lease, 1, alloc)?;
+        }
+        for &below in regions.iter().skip(level).take(2) {
+            tree.enter(at, who, below, alloc)?;
+            stays += 1;
+        }
+    }
+    let mut guests = Vec::new();
+    for &region in &regions {
+        let who = tree.join(at, RegionKey::ROOT, thread(), alloc)?;
+        guests.push(tree.enter(at, who, region, alloc)?);
+    }
+    let grant = Budget {
+        cost: 100,
+        cpu: 100,
+        memory_guarantee: 0,
+        memory_limit: 10_000,
+        ..SMALL
+    };
+    let first = MemberKey::first(RegionKey::ROOT);
+    let beside = tree.open(at, first, thread(), grant, None, alloc)?;
+    let mut away = Vec::new();
+    for &region in &regions {
+        let who = tree.join(at, region, thread(), alloc)?;
+        tree.enter(at, who, beside, alloc)?;
+        away.push(who);
+    }
+    let top = regions[0];
+    tree.cancel(at, top, CancelRequest::of(CancelKind::User))?;
+    for &region in &regions {
+        tree.drain(at, region, Some(u64::MAX))?;
+    }
+    // As long as there is time, the kernel ends nobody.
+    for &guest in &guests {
+        assert_eq!(tree.cut_short(at, guest), Err(RegionError::WrongPhase));
+    }
+    assert_eq!(tree.finalize(at, top), Err(RegionError::Busy));
+    assert_eq!((host.called.borrow().len(), host.forced.get()), (0, 0));
+
+    let begin = host.steps.get();
+    tree.expire_drain(at, top)?;
+    let steps = |from: &mut u64| {
+        let now = host.steps.get();
+        now - mem::replace(from, now)
+    };
+    let from = &mut host.steps.get();
+    assert!(tree.tell(at, top, usize::MAX));
+    let (busy, elsewhere) = (members.len() as u64, away.len() as u64);
+    let (inside, outside) = (busy + elsewhere, guests.len() as u64);
+    let told = inside + stays + outside;
+    let most = 2 * told + 4 * (levels as u64 - 1) + 1;
+    // Up from the lowest region the walk still knows the way, so it saves one step there.
+    let walk = most - u64::from(levels != 1);
+    assert_eq!(steps(from), walk, "walk");
+    assert_eq!(host.called.borrow().values().sum::<u64>(), told);
+    assert_eq!(host.called.borrow().len() as u64, inside + outside);
+
+    let forced = Err(RegionError::ForcedFinalizationRequired);
+    for &region in &regions {
+        assert_eq!(tree.finalize(at, region), forced);
+    }
+    for &(_, who) in &members {
+        assert_eq!(tree.finish(at, who), Err(RegionError::WrongPhase));
+    }
+    steps(from);
+    for &guest in &guests {
+        tree.cut_short(at, guest)?;
+    }
+    for &(_, who) in &members {
+        assert_eq!(tree.exit(at, who), Ok(permits));
+    }
+    for who in away {
+        assert_eq!(tree.exit(at, who), Ok(0));
+    }
+    let ends = 2 * inside + permits * busy + (stays + outside) + elsewhere;
+    assert_eq!(steps(from), ends, "ends");
+    assert_eq!(host.forced.get(), inside + outside);
+    for &region in regions.iter().rev() {
+        tree.finalize(at, region)?;
+        assert_eq!(tree.clean(at, region, 2), Ok(Cleaned::All));
+        let result = tree.close(at, region)?;
+        let gone = (result.forced, result.leaked);
+        assert_eq!(gone, (threads + 2, threads * permits));
+    }
+    tree.give_up(at, top)?;
+    let ends = host.steps.get() - begin;
+    tree.cancel(at, beside, CancelRequest::of(CancelKind::User))?;
+    tree.drain(at, beside, Some(u64::MAX))?;
+    tree.exit(at, MemberKey::first(beside))?;
+    tree.finalize(at, beside)?;
+    assert_eq!(tree.clean(at, beside, 2), Ok(Cleaned::All));
+    assert_eq!(tree.close(at, beside)?.forced, 0);
+    tree.give_up(at, beside)?;
+    let census = tree.recount(at, &mut CountTables::default(), alloc);
+    let census = census.expect("the books add up");
+    assert_eq!((census.live, census.closed, census.visitors), (1, 0, 0));
+    Ok(ends)
+}
+
+/// The threads of a region with a grace have gone in time, and a guest stays. It cannot spend the
+/// grace, so three others can end its time: whoever measures it from outside, a Shutdown and a
+/// component fault.
+pub fn guests_who_stay_alone() -> Result<(), RegionError> {
+    let alloc = &mut AllocBudget::unlimited();
+    let host = Enders::default();
+    let mask = AtomicIrqMask::new(false);
+    let at = &At {
+        cpu: 0,
+        host: &host,
+        mask: &mask,
+        hook: &NoWait,
+    };
+    let limits = Budget {
+        cost: 1_000,
+        cpu: 1_000,
+        memory_limit: 1_000,
+        ..SMALL
+    };
+    let tree = &RegionTree::try_new(0, limits, true, alloc)?;
+    let user = CancelRequest::of(CancelKind::User);
+    let fault = CancelRequest::new(CancelKind::User, Some(CancelSubReason::ComponentFault));
+    let shutdown = CancelRequest::of(CancelKind::Shutdown);
+    let ends: [&dyn Fn(RegionKey) -> Result<(), RegionError>; 3] = [
+        &|region| tree.expire_drain(at, region),
+        &|region| tree.cancel(at, region, shutdown),
+        &|region| tree.cancel(at, region, fault),
+    ];
+    for (thread, end) in (1..).zip(ends) {
+        let first = MemberKey::first(RegionKey::ROOT);
+        let region = tree.open(at, first, 10 * thread, SMALL, Some(4), alloc)?;
+        let visitor = tree.join(at, RegionKey::ROOT, thread, alloc)?;
+        let guest = tree.enter(at, visitor, region, alloc)?;
+        tree.cancel(at, region, user)?;
+        tree.drain(at, region, Some(u64::MAX))?;
+        let early = Err(RegionError::WrongPhase);
+        assert_eq!(tree.expire_drain(at, region), early, "its threads have it");
+        tree.exit(at, MemberKey::first(region))?;
+        assert_eq!(tree.finalize(at, region), Err(RegionError::Busy));
+        assert_eq!(tree.cut_short(at, guest), early);
+        end(region)?;
+        while !tree.tell(at, region, usize::MAX) {}
+        assert_eq!(host.called.borrow().get(&thread), Some(&1));
+        tree.cut_short(at, guest)?;
+        tree.finalize(at, region)?;
+        assert_eq!(tree.clean(at, region, 2), Ok(Cleaned::All));
+        assert_eq!(tree.close(at, region)?.forced, 1);
+        tree.give_up(at, region)?;
+        tree.exit(at, visitor)?;
+    }
+    Ok(())
 }
 
 const MANY: u32 = 64;

@@ -40,6 +40,8 @@ pub enum Life {
 pub struct Told {
     pub request: CancelRequest,
     pub fault: bool,
+    /// The time for the cleanup is up.
+    pub over: bool,
 }
 
 impl Told {
@@ -47,6 +49,7 @@ impl Told {
         Self {
             request,
             fault: request.sub_reason == Some(CancelSubReason::ComponentFault),
+            over: false,
         }
     }
 
@@ -54,6 +57,7 @@ impl Told {
         Self {
             request: self.request.strengthen(other.request),
             fault: self.fault || other.fault,
+            over: self.over || other.over,
         }
     }
 
@@ -61,7 +65,7 @@ impl Told {
     pub fn below(self) -> Self {
         Self {
             request: self.request.for_descendant(),
-            fault: self.fault,
+            ..self
         }
     }
 }
@@ -74,9 +78,14 @@ pub struct Several {
     /// The members of guests and permits that do not belong to a first one.
     guests: BTreeMap<usize, usize>,
     permits: BTreeMap<Ticket, usize>,
-    /// What those below a region have to hear.
+    /// What those below a region have to hear of the requests that it has heard.
     below: BTreeMap<Region, Told>,
     heard: BTreeMap<Region, Told>,
+    /// Until when the drain of a region may last, and with it that of each region below.
+    cutoffs: BTreeMap<Region, u64>,
+    /// How many threads the kernel has ended in a region and how many stays there it has cut
+    /// short, because its time was up.
+    forced: BTreeMap<Region, u64>,
     /// Regions whose name the parent holds and pays for.
     named: BTreeSet<Region>,
     pub(crate) gone: BTreeSet<Region>,
@@ -159,6 +168,29 @@ impl Model {
             self.load(child).max(guarantee)
         });
         account.memory_local + below.sum::<u64>()
+    }
+
+    /// Whether the time of a region is up, so that only the kernel may still act there.
+    pub fn is_over(&self, region: Region) -> bool {
+        let account = self.0.accounts.get(region);
+        account.is_some_and(|a| a.phase == Phase::Draining && a.cleanup == Cleanup::Expired)
+    }
+
+    pub fn cutoff(&self, region: Region) -> Option<u64> {
+        self.0.several.cutoffs.get(&region).copied()
+    }
+
+    /// Whether those below a region have no time any more. That is so when its own time is up, and
+    /// when its cutoff passes after its own threads have all gone.
+    pub fn is_late(&self, region: Region) -> bool {
+        let account = self.0.accounts.get(region);
+        let drains = account.is_some_and(|a| a.phase == Phase::Draining);
+        let cutoff = self.cutoff(region);
+        self.is_over(region) || (drains && cutoff.is_some_and(|cutoff| cutoff <= self.0.now))
+    }
+
+    pub fn forced(&self, region: Region) -> u64 {
+        self.0.several.forced.get(&region).copied().unwrap_or(0)
     }
 
     pub fn leaked(&self, region: Region) -> usize {
@@ -308,6 +340,25 @@ impl Model {
         self.step(Op::LeaveGuest(guest)).map(drop)
     }
 
+    /// The time of a region is up, so the kernel ends the present stay of a thread there. That
+    /// spends the unit for its teardown, and the thread goes on where it was before.
+    pub fn cut_short(&mut self, guest: GuestId) -> Result<(), Refusal> {
+        let stay = self.current_guest(guest)?;
+        let (home, region) = (stay.home, stay.region);
+        let index = self.0.several.guest(guest.0);
+        self.acting(Member {
+            region: home,
+            index,
+        })?;
+        if !self.is_over(region) {
+            return Err(Refusal::WrongPhase);
+        }
+        self.0.accounts[region].charge_teardown(1);
+        self.retire_guest(guest.0);
+        *self.0.several.forced.entry(region).or_default() += 1;
+        Ok(())
+    }
+
     pub fn reserve(&mut self, who: Member, amount: u64) -> Result<Ticket, Refusal> {
         let payer = self.working(who)?;
         let escrow = payer.escrow.checked_add(amount).ok_or(Refusal::Exhausted)?;
@@ -346,7 +397,7 @@ impl Model {
     pub fn tell(&mut self, region: Region) -> Result<(), Refusal> {
         let parent = self.account(region)?.parent.ok_or(Refusal::Denied)?;
         self.account(parent)?;
-        if let Some(&told) = self.0.several.below.get(&parent) {
+        if let Some(told) = self.to_pass_on(parent) {
             self.0.several.heard.insert(region, told);
             self.hear(region, told);
         }
@@ -367,10 +418,30 @@ impl Model {
                 account.cleanup = Cleanup::Expired;
             }
         }
+        // The parent has no time left, so this region has none either. Whoever has finished
+        // needs none. Guests alone have none without a grace.
+        let none = told.over || account.cpu_grace == Some(0);
+        if none && account.phase == Phase::Draining && account.cleanup != Cleanup::Finished {
+            account.cleanup = Cleanup::Expired;
+        }
         let below = &mut self.0.several.below;
         let new = told.below();
         let joined = below.get(&region).map_or(new, |old| old.join(new));
         below.insert(region, joined);
+    }
+
+    /// What those below a region have to hear now. With the time of the region theirs is up, too.
+    fn to_pass_on(&self, region: Region) -> Option<Told> {
+        let requests = self.0.several.below.get(&region).copied();
+        if !self.is_late(region) {
+            return requests;
+        }
+        let over = Told {
+            over: true,
+            ..Told::new(self.0.accounts[region].active_cancel()?)
+        };
+        let over = over.below();
+        Some(requests.map_or(over, |requests| requests.join(over)))
     }
 
     /// What the parent of this region has told it.
@@ -379,13 +450,14 @@ impl Model {
     }
 
     /// Whether somebody has to look at this region at `then`, when nothing else happens:
-    /// it is not in the same state any more as just before.
+    /// it is not in the same state any more as just before, or those below have no time any more.
     pub fn turns_at(&self, region: Region, then: u64) -> bool {
         let state = |now| {
             let mut later = self.clone();
             let moved = later.step(Op::AdvanceTo(now)).is_ok();
             let account = &later.0.accounts[region];
-            moved.then_some((account.phase, account.cleanup))
+            let below = later.is_late(region) && !later.children(region).is_empty();
+            moved.then_some((account.phase, account.cleanup, below))
         };
         then > self.0.now && state(then - 1) != state(then)
     }
@@ -393,8 +465,8 @@ impl Model {
     /// Everything below this region has heard at least what this one has to pass on. A cancel
     /// that began further down since then has a walk of its own.
     pub fn has_told_all(&self, region: Region) -> bool {
-        let below = self.0.several.below.get(&region);
-        below.is_none_or(|&told| self.have_heard(region, told))
+        let below = self.to_pass_on(region);
+        below.is_none_or(|told| self.have_heard(region, told))
     }
 
     fn have_heard(&self, region: Region, told: Told) -> bool {
@@ -406,7 +478,8 @@ impl Model {
     }
 
     /// A region drains only when everything below it has been told. With a grace it never drains
-    /// without a cutoff, and that refusal waits for nobody.
+    /// without a cutoff, and that refusal waits for nobody. If the region has heard that the time
+    /// above it is up, the drain has none from the start.
     pub fn drain(&mut self, region: Region, until: Option<u64>) -> Result<(), Refusal> {
         let account = self.account(region)?;
         let never = until.is_none() && account.cpu_grace.is_some();
@@ -414,7 +487,25 @@ impl Model {
             return Err(Refusal::Busy);
         }
         let drain = until.map_or(Op::Drain(region), |until| Op::DrainUntil(region, until));
-        self.step(drain).map(drop)
+        self.step(drain)?;
+        if let Some(until) = until {
+            self.0.several.cutoffs.insert(region, until);
+        }
+        if self.told(region).is_some_and(|told| told.over) {
+            self.0.accounts[region].cleanup = Cleanup::Expired;
+        }
+        Ok(())
+    }
+
+    /// Somebody outside says that the time for the cleanup is up. Nobody may say so of a region
+    /// with a grace, except when only guests are left, who cannot spend it.
+    pub fn expire(&mut self, region: Region) -> Result<(), Refusal> {
+        let cleanup = self.account(region)?.cleanup;
+        if matches!(cleanup, Cleanup::GuestsUntil(_)) {
+            self.0.accounts[region].cleanup = Cleanup::Expired;
+            return Ok(());
+        }
+        self.step(Op::ExpireDrain(region)).map(drop)
     }
 
     /// Whether a member can go now, and until when the drain waits if it is the last.
@@ -442,11 +533,18 @@ impl Model {
         Ok(())
     }
 
-    /// A member exits. First its rights end.
+    /// A member exits. First its rights end. When the time of the region is up, it is the kernel
+    /// that ends it, and then the last one may go, too.
     pub fn exit(&mut self, who: Member) -> Result<(), Refusal> {
-        self.may_leave(who.region)?;
+        let forced = self.is_over(who.region);
+        if !forced {
+            self.may_leave(who.region)?;
+        }
         self.acting(who)?;
         self.0.several.lives.insert(who, Life::Leaving);
+        if forced {
+            *self.0.several.forced.entry(who.region).or_default() += 1;
+        }
         Ok(())
     }
 
@@ -508,10 +606,21 @@ impl Model {
         })
     }
 
+    /// [`Op::Finalize`] knows only the first member, and nobody can end that one there. So it
+    /// refuses each region whose time is up. Here the kernel ends all members and guests first.
     pub fn finalize(&mut self, region: Region) -> Result<(), Refusal> {
-        let account = self.account(region)?;
-        let waits = account.phase == Phase::Draining && account.cleanup != Cleanup::Expired;
+        let waits = self.account(region)?.phase == Phase::Draining;
         let members = self.members(region).len();
+        if self.is_over(region) {
+            if members != 0 || self.has_visitors(region) {
+                return Err(Refusal::ForcedFinalizationRequired);
+            }
+            if !self.children(region).is_empty() || self.has_reservations(region) {
+                return Err(Refusal::Busy);
+            }
+            self.0.accounts[region].phase = Phase::Finalizing;
+            return Ok(());
+        }
         if waits && (members > 1 || self.staying(region) < members) {
             return Err(Refusal::Busy);
         }

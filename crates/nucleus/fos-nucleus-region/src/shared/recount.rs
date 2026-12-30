@@ -286,7 +286,7 @@ impl Numbers {
             all_told: region
                 .children
                 .iter()
-                .all(|(_, child)| child.told == region.below),
+                .all(|(_, child)| child.told == region.below()),
         }
     }
 }

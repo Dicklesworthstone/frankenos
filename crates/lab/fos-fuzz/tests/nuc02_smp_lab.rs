@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::panic::catch_unwind;
 
 use fos_fuzz::nuc02_smp::{
-    STAGES, WAITS, life_after_life, pairs, run, side_by_side, slices_of_one_step,
-    worked_out_by_hand,
+    STAGES, WAITS, ended_by_force, guests_who_stay_alone, life_after_life, pairs, run,
+    side_by_side, slices_of_one_step, worked_out_by_hand,
 };
 
 /// Miri looks at the memory accesses of a few runs. The histories need many.
@@ -55,6 +55,7 @@ fn fos_twuo4_lab_cpus_that_share_regions_agree_with_the_reference() {
         "go on with a cancel",
         "a walk that somebody else finished",
         "drain",
+        "begin to drain",
         "expire",
         "finish",
         "exit",
@@ -64,6 +65,12 @@ fn fos_twuo4_lab_cpus_that_share_regions_agree_with_the_reference() {
         "when to look next",
         "a child is told",
         "a stay ends by force",
+        "cut a stay short",
+        "a stay cut short on record",
+        "a thread ended by force on record",
+        "the time of a region is up",
+        "a thread is called up",
+        "a region closed by force at the end",
         "a leak",
         "a leak on record",
         "a close on record",
@@ -128,6 +135,16 @@ fn fos_twuo4_lab_a_call_fits_into_every_gap_of_another() {
     assert_eq!(ran.fault, None);
     assert!(ran.in_the_middle != 0, "{ran:?}");
     println!("Simulated: {ran:?}");
+    if cfg!(miri) {
+        return;
+    }
+    for class in [
+        "a drain without any time",
+        "a drain without any time is left to others",
+        "a cutoff counts only for those below",
+    ] {
+        assert!(ran.tally.contains_key(class), "no pair reached {class:?}");
+    }
 }
 
 /// A slice is shorter than the list of what is in use, and the cleanup gets on nevertheless.
@@ -140,6 +157,20 @@ fn fos_twuo4_lab_short_slices_get_past_what_is_in_use() {
 #[test]
 fn fos_twuo4_lab_what_can_be_worked_out_by_hand_comes_out_so() {
     assert_eq!(worked_out_by_hand(), Ok(()));
+}
+
+/// No thread and no guest leaves by itself, and yet every region closes, within the number of steps
+/// that the specification gives.
+#[test]
+fn fos_24zq_lab_what_never_leaves_is_ended_within_the_bound() {
+    assert_eq!(guests_who_stay_alone(), Ok(()));
+    for (levels, threads, permits) in [(1, 1, 0), (1, 5, 2), (2, 1, 1), (6, 4, 3), (31, 2, 1)] {
+        let steps = ended_by_force(levels, threads, permits).unwrap();
+        println!(
+            "Simulated: {levels} regions with {threads} threads each and {permits} permits per \
+             thread end in {steps} steps"
+        );
+    }
 }
 
 /// Regions, objects, handles, cells and consumers use the places of those before them, also at an

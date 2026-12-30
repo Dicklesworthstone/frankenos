@@ -156,6 +156,14 @@ pub trait Host {
     /// Wake a thread whose region has been cancelled.
     fn wake(&self, cpu: usize, thread: u64);
 
+    /// The time of a region is up, and this thread is still there, at home or as a guest. It has to
+    /// enter the kernel, also if it computes and never asks. Then the kernel ends it with
+    /// [`RegionTree::exit`], or its stay with [`RegionTree::cut_short`]. A host that only wakes it
+    /// keeps the region open for as long as the thread computes.
+    fn time_is_up(&self, cpu: usize, thread: u64) {
+        self.wake(cpu, thread);
+    }
+
     /// The last step of this CPU has left this record. It is handed over once and beneath
     /// no lock. Nothing here may wait or need memory.
     fn record(&self, cpu: usize, evidence: &Evidence);
@@ -210,6 +218,12 @@ pub enum Step {
 pub enum Evidence {
     /// Its holder is gone, and the promise was neither kept nor taken back.
     Leaked { permit: PermitKey, amount: u64 },
+    /// The time of the region was up, so the kernel has ended this thread, or only its stay there.
+    Forced {
+        region: RegionKey,
+        thread: u64,
+        stay: Option<GuestKey>,
+    },
     Closed {
         region: RegionKey,
         parent: RegionKey,
@@ -223,6 +237,8 @@ pub enum Evidence {
 struct Told {
     request: CancelRequest,
     fault: bool,
+    /// The time for the cleanup is up. From now on only the kernel acts there.
+    over: bool,
 }
 
 impl Told {
@@ -230,6 +246,7 @@ impl Told {
         Self {
             request,
             fault: request.sub_reason == Some(CancelSubReason::ComponentFault),
+            over: false,
         }
     }
 
@@ -237,7 +254,16 @@ impl Told {
         before.map_or(new, |before| Self {
             request: before.request.strengthen(new.request),
             fault: before.fault || new.fault,
+            over: before.over || new.over,
         })
+    }
+
+    /// What those below hear of it.
+    fn for_descendant(self) -> Self {
+        Self {
+            request: self.request.for_descendant(),
+            ..self
+        }
     }
 }
 
@@ -305,6 +331,11 @@ struct Region {
     /// What those below it have to be told.
     below: Option<Told>,
     fault: bool,
+    /// Until when its drain may last. That counts for those below, too, also after its own threads
+    /// have all gone.
+    cutoff: Option<u64>,
+    /// The cutoff has passed.
+    late: bool,
     children: Chain<Child>,
     members: Chain<Member>,
     /// Those of them that exit. They are on the list until all that they held is back.
@@ -317,6 +348,9 @@ struct Region {
     leaked: u64,
     /// Leaks of closed regions below it.
     leaked_below: u64,
+    /// How many threads of its own the kernel has ended and how many stays here it has cut short,
+    /// because the time was up.
+    forced: u64,
     outcome: RegionOutcome,
     /// Children that the kernel opened without a handle. This region holds their names.
     kept: Chain<RegionKey>,
@@ -353,6 +387,8 @@ impl Region {
             heard: None,
             below: None,
             fault: false,
+            cutoff: None,
+            late: false,
             children: Chain::new(),
             members,
             leaving: 0,
@@ -361,6 +397,7 @@ impl Region {
             unsettled: 0,
             leaked: 0,
             leaked_below: 0,
+            forced: 0,
             outcome: RegionOutcome::Ok,
             kept: Chain::new(),
             kept_in_parent: None,
@@ -382,6 +419,7 @@ impl Region {
             self.books.request_cancel(request);
         }
         self.books.cleanup.sample(now);
+        self.late |= self.cutoff.is_some_and(|cutoff| cutoff <= now);
     }
 
     fn hear(&mut self, told: Told) {
@@ -393,11 +431,25 @@ impl Region {
             self.fault = true;
             self.books.trim_grace(0);
         }
-        let below = Told {
-            request: told.request.for_descendant(),
-            fault: told.fault,
-        };
-        self.below = Some(Told::join(self.below, below));
+        // Whoever has finished in time needs none any more. Guests who are left alone cannot
+        // spend the grace, but without any their time is up as well.
+        if (told.over || self.books.cpu_grace == Some(0))
+            && self.books.phase == RegionPhase::Draining
+            && self.books.cleanup != CleanupState::Finished
+        {
+            self.books.cleanup = CleanupState::Expired;
+        }
+        self.below = Some(Told::join(self.below, told.for_descendant()));
+    }
+
+    /// Whether only the kernel may still act here, because the time for the cleanup is up.
+    fn is_over(&self) -> bool {
+        self.books.phase == RegionPhase::Draining && self.books.cleanup == CleanupState::Expired
+    }
+
+    /// Whether those below have no time any more either. Its own threads can have gone before.
+    fn is_late(&self) -> bool {
+        self.late || self.is_over()
     }
 
     /// What its threads and guests have to know.
@@ -405,7 +457,20 @@ impl Region {
         Some(Told {
             request: self.books.active_cancel()?,
             fault: self.fault,
+            over: self.is_over(),
         })
+    }
+
+    /// What those below it have to be told. Time passes without a step, so nobody could write
+    /// down here that it is up.
+    fn below(&self) -> Option<Told> {
+        match self.own() {
+            Some(own) if self.is_late() => {
+                let late = Told { over: true, ..own };
+                Some(Told::join(self.below, late.for_descendant()))
+            }
+            _ => self.below,
+        }
     }
 
     fn has_told_all(&self) -> bool {
@@ -417,7 +482,7 @@ impl Region {
 
     fn has_told_children(&self) -> bool {
         let first = self.children.front();
-        first.is_none_or(|(_, child)| child.told == self.below)
+        first.is_none_or(|(_, child)| child.told == self.below())
     }
 
     fn open(&self) -> Result<(), RegionError> {
@@ -968,6 +1033,9 @@ pub struct RegionResult {
     pub traffic_spent: Traffic,
     pub leaked: u64,
     pub leaked_below: u64,
+    /// How many of its threads the kernel has ended and how many stays there it has cut short,
+    /// because the time was up. The stays of a thread that was ended are not counted.
+    pub forced: u64,
 }
 
 /// A region that somebody opens. `thread` begins to work in it.
@@ -1364,6 +1432,8 @@ impl RegionTree {
         })
     }
 
+    /// The grace pays. With the last of it the time of the region is up, and after that
+    /// [`Self::tell`] has to go on.
     pub fn spend_cleanup<H: Host>(
         &self,
         at: &At<'_, H>,
@@ -1446,6 +1516,33 @@ impl RegionTree {
                 return Err(RegionError::Closing);
             }
             held.end_guest(guest, false)
+        })
+    }
+
+    /// The kernel ends the present stay of a thread, because the time of that region is up. The
+    /// thread is at a kernel entry, and it goes on where it was before the stay.
+    pub fn cut_short<H: Host>(&self, at: &At<'_, H>, guest: GuestKey) -> Result<(), RegionError> {
+        let none = &mut AllocBudget::fail_on(1);
+        self.step(at, none, |held, supply| {
+            held.lock(&[guest.home.region.place, guest.region.place], &[]);
+            held.guest(guest)?;
+            let member = held.region(guest.home.region)?.member(guest.home)?;
+            let thread = member.thread;
+            // The exit of a thread ends all its stays.
+            if member.leaving {
+                return Err(Stop::Refused(RegionError::Closing));
+            }
+            if !held.region(guest.region)?.is_over() {
+                return Err(Stop::Refused(RegionError::WrongPhase));
+            }
+            held.end_guest(guest, true)?;
+            held.region(guest.region)?.forced += 1;
+            supply.evidence = Some(Evidence::Forced {
+                region: guest.region,
+                thread,
+                stay: Some(guest),
+            });
+            Ok(())
         })
     }
 
@@ -1633,7 +1730,9 @@ impl RegionTree {
 
     /// Tell everybody below a region what it has heard. The lists keep who was told, so
     /// this needs no memory, and several walks share the work. It stops after it has told
-    /// `most` threads, guests and regions. `true` says that there is nobody left to tell.
+    /// `most` threads, guests and regions. `true` says that there is nobody left to tell. A region
+    /// that is still Closing has time until it drains, and then [`Self::drain`] tells its threads
+    /// that the time is up.
     pub fn tell<H: Host>(&self, at: &At<'_, H>, top: RegionKey, most: usize) -> bool {
         let (mut here, mut above) = (top, None);
         let mut told = 0;
@@ -1657,7 +1756,7 @@ impl RegionTree {
                     return Ok(Next::Wake(visitor.thread, true, slot as u32, own));
                 }
                 if let Some((_, child)) = region.children.front()
-                    && child.told != region.below
+                    && child.told != region.below()
                 {
                     return Ok(Next::Down(child.region));
                 }
@@ -1672,7 +1771,7 @@ impl RegionTree {
                 }
                 let parent_region = held.region(parent)?;
                 if !closed
-                    && heard == parent_region.below
+                    && heard == parent_region.below()
                     && let Some(child) = parent_region.children.get_mut(slot)
                 {
                     child.told = heard;
@@ -1682,7 +1781,11 @@ impl RegionTree {
             });
             match next {
                 Ok(Next::Wake(thread, guest, slot, own)) => {
-                    at.host.wake(at.cpu, thread);
+                    if own.is_some_and(|own| own.over) {
+                        at.host.time_is_up(at.cpu, thread);
+                    } else {
+                        at.host.wake(at.cpu, thread);
+                    }
                     self.told(at, here, guest, slot, own);
                     told += 1;
                 }
@@ -1690,7 +1793,7 @@ impl RegionTree {
                     let heard = self.plain(at, |held| {
                         held.step = Step::Heard(child);
                         held.lock(&[child.place, here.place], &[]);
-                        let below = held.region(here)?.below;
+                        let below = held.region(here)?.below();
                         let region = held.region(child)?;
                         region.heard = below;
                         if let Some(below) = below {
@@ -1751,13 +1854,30 @@ impl RegionTree {
         });
     }
 
-    /// Let a cancelled region drain. With `until`, its members have to go by then.
+    /// Let a cancelled region drain. With `until`, its members have to go by then. If the region
+    /// has heard that the time above it is up, it gets none either. Who told it so has long gone
+    /// on, so the drain itself tells everybody there before it returns.
     pub fn drain<H: Host>(
         &self,
         at: &At<'_, H>,
         region: RegionKey,
         until: Option<u64>,
     ) -> Result<(), RegionError> {
+        if !self.begin_drain(at, region, until)? {
+            while !self.tell(at, region, usize::MAX) {}
+        }
+        Ok(())
+    }
+
+    /// The same without the walk after it. `false` says that there is no time from the start, and
+    /// then it is left to [`Self::tell`] to tell those there. What is left of the walk of the
+    /// cancel is done here in one piece, so whoever wants slices calls [`Self::tell`] before.
+    pub fn begin_drain<H: Host>(
+        &self,
+        at: &At<'_, H>,
+        region: RegionKey,
+        until: Option<u64>,
+    ) -> Result<bool, RegionError> {
         loop {
             while !self.tell(at, region, usize::MAX) {}
             let drained = self.plain(at, |held| {
@@ -1772,11 +1892,15 @@ impl RegionTree {
                 }
                 if !region.has_told_all() {
                     held.step = Step::Quiet;
-                    return Ok(false);
+                    return Ok(None);
                 }
+                let over = region.heard.is_some_and(|told| told.over);
+                region.cutoff = until;
                 let books = &mut region.books;
                 books.phase = RegionPhase::Draining;
-                if let Some(until) = until {
+                if over {
+                    books.cleanup = CleanupState::Expired;
+                } else if let Some(until) = until {
                     books.cleanup = if books.cpu_grace == Some(0) {
                         CleanupState::Expired
                     } else {
@@ -1784,15 +1908,17 @@ impl RegionTree {
                     };
                     books.cleanup.sample(now);
                 }
-                Ok(true)
+                Ok(Some(!region.is_over()))
             })?;
-            if drained {
-                return Ok(());
+            if let Some(all) = drained {
+                return Ok(all);
             }
         }
     }
 
-    /// The time for the cleanup is used up, says whoever measures it from outside.
+    /// The time for the cleanup is used up, says whoever measures it from outside. As long as a
+    /// region with a grace has threads of its own, they spend that, and nobody else may say so.
+    /// After this step [`Self::tell`] has to go on.
     pub fn expire_drain<H: Host>(
         &self,
         at: &At<'_, H>,
@@ -1806,7 +1932,8 @@ impl RegionTree {
                     books.cleanup,
                     CleanupState::Finished | CleanupState::Expired
                 )
-                || books.cpu_grace.is_some()
+                || (books.cpu_grace.is_some()
+                    && !matches!(books.cleanup, CleanupState::GuestsUntil(_)))
             {
                 return Err(RegionError::WrongPhase);
             }
@@ -1837,18 +1964,32 @@ impl RegionTree {
     }
 
     /// A member is no more. Its rights end at once. What it held is given back one by
-    /// one, and each permit is a leak. The answer is how many.
+    /// one, and each permit is a leak. The answer is how many. Once the time of the region is up,
+    /// the kernel ends every member like this, also the last one.
     pub fn exit<H: Host>(&self, at: &At<'_, H>, who: MemberKey) -> Result<u64, RegionError> {
-        self.plain(at, |held| {
+        let none = &mut AllocBudget::fail_on(1);
+        self.step(at, none, |held, supply| {
             held.lock(&[who.region.place], &[]);
             let region = held.region(who.region)?;
-            region.may_leave()?;
+            let forced = region.is_over();
+            if !forced {
+                region.may_leave()?;
+            }
             let member = region.member(who)?;
             if member.leaving {
-                return Err(RegionError::Closing);
+                return Err(Stop::Refused(RegionError::Closing));
             }
             member.leaving = true;
+            let thread = member.thread;
             region.leaving += 1;
+            if forced {
+                region.forced += 1;
+                supply.evidence = Some(Evidence::Forced {
+                    region: who.region,
+                    thread,
+                    stay: None,
+                });
+            }
             Ok(())
         })?;
         let mut leaked = 0;
@@ -1917,10 +2058,14 @@ impl RegionTree {
             if region.books.phase != RegionPhase::Draining {
                 return Err(RegionError::WrongPhase);
             }
+            let empty = region.members.is_empty() && region.visitors.is_empty();
             let waits = match region.books.cleanup {
-                CleanupState::Expired => return Err(RegionError::ForcedFinalizationRequired),
+                // The kernel has to end them first.
+                CleanupState::Expired if !empty => {
+                    return Err(RegionError::ForcedFinalizationRequired);
+                }
                 CleanupState::PendingUntil(_) | CleanupState::GuestsUntil(_) => true,
-                CleanupState::Untimed | CleanupState::Finished => false,
+                CleanupState::Untimed | CleanupState::Finished | CleanupState::Expired => false,
             };
             // While a member is leaving, there is either another one or a time to wait for.
             let first = region.members.front();
@@ -2057,10 +2202,13 @@ impl RegionTree {
     ) -> Result<Option<u64>, RegionError> {
         self.plain(at, |held| {
             held.lock(&[region.place], &[]);
-            let books = &held.region(region)?.books;
-            Ok(match books.cleanup {
-                CleanupState::PendingUntil(until) | CleanupState::GuestsUntil(until) => Some(until),
-                _ if books.phase == RegionPhase::Open => Some(books.grant.deadline),
+            let region = held.region(region)?;
+            let books = &region.books;
+            // Once its own threads have gone, the cutoff is only for those below.
+            let waits = books.cleanup != CleanupState::Finished || !region.children.is_empty();
+            Ok(match books.phase {
+                RegionPhase::Open => Some(books.grant.deadline),
+                RegionPhase::Draining if waits && !region.is_late() => region.cutoff,
                 _ => None,
             }
             .filter(|&until| until != u64::MAX))
@@ -2138,6 +2286,7 @@ impl Region {
             traffic_spent: self.books.traffic_spent,
             leaked: self.leaked,
             leaked_below: self.leaked_below,
+            forced: self.forced,
         }
     }
 

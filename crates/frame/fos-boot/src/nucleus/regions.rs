@@ -47,7 +47,8 @@ impl Host for Watch {
     fn record(&self, _cpu: usize, evidence: &Evidence) {
         match evidence {
             Evidence::Closed { .. } => self.closed.set(self.closed.get() + 1),
-            Evidence::Leaked { .. } => self.stray.set(true),
+            // The region of a program gets no cutoff, so nothing in it is ended by force.
+            Evidence::Leaked { .. } | Evidence::Forced { .. } => self.stray.set(true),
         }
     }
 }
