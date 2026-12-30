@@ -687,8 +687,9 @@ def stack_depth(efi):
 
 
 def _arm64_ends_block(w):
-    """Whether nothing goes on behind this word: B, RET, BRK or UDF."""
-    return w & 0xFC000000 == 0x14000000 or w & 0xFFFFFC1F == 0xD65F0000 or w & 0xFFE0001F == 0xD4200000 or w >> 16 == 0
+    """Whether nothing goes on behind this word: B, RET, ERET, BRK or UDF."""
+    return (w & 0xFC000000 == 0x14000000 or w & 0xFFFFFC1F == 0xD65F0000 or w == 0xD69F03E0
+            or w & 0xFFE0001F == 0xD4200000 or w >> 16 == 0)
 
 
 def _arm64_writes(w):
@@ -710,11 +711,11 @@ def _arm64_code(efi, roots=()):
     addresses that each takes.
 
     Functions are the entry, `roots`, every BL target, and every B target outside the branching function
-    (a tail call, counted as a call). One ends at the next, or at the first RET, B, BRK or UDF that
+    (a tail call, counted as a call). One ends at the next, or at the first RET, ERET, B, BRK or UDF that
     no branch of its own leads past: what follows is a function that only a pointer reaches, and
     not part of the one in front of it. After a BR, whose targets are not in the code, only the
     next function ends it. A frame is the most that its pushes and pops keep at once, wherever they
-    stand: pre-indexed STP/STR to SP, SUB SP, SP, #imm, and the __chkstk-sized
+    stand: loads and stores that write SP back, SUB SP, SP, #imm, and the __chkstk-sized
     SUB SP, SP, X15, UXTX #4 with X15 from MOVZ/MOVK. A BR by a jump table has an ADR in front of it.
     Behind any other one stands hand-written code, such as a vector table: a place there that no
     branch leads to is an entry of its own. It starts with nothing pushed, and it may go to another
@@ -801,16 +802,13 @@ def _arm64_code(efi, roots=()):
             if (w >> 5) & 31 == 31:
                 if w & 0xFF8003FF == 0x910003FD:  # ADD X29, SP, #imm / MOV X29, SP
                     fp = True
-                elif w & 0x3BC00000 == 0x29800000:  # STP pre-index: imm7 scaled by the pair size
+                # An access that writes its address back moves SP by its offset, a store as well as a load,
+                # and before the access as well as after it.
+                elif w & 0x3A800000 == 0x28800000:  # LDP, STP: imm7 scaled by the size of one register
                     scale = 4 << (w >> 30) if (w >> 26) & 1 else 4 << (w >> 31)
-                    cur += max(0, -_sext((w >> 15) & 0x7F, 7) * scale)
-                elif w & 0x3BC00000 == 0x28C00000:  # LDP post-index: pop pair
-                    scale = 4 << (w >> 30) if (w >> 26) & 1 else 4 << (w >> 31)
-                    cur = max(0, cur - max(0, _sext((w >> 15) & 0x7F, 7) * scale))
-                elif w & 0x3B200C00 == 0x38000C00 and ((w >> 22) & 3 == 0 or w & 0x04C00000 == 0x04800000):
-                    cur += max(0, -_sext((w >> 12) & 0x1FF, 9))  # STR pre-index: imm9 in bytes
-                elif w & 0x3B200C00 == 0x38400400 and (w >> 22) & 3 != 0:
-                    cur = max(0, cur - max(0, _sext((w >> 12) & 0x1FF, 9)))  # LDR post-index: pop
+                    cur = max(0, cur - _sext((w >> 15) & 0x7F, 7) * scale)
+                elif w & 0x3B200400 == 0x38000400:  # LDR, STR: imm9 in bytes
+                    cur = max(0, cur - _sext((w >> 12) & 0x1FF, 9))
                 elif w & 0xFF80001F == 0xD100001F:  # SUB SP, SP, #imm{, LSL #12}
                     cur += ((w >> 10) & 0xFFF) << (12 * ((w >> 22) & 1))
                 elif w & 0xFF80001F == 0x9100001F:  # ADD SP, SP, #imm{, LSL #12}

@@ -540,6 +540,21 @@ class Lab06UnitTests(unittest.TestCase):
         # What is pushed after a call counts too, and what one way pops is still pushed on the other one.
         self.assertEqual(body(bl(5, 7), push_64), 16 + 64)
         self.assertEqual(body(push_64, 0xB4000068, pop_64, ret, push_64), 16 + 64 + 64)  # CBZ X8, three words on
+        # Each load or store that writes SP back moves it, up or down, before the access or after it.
+        for word, moved in (
+            (0xF84107FE, -16), (0xF80107FE, -16),  # LDR and STR X30, [SP], #16
+            (0x3CC107E0, -16), (0x3C8107E0, -16),  # LDR and STR Q0, [SP], #16
+            (0xA8C17BFD, -16), (0xA8817BFD, -16),  # LDP and STP X29, X30, [SP], #16
+            (0xF81F07FE, 16), (0xF85F07FE, 16),  # STR and LDR X30, [SP], #-16
+            (0xF81F0FFE, 16), (0xF85F0FFE, 16), (0x3C9F0FE0, 16),  # STR and LDR X30, STR Q0, [SP, #-16]!
+            (0xA9BF7BFD, 16), (0xADBF07E0, 32), (0xA8BF7BFD, 16),  # STP X29, X30 and Q0, Q1 before, STP after
+            (0xF94003FE, 0), (0xA9407BFD, 0),  # LDR X30, [SP] and LDP X29, X30, [SP] leave it
+        ):
+            with self.subTest(word=hex(word)):
+                self.assertEqual(body(word, push_64), 16 + moved + 64)
+        # Nothing goes on behind an ERET, so what a pointer reaches there is a function of its own.
+        eret = 0xD69F03E0
+        self.assertEqual(frame.stack_depth(pe([push_pair, bl(1, 4), ret, 0, push_lr, eret, push_64, ret]))[0] - 16, 16)
         # Behind a BR without an ADR each place that no branch leads to starts with nothing pushed.
         self.assertEqual(body(br, push_64, br, push_64), 64)
         self.assertEqual(body(br, push_64, ret, push_64), 64)
