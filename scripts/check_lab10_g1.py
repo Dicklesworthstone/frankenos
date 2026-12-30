@@ -63,6 +63,7 @@ G1_MODEL_META: dict[str, dict[str, Any]] = {
         "file": MODELS_DIR / "M4_pager.tla",
         "non_claims": [
             "Bounded M4 model does not cover device behavior beyond the declared fault model",
+            "Bounded M4 model has no room, accounts, order of files, cuts of several steps or files without a name",
             "FixtureReadiness supplies no product integration or native hardware evidence",
         ],
     },
@@ -712,190 +713,320 @@ def check_m3(mutant: str = "none") -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# M4 (`fos-09ht`): Pager epochs and write-back (exact twin of M4_pager.tla)
+# M4 (`fos-09ht`): The book of changed pages (exact twin of M4_pager.tla)
 # ---------------------------------------------------------------------------
+
+M4_PAGE, M4_NODE = 0, 1
+M4_NAMES = ("Page", "Node")
+# The roles of a debt, the oldest first.
+M4_NOW, M4_LATER, M4_OUT, M4_OWED = 0, 1, 2, 3
+M4_MAX_CHANGES, M4_MAX_FAILURES, M4_MAX_RESTARTS = 2, 1, 1
+M4_TOUCHES = (("Page", "Both", "Cut"), ("Both", "Cut", "CutAbove"))
 
 
 class M4State(NamedTuple):
-    epoch: int
-    staged_gen: tuple[int, int]
-    ticket_epoch: tuple[int, int]
-    ticket_gen: tuple[int, int]
-    visible_gen: tuple[int, int]
-    durable_gen: tuple[int, int]
-    write_epoch: tuple[int, int]
-    synced_prefix: int
-    truncated: bool
-    sticky_error: bool
-    dirty: bool
-    stale_rejected: bool
+    kinds: tuple[str, ...]
+    debt: tuple[tuple[int, ...], tuple[int, ...]]  # [place][role]: the age of the debt, 0 if there is none
+    ticket: tuple[str, str]
+    image: tuple[int, int]
+    old: tuple[bool, bool]
+    pending: int
+    cut: int
+    cut_at: int  # -1, or the role of the node's debt that has the cut under way
+    cut_image: int
+    flush: str
+    foreign: bool
+    restart: str
+    # Of all changes that the disk may have, only the oldest is kept, because no rule asks for more.
+    may: tuple[int, int]  # after a power cut now
+    last: tuple[int, int]  # after a flush that begins now and works
+    after: tuple[int, int]  # after the flush under way, if it works
+    unheard: bool
+    hit: bool
+    failures: int
+    restarts: int
+
+    def changes(self, at: int) -> list[int]:
+        return [number for number, kind in enumerate(self.kinds, 1) if kind in M4_TOUCHES[at]]
+
+    def newest(self, at: int) -> int:
+        return max(self.changes(at), default=0)
+
+    def void(self) -> bool:
+        return self.ticket[M4_PAGE] != "None" and not self.debt[M4_PAGE][M4_OUT]
+
+    def stopped(self) -> bool:
+        return self.flush in ("Failed", "FailedLater") or self.restart != "None"
+
+    def none_left(self, role: int) -> bool:
+        return not self.debt[M4_PAGE][role] and not self.debt[M4_NODE][role]
+
+    def some_not_seen(self) -> bool:
+        """The disk has said no, and the book has not come to all debts of this flush yet."""
+        return self.flush == "Failed" and not self.none_left(M4_NOW)
+
+    def clean(self) -> bool:
+        return (
+            not any(self.debt[M4_PAGE] + self.debt[M4_NODE]) and not self.pending and not self.cut
+            and self.ticket[M4_PAGE] == "None" and self.flush == "None" and self.restart == "None"
+        )
+
+
+def _m4_put(pair: tuple[Any, Any], at: int, value: Any) -> tuple[Any, Any]:
+    return (value, pair[1]) if at == M4_PAGE else (pair[0], value)
+
+
+def _m4_older(one: int, other: int) -> int:
+    return min(one, other) if one and other else one or other
+
+
+def _m4_ages(st: M4State, at: int, ages: dict[int, int]) -> tuple[Any, Any]:
+    return _m4_put(st.debt, at, tuple(ages.get(role, age) for role, age in enumerate(st.debt[at])))
+
+
+def _m4_change(st: M4State, kind: str, places: tuple[int, ...], mutant: str) -> M4State:
+    """A debt has the age of its first change."""
+    number = len(st.kinds) + 1
+    nxt = st._replace(kinds=(*st.kinds, kind))
+    for at in places:
+        if not st.debt[at][M4_OWED] or mutant == "young-debt":
+            nxt = nxt._replace(debt=_m4_ages(nxt, at, {M4_OWED: number}))
+    return nxt
+
+
+def _m4_is_back(st: M4State, at: int) -> M4State:
+    return st._replace(
+        ticket=_m4_put(st.ticket, at, "None"), image=_m4_put(st.image, at, 0), old=_m4_put(st.old, at, False),
+        cut_image=0 if at == M4_NODE else st.cut_image,
+    )
+
+
+def _m4_fall_back(st: M4State, at: int, role: int, mutant: str) -> M4State:
+    """The debt is owed again, or the next one of its place stands for it too. A cut has to be owed again."""
+    has_cut = at == M4_NODE and st.cut_at == role
+    ages = st.debt[at]
+    takes_cut = not has_cut or mutant == "cut-in-another-ticket"
+    to = next((newer for newer in range(role + 1, M4_OWED) if ages[newer] and takes_cut), M4_OWED)
+    st = st._replace(debt=_m4_ages(st, at, {to: _m4_older(ages[to], ages[role]), role: 0}))
+    if not has_cut:
+        return st
+    pending = 1 if 1 in (st.pending, st.cut) else 2
+    return st._replace(pending=st.pending if mutant == "failed-cut-forgotten" else pending, cut=0, cut_at=-1)
+
+
+def _m4_next(st: M4State, mutant: str) -> list[tuple[str, bool, M4State]]:
+    """(step, does it bring forward what is owed, state)"""
+    steps: list[tuple[str, bool, M4State]] = []
+    page, node = M4_PAGE, M4_NODE
+
+    if len(st.kinds) < M4_MAX_CHANGES:
+        steps.append(("ChangePage", False, _m4_change(st, "Page", (page,), mutant)))
+        steps.append(("ChangeBoth", False, _m4_change(st, "Both", (page, node), mutant)))
+        above = _m4_change(st, "CutAbove", (node,), mutant)
+        steps.append(("CutAbove", False, above._replace(pending=st.pending or 2)))
+        # All debts of the page end, and the node takes the oldest age. A ticket keeps its image.
+        cut = _m4_change(st, "Cut", (node,), mutant)
+        age = min(age for age in (*st.debt[page], cut.debt[node][M4_OWED]) if age)
+        cut = cut._replace(debt=((0, 0, 0, 0), _m4_ages(cut, node, {M4_OWED: age})[node]))
+        steps.append(("CutPage", False, cut._replace(pending=1, hit=st.hit and (st.unheard or cut.some_not_seen()))))
+
+    for at in (page, node):
+        name = M4_NAMES[at]
+        ages = st.debt[at]
+        may_go = not st.stopped() and ages[M4_OWED] > 0 and st.ticket[at] == "None"
+        if at == page:
+            # What is behind a cut waits until the cut is durable.
+            may_go = may_go and st.pending != 1 and (st.cut != 1 or mutant == "page-behind-a-cut")
+        elif st.pending:
+            # A cut goes out alone, and only after all old images of what it takes away.
+            may_go = may_go and not st.cut and (not st.void() or mutant == "cut-beside-an-old-image")
+        if may_go:
+            out = st._replace(
+                debt=_m4_ages(st, at, {M4_OUT: ages[M4_OWED], M4_OWED: 0}), ticket=_m4_put(st.ticket, at, "Out"),
+                image=_m4_put(st.image, at, st.newest(at)),
+            )
+            if at == node and st.pending:
+                cuts = [number for number, kind in enumerate(st.kinds, 1) if kind == "Cut"]
+                out = out._replace(pending=0, cut=st.pending, cut_at=M4_OUT, cut_image=max(cuts) if st.pending == 1 else 0)
+            steps.append((f"Take{name}", True, out))
+
+        if st.ticket[at] == "Out":
+            # The server has the image, whatever the answer will be. That of the page may be newer than the ticket.
+            for version in sorted({st.image[at], st.newest(at) if at == page else st.image[at]}):
+                came = st._replace(
+                    ticket=_m4_put(st.ticket, at, "Arrived"), image=_m4_put(st.image, at, 0),
+                    cut_image=0 if at == node else st.cut_image,
+                )
+                got = [(at, version)]
+                if at == node and st.cut_at == M4_OUT and st.cut == 1:
+                    got.append((page, st.cut_image))
+                for place, what in got:
+                    came = came._replace(
+                        may=_m4_put(came.may, place, min(came.may[place], what)), last=_m4_put(came.last, place, what),
+                    )
+                    if st.flush == "Out" and not st.foreign:
+                        came = came._replace(after=_m4_put(came.after, place, min(came.after[place], what)))
+                steps.append((f"Arrive({name}, {version})", True, came))
+
+        if st.ticket[at] == "Arrived" and ages[M4_OUT] and (not st.old[at] or mutant == "old-ticket-counts"):
+            # It is written. The next flush covers it, and not the one that is under way.
+            role = M4_NOW if mutant == "late-answer-counts" and st.flush == "Out" else M4_LATER
+            done = _m4_is_back(st, at)._replace(
+                debt=_m4_ages(st, at, {role: _m4_older(ages[role], ages[M4_OUT]), M4_OUT: 0}),
+                cut_at=role if at == node and st.cut_at == M4_OUT else st.cut_at,
+            )
+            steps.append((f"Settle({name})", True, done._replace(
+                unheard=st.unheard and mutant != "good-write-hides-a-failure")))
+        if st.ticket[at] != "None" and ages[M4_OUT]:
+            back = _m4_is_back(_m4_fall_back(st, at, M4_OUT, mutant), at)
+            if st.old[at]:
+                steps.append((f"ReturnOldTicket({name})", True, back))
+            else:
+                steps.append((f"RefuseWrite({name}, failed)", False, back._replace(unheard=True, hit=True)))
+                steps.append((f"RefuseWrite({name}, not tried)", False, back))
+
+        if st.flush == "Worked" and ages[M4_NOW]:
+            ends = at == node and st.cut_at == M4_NOW
+            steps.append((f"Durable({name})", True, st._replace(
+                debt=_m4_ages(st, at, {M4_NOW: 0}), cut=0 if ends else st.cut, cut_at=-1 if ends else st.cut_at)))
+        for role, word, flush in ((M4_NOW, "Now", "Failed"), (M4_LATER, "Later", "FailedLater")):
+            if ages[role] and (st.flush == flush or st.restart == word):
+                refused = role == M4_NOW and st.flush == "Failed"
+                if mutant == "lost-server-hides-a-failed-flush":
+                    refused = refused and st.restart == "None"
+                steps.append((f"ComeBack({name}, {word})", True, _m4_fall_back(st, at, role, mutant)._replace(
+                    unheard=st.unheard or refused)))
+
+    if st.void() and not (st.old[page] and mutant == "void-ticket-kept"):
+        steps.append(("EndVoid", True, _m4_is_back(st, page)))
+
+    if st.flush == "None" and not st.stopped() and not st.none_left(M4_LATER):
+        steps.append(("BeginFlush", True, st._replace(
+            debt=tuple((ages[M4_LATER], 0, ages[M4_OUT], ages[M4_OWED]) for ages in st.debt),
+            cut_at=M4_NOW if st.cut_at == M4_LATER else st.cut_at, flush="Out", after=st.last)))
+    if st.flush == "Out":
+        # What was there before it is durable. What has come since then may be.
+        steps.append(("FlushWorks", True, st._replace(
+            flush="None" if st.foreign else "Worked", may=st.may if st.foreign else st.after, foreign=False,
+            after=(0, 0))))
+    # Nobody knows any more what the server has. All of it may be gone, also what came during the flush.
+    lost = st._replace(last=st.may, old=(st.ticket[page] != "None", st.ticket[node] != "None"))
+    if st.flush == "Out" and st.failures < M4_MAX_FAILURES:
+        steps.append(("FlushFails", False, lost._replace(
+            flush="FailedLater" if st.foreign else "Failed", foreign=False, after=(0, 0),
+            hit=st.hit or (not st.foreign and not st.none_left(M4_NOW)), failures=st.failures + 1)))
+    if st.flush == "Worked" and st.none_left(M4_NOW):
+        steps.append(("EndSweep", True, st._replace(flush="None")))
+    if st.flush == "Failed" and st.none_left(M4_NOW):
+        steps.append(("EndSweep", True, st._replace(flush="FailedLater")))
+    if st.flush == "FailedLater" and st.none_left(M4_LATER):
+        steps.append(("EndSweep", True, st._replace(flush="None")))
+    if st.restart == "None" and st.restarts < M4_MAX_RESTARTS:
+        steps.append(("LoseServer", False, lost._replace(
+            restart="Now", foreign=st.flush == "Out", after=(0, 0), restarts=st.restarts + 1)))
+    if st.restart == "Now" and st.none_left(M4_NOW):
+        steps.append(("EndRestart", True, st._replace(restart="Later")))
+    if st.restart == "Later" and st.none_left(M4_LATER):
+        steps.append(("EndRestart", True, st._replace(restart="None")))
+    if st.unheard:
+        steps.append(("TellFailure", False, st._replace(unheard=False, hit=st.some_not_seen())))
+    return steps
+
+
+def _m4_broken(st: M4State) -> tuple[str, str] | None:
+    # A sync is over when no debt is as old as its cut-off.
+    ages = [age for place in st.debt for age in place if age]
+    oldest = min(ages, default=M4_MAX_CHANGES + 1)
+    for at in (M4_PAGE, M4_NODE):
+        promised = max((number for number in st.changes(at) if number < oldest), default=0)
+        if st.may[at] < promised:
+            return ("M4:InvNoFalseSync",
+                    f"after a power cut {M4_NAMES[at]} may have change {st.may[at]}, and change {promised} was promised")
+    if st.cut == 1 and st.ticket[M4_PAGE] != "None":
+        return ("M4:InvCutAlone", "an image of the page is out beside the cut that takes it away")
+    owed = st.debt[M4_NODE]
+    if (st.pending and not owed[M4_OWED]) or (st.cut != 0) != (st.cut_at >= 0) or (st.cut_at >= 0 and not owed[st.cut_at]):
+        return ("M4:InvCutIsOwed", f"pending={st.pending} cut={st.cut} at={st.cut_at}, and the node owes {owed}")
+    if st.hit and not st.unheard and not st.some_not_seen():
+        return ("M4:InvFailureStays", "the disk has refused a change of the file, and nobody will hear of it")
+    return None
 
 
 def check_m4(mutant: str = "none") -> dict[str, Any]:
     allowed = (
         "none",
-        "sync-across-hole",
-        "false-clean-on-error",
-        "durable-exceeds-visible",
-        "overwrite-cleaned-by-old-ticket",
+        "young-debt",
+        "late-answer-counts",
+        "old-ticket-counts",
+        "failed-cut-forgotten",
+        "cut-beside-an-old-image",
+        "page-behind-a-cut",
+        "cut-in-another-ticket",
+        "good-write-hides-a-failure",
+        "lost-server-hides-a-failed-flush",
+        "void-ticket-kept",
     )
     if mutant not in allowed:
         raise ValueError(f"unsupported M4 mutant: {mutant}")
-    bounds = {"max_epoch": 2, "ranges": [1, 2], "overwrite_gens": [1, 2]}
-    init = M4State(1, (1, 1), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), 0, False, False, True, False)
-    visited: set[M4State] = {init}
-    queue: deque[tuple[M4State, list[str]]] = deque([(init, [])])
+    bounds = {"places": 2, "max_changes": M4_MAX_CHANGES, "max_failures": M4_MAX_FAILURES, "max_restarts": M4_MAX_RESTARTS}
+    init = M4State(
+        (), ((0,) * 4, (0,) * 4), ("None", "None"), (0, 0), (False, False), 0, 0, -1, 0, "None", False, "None",
+        (0, 0), (0, 0), (0, 0), False, False, 0, 0,
+    )
+    came: dict[M4State, tuple[M4State, str] | None] = {init: None}
+    queue: deque[M4State] = deque([init])
     transitions = 0
-    out_of_order_seen = 0
-    full_sync_seen = 0
-    stale_rejected_seen = 0
+    # Situations that §9.8 and write-back.md are about. A search that never meets one of them proves nothing about it.
+    met = {
+        "halves_back_in_the_other_order": 0,
+        "images_newer_than_their_ticket": 0,
+        "old_answers_after_a_failed_flush": 0,
+        "old_images_beside_a_waiting_cut": 0,
+        "cuts_owed_again": 0,
+        "flushes_of_a_lost_server": 0,
+        "all_durable_after_a_failure": 0,
+        "failures_told_after_the_repair": 0,
+    }
 
-    def check_inv(st: M4State) -> tuple[str, str] | None:
-        for k in range(st.synced_prefix):
-            if (st.truncated and k == 1) or st.durable_gen[k] != st.staged_gen[k]:
-                return (
-                    "M4:InvCompletePrefix",
-                    f"synced_prefix={st.synced_prefix} uncovered at range {k + 1} (durable={st.durable_gen}, staged={st.staged_gen}, trunc={st.truncated})",
-                )
-        for r in (0, 1):
-            if not (st.durable_gen[r] <= st.visible_gen[r] <= st.staged_gen[r]):
-                return (
-                    "M4:InvEpochOrder",
-                    f"range {r + 1} broke durable<=visible<=staged ({st.durable_gen[r]}, {st.visible_gen[r]}, {st.staged_gen[r]})",
-                )
-            if st.durable_gen[r] > 0 and not (1 <= st.write_epoch[r] <= st.epoch):
-                return (
-                    "M4:InvWriteEpochBound",
-                    f"range {r + 1} write_epoch={st.write_epoch[r]} out of 1..{st.epoch}",
-                )
-        if not st.dirty:
-            if st.sticky_error or any(
-                (not st.truncated or r == 0) and st.durable_gen[r] != st.staged_gen[r] for r in (0, 1)
-            ):
-                return (
-                    "M4:InvNoFalseClean",
-                    f"page clean with sticky_error={st.sticky_error}, durable={st.durable_gen}, staged={st.staged_gen}",
-                )
-        return None
+    def verdict(state: M4State, broken: str, act: str, detail: str) -> dict[str, Any]:
+        trace: list[str] = []
+        step = came[state]
+        while step is not None:
+            trace.insert(0, step[1])
+            step = came[step[0]]
+        return _model_envelope("M4", mutant, "failed", bounds, len(came), transitions, broken, act, detail, trace, met)
 
     while queue:
-        cur, trace = queue.popleft()
-        if cur.durable_gen[1] > 0 and cur.durable_gen[0] == 0:
-            out_of_order_seen += 1
-        if not cur.dirty and ((cur.truncated and cur.synced_prefix == 1) or (not cur.truncated and cur.synced_prefix == 2)):
-            full_sync_seen += 1
-        if cur.stale_rejected:
-            stale_rejected_seen += 1
-
-        nxt_list: list[tuple[str, M4State]] = []
-        for idx in (0, 1):
-            r = idx + 1
-            if not cur.sticky_error and cur.dirty and not (cur.truncated and r == 2) and cur.ticket_epoch[idx] == 0 and cur.durable_gen[idx] < cur.staged_gen[idx]:
-                te = list(cur.ticket_epoch); te[idx] = cur.epoch
-                tg = list(cur.ticket_gen); tg[idx] = cur.staged_gen[idx]
-                nxt_list.append((f"SubmitWriteTicket({r})", cur._replace(ticket_epoch=(te[0], te[1]), ticket_gen=(tg[0], tg[1]))))
-            if not cur.sticky_error and cur.ticket_epoch[idx] == cur.epoch and not (cur.truncated and r == 2):
-                vg = list(cur.visible_gen)
-                dg = list(cur.durable_gen)
-                we = list(cur.write_epoch)
-                te = list(cur.ticket_epoch); te[idx] = 0
-                tg = list(cur.ticket_gen); tg[idx] = 0
-                if mutant != "durable-exceeds-visible":
-                    vg[idx] = max(vg[idx], cur.ticket_gen[idx])
-                dg[idx] = max(dg[idx], cur.ticket_gen[idx])
-                we[idx] = cur.ticket_epoch[idx]
-                nxt_list.append((
-                    f"CompleteWrite({r})",
-                    cur._replace(
-                        visible_gen=(vg[0], vg[1]),
-                        durable_gen=(dg[0], dg[1]),
-                        write_epoch=(we[0], we[1]),
-                        ticket_epoch=(te[0], te[1]),
-                        ticket_gen=(tg[0], tg[1]),
-                    ),
-                ))
-            if cur.ticket_epoch[idx] > 0 and (cur.ticket_epoch[idx] < cur.epoch or (cur.truncated and r == 2)):
-                te = list(cur.ticket_epoch); te[idx] = 0
-                tg = list(cur.ticket_gen); tg[idx] = 0
-                nxt_list.append((
-                    f"RejectStaleReply({r})",
-                    cur._replace(ticket_epoch=(te[0], te[1]), ticket_gen=(tg[0], tg[1]), stale_rejected=True),
-                ))
-            if not cur.sticky_error and cur.dirty and not (cur.truncated and r == 2) and cur.staged_gen[idx] == 1:
-                sg = list(cur.staged_gen); sg[idx] = 2
-                sp = idx if cur.synced_prefix >= r else cur.synced_prefix
-                nxt_list.append((f"OverwriteRange({r})", cur._replace(staged_gen=(sg[0], sg[1]), synced_prefix=sp)))
-
-        if not cur.truncated and not cur.sticky_error and cur.dirty:
-            nxt_list.append(("TruncateRange2", cur._replace(truncated=True, synced_prefix=1 if cur.synced_prefix == 2 else cur.synced_prefix)))
-
-        for cutoff in (1, 2):
-            if not cur.sticky_error and (not cur.truncated or cutoff == 1):
-                if mutant == "sync-across-hole" and cutoff == 2 and cur.durable_gen[1] == cur.staged_gen[1] and cur.durable_gen[0] < cur.staged_gen[0]:
-                    nxt_list.append(("SyncPrefix_MUTANT_HOLE(2)", cur._replace(synced_prefix=2, dirty=False)))
-                elif mutant == "overwrite-cleaned-by-old-ticket":
-                    covered = all(cur.durable_gen[k] > 0 and 1 <= cur.write_epoch[k] <= cur.epoch for k in range(cutoff))
-                else:
-                    covered = all(cur.durable_gen[k] == cur.staged_gen[k] and 1 <= cur.write_epoch[k] <= cur.epoch for k in range(cutoff))
-                if mutant != "sync-across-hole" and covered:
-                    full_clean = (cur.truncated and cutoff == 1) or (not cur.truncated and cutoff == 2)
-                    if cutoff > cur.synced_prefix or (cur.dirty and full_clean):
-                        nxt_list.append((
-                            f"SyncPrefix({cutoff})",
-                            cur._replace(
-                                synced_prefix=max(cutoff, cur.synced_prefix),
-                                dirty=False if full_clean else cur.dirty,
-                            ),
-                        ))
-                elif mutant == "sync-across-hole" and all(cur.durable_gen[k] == cur.staged_gen[k] and 1 <= cur.write_epoch[k] <= cur.epoch for k in range(cutoff)):
-                    full_clean = (cur.truncated and cutoff == 1) or (not cur.truncated and cutoff == 2)
-                    if cutoff > cur.synced_prefix or (cur.dirty and full_clean):
-                        nxt_list.append((
-                            f"SyncPrefix({cutoff})",
-                            cur._replace(
-                                synced_prefix=max(cutoff, cur.synced_prefix),
-                                dirty=False if full_clean else cur.dirty,
-                            ),
-                        ))
-
-        if not cur.sticky_error and cur.dirty:
-            te = (0 if cur.ticket_epoch[0] == cur.epoch else cur.ticket_epoch[0],
-                  0 if cur.ticket_epoch[1] == cur.epoch else cur.ticket_epoch[1])
-            tg = (0 if cur.ticket_epoch[0] == cur.epoch else cur.ticket_gen[0],
-                  0 if cur.ticket_epoch[1] == cur.epoch else cur.ticket_gen[1])
-            nxt_list.append((
-                "InjectStickyError",
-                cur._replace(
-                    sticky_error=True,
-                    dirty=False if mutant == "false-clean-on-error" else True,
-                    ticket_epoch=te,
-                    ticket_gen=tg,
-                ),
-            ))
-
-        if cur.epoch < 2:
-            nxt_list.append(("RestartNewEpoch", cur._replace(epoch=cur.epoch + 1)))
-
-        for act, nxt in nxt_list:
+        cur = queue.popleft()
+        steps = _m4_next(cur, mutant)
+        all_done = cur.clean()
+        if not all_done and not any(forward for _, forward, _ in steps):
+            return verdict(cur, "M4:InvGoesOn", "none", "something is owed, and no step brings it forward")
+        met["old_images_beside_a_waiting_cut"] += cur.pending == 1 and cur.void()
+        met["all_durable_after_a_failure"] += all_done and cur.failures > 0
+        for act, _, nxt in steps:
             transitions += 1
-            viol = check_inv(nxt)
+            met["halves_back_in_the_other_order"] += (
+                act == "Settle(Node)" and cur.kinds == ("Both",) and cur.ticket[M4_PAGE] == "Out")
+            met["images_newer_than_their_ticket"] += act.startswith("Arrive(Page") and cur.image[M4_PAGE] != nxt.last[M4_PAGE]
+            met["old_answers_after_a_failed_flush"] += act == "ReturnOldTicket(Page)" and cur.failures > 0 and not cur.restarts
+            met["cuts_owed_again"] += cur.cut == 1 and nxt.pending == 1 and not nxt.cut
+            met["flushes_of_a_lost_server"] += act == "FlushWorks" and cur.foreign
+            met["failures_told_after_the_repair"] += act == "TellFailure" and all_done
+            if nxt in came:
+                continue
+            came[nxt] = (cur, act)
+            viol = _m4_broken(nxt)
             if viol is not None:
-                return _model_envelope(
-                    "M4", mutant, "failed", bounds, len(visited), transitions,
-                    viol[0], act, viol[1], [*trace, act],
-                    {"out_of_order_states": out_of_order_seen, "full_sync_states": full_sync_seen, "stale_rejected_states": stale_rejected_seen},
-                )
-            if nxt not in visited:
-                visited.add(nxt)
-                queue.append((nxt, [*trace, act]))
+                return verdict(nxt, viol[0], act, viol[1])
+            queue.append(nxt)
 
-    ok = len(visited) >= 500 and out_of_order_seen > 0 and full_sync_seen > 0 and stale_rejected_seen > 0
+    ok = len(came) >= 10_000 and all(met.values())
     return _model_envelope(
-        "M4", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
+        "M4", mutant, "passed" if ok else "failed", bounds, len(came), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M4 split-range, overwrite, truncation, and stale-reply pager invariants held" if ok else "vacuous exploration",
-        None,
-        {"out_of_order_states": out_of_order_seen, "full_sync_states": full_sync_seen, "stale_rejected_states": stale_rejected_seen},
+        "all bounded M4 write, flush, cut, failure and restart invariants held" if ok else "vacuous exploration",
+        None, met,
     )
 
 

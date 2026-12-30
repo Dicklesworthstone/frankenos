@@ -849,75 +849,186 @@ STANDALONE_MODELS = {
         "stem": "M4_pager",
         "due_gate": "G1",
         "owner": "NUC.09",
-        "bounds": {"MaxWrites": 2, "MaxEpoch": 2, "OverwriteGens": [1, 2]},
+        "bounds": {"MaxChanges": 2, "MaxFailures": 1, "MaxRestarts": 1},
         "invariants": (
             "TypeOK",
-            "InvCompletePrefix",
-            "InvEpochOrder",
-            "InvWriteEpochBound",
-            "InvNoFalseClean",
+            "InvNoFalseSync",
+            "InvCutAlone",
+            "InvCutIsOwed",
+            "InvFailureStays",
+            "InvGoesOn",
         ),
         "actions": (
-            "SubmitWriteTicket",
-            "CompleteWrite",
-            "RejectStaleReply",
-            "OverwriteRange",
-            "TruncateRange2",
-            "SyncPrefix",
-            "InjectStickyError",
-            "RestartNewEpoch",
+            "ChangePage",
+            "ChangeBoth",
+            "CutPage",
+            "CutAbove",
+            "TakePage",
+            "TakeNode",
+            "Arrive",
+            "Settle",
+            "EndVoid",
+            "RefuseWrite",
+            "ReturnOldTicket",
+            "BeginFlush",
+            "FlushWorks",
+            "FlushFails",
+            "Durable",
+            "ComeBack",
+            "EndSweep",
+            "LoseServer",
+            "EndRestart",
+            "TellFailure",
         ),
         "python_twin": "g1_exact",
         "mutants": (
             (
-                "m4-typeok-epoch-overflow",
+                "m4-one-failure-too-many",
                 "TypeOK",
+                (('    /\\ flush = "Out" /\\ failures < MaxFailures\n', '    /\\ flush = "Out" /\\ failures <= MaxFailures\n'),),
+            ),
+            (
+                "m4-debt-has-the-age-of-its-last-change",
+                "InvNoFalseSync",
+                (("IF p \\in places /\\ @ = 0 THEN Next1 ELSE @", "IF p \\in places THEN Next1 ELSE @"),),
+            ),
+            (
+                "m4-flush-covers-what-came-during-it",
+                "InvNoFalseSync",
                 (
                     (
-                        "RestartNewEpoch ==\n    /\\ epoch < MaxEpoch\n    /\\ epoch' = epoch + 1",
-                        "RestartNewEpoch ==\n    /\\ epoch <= MaxEpoch\n    /\\ epoch' = epoch + 1",
+                        "    /\\ debt'  = [debt EXCEPT ![p][Later] = Older(debt[p][Later], debt[p][Out]), ![p][Out] = 0]\n"
+                        "    /\\ cutAt' = IF p = \"Node\" /\\ cutAt = Out THEN Later ELSE cutAt\n",
+                        "    /\\ LET role == IF flush = \"Out\" THEN Now ELSE Later\n"
+                        "       IN /\\ debt'  = [debt EXCEPT ![p][role] = Older(debt[p][role], debt[p][Out]), ![p][Out] = 0]\n"
+                        "          /\\ cutAt' = IF p = \"Node\" /\\ cutAt = Out THEN role ELSE cutAt\n",
                     ),
                 ),
             ),
             (
-                "m4-sync-across-prefix-hole",
-                "InvCompletePrefix",
+                "m4-answer-from-before-a-failed-flush-counts",
+                "InvNoFalseSync",
                 (
                     (
-                        "    /\\ \\A k \\in 1..cutoff : durableGen[k] = stagedGen[k] /\\ writeEpoch[k] \\in 1..epoch",
-                        "    /\\ durableGen[cutoff] = stagedGen[cutoff] /\\ writeEpoch[cutoff] \\in 1..epoch",
+                        '    /\\ ticket[p] = "Arrived" /\\ ~old[p] /\\ debt[p][Out] > 0\n',
+                        '    /\\ ticket[p] = "Arrived" /\\ debt[p][Out] > 0\n',
                     ),
                 ),
             ),
             (
-                "m4-durable-exceeds-visible",
-                "InvEpochOrder",
+                "m4-flush-of-a-lost-server-counts",
+                "InvNoFalseSync",
+                (("    /\\ flush'   = IF foreign THEN \"None\" ELSE \"Worked\"\n", "    /\\ flush'   = \"Worked\"\n"),),
+            ),
+            (
+                "m4-failed-flush-takes-back-only-its-own",
+                "InvNoFalseSync",
+                (("          /\\ flush' = \"FailedLater\"\n", "          /\\ flush' = \"None\"\n"),),
+            ),
+            (
+                "m4-lost-server-takes-back-only-the-flush",
+                "InvNoFalseSync",
+                (("NoneLeft(Now) /\\ restart' = \"Later\"", "NoneLeft(Now) /\\ restart' = \"None\""),),
+            ),
+            (
+                "m4-debt-ends-when-its-flush-begins",
+                "InvNoFalseSync",
+                (("![Now] = debt[p][Later], ![Later] = 0", "![Now] = 0, ![Later] = 0"),),
+            ),
+            (
+                "m4-heir-forgets-the-age",
+                "InvNoFalseSync",
                 (
                     (
-                        "    /\\ visibleGen'  = [visibleGen EXCEPT ![r] = Max2(@, ticketGen[r])]",
-                        "    /\\ visibleGen'  = visibleGen",
+                        "![p][to] = Older(debt[p][to], debt[p][role])",
+                        "![p][to] = IF debt[p][to] = 0 THEN debt[p][role] ELSE debt[p][to]",
                     ),
                 ),
             ),
             (
-                "m4-accept-future-reply-epoch",
-                "InvWriteEpochBound",
+                "m4-cut-forgets-the-age-of-what-it-takes",
+                "InvNoFalseSync",
                 (
                     (
-                        "    /\\ writeEpoch'  = [writeEpoch EXCEPT ![r] = ticketEpoch[r]]",
-                        "    /\\ writeEpoch'  = [writeEpoch EXCEPT ![r] = MaxEpoch]",
+                        '    /\\ LET ages == ({debt["Page"][r] : r \\in Roles} \\cup {Begin({"Node"})["Node"][Owed]}) \\ {0}\n',
+                        '    /\\ LET ages == {Begin({"Node"})["Node"][Owed]}\n',
                     ),
                 ),
             ),
             (
-                "m4-clear-dirty-on-sticky-error",
-                "InvNoFalseClean",
+                "m4-failed-cut-is-forgotten",
+                "InvNoFalseSync",
                 (
                     (
-                        "InjectStickyError ==\n    /\\ ~stickyError /\\ dirty\n    /\\ stickyError' = TRUE\n    /\\ dirty'       = TRUE",
-                        "InjectStickyError ==\n    /\\ ~stickyError /\\ dirty\n    /\\ stickyError' = TRUE\n    /\\ dirty'       = FALSE",
+                        "       /\\ pending' = IF ~hasCut THEN pending ELSE IF pending = 1 \\/ cut = 1 THEN 1 ELSE 2\n",
+                        "       /\\ pending' = pending\n",
                     ),
                 ),
+            ),
+            (
+                "m4-later-cut-replaces-the-lower-one",
+                "InvNoFalseSync",
+                (("pending' = (IF pending = 0 THEN 2 ELSE pending)", "pending' = 2"),),
+            ),
+            (
+                "m4-second-cut-beside-the-first",
+                "InvNoFalseSync",
+                (("    /\\ (pending # 0 => cut = 0 /\\ ~Void)\n", "    /\\ (pending # 0 => ~Void)\n"),),
+            ),
+            (
+                "m4-cut-beside-an-old-image",
+                "InvCutAlone",
+                (("    /\\ (pending # 0 => cut = 0 /\\ ~Void)\n", "    /\\ (pending # 0 => cut = 0)\n"),),
+            ),
+            (
+                "m4-page-behind-the-cut-under-way",
+                "InvCutAlone",
+                (("TakePage == pending # 1 /\\ cut # 1 /\\ ", "TakePage == pending # 1 /\\ "),),
+            ),
+            (
+                "m4-page-behind-a-cut-that-waits",
+                "InvCutAlone",
+                (("TakePage == pending # 1 /\\ cut # 1 /\\ ", "TakePage == cut # 1 /\\ "),),
+            ),
+            (
+                "m4-ticket-without-the-cut-stands-for-it",
+                "InvCutIsOwed",
+                (("debt[p][r] > 0 /\\ (hasCut => r = Owed)}", "debt[p][r] > 0}"),),
+            ),
+            (
+                "m4-failed-flush-in-silence",
+                "InvFailureStays",
+                (
+                    (
+                        "    /\\ flush'    = IF foreign THEN \"FailedLater\" ELSE \"Failed\"\n",
+                        "    /\\ flush'    = \"FailedLater\"\n",
+                    ),
+                ),
+            ),
+            (
+                "m4-lost-server-hides-a-failed-flush",
+                "InvFailureStays",
+                (
+                    (
+                        "    /\\ unheard' = (unheard \\/ (role = Now /\\ flush = \"Failed\"))\n",
+                        "    /\\ unheard' = (unheard \\/ (role = Now /\\ flush = \"Failed\" /\\ restart = \"None\"))\n",
+                    ),
+                ),
+            ),
+            (
+                "m4-good-write-hides-a-failure",
+                "InvFailureStays",
+                (
+                    (
+                        "    /\\ UNCHANGED <<kinds, pending, cut, sweeps, disk, errors, counts>>\n",
+                        "    /\\ unheard' = FALSE\n    /\\ UNCHANGED <<kinds, pending, cut, sweeps, disk, hit, counts>>\n",
+                    ),
+                ),
+            ),
+            (
+                "m4-old-answer-keeps-the-image-of-a-cut-page",
+                "InvGoesOn",
+                (("    /\\ Void\n", "    /\\ Void /\\ ~old[\"Page\"]\n"),),
             ),
         ),
     },

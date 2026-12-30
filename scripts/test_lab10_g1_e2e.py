@@ -4,7 +4,7 @@
 Joins every required LAB.10 G1 readiness unit row against `models/M3..M22`
 via `scripts/check_lab10_g1.py`:
   - `fos-5j7e` (`M3`):  A completion ring and its channel call (sleep/wake, blocked cancel, hole & stale activation)
-  - `fos-09ht` (`M4`):  Pager epochs & write-back (out-of-order prefix-hole & sticky error)
+  - `fos-09ht` (`M4`):  Pager epochs & write-back (flush, failed flush, lost server, cut & power cut)
   - `fos-p8wr` (`M5`):  Effect state machine, permits & receipts (lost-reply Unknown + M1 close)
   - `fos-4onb` (`M7`):  Label algebra (incomparable LUB commutativity & downward flow gate)
   - `fos-f0zn` (`M17`): VM & CodeVault (stale RX translation across writable alias)
@@ -66,10 +66,16 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-9qmnm-m3-stale-activation-takes-an-entry", ["model-check", "--model", "M3", "--mutant", "stale-activation-takes-an-entry"], 1),
     ("fos-9qmnm-m3-late-answer-counts", ["model-check", "--model", "M3", "--mutant", "late-answer-counts"], 1),
     ("fos-09ht-m4-clean", ["model-check", "--model", "M4", "--mutant", "none"], 0),
-    ("fos-09ht-m4-sync-across-hole", ["model-check", "--model", "M4", "--mutant", "sync-across-hole"], 1),
-    ("fos-09ht-m4-false-clean-on-error", ["model-check", "--model", "M4", "--mutant", "false-clean-on-error"], 1),
-    ("fos-09ht-m4-durable-exceeds-visible", ["model-check", "--model", "M4", "--mutant", "durable-exceeds-visible"], 1),
-    ("fos-09ht-m4-overwrite-cleaned-by-old-ticket", ["model-check", "--model", "M4", "--mutant", "overwrite-cleaned-by-old-ticket"], 1),
+    ("fos-a5k7-m4-young-debt", ["model-check", "--model", "M4", "--mutant", "young-debt"], 1),
+    ("fos-a5k7-m4-late-answer-counts", ["model-check", "--model", "M4", "--mutant", "late-answer-counts"], 1),
+    ("fos-a5k7-m4-old-ticket-counts", ["model-check", "--model", "M4", "--mutant", "old-ticket-counts"], 1),
+    ("fos-a5k7-m4-failed-cut-forgotten", ["model-check", "--model", "M4", "--mutant", "failed-cut-forgotten"], 1),
+    ("fos-a5k7-m4-cut-beside-an-old-image", ["model-check", "--model", "M4", "--mutant", "cut-beside-an-old-image"], 1),
+    ("fos-a5k7-m4-page-behind-a-cut", ["model-check", "--model", "M4", "--mutant", "page-behind-a-cut"], 1),
+    ("fos-a5k7-m4-cut-in-another-ticket", ["model-check", "--model", "M4", "--mutant", "cut-in-another-ticket"], 1),
+    ("fos-a5k7-m4-good-write-hides-a-failure", ["model-check", "--model", "M4", "--mutant", "good-write-hides-a-failure"], 1),
+    ("fos-a5k7-m4-lost-server-hides-a-failed-flush", ["model-check", "--model", "M4", "--mutant", "lost-server-hides-a-failed-flush"], 1),
+    ("fos-a5k7-m4-void-ticket-kept", ["model-check", "--model", "M4", "--mutant", "void-ticket-kept"], 1),
     ("fos-p8wr-m5-clean", ["model-check", "--model", "M5", "--mutant", "none"], 0),
     ("fos-p8wr-m5-redispatch-on-unknown", ["model-check", "--model", "M5", "--mutant", "redispatch-on-unknown"], 1),
     ("fos-p8wr-m5-spend-stale-gen", ["model-check", "--model", "M5", "--mutant", "spend-stale-gen"], 1),
@@ -134,10 +140,16 @@ EXPECTED_VIOLATIONS: dict[str, str] = {
     "fos-9qmnm-m3-cancel-behind-a-blocked-head": "M3:InvCancelReaches",
     "fos-9qmnm-m3-stale-activation-takes-an-entry": "M3:InvNoStaleActivation",
     "fos-9qmnm-m3-late-answer-counts": "M3:InvOneAnswer",
-    "fos-09ht-m4-sync-across-hole": "M4:InvCompletePrefix",
-    "fos-09ht-m4-false-clean-on-error": "M4:InvNoFalseClean",
-    "fos-09ht-m4-durable-exceeds-visible": "M4:InvEpochOrder",
-    "fos-09ht-m4-overwrite-cleaned-by-old-ticket": "M4:InvCompletePrefix",
+    "fos-a5k7-m4-young-debt": "M4:InvNoFalseSync",
+    "fos-a5k7-m4-late-answer-counts": "M4:InvNoFalseSync",
+    "fos-a5k7-m4-old-ticket-counts": "M4:InvNoFalseSync",
+    "fos-a5k7-m4-failed-cut-forgotten": "M4:InvNoFalseSync",
+    "fos-a5k7-m4-cut-beside-an-old-image": "M4:InvCutAlone",
+    "fos-a5k7-m4-page-behind-a-cut": "M4:InvCutAlone",
+    "fos-a5k7-m4-cut-in-another-ticket": "M4:InvCutIsOwed",
+    "fos-a5k7-m4-good-write-hides-a-failure": "M4:InvFailureStays",
+    "fos-a5k7-m4-lost-server-hides-a-failed-flush": "M4:InvFailureStays",
+    "fos-a5k7-m4-void-ticket-kept": "M4:InvGoesOn",
     "fos-p8wr-m5-redispatch-on-unknown": "M5:InvOneUsePerPermit",
     "fos-p8wr-m5-spend-stale-gen": "M5:InvCurrentGenSpend",
     "fos-p8wr-m5-dispatch-without-intent": "M5:InvIntentBeforeDispatch",
@@ -327,7 +339,10 @@ def validate_case(case_id: str, payload: dict[str, Any]) -> str | None:
     # Clean model cases
     checks: dict[str, Callable[[dict[str, Any]], bool]] = {
         "fos-5j7e-m3-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("park_races_checked")) and _is_pos_int(p.get("closed_states_reached")) and _is_pos_int(p.get("buf_reuses_checked")),
-        "fos-09ht-m4-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("out_of_order_states")) and _is_pos_int(p.get("full_sync_states")) and _is_pos_int(p.get("stale_rejected_states")),
+        "fos-09ht-m4-clean": lambda p: p.get("status") == "passed" and all(_is_pos_int(p.get(name)) for name in (
+            "halves_back_in_the_other_order", "images_newer_than_their_ticket", "old_answers_after_a_failed_flush",
+            "old_images_beside_a_waiting_cut", "cuts_owed_again", "flushes_of_a_lost_server",
+            "all_durable_after_a_failure", "failures_told_after_the_repair")),
         "fos-p8wr-m5-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("unknown_caller_closed_reconciled")) and _is_pos_int(p.get("stale_refused_states")),
         "fos-4onb-m7-clean": lambda p: p.get("status") == "passed" and type(p.get("incomparable_lub_ab")) is int and p.get("incomparable_lub_ab") == 3 and type(p.get("incomparable_lub_ba")) is int and p.get("incomparable_lub_ba") == 3 and _is_pos_int(p.get("unauthorized_downward_flows_blocked")) and _is_pos_int(p.get("unauthorized_integrity_rises_blocked")) and _is_pos_int(p.get("unauthorized_taint_clears_blocked")),
         "fos-f0zn-m17-clean": lambda p: p.get("status") == "passed" and _is_pos_int(p.get("flips_reached")) and _is_pos_int(p.get("retires_reached")) and _is_pos_int(p.get("pins_exercised")) and _is_pos_int(p.get("walkers_preempted")),
