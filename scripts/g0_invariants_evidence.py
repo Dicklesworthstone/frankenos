@@ -189,6 +189,7 @@ FROZEN_INPUT_PATHS: tuple[str, ...] = (
     "crates/tools/registry-check/src/registries.rs",
     "crates/lab/fos-lab/src/oracle.rs",
     "crates/lab/fos-lab/src/lib.rs",
+    "scripts/test_gov02_e2e.py",
     *sorted({rel for meta in G0_INVARIANTS.values() for rel, _ in meta["checks"]}),
 )
 
@@ -280,70 +281,30 @@ def invariants_digest(root: Path) -> str:
     return h.hexdigest()
 
 
-def _enum_block(cleaned_src: str, enum_name: str) -> str | None:
-    """Extract the brace-delimited body of `pub enum <enum_name>` from comment-stripped Rust."""
-    m = re.search(rf"\bpub\s+enum\s+{re.escape(enum_name)}\b[^{{]*\{{", cleaned_src)
-    if not m:
-        return None
-    depth = 1
-    i = m.end()
-    n = len(cleaned_src)
-    while i < n and depth > 0:
-        if cleaned_src[i] == "{":
-            depth += 1
-        elif cleaned_src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return cleaned_src[m.end():i]
-        i += 1
-    return None
-
-
-def checker_symbol_exists(root: Path, meta: dict) -> bool:
-    """Verify the declared Rust checker symbol exists in the exact candidate source file."""
-    path = Path(root).resolve() / meta["source_file"]
-    if not spec_tpl.local_file(Path(root).resolve(), path):
-        return False
-    cleaned = spec_tpl.strip_rust_comments_and_strings(path.read_text("utf-8"))
-    if meta["symbol_kind"] == "fn":
-        return bool(re.search(rf"\bpub\s+fn\s+{re.escape(meta['symbol_name'])}\s*\(", cleaned))
-    if meta["symbol_kind"] == "enum_variant":
-        body = _enum_block(cleaned, meta["enum_name"])
-        if body is None:
-            return False
-        # Top-level variant inside the enum body (depth 0 across {}, (), and []).
-        top_chars: list[str] = []
-        depth = 0
-        for ch in body:
-            if ch in "{([":
-                depth += 1
-            elif ch in "})]":
-                depth = max(0, depth - 1)
-            elif depth == 0:
-                top_chars.append(ch)
-        top_level = "".join(top_chars)
-        return bool(re.search(rf"\b{re.escape(meta['symbol_name'])}\b", top_level))
-    return False
-
-
-_RUST_TEST_ATTR_RE = re.compile(r"^#\[\s*(?:(?:core|std)::prelude::v1::)?test\s*\]$")
-_RUST_IGNORE_ATTR_RE = re.compile(r"^#\[\s*(?:(?:core|std)::prelude::v1::)?ignore\b")
+_RUST_TEST_ATTR_RE = re.compile(
+    r"^#\[\s*(?:(?:core|std)::prelude::(?:v1|rust_2015|rust_2018|rust_2021|rust_2024)::)?test\s*\]$"
+)
+_RUST_IGNORE_ATTR_RE = re.compile(
+    r"^#\[\s*(?:(?:core|std)::prelude::(?:v1|rust_2015|rust_2018|rust_2021|rust_2024)::)?ignore\b"
+)
 _RUST_CFG_IGNORE_RE = re.compile(r"^#\[\s*cfg_attr\s*\([^]]*\bignore\b")
-_RUST_CFG_DISABLED_RE = re.compile(r"^#\[\s*cfg\s*\(\s*(?:any\s*\(\s*\)|false)\s*\)\s*\]$")
+_RUST_CFG_ATTR_RE = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
+_RUST_CFG_TEST_ONLY_RE = re.compile(r"^\s*(?:test|all\s*\(\s*test\s*\))\s*$")
+_RUST_MACRO_RULES_BEFORE_BRACE_RE = re.compile(r"\bmacro_rules!\s*[A-Za-z_][A-Za-z0-9_]*\s*$")
 
 
-def _has_active_rust_test_attr(cleaned_src: str, fn_start: int) -> bool:
-    """Verify immediately preceding outer attributes mark an active, unignored #[test]."""
+def _extract_preceding_attrs(cleaned_src: str, pos: int) -> list[str]:
+    """Return outer `#[...]` attributes immediately preceding `pos`."""
     attrs: list[str] = []
-    pos = fn_start
+    cur = pos
     while True:
-        while pos > 0 and cleaned_src[pos - 1].isspace():
-            pos -= 1
-        if pos <= 0 or cleaned_src[pos - 1] != "]":
+        while cur > 0 and cleaned_src[cur - 1].isspace():
+            cur -= 1
+        if cur <= 0 or cleaned_src[cur - 1] != "]":
             break
         depth = 0
-        end = pos
-        i = pos - 1
+        end = cur
+        i = cur - 1
         while i >= 0:
             ch = cleaned_src[i]
             if ch == "]":
@@ -356,12 +317,197 @@ def _has_active_rust_test_attr(cleaned_src: str, fn_start: int) -> bool:
         if depth != 0 or i <= 0 or cleaned_src[i - 1] != "#":
             break
         attrs.append(cleaned_src[i - 1 : end])
-        pos = i - 1
+        cur = i - 1
+    return attrs
+
+
+def _attr_disables_item(attr: str, *, allow_cfg_test: bool) -> bool:
+    m = _RUST_CFG_ATTR_RE.match(attr)
+    if not m:
+        return False
+    if allow_cfg_test and _RUST_CFG_TEST_ONLY_RE.match(m.group(1)):
+        return False
+    return True
+
+
+def _brace_depths(cleaned_src: str) -> list[int]:
+    """Return brace depth immediately BEFORE each character in `cleaned_src`."""
+    depths: list[int] = [0] * len(cleaned_src)
+    depth = 0
+    for i, ch in enumerate(cleaned_src):
+        depths[i] = depth
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+    return depths
+
+
+def _mask_inactive_blocks(cleaned_src: str, *, allow_cfg_test: bool) -> str:
+    """Replace contents of `macro_rules!` and disabled `#[cfg(...)]` brace blocks with spaces."""
+    out = list(cleaned_src)
+    n = len(cleaned_src)
+    i = 0
+    while i < n:
+        if cleaned_src[i] != "{":
+            i += 1
+            continue
+        # Check if this `{` belongs to `macro_rules! name { ... }` or a disabled item/mod header.
+        hdr_start = i
+        while hdr_start > 0 and cleaned_src[hdr_start - 1] not in ";{}":
+            hdr_start -= 1
+        header = cleaned_src[hdr_start:i]
+        is_macro = bool(_RUST_MACRO_RULES_BEFORE_BRACE_RE.search(header))
+        item_start = hdr_start
+        while item_start < i and cleaned_src[item_start].isspace():
+            item_start += 1
+        # Collect leading `#[...]` attributes at the start of this item header.
+        header_attrs: list[str] = []
+        p = item_start
+        while p < i and cleaned_src[p : p + 2] == "#[":
+            d = 0
+            q = p + 1
+            while q < i:
+                if cleaned_src[q] == "[":
+                    d += 1
+                elif cleaned_src[q] == "]":
+                    d -= 1
+                    if d == 0:
+                        q += 1
+                        break
+                q += 1
+            if d != 0:
+                break
+            header_attrs.append(cleaned_src[p:q])
+            p = q
+            while p < i and cleaned_src[p].isspace():
+                p += 1
+        is_disabled = is_macro or any(
+            _attr_disables_item(a, allow_cfg_test=allow_cfg_test) for a in header_attrs
+        )
+        if not is_disabled:
+            i += 1
+            continue
+        depth = 1
+        j = i + 1
+        while j < n and depth > 0:
+            if cleaned_src[j] == "{":
+                depth += 1
+            elif cleaned_src[j] == "}":
+                depth -= 1
+            if depth > 0 and out[j] != "\n":
+                out[j] = " "
+            j += 1
+        i = j
+    return "".join(out)
+
+
+def _enum_block(cleaned_src: str, enum_name: str) -> str | None:
+    """Extract the brace-delimited body of top-level active `pub enum <enum_name>`."""
+    active = _mask_inactive_blocks(cleaned_src, allow_cfg_test=False)
+    depths = _brace_depths(active)
+    for m in re.finditer(rf"\bpub\s+enum\s+{re.escape(enum_name)}\b[^{{]*\{{", active):
+        if depths[m.start()] != 0:
+            continue
+        attrs = _extract_preceding_attrs(active, m.start())
+        if any(_attr_disables_item(a, allow_cfg_test=False) for a in attrs):
+            continue
+        depth = 1
+        i = m.end()
+        n = len(active)
+        while i < n and depth > 0:
+            if active[i] == "{":
+                depth += 1
+            elif active[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    return active[m.end() : i]
+            i += 1
+    return None
+
+
+def _enum_active_variants(body: str) -> set[str]:
+    """Return active variant identifiers declared directly in `body`, ignoring discriminants and disabled cfg."""
+    variants: set[str] = set()
+    chunks: list[str] = []
+    start = 0
+    depth = 0
+    for i, ch in enumerate(body):
+        if ch in "{([":
+            depth += 1
+        elif ch in "})]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            chunks.append(body[start:i])
+            start = i + 1
+    chunks.append(body[start:])
+    for chunk in chunks:
+        s = chunk.strip()
+        if not s:
+            continue
+        attrs: list[str] = []
+        p = 0
+        while p < len(s) and s[p : p + 2] == "#[":
+            d = 0
+            q = p + 1
+            while q < len(s):
+                if s[q] == "[":
+                    d += 1
+                elif s[q] == "]":
+                    d -= 1
+                    if d == 0:
+                        q += 1
+                        break
+                q += 1
+            if d != 0:
+                break
+            attrs.append(s[p:q])
+            p = q
+            while p < len(s) and s[p].isspace():
+                p += 1
+        if any(_attr_disables_item(a, allow_cfg_test=False) for a in attrs):
+            continue
+        rest = s[p:]
+        m_id = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\b", rest)
+        if m_id:
+            variants.add(m_id.group(1))
+    return variants
+
+
+def checker_symbol_exists(root: Path, meta: dict) -> bool:
+    """Verify the declared Rust checker symbol exists as an active top-level item in the source file."""
+    path = Path(root).resolve() / meta["source_file"]
+    if not spec_tpl.local_file(Path(root).resolve(), path):
+        return False
+    cleaned = spec_tpl.strip_rust_comments_and_strings(path.read_text("utf-8"))
+    if meta["symbol_kind"] == "fn":
+        active = _mask_inactive_blocks(cleaned, allow_cfg_test=False)
+        depths = _brace_depths(active)
+        pat = rf"\bpub\s+(?:const\s+|async\s+|unsafe\s+)?fn\s+{re.escape(meta['symbol_name'])}\s*(?:<|\()"
+        for m in re.finditer(pat, active):
+            if depths[m.start()] != 0:
+                continue
+            attrs = _extract_preceding_attrs(active, m.start())
+            if any(_attr_disables_item(a, allow_cfg_test=False) for a in attrs):
+                continue
+            return True
+        return False
+    if meta["symbol_kind"] == "enum_variant":
+        body = _enum_block(cleaned, meta["enum_name"])
+        if body is None:
+            return False
+        return meta["symbol_name"] in _enum_active_variants(body)
+    return False
+
+
+def _has_active_rust_test_attr(cleaned_src: str, fn_start: int) -> bool:
+    """Verify immediately preceding outer attributes mark an active, unignored #[test]."""
+    attrs = _extract_preceding_attrs(cleaned_src, fn_start)
     has_test = any(_RUST_TEST_ATTR_RE.match(a) for a in attrs)
     is_disabled = any(
         _RUST_IGNORE_ATTR_RE.match(a)
         or _RUST_CFG_IGNORE_RE.match(a)
-        or _RUST_CFG_DISABLED_RE.match(a)
+        or _attr_disables_item(a, allow_cfg_test=True)
         for a in attrs
     )
     return has_test and not is_disabled
@@ -377,7 +523,8 @@ def count_live_checks(root: Path, checks: tuple[tuple[str, str], ...]) -> int:
         if not spec_tpl.local_file(root, path):
             continue
         if rel_file not in cache:
-            cache[rel_file] = spec_tpl.strip_rust_comments_and_strings(path.read_text("utf-8"))
+            stripped = spec_tpl.strip_rust_comments_and_strings(path.read_text("utf-8"))
+            cache[rel_file] = _mask_inactive_blocks(stripped, allow_cfg_test=True)
         cleaned = cache[rel_file]
         pat = rf"\b(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+{re.escape(fn_name)}\s*\("
         if any(_has_active_rust_test_attr(cleaned, m.start()) for m in re.finditer(pat, cleaned)):
@@ -505,7 +652,9 @@ def evaluate_invariants(
 
         sv = entry.get("seeded_violation")
         sv_path, sv_sep, sv_sym = sv.partition("#") if isinstance(sv, str) else ("", "", "")
-        if not sv_sep or not sv_path.strip() or not sv_sym.strip():
+        sv_path = sv_path.strip()
+        sv_sym = sv_sym.strip()
+        if not sv_sep or not sv_path or not sv_sym:
             reason = "MissingSeededViolation"
             msg = f"invariant={inv_id} reason={reason}"
             defects.append(msg)
@@ -532,6 +681,20 @@ def evaluate_invariants(
 
         if executed_override is None and checks_count < len(meta["checks"]):
             reason = "MissingBoundCheck"
+            msg = f"invariant={inv_id} reason={reason}"
+            defects.append(msg)
+            rows_out[inv_id] = dict(status="failed", executed_checks=checks_count, diagnostic=msg, reason=reason)
+            continue
+
+        sv_file = root / sv_path
+        sv_ok = False
+        if spec_tpl.local_file(root, sv_file):
+            if sv_path.endswith(".rs"):
+                sv_ok = count_live_checks(root, ((sv_path, sv_sym),)) >= 1
+            else:
+                sv_ok = sv_sym in sv_file.read_text("utf-8")
+        if not sv_ok:
+            reason = "MissingSeededViolation"
             msg = f"invariant={inv_id} reason={reason}"
             defects.append(msg)
             rows_out[inv_id] = dict(status="failed", executed_checks=checks_count, diagnostic=msg, reason=reason)
@@ -629,6 +792,7 @@ def _copy_invariants_sandbox(src_root: Path, dst_root: Path) -> None:
         "crates/tools/registry-check/src/registries.rs",
         "crates/lab/fos-lab/src/oracle.rs",
         "crates/lab/fos-lab/src/lib.rs",
+        "scripts/test_gov02_e2e.py",
     }
     for meta in G0_INVARIANTS.values():
         for test_file, _ in meta["checks"]:
@@ -1439,23 +1603,70 @@ class G0InvariantsEvidenceTests(unittest.TestCase):
             )
             self.assertEqual(count_live_checks(box_ign, G0_INVARIANTS["FOS-INV-05"]["checks"]), 1)
 
-            # 4c. Tuple-nested enum type Other(Budget) must NOT pass as top-level variant Budget.
+            # 4c. Tuple-nested enum type, discriminant expression, #[cfg(any())] variant,
+            #     and nested impl/macro pub fn must NOT pass as active top-level checkers.
             box_enum = Path(tmp) / "enum"
             _copy_invariants_sandbox(ROOT, box_enum)
             oracle_rs = box_enum / "crates/lab/fos-lab/src/oracle.rs"
+            orig_oracle = oracle_rs.read_text("utf-8")
             oracle_rs.write_text(
-                re.sub(r"(?m)^(\s*)Budget,\s*$", r"\1Other(Budget),", oracle_rs.read_text("utf-8"), count=1),
+                re.sub(r"(?m)^(\s*)Budget,\s*$", r"\1Other(Budget),", orig_oracle, count=1),
                 "utf-8",
             )
             self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-07"]))
+            oracle_rs.write_text(
+                re.sub(r"(?m)^(\s*)Budget,\s*$", r"\1Other = Budget,", orig_oracle, count=1),
+                "utf-8",
+            )
+            self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-07"]))
+            oracle_rs.write_text(
+                re.sub(r"(?m)^(\s*)Budget,\s*$", r"\1#[cfg(any())] Budget,", orig_oracle, count=1),
+                "utf-8",
+            )
+            self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-07"]))
+            lab_lib = box_enum / "crates/lab/fos-lab/src/lib.rs"
+            lab_lib.write_text("struct S; impl S { pub fn replay() {} }\n", "utf-8")
+            self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-09"]))
+            lab_lib.write_text("#[cfg(any())]\npub fn replay() {}\n", "utf-8")
+            self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-09"]))
 
-            # 4d. seeded_violation_pass = true and wrong checker_source fail closed.
+            # 4c2. Rust 2024 prelude #[core::prelude::rust_2024::ignore] & #[cfg(any())] mod block
+            #      must drop live check counts.
+            tfile.write_text(
+                orig_t.replace(
+                    "#[test]\nfn fos_vfw_live_census_and_foreign_reference_survival()",
+                    "#[test]\n#[core::prelude::rust_2024::ignore]\nfn fos_vfw_live_census_and_foreign_reference_survival()",
+                    1,
+                ),
+                "utf-8",
+            )
+            self.assertEqual(count_live_checks(box_ign, G0_INVARIANTS["FOS-INV-05"]["checks"]), 1)
+            tfile.write_text(
+                orig_t.replace(
+                    "#[test]\nfn fos_vfw_live_census_and_foreign_reference_survival()",
+                    "#[cfg(feature = \"never_enabled\")]\n#[test]\nfn fos_vfw_live_census_and_foreign_reference_survival()",
+                    1,
+                ),
+                "utf-8",
+            )
+            self.assertEqual(count_live_checks(box_ign, G0_INVARIANTS["FOS-INV-05"]["checks"]), 1)
+
+            # 4d. seeded_violation_pass = true, phantom seeded_violation, and wrong checker_source fail closed.
             box_inv = Path(tmp) / "inv"
             _copy_invariants_sandbox(ROOT, box_inv)
             inv_path = box_inv / "registries/invariants.toml"
             inv_orig = inv_path.read_text("utf-8")
             inv_path.write_text(inv_orig.replace("\nseeded_violation_pass = false\n", "\nseeded_violation_pass = true\n", 1), "utf-8")
             self.assertEqual(evaluate_invariants(box_inv)["rows"]["FOS-INV-01"]["reason"], "SeededViolationPassed")
+            inv_path.write_text(
+                inv_orig.replace(
+                    'seeded_violation = "scripts/test_gov02_e2e.py#fn3-missing-ledger-site"',
+                    'seeded_violation = "scripts/test_gov02_e2e.py#nonexistent-case"',
+                    1,
+                ),
+                "utf-8",
+            )
+            self.assertEqual(evaluate_invariants(box_inv)["rows"]["FOS-INV-01"]["reason"], "MissingSeededViolation")
             inv_path.write_text(inv_orig.replace('checker_source = "crates/tools/registry-check/src/registries.rs"',
                                                  'checker_source = "crates/fake/missing.rs"', 1), "utf-8")
             self.assertEqual(evaluate_invariants(box_inv)["rows"]["FOS-INV-01"]["reason"], "WrongCheckerSource")

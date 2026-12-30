@@ -508,20 +508,42 @@ def load_exceptions(
     return valid, invalid
 
 
-def _lock_package_names(lock_path: Path) -> tuple[frozenset[str] | None, str | None]:
+def _lock_package_graph(
+    lock_path: Path,
+) -> tuple[frozenset[str] | None, dict[str, set[str]] | None, str | None]:
     try:
         parsed = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        return None, f"failed to parse lockfile {lock_path}: {exc}"
+        return None, None, f"failed to parse lockfile {lock_path}: {exc}"
     packages = parsed.get("package", [])
     if not isinstance(packages, list):
-        return None, f"lockfile {lock_path} has non-list [[package]] table"
-    names = {
-        _norm_crate(pkg["name"])
-        for pkg in packages
-        if isinstance(pkg, dict) and isinstance(pkg.get("name"), str)
-    }
-    return frozenset(names), None
+        return None, None, f"lockfile {lock_path} has non-list [[package]] table"
+    names: set[str] = set()
+    deps_graph: dict[str, set[str]] = {}
+    for pkg in packages:
+        if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
+            continue
+        norm = _norm_crate(pkg["name"])
+        names.add(norm)
+        edges = deps_graph.setdefault(norm, set())
+        raw_deps = pkg.get("dependencies")
+        if isinstance(raw_deps, list):
+            for dep in raw_deps:
+                if isinstance(dep, str) and dep.strip():
+                    edges.add(_norm_crate(dep.strip().split()[0]))
+    return frozenset(names), deps_graph, None
+
+
+def _reachable_from(roots: set[str], deps_graph: dict[str, set[str]]) -> set[str]:
+    visited: set[str] = set(roots)
+    stack = list(roots)
+    while stack:
+        cur = stack.pop()
+        for nxt in deps_graph.get(cur, ()):
+            if nxt not in visited:
+                visited.add(nxt)
+                stack.append(nxt)
+    return visited
 
 
 def resolve_cargo_audit(explicit: str | None = None) -> tuple[list[str] | None, str | None]:
@@ -606,16 +628,22 @@ def _exception_matches(
     exc: dict[str, Any],
     finding: dict[str, Any],
     lock_pkgs: frozenset[str],
+    lock_deps: dict[str, set[str]],
 ) -> bool:
     if exc["id"] != finding["id"]:
         return False
-    if exc["crate"] is not None and _norm_crate(exc["crate"]) != _norm_crate(finding["package"]):
+    finding_pkg = _norm_crate(finding["package"])
+    if exc["crate"] is not None and _norm_crate(exc["crate"]) != finding_pkg:
         return False
     if exc["lock"] is not None and exc["lock"] != finding["lock"]:
         return False
     if exc["project_crates"] is not None:
-        # A suite-project exception only covers locks that actually resolve that suite project.
-        if not (set(exc["project_crates"]) & lock_pkgs):
+        # A suite-project exception only covers findings actually reachable from that suite project
+        # in this Cargo.lock's dependency graph (not unrelated crates sharing the same lockfile).
+        present_roots = set(exc["project_crates"]) & lock_pkgs
+        if not present_roots:
+            return False
+        if finding_pkg not in _reachable_from(present_roots, lock_deps):
             return False
     return True
 
@@ -716,8 +744,8 @@ def audit_repository(
 
     for rel_lock in locks:
         lock_path = repo / rel_lock
-        lock_pkgs, pkg_err = _lock_package_names(lock_path)
-        if pkg_err is not None or lock_pkgs is None:
+        lock_pkgs, lock_deps, pkg_err = _lock_package_graph(lock_path)
+        if pkg_err is not None or lock_pkgs is None or lock_deps is None:
             base_report["why"] = pkg_err or f"unreadable lockfile {rel_lock}"
             return base_report
 
@@ -789,7 +817,7 @@ def audit_repository(
             matching = [
                 (idx, exc)
                 for idx, exc in enumerate(exceptions)
-                if _exception_matches(exc, finding, lock_pkgs)
+                if _exception_matches(exc, finding, lock_pkgs, lock_deps)
             ]
             if matching:
                 for idx, _ in matching:
@@ -1120,6 +1148,32 @@ class AdvisoryAuditUnitTests(unittest.TestCase):
         self.assertEqual(r_wrong_proj["verdict"], FAIL, r_wrong_proj)
         self.assertEqual([f["id"] for f in r_wrong_proj["unexcused_findings"]], ["RUSTSEC-2026-0620"])
         self.assertEqual([s["id"] for s in r_wrong_proj["stale_exceptions"]], ["RUSTSEC-2026-0620"])
+
+        # 4. Graph containment: if asupersync is in Cargo.lock WITHOUT depending on curve25519-dalek,
+        #    while an unrelated crate depends on curve25519-dalek, asupersync's exception MUST NOT excuse it!
+        disconnected_lock = (
+            'version = 4\n\n'
+            '[[package]]\nname = "asupersync"\nversion = "0.7.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n\n'
+            '[[package]]\nname = "unrelated-consumer"\nversion = "0.1.0"\n'
+            'dependencies = [\n "curve25519-dalek",\n]\n\n'
+            '[[package]]\nname = "curve25519-dalek"\nversion = "4.1.3"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        )
+        self._commit_files(
+            {
+                "Cargo.lock": disconnected_lock,
+                "constellation.lock": (
+                    '[[project]]\nid = "asupersync"\n'
+                    'advisory_exceptions = [{ id = "RUSTSEC-2026-0620", crate = "curve25519-dalek", '
+                    'reason = "asupersync signing module is unreferenced", bead = "fos-h114l" }]\n'
+                ),
+            }
+        )
+        r_disconnected = audit_repository(self.repo, db, today)
+        self.assertEqual(r_disconnected["verdict"], FAIL, r_disconnected)
+        self.assertEqual([f["id"] for f in r_disconnected["unexcused_findings"]], ["RUSTSEC-2026-0620"])
+        self.assertEqual([s["id"] for s in r_disconnected["stale_exceptions"]], ["RUSTSEC-2026-0620"])
 
     def test_stale_and_invalid_exceptions_fail(self) -> None:
         if not shutil.which("cargo-audit"):

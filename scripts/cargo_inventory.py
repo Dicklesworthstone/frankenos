@@ -22,7 +22,15 @@ def _is_tokio_crate(name):
     return (
         lower == "tokio"
         or lower.startswith("tokio-")
-        or lower in ("axum", "hyper-util", "tower-http")
+        or lower == "hyper"
+        or lower.startswith("hyper-")
+        or lower == "tower"
+        or lower.startswith("tower-")
+        or lower == "tonic"
+        or lower.startswith("tonic-")
+        or lower == "axum"
+        or lower.startswith("axum-")
+        or lower in ("mio", "reqwest", "warp")
     )
 
 

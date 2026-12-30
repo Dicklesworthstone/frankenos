@@ -381,10 +381,21 @@ def killed_divergence(dump: bytes, mac: bytes) -> str | None:
     start, came, ended = None, {}, False
     for frame in guest_frames(dump, mac):
         packet = frame[14:]
-        if frame[12:14] != b"\x08\x00" or packet[9] != 6:
+        if frame[12:14] != b"\x08\x00":
             continue
-        segment = packet[(packet[0] & 15) * 4:int.from_bytes(packet[2:4])]
-        number, flags = int.from_bytes(segment[4:8]), segment[13]
+        if len(packet) < 20:
+            return "truncated IPv4 packet on killed connection"
+        if packet[9] != 6:
+            continue
+        ihl = (packet[0] & 15) * 4
+        total_len = int.from_bytes(packet[2:4], "big")
+        if ihl < 20 or total_len < ihl + 20 or total_len > len(packet):
+            return "malformed IPv4/TCP lengths on killed connection"
+        segment = packet[ihl:total_len]
+        data_off = (segment[12] >> 4) * 4
+        if data_off < 20 or data_off > len(segment):
+            return "malformed TCP data offset on killed connection"
+        number, flags = int.from_bytes(segment[4:8], "big"), segment[13]
         if flags & 2:
             if start not in (None, number):
                 return "a second connection"
@@ -392,7 +403,7 @@ def killed_divergence(dump: bytes, mac: bytes) -> str | None:
             continue
         if start is None:
             return "a segment before the connection"
-        for place, byte in enumerate(segment[(segment[12] >> 4) * 4:], (number - start - 1) % 2**32):
+        for place, byte in enumerate(segment[data_off:], (number - start - 1) % 2**32):
             if came.setdefault(place, byte) != byte:
                 return "different bytes for one place in the stream"
         ended = ended or bool(flags & 5)
@@ -1190,9 +1201,25 @@ def ext4_tree(volume: bytes | memoryview, cut: bool = False) -> dict[str, Ext4No
     inodes, blocks = struct.unpack_from("<II", volume, sb)
     free_blocks, free_inodes = struct.unpack_from("<II", volume, sb + 12)
     first_inode, inode_size = struct.unpack_from("<IH", volume, sb + 84)
-    require(struct.unpack_from("<H", volume, sb + 56) == (0xEF53,) and len(volume) == blocks * size, "superblock")
+    require(
+        struct.unpack_from("<H", volume, sb + 56) == (0xEF53,)
+        and inodes > 0
+        and blocks > 0
+        and len(volume) == blocks * size
+        and inode_size >= 128
+        and (inodes * inode_size) % size == 0,
+        "superblock",
+    )
     block_bitmap, inode_bitmap, table, *group_free = struct.unpack_from("<IIIHH", volume, size)
     first_data = table + inodes * inode_size // size
+    require(
+        0 < block_bitmap < blocks
+        and 0 < inode_bitmap < blocks
+        and 0 < table < first_data <= blocks
+        and blocks <= size * 8
+        and inodes <= size * 8,
+        "group descriptor",
+    )
 
     def node(number: int) -> Ext4Node:
         require(0 < number <= inodes, f"inode {number}")
@@ -1218,9 +1245,10 @@ def ext4_tree(volume: bytes | memoryview, cut: bool = False) -> dict[str, Ext4No
 
     names: dict[str, Ext4Node] = {}
     nodes, links = {2: node(2)}, Counter()
-    todo, walked = [("", 2, 2)], set()
+    todo: list[tuple[str, int, int, frozenset[int]]] = [("", 2, 2, frozenset({2}))]
+    walked: set[int] = set()
     while todo:
-        path, number, parent = todo.pop()
+        path, number, parent, ancestors = todo.pop()
         data, dots = nodes[number].data, {}
         again = number in walked
         walked.add(number)
@@ -1244,7 +1272,9 @@ def ext4_tree(volume: bytes | memoryview, cut: bool = False) -> dict[str, Ext4No
             names[full] = nodes[entry]
             require(nodes[entry].mode >> 12 == {1: 8, 2: 4, 7: 10}.get(kind), f"type of {full!r}")
             if kind == 2:
-                todo.append((full, entry, number))
+                require(entry not in ancestors, f"directory cycle at {full!r}")
+                require(cut or entry not in walked, f"shared directory inode {entry} at {full!r}")
+                todo.append((full, entry, number, ancestors | {entry}))
         above = dots.get("..") if cut else parent
         require(dots == {".": number, "..": above} and above in nodes, f"dots of {path!r}")
     require(all(links[number] <= one.links if cut else links[number] == one.links
@@ -1372,13 +1402,15 @@ def cut_divergence(before: bytes, writes: list[tuple[int, bytes] | None], after:
             recorded = False
             continue
         place, data = write
-        inside = volume.start <= place < volume.stop
-        if not inside and log < place < log + 64 * 512:
-            costs.append([0, 0])
-            recorded = True
         for at in range(0, len(data), 512):
-            disk[place + at:place + at + 512] = data[at:at + 512]
-            if not inside:
+            sector_off = place + at
+            sector_inside = volume.start <= sector_off < volume.stop
+            if not sector_inside and log < sector_off < log + 64 * 512:
+                if not recorded:
+                    costs.append([0, 0])
+                    recorded = True
+            disk[sector_off:sector_off + 512] = data[at:at + 512]
+            if not sector_inside:
                 continue
             costs[-1][0] += 1
             what = f"a power cut after entry {number} of {len(writes)}, change {step + 1}"
@@ -1847,12 +1879,18 @@ def boot_again(event: dict[str, Any], made: PreparedGuest, required: tuple[str, 
                                  ["-object", f"filter-dump,id=wire,netdev=n0,file={wire}"], attempt, timeout_s,
                                  rel01_selector=made.selector)
     after, stop = again.read_bytes(), stop_kind(result)
-    event["held_ms"] = max(event["held_ms"], result["held_ms"])
-    event["again"] = dict(stop=stop, markers=result["marker_lines"], after_sha256=hashlib.sha256(after).hexdigest(),
+    event["boot1_held_ms"] = event["held_ms"]
+    event["held_ms"] = result["held_ms"]
+    event["again"] = dict(stop=stop, held_ms=result["held_ms"], markers=result["marker_lines"],
+                          after_sha256=hashlib.sha256(after).hexdigest(),
                           audit=audit_log(after), mode=event["mode"], replay_argv=result["argv"])
     if stop == "host" or (stop == "deadline" and deadline_unrun(result, written, after)):
         event["detail"] = "the host kept the machine from its second start"
         return False
+    if result["returncode"] not in (0, None) and not wire.is_file():
+        raise ValueError(f"second start: QEMU exited {result['returncode']} without writing wire.pcap")
+    if not wire.is_file():
+        raise ValueError("second start: QEMU did not write wire.pcap")
     sent = frames_sent(wire.read_bytes(), bytes.fromhex(frame.nic_mac(attempt).replace(":", "")))
     event["again"]["sent"] = sent
     printed = result.get("console") or b""
@@ -1930,6 +1968,10 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
         raise ValueError(f"guest deadline: {why}, first stage {event['first_stage']}")
     if case in PROGRAM_RUNS:
         # Asked before what the program says: it may say that it was refused, with the packet long gone.
+        if result["returncode"] not in (0, None) and not wire.is_file():
+            raise ValueError(f"QEMU exited {result['returncode']} without writing wire.pcap")
+        if not wire.is_file():
+            raise ValueError("QEMU did not write wire.pcap")
         mac = frame.nic_mac(attempt)
         dump, mac = wire.read_bytes(), bytes.fromhex(mac.replace(":", ""))
         event["sent"] = frames_sent(dump, mac)
@@ -2241,21 +2283,21 @@ def run_cli_disposable_suite(
         lock_hex = hashlib.sha256(lock_file.read_bytes()).hexdigest().encode()
         if rc != 0 or default_img.read_bytes() != expected or lock_hex not in expected:
             return False, {}, "default build did not use the repository lock", total_ms, leaked
-        rc, _, _, ms, lk = run_bin(
+        rc, _, err, ms, lk = run_bin(
             bin_path, ["build", "--arch", "aarch64", "--out", str(default_img)], canary
         )
         total_ms += ms
         leaked |= lk
-        if rc == 0 or default_img.read_bytes() != expected:
-            return False, {}, "build failed to preserve existing output", total_ms, leaked
+        if rc != 1 or not err.strip() or default_img.read_bytes() != expected:
+            return False, {}, f"build failed to preserve existing output rc={rc} err={err!r}", total_ms, leaked
         invalid = tmp / "invalid.txt"
-        rc, _, _, ms, lk = run_bin(
+        rc, _, err, ms, lk = run_bin(
             bin_path, ["build", "--arch", "x86_64", "--out", str(invalid)], canary
         )
         total_ms += ms
         leaked |= lk
-        if rc == 0 or invalid.exists():
-            return False, {}, "build accepted a non-image output", total_ms, leaked
+        if rc != 1 or not err.strip() or invalid.exists():
+            return False, {}, f"build accepted a non-image output rc={rc} err={err!r}", total_ms, leaked
 
         wrong_layout = "00" * 32
         rc3, out3, _, ms3, lk3 = run_bin(
@@ -2409,6 +2451,22 @@ class Rel01UnitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 net.answers(bytes(bad_ip))
         self.assertEqual(net._socket.fileno(), -1)
+
+        # killed_divergence must reject truncated IPv4/TCP frames cleanly without IndexError.
+        mac = bytes.fromhex("525400123456")
+        pcap_hdr = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+        short_ip = b"\xff" * 6 + mac + b"\x08\x00" + b"\x45\x00\x00\x10"
+        short_pcap = pcap_hdr + struct.pack("<IIII", 0, 0, len(short_ip), len(short_ip)) + short_ip
+        self.assertEqual(killed_divergence(short_pcap, mac), "truncated IPv4 packet on killed connection")
+
+        # ext4_tree must reject out-of-range bitmap pointers with ValueError (not IndexError).
+        bad_vol = bytearray(8 * 4096)
+        struct.pack_into("<II", bad_vol, 1024, 16, 8)
+        struct.pack_into("<IH", bad_vol, 1024 + 84, 11, 256)
+        struct.pack_into("<H", bad_vol, 1024 + 56, 0xEF53)
+        struct.pack_into("<IIIHH", bad_vol, 4096, 99, 2, 3, 0, 0)
+        with self.assertRaises(ValueError):
+            ext4_tree(bytes(bad_vol))
 
 
 def main() -> int:

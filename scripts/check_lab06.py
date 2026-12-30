@@ -106,7 +106,7 @@ def serial_text(raw: bytes) -> str:
     lines = []
     for line in raw.decode("utf-8", errors="replace").split("\n"):
         before, prefix, tail = line.partition(MARKER_PREFIX)
-        lines.append(ANSI_CSI_RE.sub("", before) + prefix + tail)
+        lines.append((ANSI_CSI_RE.sub("", before) + prefix + tail) if prefix else line)
     return "\n".join(lines)
 
 
@@ -199,8 +199,13 @@ def parse_and_judge_markers(
     for line_no, raw_line in enumerate(console_text.split("\n"), start=1):
         line = raw_line.removesuffix("\r").strip(" \t")
         if not line.startswith(MARKER_PREFIX):
-            if MARKER_PREFIX in line and failed_line is None:
-                return reject("MalformedMarker", line_no, "invalid marker prefix padding")
+            if MARKER_PREFIX in line:
+                if failed_line is not None:
+                    _, _, tail = line.partition(MARKER_PREFIX)
+                    if tail.split(" ")[-1] == "ok":
+                        return reject("SuccessAfterFailure", failed_line, f"success followed a failed stage at line {line_no}")
+                else:
+                    return reject("MalformedMarker", line_no, "invalid marker prefix padding")
             continue
 
         if stalled:
@@ -1592,14 +1597,21 @@ class QmpClient:
             self.sock.close()
 
 
-def _drain_fd_nonblocking(fd: int) -> bytes:
+def _drain_fd_nonblocking(fd: int, *, max_bytes: int = 1 << 20, max_sec: float = 1.0) -> bytes:
     import os as _os
     chunks = bytearray()
     sel = selectors.DefaultSelector()
     sel.register(fd, selectors.EVENT_READ)
+    deadline = time.monotonic() + max_sec
     try:
-        while sel.select(timeout=0.05):
-            chunk = _os.read(fd, 65536)
+        while len(chunks) < max_bytes:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not sel.select(timeout=min(0.05, remaining)):
+                break
+            to_read = min(65536, max_bytes - len(chunks))
+            chunk = _os.read(fd, to_read)
             if not chunk:
                 break
             chunks.extend(chunk)
@@ -1985,7 +1997,11 @@ def _record_qemu_tcg_capture_impl(
             error_code="InvalidCheckpointStage",
             raw_context=f"invalid checkpoint_stage {checkpoint_stage!r}",
         )
-    if not isinstance(candidate_tree, str) or not re.fullmatch(r"[A-Za-z0-9._:/-]+", candidate_tree):
+    if (
+        not isinstance(candidate_tree, str)
+        or not re.fullmatch(r"[A-Za-z0-9._:/-]+", candidate_tree)
+        or candidate_tree == ("0" * 40)
+    ):
         return _fail_record(
             status="failed",
             exit_code=1,
@@ -2140,7 +2156,9 @@ def _record_qemu_tcg_capture_impl(
         sel: selectors.BaseSelector | None = None
         try:
             qmp = QmpClient(qmp_sock, timeout=min(15.0, timeout_sec))
-            qmp.cmd("cont")
+            cont_r = qmp.cmd("cont")
+            if "error" in cont_r:
+                raise RuntimeError(f"qmp_cont_error: {cont_r.get('error')}")
             sel = selectors.DefaultSelector()
             if proc.stdout is None:
                 raise RuntimeError("QEMU stdout pipe unavailable")
@@ -2158,7 +2176,9 @@ def _record_qemu_tcg_capture_impl(
                 buf.extend(chunk)
                 idx = buf.find(marker_trigger)
                 if saved_icount == 0 and idx != -1 and b"\n" in buf[idx:]:
-                    qmp.cmd("stop")
+                    stop_r = qmp.cmd("stop")
+                    if "error" in stop_r:
+                        raise RuntimeError(f"qmp_stop_error: {stop_r.get('error')}")
                     buf.extend(_drain_fd_nonblocking(proc.stdout.fileno()))
                     pre_save_text = serial_text(bytes(buf))
                     started_stages: list[str] = []
@@ -2173,6 +2193,8 @@ def _record_qemu_tcg_capture_impl(
                         if non_terminal:
                             saved_stage = non_terminal[-1]
                     qr = qmp.cmd("query-replay")
+                    if "error" in qr:
+                        raise RuntimeError(f"qmp_query_replay_error: {qr.get('error')}")
                     ic = qr.get("return", {}).get("icount") if isinstance(qr.get("return"), dict) else None
                     if type(ic) is int and ic > 0:
                         saved_icount = ic
@@ -2181,7 +2203,9 @@ def _record_qemu_tcg_capture_impl(
                         qmp_error = f"savevm_error:{sv.get('error')}"
                     elif isinstance(sv.get("return"), str) and sv["return"].strip():
                         qmp_error = f"savevm_hmp:{sv['return'].strip()}"
-                    qmp.cmd("cont")
+                    cont2_r = qmp.cmd("cont")
+                    if "error" in cont2_r:
+                        raise RuntimeError(f"qmp_cont_error: {cont2_r.get('error')}")
             if sel is not None:
                 sel.close()
                 sel = None
@@ -2261,6 +2285,12 @@ def _record_qemu_tcg_capture_impl(
                 try:
                     qmp.close()
                 except OSError:
+                    pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                except (OSError, subprocess.SubprocessError):
                     pass
 
     # 1. Cold record (`rr=record,rrsnapshot=init`) and 2. Cold repeat replay (`rr=replay,rrsnapshot=init`).
@@ -2502,20 +2532,26 @@ def _record_qemu_tcg_capture_impl(
         q2: QmpClient | None = None
         try:
             q2 = QmpClient(qmp_load, timeout=min(15.0, timeout_sec))
-            q2.cmd("stop")
+            stop2_r = q2.cmd("stop")
+            if "error" in stop2_r:
+                raise RuntimeError(f"qmp_stop_error: {stop2_r.get('error')}")
             lv = q2.cmd("human-monitor-command", {"command-line": f"loadvm {checkpoint_tag}"})
             if "error" in lv:
                 raise RuntimeError(f"loadvm_error: {lv.get('error')}")
             if isinstance(lv.get("return"), str) and lv["return"].strip():
                 raise RuntimeError(f"loadvm_hmp: {lv['return'].strip()}")
             qr2 = q2.cmd("query-replay")
+            if "error" in qr2:
+                raise RuntimeError(f"qmp_query_replay_error: {qr2.get('error')}")
             ic2 = qr2.get("return", {}).get("icount") if isinstance(qr2.get("return"), dict) else None
             if type(ic2) is int and ic2 > 0:
                 restored_icount = ic2
             if p_ck.stdout is None:
                 raise RuntimeError("QEMU stdout pipe unavailable")
             _drain_fd_nonblocking(p_ck.stdout.fileno())
-            q2.cmd("cont")
+            cont3_r = q2.cmd("cont")
+            if "error" in cont3_r:
+                raise RuntimeError(f"qmp_cont_error: {cont3_r.get('error')}")
             ck_out, ck_err = p_ck.communicate(timeout=timeout_sec)
         except Exception as exc:
             p_ck.kill()
@@ -2539,6 +2575,12 @@ def _record_qemu_tcg_capture_impl(
                 try:
                     q2.close()
                 except OSError:
+                    pass
+            if p_ck.poll() is None:
+                try:
+                    p_ck.kill()
+                    p_ck.wait(timeout=5.0)
+                except (OSError, subprocess.SubprocessError):
                     pass
         ckpt_ms = int((time.monotonic() - t2) * 1000)
         serial_ckpt_raw = ck_out or b""
@@ -2682,7 +2724,8 @@ def _record_qemu_tcg_capture_impl(
         "cold_verdict": cold_judge["verdict"],
         "cold_error_code": cold_judge.get("error_code"),
         "cold_repeat_identical": (
-            cold_judge["verdict"] == repeat_judge["verdict"]
+            serial_cold_text == serial_repeat_text
+            and cold_judge["verdict"] == repeat_judge["verdict"]
             and cold_judge.get("error_code") == repeat_judge.get("error_code")
             and cold_judge.get("stages_passed") == repeat_judge.get("stages_passed")
         ),
@@ -2745,7 +2788,7 @@ def main(argv: list[str] | None = None) -> int:
     p_qc.add_argument("--efi", type=Path, required=True)
     p_qc.add_argument("--out", type=Path, required=True)
     p_qc.add_argument("--attempt", required=True)
-    p_qc.add_argument("--tree", default="0" * 40)
+    p_qc.add_argument("--tree", required=True)
     p_qc.add_argument("--run-id", default="lab06-capture")
     p_qc.add_argument("--seed", type=int, default=77)
     p_qc.add_argument("--fault-policy", default="none")
@@ -2947,6 +2990,31 @@ def _run_self_test() -> int:
                 self.assertEqual(record_qemu_tcg_capture(td_p / "c7", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", seed=True)["error_code"], "InvalidSeed")  # type: ignore[arg-type]
                 self.assertEqual(record_qemu_tcg_capture(td_p / "c8", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", fault_policy="none\ninj=1")["error_code"], "InvalidFaultPolicy")
                 self.assertEqual(record_qemu_tcg_capture(td_p / "c9", "x86_64", efi, "att-1", candidate_tree="a" * 40, run_id="run-st", clearance="Root")["error_code"], "InvalidClearance")
+                self.assertEqual(record_qemu_tcg_capture(td_p / "c10", "x86_64", efi, "att-1", candidate_tree="0" * 40, run_id="run-st")["error_code"], "InvalidCandidateTree")
+
+            # serial_text strips ANSI CSI only before FOS_BOOT:, preserving non-marker lines verbatim.
+            st_out = serial_text(b"\x1b[31mplain\x1b[0m\n\x1b[31mFOS_BOOT:loader arch=x86_64 attempt=a1 ok\n")
+            self.assertEqual(st_out.split("\n")[0], "\x1b[31mplain\x1b[0m")
+            self.assertEqual(st_out.split("\n")[1], "FOS_BOOT:loader arch=x86_64 attempt=a1 ok")
+
+            # Prefix-padded FOS_BOOT:... ok after a failed stage must reject with SuccessAfterFailure.
+            bad_post_fail = (
+                "FOS_BOOT:loader arch=x86_64 attempt=a1 fail\n"
+                "junk FOS_BOOT:handoff arch=x86_64 attempt=a1 ok\n"
+            )
+            self.assertEqual(parse_and_judge_markers(bad_post_fail, "x86_64", "a1")["error_code"], "SuccessAfterFailure")
+
+            # _drain_fd_nonblocking respects max_bytes cap cleanly.
+            r_fd, w_fd = os.pipe()
+            try:
+                os.write(w_fd, b"X" * 1024)
+                os.close(w_fd)
+                w_fd = -1
+                self.assertEqual(len(_drain_fd_nonblocking(r_fd, max_bytes=128)), 128)
+            finally:
+                os.close(r_fd)
+                if w_fd >= 0:
+                    os.close(w_fd)
 
             # serialize_permitted_inputs positive + framing-injection & bool seed negative controls.
             txt, head = serialize_permitted_inputs("x86_64", "att-1", 77, [("boot_cfg", "attempt=att-1")])

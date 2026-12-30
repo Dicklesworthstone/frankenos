@@ -662,38 +662,51 @@ def build_from_export(selection: list[str], scratch: Path, run: str) -> tuple[di
         waiting[role] = pool.submit(offload_build, role, compiler, env, scratch, overlay)
     pool.shutdown()
 
+    hard_error: Exception | None = None
+    unavailable_error: BuildUnavailable | None = None
     for role, (target, compiler) in commands.items():
         spec = REQUIRED_PRODUCER_ROLES[role]
         directory = scratch / role
-        rc, log, ended = waiting[role].result()
-        if ended["end"] in gate.OFFLOAD_UNCONFIRMED:
-            raise BuildUnavailable(f"{role} {ended['end']} {ended['attempt']}")
-        if (rc in (102, 103, 120, 124) or not gate.settled(rc, ended, log)
-                or not gate.matching_overlay(overlay)):
-            reason = re.search(r"\bRCH-[A-Z][0-9]{3}\b", log)
-            raise BuildUnavailable(f"{role} {reason[0] if reason else 'no remote confirmation'}")
-        gate.require(rc == 0, f"{role} remote build exited {rc}")
-        if not gate.verify_source(log, compiler, files):
-            raise BuildUnavailable(f"{role} missing source receipt")
-        source = strict_json(re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)[1])
-        job = source["build_id"]
-        gate.require(isinstance(job, str) and re.fullmatch(r"[1-9][0-9]*", job) and job not in builds,
-                     f"{role} missing or reused build identity")
-        builds.add(job)
-        overlays = re.findall(r"(?m)^\[RCH\] clean-overlay receipt: base=([0-9a-f]{40}) "
-                              r"overlay-fingerprint=([0-9a-f]{64}) tree=([0-9a-f]{40})$", log)
-        gate.require(len(overlays) == 1 and overlays[0][0] == base
-                     and overlays[0][2] == gate.git("rev-parse", f"{base}^{{tree}}"),
-                     f"{role} mismatched clean overlay")
-        path = _cargo_product(role, target, log, directory)
-        products[role] = path
-        observations[role] = dict(
-            role=role, producer_kind="rch_clean_overlay_receipt", tree=tree, arch=spec["arch"],
-            attempt=f"{run}-{job}", tool="rch:" + gate.shell_join(compiler[compiler.index("--") + 1:]),
-            features=list(spec["expected_features"]), executable_sha256=sha256_file(path), rch_tree_sha256=tree,
-            rch_base_commit=base, rch_overlay_fingerprint=overlays[0][1], rch_worker=source["worker_id"],
-            rch_job_id=job, source_receipt_sha256=source["receipt_root"],
-        )
+        try:
+            rc, log, ended = waiting[role].result()
+            if ended["end"] in gate.OFFLOAD_UNCONFIRMED:
+                raise BuildUnavailable(f"{role} {ended['end']} {ended['attempt']}")
+            if (rc in (102, 103, 120, 124) or not gate.settled(rc, ended, log)
+                    or not gate.matching_overlay(overlay)):
+                reason = re.search(r"\bRCH-[A-Z][0-9]{3}\b", log)
+                raise BuildUnavailable(f"{role} {reason[0] if reason else 'no remote confirmation'}")
+            gate.require(rc == 0, f"{role} remote build exited {rc}")
+            if not gate.verify_source(log, compiler, files):
+                raise BuildUnavailable(f"{role} missing source receipt")
+            source = strict_json(re.search(r"(?m)^\[RCH\] source content receipt: (.+)$", log)[1])
+            job = source["build_id"]
+            gate.require(isinstance(job, str) and re.fullmatch(r"[1-9][0-9]*", job) and job not in builds,
+                         f"{role} missing or reused build identity")
+            builds.add(job)
+            overlays = re.findall(r"(?m)^\[RCH\] clean-overlay receipt: base=([0-9a-f]{40}) "
+                                  r"overlay-fingerprint=([0-9a-f]{64}) tree=([0-9a-f]{40})$", log)
+            gate.require(len(overlays) == 1 and overlays[0][0] == base
+                         and overlays[0][2] == gate.git("rev-parse", f"{base}^{{tree}}"),
+                         f"{role} mismatched clean overlay")
+            path = _cargo_product(role, target, log, directory)
+            products[role] = path
+            observations[role] = dict(
+                role=role, producer_kind="rch_clean_overlay_receipt", tree=tree, arch=spec["arch"],
+                attempt=f"{run}-{job}", tool="rch:" + gate.shell_join(compiler[compiler.index("--") + 1:]),
+                features=list(spec["expected_features"]), executable_sha256=sha256_file(path), rch_tree_sha256=tree,
+                rch_base_commit=base, rch_overlay_fingerprint=overlays[0][1], rch_worker=source["worker_id"],
+                rch_job_id=job, source_receipt_sha256=source["receipt_root"],
+            )
+        except BuildUnavailable as exc:
+            if unavailable_error is None:
+                unavailable_error = exc
+        except Exception as exc:
+            if hard_error is None:
+                hard_error = exc
+    if hard_error is not None:
+        raise hard_error
+    if unavailable_error is not None:
+        raise unavailable_error
     return observations, products
 
 
@@ -1614,8 +1627,17 @@ def publish_kept_run(root: Path, sources: dict[str, Path], *, run: str, tree: st
                 copy.chmod(0o700 if name == "fos-lab" else 0o600)
                 with copy.open("rb") as stream:
                     os.fsync(stream.fileno())
+            existing_max_ns = 0
+            for prev in kept_runs(root):
+                try:
+                    prev_ns = strict_json((prev / "index.json").read_text(encoding="utf-8"))["published_ns"]
+                    if type(prev_ns) is int and prev_ns > existing_max_ns:
+                        existing_max_ns = prev_ns
+                except (OSError, ValueError, KeyError, TypeError, RecursionError):
+                    pass
+            published_ns = max(time.time_ns(), existing_max_ns + 1)
             index = json.dumps({"schema": KEPT_SCHEMA, "run": run, "tree": tree, "files": files,
-                                "published_ns": time.time_ns()}, sort_keys=True, indent=1, allow_nan=False) + "\n"
+                                "published_ns": published_ns}, sort_keys=True, indent=1, allow_nan=False) + "\n"
             with (partial / "index.json").open("x", encoding="utf-8") as stream:
                 stream.write(index)
                 stream.flush()
@@ -1639,8 +1661,10 @@ def publish_kept_run(root: Path, sources: dict[str, Path], *, run: str, tree: st
                 os.rename(kept, retired)
                 shutil.rmtree(retired)
             raise exc if isinstance(exc, KeepRefused) else KeepRefused(str(exc)) from exc
-        # Only now may an older one go.
+        # Only now may an older one go, and never the run we just published.
         for old in kept_runs(root)[KEPT_SETS:]:
+            if old == kept:
+                continue
             retired = root / f".retired-{old.name}"
             os.rename(old, retired)
             shutil.rmtree(retired)
@@ -1688,11 +1712,24 @@ def judge_kept_run(
     def problem(code: str, where: str, detail: str = "", to: list[dict[str, str]] = problems) -> None:
         to.append({"code": code, "where": where, "detail": lab06.scrub_public_text(detail, max_len=160)})
 
-    try:
-        result = reconcile_events_jsonl(kept / "events.jsonl", expected_run=run, expected_tree=tree)
-    except OSError as exc:
-        problem("KEPT_FILE_CHANGED", "events.jsonl", str(exc))
+    kept_resolved = kept.resolve()
+
+    def is_safe_regular(path: Path) -> bool:
+        try:
+            return not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(kept_resolved)
+        except OSError:
+            return False
+
+    events_file = kept / "events.jsonl"
+    if not is_safe_regular(events_file):
+        problem("KEPT_FILE_IRREGULAR", "events.jsonl", "events.jsonl is not a regular file inside kept run")
         result = reconcile_events_bytes(b"", expected_run=run, expected_tree=tree)
+    else:
+        try:
+            result = reconcile_events_jsonl(events_file, expected_run=run, expected_tree=tree)
+        except OSError as exc:
+            problem("KEPT_FILE_CHANGED", "events.jsonl", str(exc))
+            result = reconcile_events_bytes(b"", expected_run=run, expected_tree=tree)
 
     if index and not same_json([index.get("run"), index.get("tree")], [run, tree]):
         problem("KEPT_FOREIGN_RUN", "index.json", f"of run {index.get('run')}")
@@ -1705,23 +1742,27 @@ def judge_kept_run(
                   **{role: kept / name for role, name in SCRIPT_ROLES.items()}}
     bound = receipt is not None and not problems
     producers: dict[str, str] = {}
-    try:
-        manifest = strict_json((kept / "producer.json").read_text(encoding="utf-8"))
-        if not isinstance(manifest, dict) or not isinstance(manifest.get("records"), list):
-            raise ValueError("producer manifest missing records list")
-        records = manifest["records"]
-        observed = {r["role"]: r for r in records if isinstance(r, dict) and isinstance(r.get("role"), str)} if bound else None
-        audit = verify_producer_manifest(manifest, role_paths, expected_tree=tree, observed=observed)
-        producers = {r["role"]: r["executable_sha256"] for r in records
-                     if isinstance(r, dict) and isinstance(r.get("role"), str)
-                     and r["role"] in REQUIRED_PRODUCER_ROLES and is_nonzero_hex64(r.get("executable_sha256"))}
-        if not same_json(manifest.get("run_id"), run):
-            problem("KEPT_FOREIGN_PRODUCER", "producer.json", f"of run {manifest.get('run_id')}")
-        for bad in audit["mismatched_artifacts"]:
-            if bound or bad["error_code"] != "PRODUCER_OBSERVATION_MISSING":
-                problem(bad["error_code"], bad["role"], bad["detail"])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
-        problem("PRODUCER_MANIFEST_UNREADABLE", "producer.json", str(exc))
+    producer_file = kept / "producer.json"
+    if not is_safe_regular(producer_file):
+        problem("KEPT_FILE_IRREGULAR", "producer.json", "producer.json is not a regular file inside kept run")
+    else:
+        try:
+            manifest = strict_json(producer_file.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("records"), list):
+                raise ValueError("producer manifest missing records list")
+            records = manifest["records"]
+            observed = {r["role"]: r for r in records if isinstance(r, dict) and isinstance(r.get("role"), str)} if bound else None
+            audit = verify_producer_manifest(manifest, role_paths, expected_tree=tree, observed=observed)
+            producers = {r["role"]: r["executable_sha256"] for r in records
+                         if isinstance(r, dict) and isinstance(r.get("role"), str)
+                         and r["role"] in REQUIRED_PRODUCER_ROLES and is_nonzero_hex64(r.get("executable_sha256"))}
+            if not same_json(manifest.get("run_id"), run):
+                problem("KEPT_FOREIGN_PRODUCER", "producer.json", f"of run {manifest.get('run_id')}")
+            for bad in audit["mismatched_artifacts"]:
+                if bound or bad["error_code"] != "PRODUCER_OBSERVATION_MISSING":
+                    problem(bad["error_code"], bad["role"], bad["detail"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            problem("PRODUCER_MANIFEST_UNREADABLE", "producer.json", str(exc))
 
     # Each row about a capture, against the capture.
     rows = {
@@ -1735,11 +1776,17 @@ def judge_kept_run(
             where, row = f"{arch}/{name}", rows.get((arch, f"lab05-{arch}-{case}"), {})
             need = required_of_case(arch, f"lab05-{arch}-{case}", str(run), str(tree))
             guest = kept / where / "guest.efi"
+            cap_manifest = kept / where / "capture_manifest.txt"
+            orig_manifest = kept / arch / "orig_fault" / "capture_manifest.txt"
+            pin_path = guests[f"{arch}-{role}"]
+            if not all(is_safe_regular(p) for p in (guest, cap_manifest, orig_manifest, pin_path)):
+                problem("KEPT_FILE_IRREGULAR", where, "capture file is not a regular file inside kept run")
+                continue
             try:
                 said = read_manifest(kept / where)
-                said["manifest_sha256"] = sha256_file(kept / where / "capture_manifest.txt")
-                original = sha256_file(kept / arch / "orig_fault" / "capture_manifest.txt")
-                pin = sha256_file(guests[f"{arch}-{role}"])
+                said["manifest_sha256"] = sha256_file(cap_manifest)
+                original = sha256_file(orig_manifest)
+                pin = sha256_file(pin_path)
                 if sha256_file(guest) != pin:
                     problem("KEPT_CAPTURE_FOREIGN", where, "another guest than the other captures of its role")
             except (OSError, ValueError) as exc:
@@ -1868,6 +1915,20 @@ def public_report(rec: dict[str, Any], *, run: str | None, tree: str | None) -> 
     for option, value, valid in (("--expected-run", run, run is not None and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", run)),
                                  ("--expected-tree", tree, is_nonzero_hex40(tree))):
         replay += [option, value] if valid else []
+    handled_keys = {
+        "contradicted_rows", "unproven_rows", "binding_problems",
+        "foreign_run_rows", "foreign_tree_rows", "unexpected_or_duplicate_cases",
+        "passed_cases", "failed_cases", "did_not_run_cases", "missing_expected_cases",
+        "first_recording_error", "first_failed_case", "counts",
+        "contradicted_rows_count", "unproven_rows_count", "binding_problems_count",
+    }
+    for k, v in list(report.items()):
+        if k in handled_keys:
+            continue
+        if isinstance(v, list):
+            report[k] = _scrub_nested(v[:listed])
+        elif isinstance(v, (str, dict)):
+            report[k] = _scrub_nested(v)
     report.update(run=_scrub_nested(run), tree=_scrub_nested(tree), counts=counts,
                   first_divergence=_scrub_nested(first), replay_cmd=" ".join(replay))
     return report
@@ -2661,6 +2722,7 @@ def run_arch_drill(
         extra_check=lambda p: (
             p.get("simulated_regression_extracted") is False
             and p.get("replay_gap") == "physical_smp_concurrency_unmodeled_in_single_vcpu_lab"
+            and is_nonzero_hex64(p.get("original_manifest_sha256"))
             and p.get("original_manifest_sha256") == p.get("minimized_manifest_sha256")
         ),
         needs_min_manifest=True,
@@ -4407,7 +4469,12 @@ class StandInGuests:
         both = {k: whole[k] for k in ("status", "evidence_class", "arch", "candidate_tree", "violated_transition",
                                       "checkpoint_icount", "reproduced_twice", "checkpoint_reproduced", "replay_gap")}
         if whole["replay_gap"]:
-            return 0, {**both, "simulated_regression_extracted": False}
+            return 0, {
+                **both,
+                "simulated_regression_extracted": False,
+                "original_manifest_sha256": whole["manifest_sha256"],
+                "minimized_manifest_sha256": whole["manifest_sha256"],
+            }
         return 0, {**both, "simulated_regression_extracted": True, "original_input_count": whole["inputs_count"],
                    "minimized_input_count": small["inputs_count"], "original_manifest_sha256": whole["manifest_sha256"],
                    "minimized_manifest_sha256": small["manifest_sha256"]}
@@ -5049,6 +5116,44 @@ class Lab05KeptEvidenceTests(unittest.TestCase):
         self.assertFalse((root.parent / "escape.txt").exists())
         self.assertEqual(sorted(p.name for p in root.iterdir()), before)
         usable(*newest)
+
+        # Backward wall-clock jump must never cause publish_kept_run to delete the newly published set.
+        with mock.patch.object(time, "time_ns", return_value=1):
+            back_kept, back_rcpt = publish_kept_run(
+                root, self.drill["sources"], run="lab05-qemu-backclock", tree=self.drill["tree"]
+            )
+        self.assertTrue(back_kept.is_dir())
+        usable(back_kept, back_rcpt)
+
+        # Non-regular symlink for events.jsonl / producer.json in kept run must be refused cleanly.
+        sym_kept, sym_rcpt = self.keep()
+        (sym_kept / "events.jsonl").unlink()
+        (sym_kept / "events.jsonl").symlink_to("/etc/hosts")
+        sym_judged = self.read(sym_kept, sym_rcpt)
+        self.assertEqual(sym_judged["status"], "failed")
+        self.assertTrue(
+            any(p["code"] == "KEPT_FILE_IRREGULAR" and p["where"] == "events.jsonl"
+                for p in sym_judged["binding_problems"]),
+            sym_judged["binding_problems"],
+        )
+
+        # public_report scrubs arbitrary extra string/list fields so secrets/paths never escape.
+        pub = public_report(
+            {
+                "records": [],
+                "contradicted_rows": [],
+                "unproven_rows": [],
+                "binding_problems": [],
+                "first_recording_error": None,
+                "first_failed_case": None,
+                "missing_expected_cases": [],
+                "extra_secret": "CANARY_SECRET_12345 /Users/private/secret.pem",
+            },
+            run="run-1",
+            tree=self.drill["tree"],
+        )
+        self.assertNotIn("CANARY_SECRET_12345", pub["extra_secret"])
+        self.assertNotIn("/Users/private", pub["extra_secret"])
 
     def drive(self, tmp: Path, *more: Any) -> tuple[int, dict[str, Any], Path]:
         """The driver's main function with stand-in products and guests."""
