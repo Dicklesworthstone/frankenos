@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -270,6 +271,42 @@ def _contains_canary(obj: object, canary: str) -> bool:
     return False
 
 
+def _text_contains_canary(raw: bytes | str | None, canary: str) -> bool:
+    if not canary or not raw:
+        return False
+    if isinstance(raw, bytes):
+        if canary.encode() in raw:
+            return True
+        text = raw.decode("utf-8", errors="replace")
+    else:
+        text = raw
+        if canary in text:
+            return True
+    if "\\" in text:
+        try:
+            if _contains_canary(json.loads(text), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in text.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in text or "\\/" in text:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                text.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def make_scratch_dir() -> Path:
     raw = os.environ.get("BIG_SCRATCH", "").strip()
     root_res = ROOT.resolve()
@@ -424,6 +461,7 @@ def run_e2e(*, run_tlc: bool = False) -> int:
         env = os.environ.copy()
         env["FOS_LAB10_G1_CANARY"] = canary
         t0 = time.monotonic()
+        timed_out = False
         try:
             proc = subprocess.run(
                 [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
@@ -435,10 +473,15 @@ def run_e2e(*, run_tlc: bool = False) -> int:
             )
             rc_obs: int | None = proc.returncode
             stdout_b, stderr_b = proc.stdout, proc.stderr
-        except (subprocess.TimeoutExpired, OSError) as exc:
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            rc_obs = 124
+            stdout_b = _to_bytes(exc.stdout)
+            stderr_b = _to_bytes(exc.stderr)
+        except OSError:
             rc_obs = None
-            stdout_b = _to_bytes(getattr(exc, "stdout", None))
-            stderr_b = _to_bytes(getattr(exc, "stderr", None))
+            stdout_b = b""
+            stderr_b = b""
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         payload: dict[str, Any] | None = None
         try:
@@ -448,8 +491,8 @@ def run_e2e(*, run_tlc: bool = False) -> int:
         except (ValueError, UnicodeDecodeError, RecursionError):
             payload = None
         leaked = (
-            canary.encode() in stdout_b
-            or canary.encode() in stderr_b
+            _text_contains_canary(stdout_b, canary)
+            or _text_contains_canary(stderr_b, canary)
             or (payload is not None and _contains_canary(payload, canary))
         )
 
@@ -457,9 +500,12 @@ def run_e2e(*, run_tlc: bool = False) -> int:
         if leaked:
             any_failed = True
             divergence = "canary leaked"
+        elif timed_out:
+            any_failed = True
+            divergence = "checker timed out"
         elif rc_obs is None:
             any_unavailable = True
-            divergence = "checker unavailable or timed out"
+            divergence = "checker unavailable"
         elif rc_obs != expected_exit:
             any_failed = True
             divergence = f"exit expected {expected_exit}, observed {rc_obs}"
@@ -480,8 +526,8 @@ def run_e2e(*, run_tlc: bool = False) -> int:
             "expected": {"exit": expected_exit},
             "observed": {
                 "exit": rc_obs,
-                "status": "did-not-run" if rc_obs is None else (payload.get("status") if payload else None),
-                "violated_invariant": payload.get("violated_invariant") if payload else None,
+                "status": None if leaked else ("did-not-run" if rc_obs is None else (payload.get("status") if payload else None)),
+                "violated_invariant": None if leaked else (payload.get("violated_invariant") if payload else None),
             },
             "first_divergence": divergence,
             "leaked_canary": leaked,
@@ -648,7 +694,20 @@ class Lab10G1UnitTests(unittest.TestCase):
         escaped = json.dumps({"msg": "\\u0043ANARY_LAB10_G1_deadbeef"}).replace("\\\\u0043", "\\u0043")
         self.assertNotIn(tok, escaped)
         self.assertTrue(_contains_canary(_strict_json_loads(escaped), tok))
+        self.assertTrue(_text_contains_canary(b"stderr: \\u0043ANARY_LAB10_G1_deadbeef", tok))
         self.assertFalse(_contains_canary({"msg": "clean"}, tok))
+        # Timed-out checker subprocess must fail (exit 1), never downgrade to did-not-run (exit 2).
+        import io
+        buf = io.StringIO()
+        with (
+            mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["x"], 1)),
+            mock.patch.object(lab10_g1, "probe_external_tools", return_value={"external_lean_lane": "did-not-run"}),
+            mock.patch.object(sys, "stdout", buf),
+        ):
+            rc_timeout = run_e2e(run_tlc=False)
+        self.assertEqual(rc_timeout, 1)
+        rep_timeout = json.loads(buf.getvalue())
+        self.assertEqual(rep_timeout["status"], "failed")
         # validate_case rejects bool-as-int, float-as-int, stringified/non-numeric counts, and non-list traces.
         common = {
             "evidence_class": "FixtureReadiness",

@@ -337,24 +337,40 @@ def reconcile_events(expected_cases: tuple[str, ...], events: list[dict[str, obj
     failed: list[str] = []
     unrun_explicit: list[str] = []
 
+    if not expected_cases:
+        failed.append("<empty-expected-inventory>")
+    elif len(expected_set) != len(expected_cases):
+        failed.append("<duplicate-expected-inventory>")
+
     for ev in events:
-        cid = str(ev.get("case", ""))
+        if not isinstance(ev, dict):
+            failed.append("<malformed-event>")
+            continue
+        raw_cid = ev.get("case")
+        if not isinstance(raw_cid, str) or not raw_cid:
+            failed.append("<missing-case-id>")
+            continue
+        cid = raw_cid
         counts[cid] += 1
+        state = ev.get("state")
         if counts[cid] > 1:
             duplicates.append(cid)
+            if state != "passed" and state not in ("unrun", "did-not-run"):
+                failed.append(cid)
             continue
         if cid not in expected_set:
             foreign.append(cid)
             continue
-        state = ev.get("state")
-        if ev.get("leaked_canary") is True:
+        leaked_bad = "leaked_canary" in ev and ev["leaked_canary"] is not False
+        has_div = ev.get("first_divergence") is not None
+        if leaked_bad or (state == "passed" and has_div):
             failed.append(cid)
         elif state == "passed":
             passed.append(cid)
-        elif state == "failed":
-            failed.append(cid)
-        else:
+        elif state in ("unrun", "did-not-run"):
             unrun_explicit.append(cid)
+        else:
+            failed.append(cid)
 
     seen_expected = {c for c in counts if c in expected_set}
     missing = [c for c in expected_cases if c not in seen_expected]
@@ -696,6 +712,17 @@ def run_unit_cases(
             {"case": "z", "state": "passed"},
         ],
     )
+    rec_malformed = reconcile_events(
+        frozen,
+        [
+            "not-a-dict",  # type: ignore[list-item]
+            {"case": ["x"], "state": "passed"},
+            {"case": "x", "state": "bogus"},
+            {"case": "y", "state": "passed", "leaked_canary": "no"},
+            {"case": "z", "state": "passed", "first_divergence": "bad"},
+        ],
+    )
+    rec_empty_inv = reconcile_events((), [])
     dup_json_rejected = False
     try:
         _strict_json_loads('{"status":"passed","status":"failed"}')
@@ -712,6 +739,11 @@ def run_unit_cases(
         "duplicate_caught": rec_dup["duplicates"] == ["x"],
         "foreign_caught": rec_foreign["foreign"] == ["rogue"],
         "leaked_canary_counted_failed": rec_leaked["passed"] == 2 and rec_leaked["failed"] == 1,
+        "malformed_bad_state_nonbool_leak_and_div_failed": (
+            rec_malformed["passed"] == 0
+            and rec_malformed["failed"] == 5
+            and rec_empty_inv["failed"] >= 1
+        ),
         "dup_json_rejected": dup_json_rejected,
         "nan_json_rejected": nan_json_rejected,
         "bool_and_float_not_int": (not _eq_int(False, 0)) and (not _eq_int(0.0, 0)),
@@ -968,6 +1000,23 @@ def main() -> int:
                 )
             )
             return 2
+
+    if args.events is not None and args.events.is_symlink():
+        print(
+            json.dumps(
+                {
+                    "run": run_id,
+                    "tree": tree,
+                    "status": "failed",
+                    "reason": "refusing symlink events path",
+                    "qualifies_frm10_qemu_pci_and_msix": False,
+                    "qualifies_arm_gicv3_its_msix": False,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 1
 
     scratch = safe_scratch_base() / f"{run_id}-{uuid.uuid4().hex[:8]}"
     scratch.mkdir(parents=True, exist_ok=True)
@@ -1446,15 +1495,17 @@ def main() -> int:
                 )
             )
 
+    canary_leaked = any(bool(ev.get("leaked_canary")) for ev in events)
     with events_path.open("w", encoding="utf-8") as fh:
         for ev in events:
-            line = json.dumps(ev, sort_keys=True)
+            line = json.dumps(ev, sort_keys=True, allow_nan=False)
             if canary in line:
-                raise RuntimeError("canary secret leaked into events.jsonl")
+                canary_leaked = True
+                line = json.dumps(_redact_canary(ev, canary), sort_keys=True, allow_nan=False)
             fh.write(line + "\n")
 
     rec = reconcile_events(active_cases, events)
-    has_failure = bool(rec["failed"] or rec["duplicates"] or rec["foreign"] or any(ev.get("leaked_canary") for ev in events))
+    has_failure = bool(rec["failed"] or rec["duplicates"] or rec["foreign"] or canary_leaked)
     has_unrun = bool(rec["unrun"])
     status = "failed" if has_failure else ("did-not-run" if has_unrun else "passed")
 
@@ -1476,6 +1527,7 @@ def main() -> int:
         "foreign": rec["foreign"],
         "failed_cases": rec["failed_cases"],
         "missing_cases": rec["missing_cases"],
+        "leaked_canary": canary_leaked,
         "qualifies_frm10_qemu_pci_and_msix": (status == "passed" and not args.unit),
         "qualifies_arm_gicv3_its_msix": False,
         "replay_cmd": (
@@ -1484,9 +1536,15 @@ def main() -> int:
             else f"{replay_base} --x86-efi {args.x86_efi} --arm-efi {args.arm_efi} --timeout {args.timeout}"
         ),
     }
-    summary_text = json.dumps(summary, indent=2, sort_keys=True)
+    summary_text = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False)
     if canary in summary_text:
-        raise RuntimeError("canary secret leaked into summary output")
+        redacted_summary = _redact_canary(summary, canary)
+        assert isinstance(redacted_summary, dict)
+        redacted_summary["status"] = "failed"
+        redacted_summary["leaked_canary"] = True
+        redacted_summary["qualifies_frm10_qemu_pci_and_msix"] = False
+        has_failure = True
+        summary_text = json.dumps(redacted_summary, indent=2, sort_keys=True, allow_nan=False)
     (scratch / "summary.json").write_text(summary_text + "\n", encoding="utf-8")
     print(summary_text)
     return 1 if has_failure else (2 if has_unrun else 0)

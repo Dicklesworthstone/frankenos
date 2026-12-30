@@ -543,7 +543,11 @@ def reconcile_events(expected_cases: tuple[str, ...], events: list[dict[str, obj
         if cid not in expected_set:
             foreign.append(cid)
             continue
-        if state == "passed":
+        leaked_bad = "leaked_canary" in ev and ev["leaked_canary"] is not False
+        has_div = ev.get("first_divergence") is not None
+        if leaked_bad or (state == "passed" and has_div):
+            failed.append(cid)
+        elif state == "passed":
             passed.append(cid)
         elif state in ("unrun", "did-not-run"):
             unrun_explicit.append(cid)
@@ -991,6 +995,9 @@ def run_unit_cases(
     )
     rec_empty = reconcile_events((), [])
     rec_bad_state = reconcile_events(("a",), [{"case": "a", "state": "bogus"}])
+    rec_leaked_pass = reconcile_events(("a",), [{"case": "a", "state": "passed", "leaked_canary": True}])
+    rec_nonbool_leak = reconcile_events(("a",), [{"case": "a", "state": "passed", "leaked_canary": "no"}])
+    rec_div_pass = reconcile_events(("a",), [{"case": "a", "state": "passed", "first_divergence": "bad"}])
     leaked_probe = make_event(
         run_id=run_id,
         attempt="probe",
@@ -1028,6 +1035,12 @@ def run_unit_cases(
         "foreign_caught": rec_foreign["foreign"] == ["bogus"],
         "empty_inventory_failed": rec_empty["failed"] >= 1,
         "unknown_state_failed_not_unrun": rec_bad_state["failed"] == 1 and rec_bad_state["unrun"] == 0,
+        "leaked_and_contradictory_pass_rejected": (
+            rec_leaked_pass["failed"] == 1
+            and rec_leaked_pass["passed"] == 0
+            and rec_nonbool_leak["failed"] == 1
+            and rec_div_pass["failed"] == 1
+        ),
         "stack_depth_zero_and_bool_rejected": (
             not stack_depth_within_budget(0, frame_evidence.STACK_BUDGET)
             and not stack_depth_within_budget(True, frame_evidence.STACK_BUDGET)

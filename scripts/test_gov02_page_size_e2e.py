@@ -175,6 +175,8 @@ def _run_lint_exec(
     *,
     crates_root: Path | None = None,
 ) -> tuple[int | None, str, str, dict[str, object] | None, str]:
+    if json_out.is_symlink():
+        return 1, "", "refusing symlink json_out", None, ""
     if json_out.exists():
         json_out.unlink()
     cmd = [
@@ -192,12 +194,12 @@ def _run_lint_exec(
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return None, out, (err + f"\nlint timed out after {exc.timeout}s").strip(), None, ""
+        return 124, out, (err + f"\nlint timed out after {exc.timeout}s").strip(), None, ""
     except OSError as exc:
         return None, "", f"failed to invoke registry-check: {exc}", None, ""
     report: dict[str, object] | None = None
     raw_json = ""
-    if json_out.is_file():
+    if json_out.is_file() and not json_out.is_symlink():
         try:
             raw_json = json_out.read_text(encoding="utf-8")
             report = _loads_strict_dict(raw_json)
@@ -279,26 +281,54 @@ def reconcile_events(
     planned: tuple[str, ...],
     events: list[dict[str, object]],
 ) -> dict[str, object]:
-    counts = Counter(str(ev["case_id"]) for ev in events)
     planned_counts = Counter(planned)
     planned_duplicates = sorted(cid for cid, c in planned_counts.items() if c > 1)
     planned_set = set(planned)
+    counts: Counter[str] = Counter()
+    malformed = 0
+    foreign_extra: list[str] = []
+    valid_events: list[tuple[str, dict[str, object]]] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            malformed += 1
+            foreign_extra.append(f"<non-dict:{type(ev).__name__}>")
+            continue
+        cid = ev.get("case_id")
+        if not isinstance(cid, str) or not cid:
+            malformed += 1
+            foreign_extra.append(f"<bad-case-id:{cid!r}>")
+            continue
+        counts[cid] += 1
+        valid_events.append((cid, ev))
     duplicates = sorted(cid for cid, c in counts.items() if c > 1)
-    foreign = sorted(cid for cid in counts if cid not in planned_set)
+    foreign = sorted([cid for cid in counts if cid not in planned_set] + foreign_extra)
     missing = [cid for cid in planned if cid not in counts]
     valid_statuses = ("pass", "fail", "did-not-run")
-    invalid_status = [
-        str(ev.get("case_id"))
-        for ev in events
-        if ev.get("case_id") in planned_set and ev.get("status") not in valid_statuses
-    ]
-    passed = sum(1 for ev in events if ev.get("status") == "pass" and ev.get("case_id") in planned_set)
-    failed = sum(1 for ev in events if ev.get("status") == "fail" and ev.get("case_id") in planned_set)
-    failed += len(invalid_status)
-    unrun = sum(1 for ev in events if ev.get("status") == "did-not-run" and ev.get("case_id") in planned_set)
-    unrun += len(missing)
+    passed = 0
+    failed = malformed
+    unrun = len(missing)
+    invalid_status: list[str] = []
+    contradictory: list[str] = []
+    for cid, ev in valid_events:
+        if cid not in planned_set:
+            continue
+        st = ev.get("status")
+        leaked_bad = "leaked_canary" in ev and ev["leaked_canary"] is not False
+        has_div = ev.get("first_divergence") is not None
+        if st not in valid_statuses:
+            invalid_status.append(cid)
+            failed += 1
+        elif leaked_bad or (st == "pass" and has_div):
+            contradictory.append(cid)
+            failed += 1
+        elif st == "pass":
+            passed += 1
+        elif st == "fail":
+            failed += 1
+        else:
+            unrun += 1
     first_div = next(
-        (str(ev["first_divergence"]) for ev in events if ev.get("first_divergence")),
+        (str(ev["first_divergence"]) for _, ev in valid_events if ev.get("first_divergence")),
         None,
     )
     if planned_duplicates:
@@ -309,6 +339,8 @@ def reconcile_events(
         first_div = first_div or f"foreign cases: {foreign}"
     if invalid_status:
         first_div = first_div or f"invalid event status for cases: {invalid_status}"
+    if contradictory:
+        first_div = first_div or f"contradictory pass/canary rows: {contradictory}"
     if missing:
         first_div = first_div or f"missing cases: {missing}"
     if failed > 0 or duplicates or foreign or planned_duplicates:
@@ -972,6 +1004,35 @@ class SelfTests(unittest.TestCase):
             self.assertEqual(rec["status"], "failed")
         # Planted negative: duplicate planned case IDs must fail closed.
         self.assertEqual(reconcile_events(("a", "a"), [ev_ok])["exit_code"], 1)
+        # Planted negatives: non-dict event, unhashable case_id, contradictory first_divergence, leaked_canary.
+        self.assertEqual(reconcile_events(("a",), ["not-a-dict", ev_ok])["exit_code"], 1)  # type: ignore[list-item]
+        self.assertEqual(reconcile_events(("a",), [{"case_id": ["a"], "status": "pass"}])["exit_code"], 1)
+        self.assertEqual(
+            reconcile_events(("a",), [{"case_id": "a", "status": "pass", "first_divergence": "boom"}])["exit_code"],
+            1,
+        )
+        self.assertEqual(
+            reconcile_events(("a",), [{"case_id": "a", "status": "pass", "leaked_canary": True}])["exit_code"],
+            1,
+        )
+        # Lint runner: TimeoutExpired -> 124 (failed, never 2/did-not-run), OSError -> 2, symlink json_out -> 1.
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(dir=safe_scratch_base()) as td:
+            out_j = Path(td) / "lint.json"
+            with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["x"], 60)):
+                rc_t, _, _ = run_lint_cli(Path("/bin/true"), Path(td), out_j)
+            self.assertEqual(rc_t, 124)
+            with mock.patch.object(subprocess, "run", side_effect=OSError("missing")):
+                rc_o, _, _ = run_lint_cli(Path("/bin/true"), Path(td), out_j)
+            self.assertEqual(rc_o, 2)
+            real_j = Path(td) / "real.json"
+            real_j.write_text("{}", encoding="utf-8")
+            sym_j = Path(td) / "sym.json"
+            sym_j.symlink_to(real_j)
+            rc_s, diag_s, _ = run_lint_cli(Path("/bin/true"), Path(td), sym_j)
+            self.assertEqual(rc_s, 1)
+            self.assertIn("symlink", diag_s)
 
     def test_receipt_verifier_rejects_wrong_tree_coercion_null_provenance_and_bad_json(self) -> None:
         with tempfile.TemporaryDirectory(dir=safe_scratch_base()) as td:

@@ -517,20 +517,37 @@ def validate_mm_trace(
 def reconcile_events(expected: tuple[str, ...], rows: list[dict[str, object]]) -> dict[str, object]:
     expected_unique = len(set(expected)) == len(expected)
     expected_set = set(expected)
-    valid_rows = [r for r in rows if isinstance(r, dict)]
-    malformed = len(rows) - len(valid_rows)
-    counts = Counter(str(r.get("case", "")) for r in valid_rows)
+    valid_rows: list[tuple[str, dict[str, object]]] = []
+    malformed = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            malformed += 1
+            continue
+        cid = r.get("case")
+        if not isinstance(cid, str) or not cid:
+            malformed += 1
+            continue
+        valid_rows.append((cid, r))
+    counts = Counter(cid for cid, _ in valid_rows)
     duplicates = sorted(name for name, c in counts.items() if c > 1)
     foreign = sorted(name for name in counts if name not in expected_set)
     unrun = [name for name in expected if name not in counts] + [
-        str(r["case"]) for r in valid_rows if r.get("status") == "did-not-run" and r.get("case") in expected_set
+        cid for cid, r in valid_rows if r.get("status") == "did-not-run" and cid in expected_set
     ]
-    failed = [str(r.get("case", "<malformed>")) for r in valid_rows if r.get("status") not in ("passed", "did-not-run")]
+    failed: list[str] = []
+    passed: list[str] = []
+    for cid, r in valid_rows:
+        st = r.get("status")
+        leaked_bad = "leaked_canary" in r and r["leaked_canary"] is not False
+        has_div = r.get("first_divergence") is not None or r.get("first_mismatch") is not None
+        if st not in ("passed", "did-not-run") or leaked_bad or (st == "passed" and has_div):
+            failed.append(cid)
+        elif st == "passed" and cid in expected_set:
+            passed.append(cid)
     if malformed:
         failed.append(f"<malformed-rows:{malformed}>")
     if not expected_unique:
         failed.append("<duplicate-expected-inventory>")
-    passed = [str(r["case"]) for r in valid_rows if r.get("status") == "passed" and r.get("case") in expected_set]
     ok = (
         expected_unique
         and len(expected) > 0
@@ -2234,6 +2251,12 @@ class TestFrm04Harness(unittest.TestCase):
             strict_json_loads('{"status":"failed","status":"passed"}')
         with self.assertRaises(ValueError):
             strict_json_loads('{"leaks": NaN}')
+        # Reconciler fails closed on unhashable case, leaked_canary, and contradictory divergence.
+        self.assertFalse(reconcile_events(("a",), [{"case": ["a"], "status": "passed"}])["ok"])
+        self.assertFalse(reconcile_events(("a",), [{"case": "a", "status": "passed", "leaked_canary": True}])["ok"])
+        self.assertFalse(reconcile_events(("a",), [{"case": "a", "status": "passed", "leaked_canary": "no"}])["ok"])
+        self.assertFalse(reconcile_events(("a",), [{"case": "a", "status": "passed", "first_divergence": "bad"}])["ok"])
+        self.assertFalse(reconcile_events(("a",), [{"case": "a", "status": "passed", "first_mismatch": "bad"}])["ok"])
 
     def test_miri_output_parsers_reject_zero_passed_and_ignored(self) -> None:
         good = (
