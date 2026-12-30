@@ -171,6 +171,9 @@ G3_REQUIRED_INVARIANTS: tuple[str, ...] = tuple(
 ALLOWED_VERDICTS: frozenset[str] = frozenset({"passed", "failed", "did-not-run"})
 ALLOWED_EMBEDDINGS: frozenset[str] = frozenset({"Static", "Simulated", "Hosted", "Native", "Hardware", "ObservedLive"})
 HARDWARE_ELIGIBLE_EMBEDDINGS: frozenset[str] = frozenset({"Native", "Hardware", "ObservedLive"})
+HOSTED_ELIGIBLE_EMBEDDINGS: frozenset[str] = frozenset({"Hosted", "Native", "Hardware", "ObservedLive"})
+UEFI_GUEST_TARGETS: frozenset[str] = frozenset({"x86_64-unknown-uefi", "aarch64-unknown-uefi"})
+HOSTED_TARGETS: frozenset[str] = frozenset({"hosted-linux-x86_64"})
 DEFAULT_FIXTURE_HMAC_KEY_ID = "rel07-public-inventory-hmac-v2"
 
 
@@ -591,12 +594,27 @@ def evaluate_g3_qualification(
             clean_reason = raw_reason
         if embedding not in ALLOWED_EMBEDDINGS:
             add_violation("INVALID_EMBEDDING", row_label, f"unknown embedding {embedding!r}")
-        elif rkind == "criterion" and crit_spec[subj]["requires_hardware"] and verdict == "passed" and embedding not in HARDWARE_ELIGIBLE_EMBEDDINGS:
-            add_violation(
-                "INVALID_EMBEDDING_FOR_CLAIM",
-                row_label,
-                f"criterion {subj} requires hardware-eligible embedding, got {embedding!r}",
-            )
+        elif verdict == "passed":
+            if rkind in ("criterion", "terminal_task") and embedding == "Simulated":
+                add_violation(
+                    "INVALID_EMBEDDING_FOR_CLAIM",
+                    row_label,
+                    f"{rkind} {subj} cannot pass with Simulated embedding",
+                )
+            elif rkind == "criterion" and (
+                crit_spec[subj]["requires_hardware"] or target in UEFI_GUEST_TARGETS
+            ) and embedding not in HARDWARE_ELIGIBLE_EMBEDDINGS:
+                add_violation(
+                    "INVALID_EMBEDDING_FOR_CLAIM",
+                    row_label,
+                    f"criterion {subj} target {target} requires Native/Hardware/ObservedLive embedding, got {embedding!r}",
+                )
+            elif rkind == "criterion" and target in HOSTED_TARGETS and embedding not in HOSTED_ELIGIBLE_EMBEDDINGS:
+                add_violation(
+                    "INVALID_EMBEDDING_FOR_CLAIM",
+                    row_label,
+                    f"criterion {subj} target {target} requires Hosted/Native/Hardware/ObservedLive embedding, got {embedding!r}",
+                )
 
         # Verify denominator & §29.10 three-state arithmetic (`fos-9ae`, `fos-dwc`).
         if verdict not in ALLOWED_VERDICTS:

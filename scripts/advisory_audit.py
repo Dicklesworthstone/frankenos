@@ -239,6 +239,9 @@ def tracked_lockfiles(repo: Path, timeout_s: int = 60) -> tuple[list[str] | None
     tracked = sorted({rel for rel in raw_items if Path(rel).name == "Cargo.lock"})
     if not tracked:
         return None, "zero tracked Cargo.lock files found in repository"
+    symlinks = [rel for rel in tracked if (repo / rel).is_symlink()]
+    if symlinks:
+        return None, f"tracked Cargo.lock file(s) are symlinks: {', '.join(symlinks)}"
     missing = [rel for rel in tracked if not (repo / rel).is_file()]
     if missing:
         return None, f"tracked Cargo.lock file(s) missing on disk: {', '.join(missing)}"
@@ -407,7 +410,25 @@ def load_exceptions(
         seen_keys.add(key)
         valid.append(exc)
 
-    if deps_path.is_file():
+    if deps_path.is_symlink():
+        invalid.append(
+            {
+                "code": "MalformedExceptionsFile",
+                "source": "registries/deps.toml",
+                "location": str(deps_path),
+                "message": f"symlink exceptions file not permitted: {deps_path}",
+            }
+        )
+    elif deps_toml is not None and not deps_path.is_file():
+        invalid.append(
+            {
+                "code": "MissingExceptionsFile",
+                "source": "registries/deps.toml",
+                "location": str(deps_path),
+                "message": f"explicit deps_toml path not found: {deps_path}",
+            }
+        )
+    elif deps_path.is_file():
         try:
             deps_data = tomllib.loads(deps_path.read_text(encoding="utf-8"))
         except (OSError, tomllib.TOMLDecodeError) as exc:
@@ -442,7 +463,25 @@ def load_exceptions(
                     elif parsed is not None:
                         register(parsed)
 
-    if const_path.is_file():
+    if const_path.is_symlink():
+        invalid.append(
+            {
+                "code": "MalformedExceptionsFile",
+                "source": "constellation.lock",
+                "location": str(const_path),
+                "message": f"symlink constellation.lock not permitted: {const_path}",
+            }
+        )
+    elif constellation_lock is not None and not const_path.is_file():
+        invalid.append(
+            {
+                "code": "MissingExceptionsFile",
+                "source": "constellation.lock",
+                "location": str(const_path),
+                "message": f"explicit constellation_lock path not found: {const_path}",
+            }
+        )
+    elif const_path.is_file():
         try:
             const_data = tomllib.loads(const_path.read_text(encoding="utf-8"))
         except (OSError, tomllib.TOMLDecodeError) as exc:
@@ -510,7 +549,11 @@ def load_exceptions(
 
 def _lock_package_graph(
     lock_path: Path,
-) -> tuple[frozenset[str] | None, dict[str, set[str]] | None, str | None]:
+) -> tuple[
+    dict[str, set[tuple[str, str]]] | None,
+    dict[tuple[str, str], set[tuple[str, str]]] | None,
+    str | None,
+]:
     try:
         parsed = tomllib.loads(lock_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -518,24 +561,41 @@ def _lock_package_graph(
     packages = parsed.get("package", [])
     if not isinstance(packages, list):
         return None, None, f"lockfile {lock_path} has non-list [[package]] table"
-    names: set[str] = set()
-    deps_graph: dict[str, set[str]] = {}
+    nodes_by_name: dict[str, set[tuple[str, str]]] = {}
+    raw_entries: list[tuple[tuple[str, str], list[str]]] = []
     for pkg in packages:
         if not isinstance(pkg, dict) or not isinstance(pkg.get("name"), str):
             continue
         norm = _norm_crate(pkg["name"])
-        names.add(norm)
-        edges = deps_graph.setdefault(norm, set())
+        ver = pkg.get("version") if isinstance(pkg.get("version"), str) else ""
+        node = (norm, ver)
+        nodes_by_name.setdefault(norm, set()).add(node)
         raw_deps = pkg.get("dependencies")
-        if isinstance(raw_deps, list):
-            for dep in raw_deps:
-                if isinstance(dep, str) and dep.strip():
-                    edges.add(_norm_crate(dep.strip().split()[0]))
-    return frozenset(names), deps_graph, None
+        dep_strs = [d.strip() for d in raw_deps if isinstance(d, str) and d.strip()] if isinstance(raw_deps, list) else []
+        raw_entries.append((node, dep_strs))
+
+    deps_graph: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for node, dep_strs in raw_entries:
+        edges = deps_graph.setdefault(node, set())
+        for dep in dep_strs:
+            parts = dep.split()
+            dep_name = _norm_crate(parts[0])
+            candidates = nodes_by_name.get(dep_name, set())
+            if len(parts) >= 2:
+                dep_ver = parts[1]
+                exact = (dep_name, dep_ver)
+                if exact in candidates:
+                    edges.add(exact)
+                    continue
+            edges.update(candidates)
+    return nodes_by_name, deps_graph, None
 
 
-def _reachable_from(roots: set[str], deps_graph: dict[str, set[str]]) -> set[str]:
-    visited: set[str] = set(roots)
+def _reachable_from(
+    roots: set[tuple[str, str]],
+    deps_graph: dict[tuple[str, str], set[tuple[str, str]]],
+) -> set[tuple[str, str]]:
+    visited: set[tuple[str, str]] = set(roots)
     stack = list(roots)
     while stack:
         cur = stack.pop()
@@ -627,8 +687,8 @@ def run_cargo_audit_on_lock(
 def _exception_matches(
     exc: dict[str, Any],
     finding: dict[str, Any],
-    lock_pkgs: frozenset[str],
-    lock_deps: dict[str, set[str]],
+    lock_nodes_by_name: dict[str, set[tuple[str, str]]],
+    lock_deps: dict[tuple[str, str], set[tuple[str, str]]],
 ) -> bool:
     if exc["id"] != finding["id"]:
         return False
@@ -639,11 +699,18 @@ def _exception_matches(
         return False
     if exc["project_crates"] is not None:
         # A suite-project exception only covers findings actually reachable from that suite project
-        # in this Cargo.lock's dependency graph (not unrelated crates sharing the same lockfile).
-        present_roots = set(exc["project_crates"]) & lock_pkgs
+        # in this Cargo.lock's version-aware dependency graph (never unrelated versions or crates).
+        present_roots: set[tuple[str, str]] = set()
+        for root_name in exc["project_crates"]:
+            present_roots.update(lock_nodes_by_name.get(root_name, set()))
         if not present_roots:
             return False
-        if finding_pkg not in _reachable_from(present_roots, lock_deps):
+        reachable = _reachable_from(present_roots, lock_deps)
+        finding_ver = str(finding.get("version") or "")
+        if finding_ver:
+            if (finding_pkg, finding_ver) not in reachable:
+                return False
+        elif not any(pkg_name == finding_pkg for pkg_name, _ in reachable):
             return False
     return True
 
@@ -756,7 +823,11 @@ def audit_repository(
 
         lockfile_tbl = raw.get("lockfile")
         raw_dep_count = lockfile_tbl.get("dependency-count") if isinstance(lockfile_tbl, dict) else None
-        dep_count = raw_dep_count if type(raw_dep_count) is int else len(lock_pkgs)
+        dep_count = (
+            raw_dep_count
+            if type(raw_dep_count) is int
+            else sum(len(v) for v in lock_pkgs.values())
+        )
         lock_findings: list[dict[str, Any]] = []
         for vuln in raw["vulnerabilities"]["list"]:
             adv = vuln.get("advisory") or {}
@@ -1174,6 +1245,43 @@ class AdvisoryAuditUnitTests(unittest.TestCase):
         self.assertEqual(r_disconnected["verdict"], FAIL, r_disconnected)
         self.assertEqual([f["id"] for f in r_disconnected["unexcused_findings"]], ["RUSTSEC-2026-0620"])
         self.assertEqual([s["id"] for s in r_disconnected["stale_exceptions"]], ["RUSTSEC-2026-0620"])
+
+        # 5. Version-aware graph containment: if asupersync depends on helper 2.0.0 (clean) while an
+        #    unrelated consumer depends on helper 1.0.0 -> curve25519-dalek 4.1.3, asupersync's
+        #    exception MUST NOT bridge across versions of helper to excuse the unrelated finding!
+        multiversion_lock = (
+            'version = 4\n\n'
+            '[[package]]\nname = "asupersync"\nversion = "0.7.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            'dependencies = [\n "helper 2.0.0",\n]\n\n'
+            '[[package]]\nname = "helper"\nversion = "2.0.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n\n'
+            '[[package]]\nname = "unrelated-consumer"\nversion = "0.1.0"\n'
+            'dependencies = [\n "helper 1.0.0",\n]\n\n'
+            '[[package]]\nname = "helper"\nversion = "1.0.0"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            'dependencies = [\n "curve25519-dalek",\n]\n\n'
+            '[[package]]\nname = "curve25519-dalek"\nversion = "4.1.3"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        )
+        self._commit_files({"Cargo.lock": multiversion_lock})
+        r_multiver = audit_repository(self.repo, db, today)
+        self.assertEqual(r_multiver["verdict"], FAIL, r_multiver)
+        self.assertEqual([f["id"] for f in r_multiver["unexcused_findings"]], ["RUSTSEC-2026-0620"])
+        self.assertEqual([s["id"] for s in r_multiver["stale_exceptions"]], ["RUSTSEC-2026-0620"])
+
+        # 6. Explicit missing or symlinked exception files fail closed (never silently ignored).
+        r_missing_deps = audit_repository(
+            self.repo, db, today, deps_toml=self.at / "nonexistent-deps.toml"
+        )
+        self.assertEqual(r_missing_deps["verdict"], FAIL, r_missing_deps)
+        self.assertIn("MissingExceptionsFile", {e["code"] for e in r_missing_deps["invalid_exceptions"]})
+
+        sym_deps = self.at / "symlink-deps.toml"
+        sym_deps.symlink_to(self.repo / "registries" / "deps.toml")
+        r_sym_deps = audit_repository(self.repo, db, today, deps_toml=sym_deps)
+        self.assertEqual(r_sym_deps["verdict"], FAIL, r_sym_deps)
+        self.assertIn("MalformedExceptionsFile", {e["code"] for e in r_sym_deps["invalid_exceptions"]})
 
     def test_stale_and_invalid_exceptions_fail(self) -> None:
         if not shutil.which("cargo-audit"):

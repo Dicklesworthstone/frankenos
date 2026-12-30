@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -92,7 +93,14 @@ def strip_rust_comments_and_strings(source: str) -> str:
                 else:
                     out.append("\n" if source[i] == "\n" else " ")
                     i += 1
-        elif ch == "r" and (nxt == '"' or nxt == "#"):
+        elif ch == "r" and (nxt == '"' or nxt == "#") and (
+            i == 0
+            or not (source[i - 1].isalnum() or source[i - 1] == "_")
+            or (
+                source[i - 1] in ("b", "c")
+                and (i == 1 or not (source[i - 2].isalnum() or source[i - 2] == "_"))
+            )
+        ):
             j = i + 1
             hashes = 0
             while j < n and source[j] == "#":
@@ -272,10 +280,13 @@ def discover_rust_tests(source: str) -> dict[str, bool]:
         if depths[match.start()] != 0:
             continue
         attrs, fn_name = match.group(1), match.group(2)
-        if re.search(r"#\[\s*cfg\s*\(\s*(?:any\s*\(\s*\)|false)\s*\)\s*\]", attrs):
+        if re.search(r"#\[\s*cfg\s*\(\s*(?:any\s*\(\s*\)|false|not\s*\(\s*all\s*\(\s*\)\s*\))\s*\)\s*\]", attrs):
             continue
         if re.search(r"#\[\s*(?:(?:core|std)::prelude::v1::)?test\s*\]", attrs):
-            ignored = bool(re.search(r"#\[\s*ignore(?:\s*=|\s*\])", attrs))
+            ignored = bool(
+                re.search(r"#\[\s*ignore(?:\s*=|\s*\])", attrs)
+                or re.search(r"#\[\s*cfg_attr\s*\([^]]*,\s*ignore(?:\s*=|\s*\))", attrs)
+            )
             found[fn_name] = ignored
     return found
 
@@ -340,21 +351,72 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
                         )
                     )
 
-    path_smuggle_re = re.compile(
-        r"""(?:#\s*\[\s*path\s*=\s*(?:r#*)?"([^"]+)"|include(?:_str|_bytes)?!\s*\(\s*(?:r#*)?"([^"]+)")"""
-    )
-    for rs_path in sorted(crate_dir.rglob("*.rs")):
-        rel_parts = rs_path.relative_to(crate_dir).parts
-        if rel_parts and rel_parts[0] == "target":
-            continue
-        if rs_path.is_symlink():
-            findings.append(
-                dict(
-                    code="ForbiddenSymlink",
-                    detail=f"fos-reference contains symlinked Rust source: {rs_path}",
+    attr_re = re.compile(r"#!?\s*\[([^\]]+)\]")
+    attr_path_re = re.compile(r"""\bpath\s*=\s*(?:r#*)?"([^"]+)""")
+    include_macro_re = re.compile(r"\binclude(?:_str|_bytes)?!\s*([\(\[\{])")
+    lit_string_re = re.compile(r"""^\s*(?:r#*)?"([^"]+)"#*\s*,?\s*$""")
+
+    def _scan_balanced_body(text: str, open_idx: int, open_ch: str) -> str:
+        close_ch = {"(": ")", "[": "]", "{": "}"}[open_ch]
+        depth = 1
+        pos = open_idx + 1
+        limit = len(text)
+        while pos < limit and depth > 0:
+            c = text[pos]
+            if c == '"':
+                pos += 1
+                while pos < limit:
+                    if text[pos] == "\\" and pos + 1 < limit:
+                        pos += 2
+                    elif text[pos] == '"':
+                        pos += 1
+                        break
+                    else:
+                        pos += 1
+                continue
+            if c == open_ch:
+                depth += 1
+            elif c == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1 : pos]
+            pos += 1
+        return text[open_idx + 1 :]
+
+    rs_paths: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(crate_dir, followlinks=False):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(crate_dir)
+        kept_dirs: list[str] = []
+        for dname in sorted(dirnames):
+            if rel_dir == Path(".") and dname == "target":
+                continue
+            sub = cur_dir / dname
+            if sub.is_symlink():
+                findings.append(
+                    dict(
+                        code="ForbiddenSymlink",
+                        detail=f"fos-reference contains symlinked directory: {sub}",
+                    )
                 )
-            )
-            continue
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            fpath = cur_dir / fname
+            if fpath.is_symlink():
+                if fname.endswith(".rs") or fname == "Cargo.toml":
+                    findings.append(
+                        dict(
+                            code="ForbiddenSymlink",
+                            detail=f"fos-reference contains symlinked Rust source: {fpath}",
+                        )
+                    )
+                continue
+            if fname.endswith(".rs"):
+                rs_paths.append(fpath)
+
+    for rs_path in sorted(rs_paths):
         try:
             raw_rs = rs_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
@@ -369,15 +431,36 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
                 )
             )
         # Strip only comments (preserving string literals and handling nested `/* /* */ */`)
-        # so `#[path = "..."]` / `include!("...")` cannot hide behind `//` or `/*` inside strings.
+        # so `#[path = "..."]`, `#[cfg_attr(..., path = "...")]`, and `include*!` cannot hide
+        # behind `//` or `/*` inside strings, alternate delimiters, or dynamic concat! paths.
         no_comments = strip_rust_comments_preserving_strings(raw_rs)
-        for m in path_smuggle_re.finditer(no_comments):
-            target_path = m.group(1) or m.group(2) or ""
-            if ".." in Path(target_path).parts or "nucleus" in target_path.lower():
+        for am in attr_re.finditer(no_comments):
+            for pm in attr_path_re.finditer(am.group(1)):
+                target_path = pm.group(1)
+                if ".." in Path(target_path).parts or "nucleus" in target_path.lower():
+                    findings.append(
+                        dict(
+                            code="ForbiddenNucleusImport",
+                            detail=f"fos-reference file smuggles external path {target_path!r}: {rs_path}",
+                        )
+                    )
+        for im in include_macro_re.finditer(no_comments):
+            body = _scan_balanced_body(no_comments, im.end() - 1, im.group(1))
+            lm = lit_string_re.match(body)
+            if lm is not None:
+                target_path = lm.group(1)
+                if ".." in Path(target_path).parts or "nucleus" in target_path.lower():
+                    findings.append(
+                        dict(
+                            code="ForbiddenNucleusImport",
+                            detail=f"fos-reference file smuggles external path {target_path!r}: {rs_path}",
+                        )
+                    )
+            else:
                 findings.append(
                     dict(
                         code="ForbiddenNucleusImport",
-                        detail=f"fos-reference file smuggles external path {target_path!r}: {rs_path}",
+                        detail=f"fos-reference file uses non-literal include macro path {body.strip()!r}: {rs_path}",
                     )
                 )
     return findings
@@ -1241,6 +1324,8 @@ subject_gate = "G1 (FRM.06)"
             "#[test]\nfn top_live() {}\n"
             "#[cfg(any())]\n#[test]\nfn cfg_any_disabled() {}\n"
             "#[cfg(false)]\n#[test]\nfn cfg_false_disabled() {}\n"
+            "#[cfg(not(all()))]\n#[test]\nfn cfg_not_all_disabled() {}\n"
+            "#[test]\n#[cfg_attr(all(), ignore)]\nfn cfg_attr_ignored() {}\n"
             "mod nested {\n"
             "    #[test]\n"
             "    fn hidden_inside_mod() {}\n"
@@ -1248,7 +1333,7 @@ subject_gate = "G1 (FRM.06)"
             "#[std::prelude::v1::test]\nunsafe fn top_std_unsafe() {}\n"
         )
         found = discover_rust_tests(src)
-        self.assertEqual(found, {"top_live": False, "top_std_unsafe": False})
+        self.assertEqual(found, {"top_live": False, "cfg_attr_ignored": True, "top_std_unsafe": False})
 
     def test_partial_campaign_hard_defects_zero_seeds_and_other_target_log_fail_closed(self) -> None:
         import contextlib
@@ -1369,14 +1454,20 @@ subject_gate = "G1 (FRM.06)"
             (tricky_crate / "src" / "lib.rs").write_text(
                 'const URL: &str = "https://example.invalid"; #[path = "../../nucleus/a.rs"] mod a;\n'
                 'const OPEN: &str = "/*"; include!("../../nucleus/b.rs"); const CLOSE: &str = "*/";\n'
+                '#[cfg_attr(all(), path = "../../nucleus/c.rs")] mod c;\n'
+                'include! { "../../nucleus/d.rs" }\n'
+                'include!(concat!("../", "../nucleus/e.rs"));\n'
                 '/* outer /* inner */ still commented include!("../../nucleus/commented.rs"); */\n',
                 encoding="utf-8",
             )
             tricky_findings = check_fos_reference_independence(tricky_crate)
             tricky_details = [f["detail"] for f in tricky_findings if f["code"] == "ForbiddenNucleusImport"]
-            self.assertEqual(len(tricky_details), 2, tricky_findings)
+            self.assertEqual(len(tricky_details), 5, tricky_findings)
             self.assertTrue(any("nucleus/a.rs" in d for d in tricky_details), tricky_details)
             self.assertTrue(any("nucleus/b.rs" in d for d in tricky_details), tricky_details)
+            self.assertTrue(any("nucleus/c.rs" in d for d in tricky_details), tricky_details)
+            self.assertTrue(any("nucleus/d.rs" in d for d in tricky_details), tricky_details)
+            self.assertTrue(any("non-literal include macro path" in d for d in tricky_details), tricky_details)
 
             sym_crate = Path(td) / "sym-ref"
             (sym_crate / "src").mkdir(parents=True)
@@ -1384,6 +1475,14 @@ subject_gate = "G1 (FRM.06)"
             (sym_crate / "src" / "link.rs").symlink_to(fake_crate / "src" / "lib.rs")
             sym_codes = {f["code"] for f in check_fos_reference_independence(sym_crate)}
             self.assertIn("ForbiddenSymlink", sym_codes)
+
+            symdir_crate = Path(td) / "symdir-ref"
+            (symdir_crate / "src").mkdir(parents=True)
+            (symdir_crate / "Cargo.toml").write_text('[package]\nname = "fos-reference"\nversion = "0.1.0"\n', encoding="utf-8")
+            (symdir_crate / "src" / "lib.rs").write_text("mod stolen;\n", encoding="utf-8")
+            (symdir_crate / "src" / "stolen").symlink_to(fake_crate / "src")
+            symdir_codes = {f["code"] for f in check_fos_reference_independence(symdir_crate)}
+            self.assertIn("ForbiddenSymlink", symdir_codes)
 
 
 def main(argv: list[str] | None = None) -> int:

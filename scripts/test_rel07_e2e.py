@@ -361,6 +361,25 @@ class Rel07UnitTests(unittest.TestCase):
         sim_hw["evidence_rows"][0]["signature_hex"] = rel07.sign_evidence_row(sim_hw["evidence_rows"][0], secret=secret, key_id="k-prod-sim")
         self.assertEqual(rel07.evaluate_g3_qualification(sim_hw, keyring=keyring)["code"], "INVALID_EMBEDDING_FOR_CLAIM")
 
+        # 4. Non-hardware UEFI criteria, hosted criteria, and terminal tasks must NEVER pass with Simulated/Static!
+        for rkind, subj, tgt, bad_emb in (
+            ("criterion", "G3-CRIT-05", "x86_64-unknown-uefi", "Simulated"),
+            ("criterion", "G3-CRIT-03", "x86_64-unknown-uefi", "Static"),
+            ("criterion", "G3-CRIT-10", "hosted-linux-x86_64", "Static"),
+            ("terminal_task", "VMM.07", "task:VMM.07", "Simulated"),
+        ):
+            mut = copy.deepcopy(bundle)
+            for row in mut["evidence_rows"]:
+                if row["row_kind"] == rkind and row["subject_id"] == subj and row["target"] == tgt:
+                    row["embedding"] = bad_emb
+                    row["signature_hex"] = rel07.sign_evidence_row(row, secret=secret, key_id="k-prod-sim")
+                    break
+            self.assertEqual(
+                rel07.evaluate_g3_qualification(mut, keyring=keyring)["code"],
+                "INVALID_EMBEDDING_FOR_CLAIM",
+                (rkind, subj, tgt, bad_emb),
+            )
+
     def test_fos_xal_circular_verdict_independent_of_substituted_tree(self) -> None:
         # 1. Direct self-reference cycle on exact candidate tree!
         cyc = rel07.build_clean_fixture_bundle(report_id="rel07-rpt-cycle")
