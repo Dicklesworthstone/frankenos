@@ -8738,7 +8738,8 @@ class Landing(unittest.TestCase):
             lab04_harness.replace("[RCH] remote worker (1.0s)\n", ""), lab04_rows, lab04_summary
         )
 
-        def build_receipts(m, *, drop=(), overrides=None):
+        def build_receipts(m, *, drop=(), overrides=None, ended=None):
+            """With `ended`, rch has said that of each lane that it had."""
             overrides = overrides or {}
             raw = {
                 ob: (0, g0_inv_proc.stdout),
@@ -8758,7 +8759,7 @@ class Landing(unittest.TestCase):
                     continue
                 if t in overrides:
                     rc, log = overrides[t]
-                out.append(gate.record(m, t, rc, log))
+                out.append(gate.record(m, t, rc, log, ended if m["commands"][t][:2] == ["rch", "exec"] else None))
             return out
 
         def make_results(m, report, extra_pass=()):
@@ -8840,6 +8841,36 @@ class Landing(unittest.TestCase):
             self.assertTrue(r["replay_cmd"])
             for ctrl in r["expected_seed_outcomes"]:
                 self.assertEqual(r["observed_seed_outcomes"][ctrl], gate.PASS, (r["invariant"], ctrl))
+
+        # 1b. A real run keeps how rch says that each of its lanes ended, and that end is bound to the receipt.
+        completed = dict(end="completed", attempt=ATTEMPT, state=None, phase=None)
+        rch_rcpts = build_receipts(m_comm, ended=completed)
+        self.assertEqual(sum("offload" in row for row in rch_rcpts), 7)
+        rep_rch = dict(manifest=m_comm, receipts=rch_rcpts)
+        audit_rch = gate.invariant_execution_audit(m_comm, make_results(m_comm, rep_rch), report=rep_rch)
+        self.assertEqual(audit_rch["overall_verdict"], gate.PASS, audit_rch["summary"])
+        self.assertTrue(audit_rch["summary"]["promotion_credit"])
+        last = rch_rcpts[-1]
+        bad_end = dict(completed, attempt=None)
+        for changed, problem in (
+            (dict(last, offload=dict(completed, attempt=ATTEMPT[:-1] + "0")), "stale_receipt_binding"),
+            ({k: v for k, v in last.items() if k != "offload"}, "stale_receipt_binding"),
+            (dict(last, offload=None, binding=gate.binding(m_comm, last["target"], 0, last["log"])),
+             "malformed_receipt_offload"),
+            (dict(last, offload=bad_end, binding=gate.binding(m_comm, last["target"], 0, last["log"], bad_end)),
+             "malformed_receipt_offload"),
+            (dict(last, more=1), "malformed_receipt"),
+        ):
+            with self.subTest(problem=problem, offload=changed.get("offload")):
+                rep_bad = dict(manifest=m_comm, receipts=[*rch_rcpts[:-1], changed])
+                audit_bad = gate.invariant_execution_audit(m_comm, res_ok, report=rep_bad)
+                self.assertEqual(audit_bad["overall_verdict"], gate.FAIL)
+                self.assertEqual(audit_bad["summary"]["first_difference"].split(":")[0], problem)
+        here = gate.record(m_comm, ob, 0, g0_inv_proc.stdout, completed)
+        rep_here = dict(manifest=m_comm, receipts=[here, *rch_rcpts[1:]])
+        audit_here = gate.invariant_execution_audit(m_comm, res_ok, report=rep_here)
+        self.assertEqual(audit_here["overall_verdict"], gate.FAIL)
+        self.assertEqual(audit_here["summary"]["first_difference"], f"malformed_receipt_offload:{ob}")
 
         # 2. Staged mode with identical passing receipts earns ZERO promotion credit.
         m_staged = make_manifest("staged")

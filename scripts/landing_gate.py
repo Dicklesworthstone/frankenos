@@ -4899,7 +4899,7 @@ def _extract_receipt_index(expected, report):
     by_target = {}
     commands = expected.get("commands", {})
     for rcpt in report["receipts"]:
-        if not isinstance(rcpt, dict) or set(rcpt) != {"target", "binding", "log", "exit"}:
+        if not isinstance(rcpt, dict) or set(rcpt) - {"offload"} != {"target", "binding", "log", "exit"}:
             return {}, "malformed_receipt"
         target = rcpt["target"]
         if target in by_target:
@@ -4909,8 +4909,16 @@ def _extract_receipt_index(expected, report):
         rc, log = rcpt["exit"], rcpt["log"]
         if not ((rc is None or type(rc) is int) and isinstance(log, str)):
             return {}, f"malformed_receipt_output:{target}"
-        if rcpt["binding"] != binding(expected, target, rc, log):
+        ended = rcpt.get("offload")
+        if rcpt["binding"] != binding(expected, target, rc, log, ended):
             return {}, f"stale_receipt_binding:{target}"
+        if "offload" in rcpt:
+            # The same rules as in judge(): only a lane of rch has such an end, and it fits the exit and the log.
+            try:
+                require((commands.get(target) or [])[:2] == ["rch", "exec"], "offload end of a local lane")
+                check_end(ended, rc, log)
+            except ValueError:
+                return {}, f"malformed_receipt_offload:{target}"
         by_target[target] = rcpt
     return by_target, None
 
