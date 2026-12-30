@@ -18,8 +18,8 @@ use crate::approvals::{
     Spend, lease_revoke_effect,
 };
 use crate::atlas::{
-    HostedAtlas, KeyedCheck, OpLifecycle, OpProjection, SessionProjection, VisibleSeqMap,
-    lease_end, live_mail_message_id, workspace_path,
+    HostedAtlas, KeyedCheck, LeaseSession, OpLifecycle, OpProjection, SessionProjection,
+    VisibleSeqMap, lease_end, live_mail_message_id, workspace_path,
 };
 use crate::audit::{
     AuditCheckpoint, AuditEffectKind, AuditGap, AuditVerifier, AuditWitness, CertificateVerdict,
@@ -71,9 +71,10 @@ use crate::workflow::{
     swarm_receipt, target_lease_for_revoke, try_lock_dir, undo_effect, wait_for_stores,
     workspace_budget_carve_by, workspace_compare, workspace_discard,
     workspace_edit_scoped_with_fence, workspace_edit_status_for, workspace_epoch_advance,
-    workspace_fork_edit_for, workspace_fork_from, workspace_idem_compact, workspace_lease_acquire,
-    workspace_lease_list_for, workspace_lease_release, workspace_lease_renew, workspace_promote,
-    workspace_situation, workspace_situation_for, workspace_undo,
+    workspace_fork_edit_for, workspace_fork_from, workspace_idem_compact,
+    workspace_lease_acquire_for, workspace_lease_list_for, workspace_lease_release,
+    workspace_lease_renew, workspace_promote, workspace_situation, workspace_situation_for,
+    workspace_undo,
 };
 use depotd::oci::{Content as OciContent, Layer as OciLayer, MAX_ARCHIVE_BYTES};
 use depotd::{Depot, DepotError, ObjectKind, blake3_hex};
@@ -2138,6 +2139,23 @@ impl HostedState {
         now_ms()
     }
 
+    /// The session with which a lease of this caller ends (`fos-lvb12`). A caller without
+    /// a session has none. The request can have waited, so the session is checked again.
+    fn lease_session<'c>(
+        &self,
+        caller: &'c Caller,
+    ) -> Result<Option<LeaseSession<'c>>, WorkflowError> {
+        let Some(id) = caller.session.as_deref() else {
+            return Ok(None);
+        };
+        self.sessions.alive(id, self.session_now_ms())?;
+        let session = self.sessions.get(id);
+        Ok(session.map(|session| LeaseSession {
+            id,
+            expires_ms: session.expires_ms,
+        }))
+    }
+
     /// Whether the exact slot grant (`pool`, `slot_id`, `fence_token`) named in a
     /// historical receipt is still held by `caller`, unexpired, and backed by a live
     /// session right now (`fos-lvb12`, §23.7).
@@ -3113,6 +3131,11 @@ impl HostedState {
                 ) {
                     return outcome;
                 }
+                let session = match self.lease_session(caller) {
+                    Ok(session) => session,
+                    Err(e) => return Self::refusal(request_id, posture, surface, &e),
+                };
+                let end = LeaseSession::cap(session, end);
                 // Check advisory contention first.
                 let other = self.with_leases(now, |leases| {
                     Ok(leases.in_the_way(principal, &path)?.cloned())
@@ -3172,12 +3195,18 @@ impl HostedState {
                 // Nobody else holds the path, so a lease on it is the caller's.
                 let leases = &self.atlas.leases;
                 let numbers = match leases.on(&path) {
-                    Some(l) => Ok((l.lease_id.clone(), l.fence_token, l.end_json())),
-                    None => leases
-                        .next_numbers()
-                        .map(|(id, token)| (id, token, JsonValue::from(end))),
+                    Some(l) => Ok((
+                        l.lease_id.clone(),
+                        l.fence_token,
+                        l.end_json(),
+                        l.session_id.clone(),
+                    )),
+                    None => leases.next_numbers().map(|(id, token)| {
+                        let session = session.map(|session| session.id.to_owned());
+                        (id, token, JsonValue::from(end), session)
+                    }),
                 };
-                let (lease_id, fence_token, expires_at_ms) = match numbers {
+                let (lease_id, fence_token, expires_at_ms, lease_session) = match numbers {
                     Ok(numbers) => numbers,
                     Err(e) => {
                         return DispatchOutcome::Reply(Self::record_error(
@@ -3210,17 +3239,20 @@ impl HostedState {
                     self.faults.interrupt_after_intent_op = None;
                     return DispatchOutcome::DropConnection;
                 }
-                let lease_payload = JsonValue::obj(vec![
+                let mut lease_fields = vec![
                     ("path", JsonValue::str_val(&path)),
                     ("lease_id", JsonValue::str_val(&lease_id)),
                     ("fence_token", JsonValue::from(fence_token)),
                     ("expires_at_ms", expires_at_ms.clone()),
-                ]);
+                ];
+                if let Some(session) = lease_session {
+                    lease_fields.push(("session_id", JsonValue::str_val(session)));
+                }
                 if let Err(e) = self.record_and_apply(
                     op_id,
                     principal,
                     WitnessKind::LeaseAcquire,
-                    lease_payload,
+                    JsonValue::obj(lease_fields),
                 ) {
                     return DispatchOutcome::Reply(Self::record_error(
                         request_id, posture, surface, &e,
@@ -3309,11 +3341,14 @@ impl HostedState {
                 {
                     return Self::refusal(request_id, posture, surface, &e);
                 }
-                let prepared =
-                    match prepare_lease_renew(&self.atlas.leases, principal, &path, now, ttl) {
-                        Ok(prepared) => prepared,
-                        Err(e) => return Self::refusal(request_id, posture, surface, &e),
-                    };
+                let leases = &self.atlas.leases;
+                let prepared = self.lease_session(caller).and_then(|session| {
+                    prepare_lease_renew(leases, principal, &path, now, ttl, session)
+                });
+                let prepared = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(e) => return Self::refusal(request_id, posture, surface, &e),
+                };
                 let mut intent_fields = vec![
                     ("method", JsonValue::str_val("lease.renew")),
                     ("path", JsonValue::str_val(&path)),
@@ -4444,6 +4479,12 @@ impl HostedState {
                 let copy = self.ready.as_mut().and_then(|ready| ready.copy.take());
                 let situation_confinement = (method == Method::WorkspaceSituation)
                     .then(|| self.live_confinement_report(participating));
+                let lease_session = match method {
+                    Method::WorkspaceLeaseAcquire | Method::WorkspaceLeaseRenew => {
+                        self.lease_session(caller)
+                    }
+                    _ => Ok(None),
+                };
                 let files = turn::known_files(&self.touched, self.ready.as_ref());
                 let (log, depot, view, ws_proj) = (
                     &mut self.witness,
@@ -4501,15 +4542,18 @@ impl HostedState {
                     Method::WorkspaceLeaseAcquire | Method::WorkspaceLeaseRenew => {
                         let path = args.get("path").and_then(JsonValue::as_str).unwrap_or("");
                         let reason = args.get("reason").and_then(JsonValue::as_str).unwrap_or("");
-                        match Self::parse_opt_u64(args, "ttl_ms") {
-                            Err(why) => {
+                        match (Self::parse_opt_u64(args, "ttl_ms"), lease_session) {
+                            (Err(why), _) => {
                                 Err(WorkflowError::new("INVALID_ARGUMENT", why, JsonValue::Null))
                             }
-                            Ok(ttl) if method == Method::WorkspaceLeaseRenew => {
-                                workspace_lease_renew(profile, &ws_root, principal, path, ttl)
+                            (_, Err(e)) => Err(e),
+                            (Ok(ttl), Ok(session)) if method == Method::WorkspaceLeaseRenew => {
+                                workspace_lease_renew(
+                                    profile, &ws_root, principal, path, ttl, session,
+                                )
                             }
-                            Ok(ttl) => workspace_lease_acquire(
-                                profile, &ws_root, principal, path, reason, ttl,
+                            (Ok(ttl), Ok(session)) => workspace_lease_acquire_for(
+                                profile, &ws_root, principal, path, reason, ttl, session,
                             ),
                         }
                     }
@@ -9331,6 +9375,7 @@ impl HostedState {
                 ));
             }
         };
+        // This record also ends the path leases (`LeaseTable::ended_with_session`).
         let payload = JsonValue::obj(vec![
             ("event", JsonValue::str_val("session.end")),
             ("session_id", JsonValue::str_val(&ended)),
@@ -48319,9 +48364,364 @@ while True:
 /// The session forms of the lease calls: `lease.renew`, `lease.release` and `lease.check`.
 #[cfg(test)]
 mod session_lease_tests {
+    use super::approval_tests::introduce;
     use super::lease_tests::{Plane, code};
     use super::recorded_tests::data;
+    use super::slot_tests::introduce_child;
     use super::*;
+    use crate::witness::settle_tests::CLOCK;
+
+    const START: u64 = 1_000_000;
+    /// Taking and renewing, as an agent and as a workspace command.
+    const PAIRS: [(&str, &str); 2] = [
+        ("lease.acquire", "lease.renew"),
+        ("workspace.lease.acquire", "workspace.lease.renew"),
+    ];
+
+    fn wanted(path: &str, ttl_ms: u64) -> JsonValue {
+        let path = ("path", JsonValue::str_val(path));
+        JsonValue::obj(vec![path, ("ttl_ms", JsonValue::from(ttl_ms))])
+    }
+
+    fn end_of(reply: &JsonValue) -> u64 {
+        let end = data(reply).get("expires_at_ms").and_then(JsonValue::as_u64);
+        end.unwrap_or_else(|| panic!("{reply:?}"))
+    }
+
+    fn held(plane: &Plane) -> Vec<&str> {
+        let leases = plane.state.atlas.leases.all();
+        leases.map(|lease| lease.path.as_str()).collect()
+    }
+
+    fn at(plane: &mut Plane, ms: u64) {
+        plane.state.faults.lease_clock_ms = Some(ms);
+        plane.state.faults.session_clock_ms = Some(ms);
+    }
+
+    /// A session with an end that the test chooses.
+    fn session(plane: &mut Plane, who: &str, id: &str, expires_ms: u64) -> Caller {
+        let record = JsonValue::obj(vec![
+            ("session_id", JsonValue::str_val(id)),
+            ("alias", JsonValue::str_val(who)),
+            ("zone_id", JsonValue::str_val("hosted_zone_leases")),
+            ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+            ("secret_digest", JsonValue::str_val(format!("d-{id}"))),
+            ("channel", JsonValue::str_val("agent")),
+            ("issued_at_ms", JsonValue::from(START)),
+            ("expires_ms", JsonValue::from(expires_ms)),
+        ]);
+        let (op_id, kind) = (format!("reg-{id}"), WitnessKind::SessionRegister);
+        let written = plane.state.record_and_apply(&op_id, who, kind, record);
+        written.expect("the session is in the log");
+        Caller {
+            operator: false,
+            session: Some(id.to_owned()),
+            ..Caller::local(who)
+        }
+    }
+
+    /// `fos-lvb12`: catches a lease that outlives its session, one that goes with somebody
+    /// else's, a number that comes back, a holder who keeps some right to an ended lease, and
+    /// two readers of the log that differ.
+    #[test]
+    fn fos_lvb12_a_path_lease_ends_with_its_session_and_with_the_one_that_started_it() {
+        CLOCK.set(Some(START));
+        let mut plane = Plane::new("lease-session-end");
+        let ann = introduce(&mut plane, "ann", "d-lease-ann");
+        let kid = introduce_child(&mut plane, "kid", "d-lease-kid", "d-lease-ann");
+        let tot = introduce_child(&mut plane, "tot", "d-lease-tot", "d-lease-kid");
+        let cub = introduce_child(&mut plane, "cub", "d-lease-cub", "d-lease-kid");
+        let bob = introduce(&mut plane, "bob", "d-lease-bob");
+        let nobody = Caller::local("loc");
+        let [(take, _), (take_in_workspace, _)] = PAIRS;
+        let mut last = 0;
+        let mut token = |reply: &JsonValue| {
+            let data = data(reply);
+            let new = data.get("fence_token").and_then(JsonValue::as_u64).unwrap();
+            assert!(new > last, "{reply:?}");
+            last = new;
+            new
+        };
+        let JsonValue::Object(mut once) = wanted("a", 60_000) else {
+            unreachable!()
+        };
+        once.insert("idempotency_key".into(), JsonValue::str_val("once"));
+        let once = JsonValue::Object(once);
+        token(&plane.call_as(&ann, take, &once));
+        let old = token(&plane.call_as(&ann, take_in_workspace, &wanted("a2", 60_000)));
+        // The holder asks again: it is the same lease, and the new record says whose it is.
+        let before = plane.state.witness.records().len();
+        let again = plane.call_as(&ann, take, &wanted("a2", 90_000));
+        let same = data(&again).get("fence_token").and_then(JsonValue::as_u64);
+        assert_eq!(same, Some(old), "{again:?}");
+        let new = plane.state.witness.records()[before..].iter();
+        let new = new.filter(|rec| rec.kind == WitnessKind::LeaseAcquire);
+        let named: Vec<_> = new
+            .map(|rec| rec.payload.get("session_id").and_then(JsonValue::as_str))
+            .collect();
+        assert_eq!(named, [ann.session.as_deref()]);
+        for (who, method, path) in [
+            (&kid, take_in_workspace, "k"),
+            (&tot, take, "t"),
+            (&cub, take, "c"),
+            (&bob, take, "b"),
+            (&nobody, take, "l"),
+            (&nobody, take_in_workspace, "l2"),
+        ] {
+            token(&plane.call_as(who, method, &wanted(path, 60_000)));
+        }
+        token(&plane.call_as(&ann, take, &wanted("brief", 1_000)));
+        CLOCK.set(Some(START + 2_000));
+        let refused = plane.call_as(&bob, take, &wanted("a", 60_000));
+        assert_eq!(code(&refused), "LEASE_CONFLICT", "{refused:?}");
+
+        // The end of a session leaves alone the one that started it, and that one's others.
+        let of = |name: &str| JsonValue::obj(vec![("name", JsonValue::str_val(name))]);
+        data(&plane.call_as(&kid, "session.end", &of("cub")));
+        assert_eq!(held(&plane), ["a", "a2", "b", "brief", "k", "l", "l2", "t"]);
+
+        // One record is the end of the session and of the leases, so no lease can stay
+        // behind it. It has the same form as before leases had sessions.
+        let before = plane.state.witness.records().len();
+        let none = JsonValue::obj(vec![]);
+        data(&plane.call_as(&ann, "session.end", &none));
+        assert_eq!(held(&plane), ["b", "l", "l2"]);
+        let new = plane.state.witness.records()[before..].iter();
+        let new: Vec<_> = new
+            .filter(|rec| !crate::witness::is_request_done(rec.kind, &rec.payload))
+            .map(|rec| rec.payload.clone())
+            .collect();
+        let end = JsonValue::obj(vec![
+            ("event", JsonValue::str_val("session.end")),
+            (
+                "session_id",
+                JsonValue::str_val(ann.session.clone().unwrap()),
+            ),
+        ]);
+        assert_eq!(new, [end]);
+
+        // The next session of the name has no right to the old leases. The answer to a
+        // repeated call says so, and does not take the lease again.
+        let ann = introduce(&mut plane, "ann", "d-lease-ann-2");
+        let edit = JsonValue::obj(vec![
+            ("path", JsonValue::str_val("a2")),
+            ("content", JsonValue::str_val("text")),
+            ("idempotency_key", JsonValue::str_val("k")),
+            ("fence_token", JsonValue::from(old)),
+        ]);
+        let path = JsonValue::obj(vec![("path", JsonValue::str_val("a2"))]);
+        for (method, args, why) in [
+            ("lease.renew", &path, "LEASE_NOT_HELD"),
+            ("workspace.lease.renew", &path, "LEASE_NOT_HELD"),
+            ("lease.release", &path, "LEASE_NOT_HELD"),
+            ("workspace.lease.release", &path, "LEASE_NOT_HELD"),
+            ("workspace.edit", &edit, "LEASE_REQUIRED"),
+        ] {
+            let reply = plane.call_as(&ann, method, args);
+            assert_eq!(code(&reply), why, "{method}: {reply:?}");
+        }
+        let again = data(&plane.call_as(&ann, take, &once));
+        assert_eq!(again.get("replayed"), Some(&JsonValue::Bool(true)));
+        assert_eq!(again.get("still_live"), Some(&JsonValue::Bool(false)));
+        assert_eq!(held(&plane), ["b", "l", "l2"]);
+
+        // Both tables let the next holder in, with numbers that nobody had.
+        token(&plane.call_as(&bob, take, &wanted("a", 60_000)));
+        token(&plane.call_as(&bob, take_in_workspace, &wanted("k", 60_000)));
+        token(&plane.call_as(&ann, take, &wanted("a2", 60_000)));
+        let reply = plane.call_as(&ann, "workspace.edit", &edit);
+        assert_eq!(code(&reply), "STALE_FENCE", "{reply:?}");
+
+        let same = |plane: &Plane| {
+            let records = plane.state.witness.records();
+            let atlas = HostedAtlas::rebuild_from_records(records).unwrap();
+            let workspace = WorkspaceProjection::replay(records).unwrap();
+            assert_eq!(atlas.leases, workspace.active_leases);
+            assert_eq!(atlas.leases, plane.state.atlas.leases);
+        };
+        same(&plane);
+        plane.restart();
+        assert_eq!(held(&plane), ["a", "a2", "b", "k", "l", "l2"]);
+        // A person can end every session.
+        data(&plane.call_as(&nobody, "session.end", &of("bob")));
+        assert_eq!(held(&plane), ["a2", "l", "l2"]);
+        same(&plane);
+        plane.remove();
+    }
+
+    /// `fos-lvb12`: catches a lease that runs longer than its session, whichever call took
+    /// or renewed it, and a call whose session was over by the time it had its turn.
+    #[test]
+    fn fos_lvb12_no_call_moves_a_lease_past_the_end_of_its_session() {
+        let mut plane = Plane::new("lease-session-cap");
+        at(&mut plane, START);
+        let ann = session(&mut plane, "ann", "sess_cap", START + 15_000);
+        for (take, renew) in PAIRS {
+            let [short, long] = ["short", "long"].map(|path| format!("{take}/{path}"));
+            let mut end = |method, path: &str, ttl_ms| {
+                end_of(&plane.call_as(&ann, method, &wanted(path, ttl_ms))) - START
+            };
+            assert_eq!(end(take, &short, 10_000), 10_000, "{take}");
+            assert_eq!(end(renew, &short, 60_000), 15_000, "{renew}");
+            assert_eq!(end(take, &long, 60_000), 15_000, "{take}");
+            for path in [&short, &long] {
+                let lease = plane.state.atlas.leases.on(path).unwrap();
+                assert_eq!(lease.expires_at_ms, Some(START + 15_000), "{path}");
+                assert_eq!(lease.session_id.as_deref(), Some("sess_cap"), "{path}");
+            }
+        }
+        // A longer session lets the next renewal go further. A caller without a session can
+        // go as far as it likes, and the lease then belongs to no session.
+        let longer = JsonValue::obj(vec![
+            ("event", JsonValue::str_val("session.renew")),
+            ("session_id", JsonValue::str_val("sess_cap")),
+            ("issued_at_ms", JsonValue::from(START + 1)),
+            ("expires_ms", JsonValue::from(START + 4_000_000)),
+        ]);
+        let kind = WitnessKind::SessionEvent;
+        let written = plane.state.record_and_apply("longer", "ann", kind, longer);
+        written.expect("the session is longer");
+        at(&mut plane, START + 1);
+        for (take, renew) in PAIRS {
+            let reply = plane.call_as(&ann, renew, &wanted(&format!("{take}/long"), 60_000));
+            assert_eq!(end_of(&reply), START + 60_001, "{renew}");
+            let path = format!("{take}/short");
+            let reply = plane.call_as(&Caller::local("ann"), renew, &wanted(&path, 5_000_000));
+            assert_eq!(end_of(&reply), START + 5_000_001, "{renew}");
+            let lease = plane.state.atlas.leases.on(&path).unwrap();
+            assert_eq!(lease.session_id, None, "{renew}");
+        }
+        // The session can be over by the time a waiting request has its turn, and the clock
+        // can have gone back.
+        for (now, why) in [
+            (START + 4_000_000, "SESSION_EXPIRED"),
+            (START, "SESSION_CLOCK_BEHIND"),
+            (START + 1, "SESSION_ENDED"),
+        ] {
+            at(&mut plane, now);
+            if why == "SESSION_ENDED" {
+                data(&plane.call_as(&ann, "session.end", &JsonValue::obj(vec![])));
+            }
+            let written = plane.state.witness.head_seq();
+            for method in PAIRS.iter().flat_map(|(take, renew)| [take, renew]) {
+                let reply = plane.call_as(&ann, method, &wanted("new", 60_000));
+                assert_eq!(code(&reply), why, "{method}: {reply:?}");
+            }
+            assert_eq!(plane.state.witness.head_seq(), written, "{why}");
+        }
+        let left = PAIRS.map(|(take, _)| format!("{take}/short"));
+        assert_eq!(held(&plane), left);
+        plane.remove();
+    }
+
+    /// `fos-lvb12`: catches a session that ends a lease it never had, and a lease of an older
+    /// log that outlasts the session that renewed it.
+    #[test]
+    fn fos_lvb12_a_lease_without_a_session_stays_until_a_session_renews_it() {
+        for (nth, (take, renew)) in PAIRS.into_iter().enumerate() {
+            let mut plane = Plane::new(&format!("lease-no-session-{nth}"));
+            at(&mut plane, START);
+            // Older logs name no session in any record of a lease, and the oldest no end.
+            let endless = JsonValue::obj(vec![
+                ("path", JsonValue::str_val("endless")),
+                ("lease_id", JsonValue::str_val("lease-1")),
+                ("fence_token", JsonValue::from(1_u64)),
+            ]);
+            let kind = WitnessKind::LeaseAcquire;
+            let written = plane.state.record_and_apply("old", "ann", kind, endless);
+            written.expect("the old lease is in the log");
+            let reply = plane.call_as(&Caller::local("ann"), take, &wanted("p", 3_600_000));
+            let first = data(&reply);
+            let same = |reply: &JsonValue, end: u64| {
+                for key in ["lease_id", "fence_token"] {
+                    assert_eq!(data(reply).get(key), first.get(key), "{reply:?}");
+                }
+                assert_eq!(end_of(reply), START + end, "{reply:?}");
+            };
+            let ann = session(&mut plane, "ann", "sess_one", START + 60_000);
+            same(&plane.call_as(&ann, take, &wanted("p", 10_000)), 3_600_000);
+            // No record says that the lease has become one of this session.
+            for rec in plane.state.witness.records() {
+                let acquired = rec.kind == WitnessKind::LeaseAcquire;
+                assert!(
+                    !acquired || rec.payload.get("session_id").is_none(),
+                    "{rec:?}"
+                );
+            }
+            let none = JsonValue::obj(vec![]);
+            data(&plane.call_as(&ann, "session.end", &none));
+            assert_eq!(held(&plane), ["endless", "p"], "{take}");
+
+            let ann = session(&mut plane, "ann", "sess_two", START + 70_000);
+            same(&plane.call_as(&ann, renew, &wanted("p", 10_000)), 70_000);
+            let reply = plane.call_as(&ann, renew, &wanted("endless", 10_000));
+            assert_eq!(end_of(&reply), START + 70_000, "{reply:?}");
+            plane.restart();
+            at(&mut plane, START);
+            assert_eq!(held(&plane), ["endless", "p"], "{renew}");
+            data(&plane.call_as(&ann, "session.end", &none));
+            assert!(held(&plane).is_empty(), "{renew}");
+            plane.remove();
+        }
+    }
+
+    /// `fos-lvb12`: catches a socket that takes or renews a lease without the session of its
+    /// caller, so that no session would end it.
+    #[test]
+    fn fos_lvb12_a_lease_from_either_socket_ends_with_the_session_of_its_caller() {
+        let plane = Plane::new("lease-sockets");
+        let (root, ws) = (plane.root.clone(), plane.ws.clone());
+        drop(plane);
+        let jail = ProfileJail::open(&root).unwrap();
+        let server = HostedServer::start_with_workspace(jail, ws.clone()).unwrap();
+        let mut fos = FosUnixClient::new(server.nerve_socket().to_owned());
+        let mut mcp = McpUnixClient::new(&server);
+        let path = |path: &str| JsonValue::obj(vec![("path", JsonValue::str_val(path))]);
+        let old_name = JsonValue::obj(vec![
+            (
+                "paths",
+                JsonValue::Array(vec![JsonValue::str_val("mail/**")]),
+            ),
+            ("ttl_seconds", JsonValue::Int(120)),
+            ("exclusive", JsonValue::Bool(true)),
+        ]);
+        let mut calls = vec![("file_reservation_paths".to_owned(), old_name)];
+        for method in PAIRS.iter().flat_map(|(take, renew)| [take, renew]) {
+            let of = if method.starts_with("lease") {
+                "agent"
+            } else {
+                "workspace"
+            };
+            let reply = fos.call("ann", true, &format!("fos-{method}"), method, path(of));
+            data(&reply.unwrap());
+            let tool = format!("fos_{}", method.replace('.', "_"));
+            calls.push((tool, path(&format!("mcp-{of}"))));
+        }
+        for (tool, args) in calls {
+            let reply = mcp.call_tool("ann", true, &format!("mcp-{tool}"), &tool, args);
+            let reply = reply.unwrap();
+            let failed = reply.get("result").and_then(|result| result.get("isError"));
+            assert_eq!(failed, Some(&JsonValue::Bool(false)), "{tool}: {reply:?}");
+        }
+        let leases = || {
+            let state = server.state().lock().unwrap();
+            let ann = state.sessions.held_by("ann", false, now_ms());
+            let ann = ann.map(|(id, _)| id.to_owned());
+            let leases = state.atlas.leases.all();
+            let leases = leases.map(|lease| (lease.path.clone(), lease.session_id.clone()));
+            (ann, leases.collect::<Vec<_>>())
+        };
+        let (ann, before) = leases();
+        assert!(ann.is_some());
+        let paths = ["agent", "mail", "mcp-agent", "mcp-workspace", "workspace"];
+        assert_eq!(before, paths.map(|path| (path.to_owned(), ann.clone())));
+        let none = JsonValue::obj(vec![]);
+        data(&fos.call("ann", true, "end", "session.end", none).unwrap());
+        assert_eq!(leases(), (None, vec![]));
+        drop(server);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&ws).unwrap();
+    }
 
     /// `fos-rf41`: catches a `LEASE_CONFLICT` refusal or `lease.check` reply that leaks
     /// the holder's `reason` bytes anywhere in raw reply or wire JSON bytes, or disagrees
@@ -49343,7 +49743,7 @@ mod session_lease_tests {
                 "op-ren-crash-1",
                 "ann",
                 WitnessKind::SessionEvent,
-                lease2.renewal(145_000),
+                lease2.renewed(145_000, None).renew_event(),
             )
             .unwrap();
 
@@ -55669,7 +56069,12 @@ mod slot_tests {
         )
     }
 
-    fn introduce_child(plane: &mut Plane, who: &str, digest: &str, parent_digest: &str) -> Caller {
+    pub(super) fn introduce_child(
+        plane: &mut Plane,
+        who: &str,
+        digest: &str,
+        parent_digest: &str,
+    ) -> Caller {
         let caller = Caller {
             operator: false,
             introduces: Some((digest.into(), Some(parent_digest.into()))),
@@ -62944,22 +63349,24 @@ while True:
         assert_eq!(code(&slot_rep), "ok", "{slot_rep:?}");
 
         // Acquire a lease whose `expires_at_ms` is `2^53 + 1001 = 9_007_199_254_741_993`,
-        // an odd integer above `2^53` that loses precision if converted through `f64`.
+        // an odd integer above `2^53` that loses precision if converted through `f64`. Only a
+        // lease without a session can last that long.
         const ABOVE_2_POW_53_NOW: u64 = 9_007_199_254_740_993;
         const EXPECTED_EXPIRES: u64 = ABOVE_2_POW_53_NOW + 1_000;
         assert_ne!((EXPECTED_EXPIRES as f64) as u64, EXPECTED_EXPIRES);
-        server.state().lock().unwrap().faults_mut().lease_clock_ms = Some(ABOVE_2_POW_53_NOW);
-        let (_, lease_rep) = call_wire(
-            &nerve_sock,
-            &ann_sec,
-            "ann",
-            "lease.acquire",
-            JsonValue::obj(vec![
+        let lease_rep = {
+            let state = server.state();
+            let mut state = state.lock().unwrap();
+            state.faults_mut().lease_clock_ms = Some(ABOVE_2_POW_53_NOW);
+            let wanted = JsonValue::obj(vec![
                 ("path", JsonValue::str_val("src/café/file.rs")),
-                ("ttl_ms", JsonValue::str_val("1000")),
-            ]),
-        );
-        server.state().lock().unwrap().faults_mut().lease_clock_ms = None;
+                ("ttl_ms", JsonValue::from(1_000_u64)),
+            ]);
+            let (method, ann) = ("lease.acquire", Caller::local("ann"));
+            let reply = state.dispatch_method_for_test(&ann, "far-lease", method, &wanted);
+            state.faults_mut().lease_clock_ms = None;
+            reply
+        };
         assert_eq!(code(&lease_rep), "ok", "{lease_rep:?}");
 
         // Mail with UTF-8, quotes, backslashes, slash, control chars, and a literal JSON

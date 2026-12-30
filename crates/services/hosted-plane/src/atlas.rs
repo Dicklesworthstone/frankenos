@@ -35,9 +35,27 @@ pub struct Lease {
     pub reason: String,
     pub acquired_seq: u64,
     pub conflicts: u64,
-    /// When the lease ends by itself (`fos-zckc7.11`). A lease from an older log
-    /// has no end, and stays until its holder releases it.
+    /// When the lease ends by itself (`fos-zckc7.11`). A lease from an older log can have
+    /// no end, until a session renews it.
     pub expires_at_ms: Option<u64>,
+    /// The session that took or last renewed the lease, and with which it ends at the latest
+    /// (`fos-lvb12`). A caller without a session has none, and neither has a lease from an
+    /// older log.
+    pub session_id: Option<String>,
+}
+
+/// The session for which a lease is taken or renewed.
+#[derive(Clone, Copy, Debug)]
+pub struct LeaseSession<'a> {
+    pub id: &'a str,
+    pub expires_ms: u64,
+}
+
+impl LeaseSession<'_> {
+    /// A new lease lasts no longer than the session that takes it.
+    pub(crate) fn cap(session: Option<Self>, end_ms: u64) -> u64 {
+        session.map_or(end_ms, |session| end_ms.min(session.expires_ms))
+    }
 }
 
 impl Lease {
@@ -60,10 +78,24 @@ impl Lease {
         ])
     }
 
-    /// The record that moves the end. A renewal never makes a lease shorter.
-    pub fn renewal(&self, until_ms: u64) -> JsonValue {
+    /// The lease after a renewal. It belongs to the session that renewed it, if there is one,
+    /// and lasts no longer than that. Nothing else makes a renewed lease shorter.
+    pub fn renewed(&self, until_ms: u64, session: Option<LeaseSession<'_>>) -> Self {
+        let mut lease = self.clone();
         let until = self.expires_at_ms.map(|end| end.max(until_ms));
-        self.event(LEASE_RENEW, until)
+        let last = session.map(|session| session.expires_ms);
+        lease.expires_at_ms = until.into_iter().chain(last).min();
+        lease.session_id = session.map(|session| session.id.to_owned());
+        lease
+    }
+
+    /// The record that makes the lease what `renewed` says.
+    pub fn renew_event(&self) -> JsonValue {
+        let mut event = self.event(LEASE_RENEW, self.expires_at_ms);
+        if let (JsonValue::Object(fields), Some(session)) = (&mut event, &self.session_id) {
+            fields.insert("session_id".into(), JsonValue::str_val(session));
+        }
+        event
     }
 
     /// The record that gives this lease back (`lease.release` / `workspace.lease.release`).
@@ -148,6 +180,8 @@ pub struct LeaseTable {
     revoked_tokens: BTreeMap<(String, u64), RevokedLease>,
     last_number: u64,
     last_token: u64,
+    /// Which session started which: a session's end is the end of those too.
+    spawners: BTreeMap<String, String>,
 }
 
 /// Supported schema version for authority-bearing hosted Witness records (`docs/spec/atlas.md`).
@@ -314,8 +348,39 @@ impl LeaseTable {
             .collect()
     }
 
+    /// The leases that this record ends because it ends their session, or one that started
+    /// their session (`fos-lvb12`), also those whose time is over.
+    pub fn ended_with_session(&self, rec: &WitnessRecord) -> Vec<&Lease> {
+        let text = |key: &str| rec.payload.get(key).and_then(JsonValue::as_str);
+        let ends = rec.kind == WitnessKind::SessionEvent && text("event") == Some("session.end");
+        let Some(ended) = text("session_id").filter(|_| ends) else {
+            return Vec::new();
+        };
+        let with = |lease: &&Lease| {
+            let first = lease.session_id.as_deref();
+            let line =
+                std::iter::successors(first, |id| self.spawners.get(*id).map(String::as_str));
+            // In a log from before session numbers were unique, a line can be a circle.
+            line.take(self.spawners.len() + 1).any(|id| id == ended)
+        };
+        self.all().filter(with).collect()
+    }
+
     /// Take in one record. A record about something else changes nothing.
     pub fn apply(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        if rec.kind == WitnessKind::SessionRegister {
+            let id = req_str(&rec.payload, "session_id")?;
+            match rec.payload.get("spawner").and_then(JsonValue::as_str) {
+                Some(spawner) => self.spawners.insert(id, spawner.to_owned()),
+                None => self.spawners.remove(&id),
+            };
+            return Ok(());
+        }
+        let ended = self.ended_with_session(rec);
+        let ended: Vec<String> = ended.into_iter().map(|lease| lease.path.clone()).collect();
+        for path in ended {
+            self.held.remove(&path);
+        }
         let event = rec.payload.get("event").and_then(JsonValue::as_str);
         let event = event.filter(|_| rec.kind == WitnessKind::SessionEvent);
         let release = event == Some(LEASE_RELEASE);
@@ -386,6 +451,16 @@ impl LeaseTable {
                     .ok_or_else(|| PlaneError::ChainTampered("invalid expires_at_ms".into()))?,
             ),
         };
+        let session_id = match rec.payload.get("session_id") {
+            None => None,
+            Some(JsonValue::Str(id)) if !id.is_empty() => Some(id.clone()),
+            Some(_) => {
+                return Err(PlaneError::ChainTampered(format!(
+                    "seq {} has an invalid session_id",
+                    rec.seq
+                )));
+            }
+        };
         if change {
             let lease = self.held.get_mut(&path);
             let lease = lease.filter(|l| l.lease_id == lease_id && l.fence_token == fence_token);
@@ -397,6 +472,7 @@ impl LeaseTable {
             };
             if event == Some(LEASE_RENEW) {
                 lease.expires_at_ms = expires_at_ms;
+                lease.session_id = session_id;
             } else {
                 self.held.remove(&path);
             }
@@ -427,6 +503,7 @@ impl LeaseTable {
             acquired_seq: rec.seq,
             conflicts,
             expires_at_ms,
+            session_id,
         };
         let prefix = format!("{path}/");
         self.revoked.retain(|(holder, revoked_path), _| {
@@ -2433,6 +2510,7 @@ impl HostedAtlas {
                 let alias = req_str(&rec.payload, "alias")?;
                 let zone_id = req_str(&rec.payload, "zone_id")?;
                 let posture = req_str(&rec.payload, "posture")?;
+                self.leases.apply(rec)?;
                 self.sessions.insert(
                     session_id.clone(),
                     SessionProjection {

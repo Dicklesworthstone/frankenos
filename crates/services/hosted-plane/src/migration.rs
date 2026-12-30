@@ -925,9 +925,9 @@ pub(crate) fn translate_compat_args(
             let path = one_compat_path(alias, target_name, obj.get("paths"))?;
             out.insert("path".into(), JsonValue::str_val(path));
             if renews {
-                // The old tool adds to the end that the reservation has; `lease.renew` counts from
-                // now and never shortens. So the lease holds at least as long from now as asked,
-                // and the receipt says until when.
+                // The old tool adds to the end that the reservation has. `lease.renew` counts from
+                // now, and the lease lasts no longer than the caller's session. The receipt says
+                // until when.
                 let ttl = compat_seconds_as_ms(
                     alias,
                     target_name,

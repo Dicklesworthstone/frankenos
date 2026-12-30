@@ -3513,49 +3513,51 @@ fn damaged_log_projection_errors_report_witness_chain_tampered() {
         "{v_dup:?}"
     );
 
-    // 3. Hash-chain-valid log that trips `StoreError::Missed` during `project_records`
-    //    (`lease.renew` on a lease nobody holds).
-    let mut missed_lease = Vec::new();
-    push_session(&mut missed_lease, "agent:ada", "s-1");
-    push_record(
-        &mut missed_lease,
-        "agent:ada",
-        "op-lr-1",
-        WitnessKind::SessionEvent,
-        JsonValue::obj(vec![
-            ("event", JsonValue::str_val("lease.renew")),
-            ("path", JsonValue::str_val("src/none.rs")),
-            ("lease_id", JsonValue::str_val("lease-99")),
-            ("fence_token", JsonValue::Int(99)),
-            ("expires_at_ms", JsonValue::Int(5_000)),
-        ]),
-    );
-    let missed_profile = write_profile("dmg-proj-missed", &missed_lease);
+    // 3. Hash-chain-valid logs with a record that contradicts the ones before it: the
+    //    projector stops at a `lease.renew` on a lease nobody holds, and a `mail.ack` for a
+    //    letter nobody got trips `StoreError::Missed` during `project_records`.
+    let renewal = JsonValue::obj(vec![
+        ("event", JsonValue::str_val("lease.renew")),
+        ("path", JsonValue::str_val("src/none.rs")),
+        ("lease_id", JsonValue::str_val("lease-99")),
+        ("fence_token", JsonValue::Int(99)),
+        ("expires_at_ms", JsonValue::Int(5_000)),
+    ]);
+    let ack = obj(&[("message_id", "msg_1")]);
+    for (tag, kind, payload) in [
+        ("dmg-proj-lease", WitnessKind::SessionEvent, renewal),
+        ("dmg-proj-missed", WitnessKind::MailAck, ack),
+    ] {
+        let mut missed = Vec::new();
+        push_session(&mut missed, "agent:ada", "s-1");
+        push_record(&mut missed, "agent:ada", "op-lr-1", kind, payload);
+        let missed_profile = write_profile(tag, &missed);
 
-    let q_missed = run_query(missed_profile.path(), &[count_sql]);
-    assert_eq!(exit_code(&q_missed), 14, "{q_missed:?}");
-    assert_eq!(
-        error_code_of(&q_missed),
-        Some("WITNESS_CHAIN_TAMPERED"),
-        "Missed row during log projection must report WITNESS_CHAIN_TAMPERED: {q_missed:?}"
-    );
+        let q_missed = run_query(missed_profile.path(), &[count_sql]);
+        assert_eq!(exit_code(&q_missed), 14, "{q_missed:?}");
+        assert_eq!(
+            error_code_of(&q_missed),
+            Some("WITNESS_CHAIN_TAMPERED"),
+            "Missed row during log projection must report WITNESS_CHAIN_TAMPERED: {q_missed:?}"
+        );
 
-    let v_missed = run_verify(
-        missed_profile.path(),
-        &["--receipt", rcpt_path.to_str().unwrap(), "--sql", count_sql],
-    );
-    assert_eq!(exit_code(&v_missed), 14, "{v_missed:?}");
-    assert_eq!(verdict_of(&v_missed), Some("unknown"), "{v_missed:?}");
-    assert_eq!(
-        reason_of(&v_missed),
-        Some("witness_chain_tampered"),
-        "{v_missed:?}"
-    );
-    assert_eq!(
-        error_code_of(&v_missed),
-        Some("WITNESS_CHAIN_TAMPERED"),
-        "{v_missed:?}"
-    );
+        let v_missed = run_verify(
+            missed_profile.path(),
+            &["--receipt", rcpt_path.to_str().unwrap(), "--sql", count_sql],
+        );
+        assert_eq!(exit_code(&v_missed), 14, "{v_missed:?}");
+        assert_eq!(verdict_of(&v_missed), Some("unknown"), "{v_missed:?}");
+        assert_eq!(
+            reason_of(&v_missed),
+            Some("witness_chain_tampered"),
+            "{v_missed:?}"
+        );
+        assert_eq!(
+            error_code_of(&v_missed),
+            Some("WITNESS_CHAIN_TAMPERED"),
+            "{v_missed:?}"
+        );
+    }
 }
 
 #[test]

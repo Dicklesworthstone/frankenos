@@ -218,8 +218,9 @@ arguments, effect class, approvals, operation log and envelope.
       the agent; here that is refused, and so are several paths and
       `file_reservation_ids`. `extend_seconds` (default `1800`) becomes `ttl_ms`.
       The old tool adds it to the end that the reservation has; `lease.renew`
-      counts from now and never shortens, so the new end can be earlier than the
-      old tool's. `expires_at_ms` in the reply is the end that holds.
+      counts from now, and the lease lasts no longer than the caller's session,
+      so the new end can be earlier than the old tool's. `expires_at_ms` in the
+      reply is the end that holds.
     * `search_messages` takes one word, or one phrase in double quotes, and looks
       for exactly that text without regard to case, also inside longer words.
       Several words, operators (`AND`, `OR`, `NOT`), `*` and `field:` are refused

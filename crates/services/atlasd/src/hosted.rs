@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use fsqlite::SqliteValue;
 use hosted_plane::approvals::{ApprovalBroker, receipt_of_request, receipt_of_vote};
 use hosted_plane::atlas::{
-    HOSTED_SCHEMA_VER, OpLifecycle, VisibilityPolicy, contact_pair_participants,
+    HOSTED_SCHEMA_VER, LeaseTable, OpLifecycle, VisibilityPolicy, contact_pair_participants,
     event_visibility_policy_with_operator, is_admitted_mail_method, is_authority_kind,
     is_import_delivery_shape, is_known_session_event, is_mailbox_method, is_valid_live_mail_id,
     mail_delivery_content_digest, may_hold_request_fields, method_visibility_policy,
@@ -312,6 +312,7 @@ pub struct Projector {
 #[derive(Clone, Debug)]
 struct Known {
     sessions: Sessions,
+    leases: LeaseTable,
     slots: SlotTable,
     contacts: ContactStore,
     approvals: ApprovalBroker,
@@ -323,6 +324,7 @@ impl Default for Known {
     fn default() -> Self {
         Self {
             sessions: Sessions::default(),
+            leases: LeaseTable::default(),
             slots: SlotTable::default(),
             contacts: ContactStore::default(),
             approvals: ApprovalBroker::for_hosted(),
@@ -923,6 +925,19 @@ fn step(last: &Cut, record: &WitnessRecord, known: &mut Known) -> Result<Step, P
             Some("transcript.import") => {
                 changes.extend(project_transcript_import(seq, record)?);
             }
+            Some("session.end") => {
+                for lease in known.leases.ended_with_session(record) {
+                    changes.push(require_one(
+                        END_THIS_LEASE,
+                        vec![
+                            at.clone(),
+                            lease.path.as_str().into(),
+                            lease.lease_id.as_str().into(),
+                            SqliteValue::Integer(lease.fence_token as i64),
+                        ],
+                    ));
+                }
+            }
             Some(event) if is_known_session_event(event) => {}
             Some(unknown) => {
                 return Err(ProjectError::Unknown {
@@ -1041,6 +1056,7 @@ fn step(last: &Cut, record: &WitnessRecord, known: &mut Known) -> Result<Step, P
         why: e.to_string(),
     };
     known.sessions.apply(record).map_err(refused)?;
+    known.leases.apply(record).map_err(refused)?;
     let approved = known.approvals.apply_for_revoke_check(record);
     approved.map_err(refused)?;
     known.config.apply(record).map_err(refused)?;
@@ -1774,7 +1790,7 @@ pub fn assemble_scoped_with_cut(
 pub(crate) mod tests {
     use super::*;
     use crate::store::{Row, Store};
-    use hosted_plane::atlas::HostedAtlas;
+    use hosted_plane::atlas::{HostedAtlas, LeaseSession};
     use std::collections::BTreeMap;
 
     /// Records as the plane writes them, each checked by the plane's own reader.
@@ -1938,6 +1954,10 @@ pub(crate) mod tests {
                         let end = JsonValue::Int(1_000 + n as i64);
                         payload = with(payload, "expires_at_ms", end);
                     }
+                    if dice.roll(2) == 0 {
+                        let session = JsonValue::str_val(format!("s-{}", dice.roll(4)));
+                        payload = with(payload, "session_id", session);
+                    }
                     log.add(who, &own, WitnessKind::LeaseAcquire, payload);
                 }
                 4 => {
@@ -1955,14 +1975,25 @@ pub(crate) mod tests {
                     let Some(lease) = log.atlas.leases.on(&canonical(path)).cloned() else {
                         continue;
                     };
-                    let mut payload = lease.renewal(5_000 + n as u64);
+                    let id = format!("s-{}", dice.roll(4));
+                    let expires_ms = 4_000 + dice.roll(3_000);
+                    let session = LeaseSession {
+                        id: &id,
+                        expires_ms,
+                    };
+                    let session = (dice.roll(2) == 0).then_some(session);
+                    let mut payload = lease.renewed(5_000 + n as u64, session).renew_event();
                     if dice.roll(3) == 0 {
                         payload = with(payload, "event", JsonValue::str_val("lease.expire"));
                     }
                     log.add(who, &own, WitnessKind::SessionEvent, payload);
                 }
                 7 => {
-                    let payload = object(&[("event", "situation.read")]);
+                    let session = format!("s-{}", dice.roll(4));
+                    let payload = match dice.roll(2) {
+                        0 => object(&[("event", "session.end"), ("session_id", &session)]),
+                        _ => object(&[("event", "situation.read")]),
+                    };
                     log.add(who, &own, WitnessKind::SessionEvent, payload);
                 }
                 8 => {
@@ -2556,9 +2587,13 @@ pub(crate) mod tests {
             SLOT_ACQUIRE_METHOD, SLOT_EXPIRE_EVENT, SLOT_RELEASE_METHOD, SLOT_RENEW_METHOD,
         };
         let (mut slot_acq, mut slot_ren, mut slot_rel, mut slot_exp) = (0usize, 0, 0, 0);
+        let mut ended_leases = 0;
         for seed in 1..=3 {
             let log = generated(seed, 240);
+            let mut leases = LeaseTable::default();
             for rec in &log.records {
+                ended_leases += leases.ended_with_session(rec).len();
+                leases.apply(rec).unwrap();
                 if rec.kind == WitnessKind::OpCommit {
                     match rec.payload.get("method").and_then(JsonValue::as_str) {
                         Some(SLOT_ACQUIRE_METHOD) => slot_acq += 1,
@@ -2587,11 +2622,22 @@ pub(crate) mod tests {
             slot_acq > 0 && slot_ren > 0 && slot_rel > 0 && slot_exp > 0,
             "generated logs must cover all slot transitions: acq={slot_acq} ren={slot_ren} rel={slot_rel} exp={slot_exp}"
         );
+        assert!(ended_leases > 0, "no session of these logs ends a lease");
     }
 
     #[test]
     fn the_comparison_notices_one_changed_row() {
-        let log = generated(1, 240);
+        // At the end of the log somebody must still hold a lease, and somebody a slot.
+        let held = |log: &Log| {
+            let view = oracle(&log.records);
+            let rows = |table| view.get(table).and_then(JsonValue::as_array);
+            ["leases", "slots"]
+                .map(rows)
+                .iter()
+                .all(|rows| rows.is_some_and(|rows| !rows.is_empty()))
+        };
+        let log = (1..100).map(|seed| generated(seed, 240)).find(held);
+        let log = log.expect("a log with a lease and a slot at its end");
         let want = oracle(&log.records);
         let head = log.records.len() as u64;
         for sql in [
@@ -2631,18 +2677,24 @@ pub(crate) mod tests {
         let lease = [("path", "docs"), ("lease_id", "lease-1")];
         let ended = with(object(&lease), "event", JsonValue::str_val("lease.expire"));
         let ended = with(ended, "fence_token", JsonValue::Int(1));
+        // The projector knows the leases as the plane does: it stops at the end of one that no
+        // one holds.
+        let record = log.next("agent:ada", "op-2", WitnessKind::SessionEvent, ended);
+        let plane = log.atlas.clone().apply(&record).unwrap_err().to_string();
+        let error = base_proj.clone().project(&[record]).unwrap_err();
+        assert_eq!(error, ProjectError::Invalid { seq: 2, why: plane });
         let done = with(method("a"), "event", JsonValue::str_val("request.done"));
         let request = [("op_id", "op-1"), ("principal", "agent:bob")];
         let request = with(object(&request), "method", JsonValue::str_val("a"));
         let request = with(request, "digest", JsonValue::str_val("blake3:0"));
         let part = with(method("b"), "of_request", request);
         for (who, op, kind, payload, want) in [
-            // The end of a lease that no one holds.
+            // The acknowledgement of a letter that no one got.
             (
                 "agent:ada",
                 "op-2",
-                WitnessKind::SessionEvent,
-                ended,
+                WitnessKind::MailAck,
+                object(&[("message_id", "msg_1")]),
                 "missed",
             ),
             // The commit of another agent, and of another method.
@@ -8590,6 +8642,150 @@ pub(crate) mod tests {
             matches!(err, ProjectError::Unknown { ref kind, .. } if kind == "session_event:session.forged_unknown"),
             "unknown SessionEvent must still fail closed: {err:?}"
         );
+    }
+
+    /// `fos-lvb12`: catches a projector that keeps a lease open whose session is over, closes
+    /// one of another session, or reads an older log, whose leases name no session, in
+    /// another way than the plane.
+    #[test]
+    fn fos_lvb12_the_end_of_a_session_closes_the_leases_that_the_plane_ends() {
+        const REGISTER: WitnessKind = WitnessKind::SessionRegister;
+        const ACQUIRE: WitnessKind = WitnessKind::LeaseAcquire;
+        const EVENT: WitnessKind = WitnessKind::SessionEvent;
+        const ALL: [&str; 7] = ["a", "b", "c", "k", "none", "t", "u"];
+        let agent = |sid: &str, spawner| introduced(sid, "agent", spawner, (1_000, 86_401_000));
+        let lease = |number: i64, path: &str, sid: Option<&str>| {
+            let id = format!("lease-{number}");
+            let mut lease = object(&[("path", path), ("lease_id", &id)]);
+            lease = with(lease, "fence_token", JsonValue::Int(number));
+            lease = with(lease, "expires_at_ms", JsonValue::Int(80_000_000));
+            match sid {
+                Some(sid) => with(lease, "session_id", JsonValue::str_val(sid)),
+                None => lease,
+            }
+        };
+        let renewal = |lease| with(lease, "event", JsonValue::str_val("lease.renew"));
+        let end = |sid: &str| object(&[("event", "session.end"), ("session_id", sid)]);
+
+        for older in [false, true] {
+            let named = |sid: Option<&'static str>| sid.filter(|_| !older);
+            let mut log = Log::new();
+            let mut ops = 0;
+            let mut add = |log: &mut Log, who: &str, kind, payload| {
+                ops += 1;
+                log.add(who, &format!("op-{ops}"), kind, payload);
+            };
+            for (who, sid, spawner) in [
+                ("ann", "s-ann", None),
+                ("kid", "s-kid", Some("s-ann")),
+                ("tot", "s-tot", Some("s-kid")),
+                ("cub", "s-cub", Some("s-kid")),
+                ("bob", "s-bob", None),
+            ] {
+                add(&mut log, who, REGISTER, agent(sid, spawner));
+            }
+            // Two sessions of one name, which only an older server let live side by side.
+            register_session(&mut log, "cy", "s-cy-1");
+            register_session(&mut log, "cy", "s-cy-2");
+            for (number, who, path, sid) in [
+                (1, "ann", "a", Some("s-ann")),
+                (2, "kid", "k", Some("s-kid")),
+                (3, "tot", "t", Some("s-tot")),
+                (4, "bob", "b", Some("s-bob")),
+                (5, "cy", "c", Some("s-cy-1")),
+                (6, "ann", "none", None),
+                (7, "cub", "u", Some("s-cub")),
+            ] {
+                add(&mut log, who, ACQUIRE, lease(number, path, named(sid)));
+            }
+            // A renewal takes the lease over. If its record names no session, it has none.
+            for (number, who, path, sid) in [(5, "cy", "c", Some("s-cy-2")), (4, "bob", "b", None)]
+            {
+                let renewal = renewal(lease(number, path, named(sid)));
+                add(&mut log, who, EVENT, renewal);
+            }
+            for (who, sid, left) in [
+                ("cub", "s-cub", &["a", "b", "c", "k", "none", "t"][..]),
+                ("ann", "s-ann", &["b", "c", "none"]),
+                ("cy", "s-cy-1", &["b", "c", "none"]),
+                ("cy", "s-cy-2", &["b", "none"]),
+                ("bob", "s-bob", &["b", "none"]),
+            ] {
+                add(&mut log, who, EVENT, end(sid));
+                let held = log.atlas.leases.all().map(|lease| lease.path.as_str());
+                let held: Vec<&str> = held.collect();
+                assert_eq!(held, if older { &ALL[..] } else { left }, "{sid}");
+            }
+
+            let full = copy(&log.records, 3);
+            for n in 0..=log.records.len() {
+                let plane = oracle(&log.records[..n]);
+                assert_eq!(state(&full, n as u64), plane, "older {older}, record {n}");
+            }
+            let scope = Scope {
+                principal: "bob".into(),
+                session: Some("s-bob".into()),
+            };
+            let scoped = assemble_scoped(&full, &scope, None).unwrap();
+            let mut bob = hosted_plane::session::Caller::local("bob");
+            bob.operator = false;
+            bob.session = scope.session;
+            let atlas = HostedAtlas::rebuild_from_records(&log.records).unwrap();
+            let shown = atlas.query_for(&bob);
+            let seq = shown.get("applied_seq").and_then(JsonValue::as_u64);
+            let scoped = state(&scoped, seq.unwrap());
+            assert_eq!(scoped.get("leases"), shown.get("leases"), "older {older}");
+
+            // What names no session in the place for one stops both, for the same reason.
+            for wrong in [JsonValue::str_val(""), JsonValue::Null, JsonValue::Int(1)] {
+                let lease = with(lease(6, "none", None), "session_id", wrong);
+                for (kind, payload) in [(ACQUIRE, lease.clone()), (EVENT, renewal(lease))] {
+                    let mut records = log.records.clone();
+                    records.push(log.next("ann", "op-wrong", kind, payload));
+                    let plane = HostedAtlas::rebuild_from_records(&records).unwrap_err();
+                    let here = Projector::new().project(&records).unwrap_err();
+                    assert!(
+                        matches!(&here, ProjectError::Invalid { why, .. } if *why == plane.to_string()),
+                        "{here:?} but {plane}"
+                    );
+                    assert!(plane.to_string().contains("session_id"), "{plane}");
+                }
+            }
+        }
+
+        // No number of leases is too large for the one record that ends them.
+        let mut log = Log::new();
+        log.add("ann", "op-0", REGISTER, agent("s-ann", None));
+        for number in 1..=600 {
+            let lease = lease(number, &format!("p{number}"), Some("s-ann"));
+            log.add("ann", &format!("op-{number}"), ACQUIRE, lease);
+        }
+        assert_eq!(log.atlas.leases.all().count(), 600);
+        log.add("ann", "op-end", EVENT, end("s-ann"));
+        assert_eq!(log.atlas.leases.all().count(), 0);
+        let last = log.records.len();
+        let full = copy(&log.records, 50);
+        assert_eq!(state(&full, last as u64), oracle(&log.records));
+        let closed = format!("SELECT COUNT(*) FROM leases WHERE valid_to_seq = {last}");
+        let closed = full.query(&closed).unwrap();
+        assert_eq!(closed[0][0], SqliteValue::Integer(600));
+
+        // In a log from before session numbers were unique, two sessions can have started
+        // each other.
+        let (log, mut table) = (Log::new(), LeaseTable::default());
+        let ends = |table: &LeaseTable, sid: &str| {
+            let end = log.next("x", "op-end", EVENT, end(sid));
+            table.ended_with_session(&end).len()
+        };
+        for (kind, payload) in [
+            (REGISTER, agent("s-x", Some("s-y"))),
+            (REGISTER, agent("s-y", Some("s-x"))),
+            (ACQUIRE, lease(1, "p", Some("s-x"))),
+        ] {
+            table.apply(&log.next("x", "op-x", kind, payload)).unwrap();
+        }
+        let ends = ["s-x", "s-y", "s-z"].map(|sid| ends(&table, sid));
+        assert_eq!(ends, [1, 1, 0]);
     }
 
     /// `fos-s37n`: catches a projector that takes a session record that the plane refuses to

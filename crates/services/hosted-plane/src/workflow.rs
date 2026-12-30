@@ -18,7 +18,8 @@
 use crate::agent_plane::{BudgetError, BudgetLedger, EpistemicValue};
 use crate::approvals::{ApprovalBroker, Effect};
 use crate::atlas::{
-    HostedAtlas, Lease, LeaseTable, RevokedLease, VisibleSeqMap, lease_end, workspace_path,
+    HostedAtlas, Lease, LeaseSession, LeaseTable, RevokedLease, VisibleSeqMap, lease_end,
+    workspace_path,
 };
 use crate::bus::{HostedState, host_os_name};
 use crate::config::trial_op_id;
@@ -2605,12 +2606,34 @@ pub fn workspace_lease_acquire<'a>(
     reason: &str,
     ttl_ms: Option<u64>,
 ) -> Result<JsonValue, WorkflowError> {
+    workspace_lease_acquire_for(
+        profile,
+        workspace_root,
+        agent,
+        rel_path,
+        reason,
+        ttl_ms,
+        None,
+    )
+}
+
+/// `workspace_lease_acquire` for a caller with a session: the lease ends with it.
+pub(crate) fn workspace_lease_acquire_for<'a>(
+    profile: impl Into<WorkspaceProfile<'a>>,
+    workspace_root: &Path,
+    agent: &str,
+    rel_path: &str,
+    reason: &str,
+    ttl_ms: Option<u64>,
+    session: Option<LeaseSession<'_>>,
+) -> Result<JsonValue, WorkflowError> {
     acquire_in(
         &mut WorkspaceWriter::new(profile.into(), workspace_root),
         agent,
         rel_path,
         reason,
         ttl_ms,
+        session,
     )
 }
 
@@ -2952,12 +2975,11 @@ pub(crate) fn prepare_lease_renew(
     norm_path: &str,
     now: u64,
     ttl_ms: Option<u64>,
+    session: Option<LeaseSession<'_>>,
 ) -> Result<PreparedLeaseRenew, WorkflowError> {
     let until = end_of_lease(now, ttl_ms)?;
-    let existing = own_lease(leases, agent, norm_path, now)?;
-    let event = existing.renewal(until);
-    let mut lease = existing.clone();
-    lease.expires_at_ms = lease.expires_at_ms.map(|end| end.max(until));
+    let lease = own_lease(leases, agent, norm_path, now)?.renewed(until, session);
+    let event = lease.renew_event();
     Ok(PreparedLeaseRenew { lease, event })
 }
 
@@ -3077,10 +3099,12 @@ fn acquire_in(
     rel_path: &str,
     reason: &str,
     ttl_ms: Option<u64>,
+    session: Option<LeaseSession<'_>>,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
     let now = writer.profile.now();
-    let expires_at_ms = JsonValue::Int(end_of_lease(now, ttl_ms)? as i64);
+    let end = LeaseSession::cap(session, end_of_lease(now, ttl_ms)?);
+    let expires_at_ms = JsonValue::Int(end as i64);
     let ws = WorkspaceJail::open(writer.workspace_root)?;
     let (norm_path, _phys) = ws.resolve_rel(rel_path)?;
     let profile = writer.profile;
@@ -3199,18 +3223,22 @@ fn acquire_in(
             ]),
         )
         .map_err(WorkflowError::from_plane)?;
+    let mut lease_fields = vec![
+        ("path", JsonValue::str_val(&norm_path)),
+        ("lease_id", JsonValue::str_val(&lease_id)),
+        ("fence_token", JsonValue::Int(fence_token as i64)),
+        ("expires_at_ms", expires_at_ms.clone()),
+        ("reason", JsonValue::str_val(reason)),
+    ];
+    if let Some(session) = session {
+        lease_fields.push(("session_id", JsonValue::str_val(session.id)));
+    }
     let rec = witness
         .append(
             &op_id,
             agent,
             WitnessKind::LeaseAcquire,
-            JsonValue::obj(vec![
-                ("path", JsonValue::str_val(&norm_path)),
-                ("lease_id", JsonValue::str_val(&lease_id)),
-                ("fence_token", JsonValue::Int(fence_token as i64)),
-                ("expires_at_ms", expires_at_ms.clone()),
-                ("reason", JsonValue::str_val(reason)),
-            ]),
+            JsonValue::obj(lease_fields),
         )
         .map_err(WorkflowError::from_plane)?;
     witness
@@ -3299,13 +3327,15 @@ fn release_in(
     ))
 }
 
-/// Move the end of the caller's own lease. It keeps its fence token.
+/// Move the end of the caller's own lease, but not past the end of `session`, the caller's
+/// if it has one. The lease keeps its fence token.
 pub fn workspace_lease_renew<'a>(
     profile: impl Into<WorkspaceProfile<'a>>,
     workspace_root: &Path,
     agent: &str,
     rel_path: &str,
     ttl_ms: Option<u64>,
+    session: Option<LeaseSession<'_>>,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
     let mut writer = WorkspaceWriter::new(profile.into(), workspace_root);
@@ -3317,7 +3347,8 @@ pub fn workspace_lease_renew<'a>(
     ensure_disjoint_roots(jail, &ws)?;
     let proj = projection_of(profile, witness.records())?;
     proj.require_initialized(&ws)?;
-    let prepared = prepare_lease_renew(&proj.active_leases, agent, &norm_path, now, ttl_ms)?;
+    let leases = &proj.active_leases;
+    let prepared = prepare_lease_renew(leases, agent, &norm_path, now, ttl_ms, session)?;
     drop(proj);
     let op_id = next_server_op_id("op-lease-renew-").map_err(WorkflowError::from_plane)?;
     let rec = witness
@@ -4986,8 +5017,9 @@ fn swarm_steps(
         shared,
         "swarm-handoff-1",
         None,
+        None,
     )?)?;
-    if !matches!(acquire_in(writer, &agents[1], shared, "swarm-contend", None), Err(e) if e.code == "LEASE_CONFLICT")
+    if !matches!(acquire_in(writer, &agents[1], shared, "swarm-contend", None, None), Err(e) if e.code == "LEASE_CONFLICT")
     {
         #[expect(
             clippy::let_underscore_must_use,
@@ -5022,6 +5054,7 @@ fn swarm_steps(
         shared,
         "swarm-handoff-2",
         None,
+        None,
     )?)?;
     if second <= first {
         #[expect(
@@ -5042,7 +5075,7 @@ fn swarm_steps(
         format!("swarm={run_id} step=2 holder={}\n", agents[1]),
     )?;
     for (name, path) in agents.iter().zip(&files[1..]) {
-        acquire_in(writer, name, path, "swarm-worker", None)?;
+        acquire_in(writer, name, path, "swarm-worker", None, None)?;
         edit(
             writer,
             name,
