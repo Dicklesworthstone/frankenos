@@ -169,7 +169,7 @@ pub(super) struct Object {
     pub value: u64,
     page_charge: u64,
     pinned: bool,
-    custody_bound: bool,
+    pub custody_bound: bool,
     sealed_executable: bool,
 }
 

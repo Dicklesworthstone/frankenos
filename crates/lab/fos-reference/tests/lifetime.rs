@@ -1535,6 +1535,28 @@ fn a_use_stays_with_its_region() {
     ] {
         assert_eq!(m.device_resumes((who, table, handle), id), want);
     }
+
+    // What is bound to its owner is for no other region, and a handle that is good for one call
+    // leaves no use behind.
+    let free = Marks::default();
+    #[rustfmt::skip]
+    let cases = [
+        (Marks { borrowed: true, ..free }, false, true),
+        (Marks { per_activation: true, ..free }, false, true),
+        (Marks { custody: true, ..free }, false, true),
+        (Marks { nondelegable: true, ..free }, false, true),
+        (free, true, true),
+        (Marks { once: true, ..free }, false, false),
+    ];
+    for (marks, custody, own) in cases {
+        let thing = Thing { custody, ..thing };
+        let (_, handle) = m
+            .make(who, table, thing, Rights::READ, marks)
+            .expect("object");
+        let mut register = |region| m.register((who, table, handle), Rights::READ, region, false);
+        assert_eq!(register(below), Err(Refusal::Denied), "{marks:?}");
+        assert_eq!(register(ROOT).is_ok(), own, "{marks:?}");
+    }
 }
 
 fn consumer_device_resumes_oob_returns_stale_and_installed_requires_installing_stage() {

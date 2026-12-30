@@ -3660,6 +3660,10 @@ fn use_objects_below(
     assert!(tree.installed(at, new)?.is_none());
     let revoked = tree.revoke(at, first, below, left)?;
     assert!(matches!(tree.take(at, revoked)?, Taken::InUse));
+    // A key that names another region reaches nothing, neither there nor here.
+    let mut wrong = key;
+    wrong.region = who.region;
+    assert_eq!(tree.done(at, wrong), Err(RegionError::Stale));
     tree.done(at, key)
 }
 

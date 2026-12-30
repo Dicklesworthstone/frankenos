@@ -387,7 +387,8 @@ impl<H: Host> Held<'_, H> {
         let object = self.object(key.object).ok_or(RegionError::Stale)?;
         let one = object.uses.consumers.get_mut(key.slot as usize);
         let one = one.and_then(Option::as_mut);
-        one.filter(|one| one.serial == key.serial)
+        // The step has locked the region that the key names.
+        one.filter(|one| one.serial == key.serial && one.region == key.region)
             .ok_or(RegionError::Stale)
     }
 
@@ -582,6 +583,16 @@ impl RegionTree {
                     return Err(Stop::Refused(RegionError::WrongKind));
                 }
                 let home = object.home;
+                // Whoever uses an object goes on with that without a handle.
+                let flags = entry.flags;
+                let bound = object.custody_bound
+                    || flags.borrowed
+                    || flags.per_activation
+                    || flags.custody_bound
+                    || flags.nondelegable;
+                if flags.one_shot || (bound && new.region != entry.owner) {
+                    return Err(Stop::Refused(RegionError::Denied));
+                }
                 for region in [entry.owner, home, new.region] {
                     held.open(region)?;
                 }

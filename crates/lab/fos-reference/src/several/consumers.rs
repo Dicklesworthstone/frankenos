@@ -166,6 +166,15 @@ impl Model {
         if thing.kind == Kind::Region {
             return Err(Refusal::WrongKind);
         }
+        let marks = name.marks;
+        let bound = thing.custody
+            || marks.borrowed
+            || marks.per_activation
+            || marks.custody
+            || marks.nondelegable;
+        if marks.once || (bound && region != name.owner) {
+            return Err(Refusal::Denied);
+        }
         for region in [name.owner, thing.home, region] {
             self.open(region)?;
         }
