@@ -1642,18 +1642,28 @@ impl<P: Platform> Kernel<P> {
         (self.work.plan.seed ^ (me as u64) << 48 ^ round).wrapping_mul(MIX)
     }
 
-    /// A worker's letters go to the next one.
+    /// Worker `me` belongs to the root region from before its first round until after its last.
+    ///
+    /// [`Self::use_regions`] needs the most stack of all that a worker does. So the rounds have a
+    /// function of their own, and what they keep on the stack is not below it.
     #[inline(never)]
     fn rounds(&self, shared: &Shared, me: usize) {
-        let work = &self.work;
-        let (workers, plan) = (work.plan.workers, work.plan);
-        let (next, before) = ((me + 1) % workers, (me + workers - 1) % workers);
-        let Shared { links, bell, slots } = shared;
         let (thread, alloc) = ((self.cpus + me) as u64, &mut AllocBudget::unlimited());
         let who = self.in_tree(|tree, at| tree.join(at, RegionKey::ROOT, thread, alloc));
         if me == 0 {
             self.use_regions(who, self.pattern(me, u64::MAX));
         }
+        self.all_rounds(shared, who, me);
+        self.in_tree(|tree, at| tree.finish(at, who));
+    }
+
+    /// A worker's letters go to the next one.
+    #[inline(never)]
+    fn all_rounds(&self, shared: &Shared, who: MemberKey, me: usize) {
+        let work = &self.work;
+        let (workers, plan) = (work.plan.workers, work.plan);
+        let (next, before) = ((me + 1) % workers, (me + workers - 1) % workers);
+        let Shared { links, bell, slots } = shared;
         for round in 0..plan.rounds {
             self.hold(self.pattern(me, round));
             self.count(me, round);
@@ -1684,7 +1694,6 @@ impl<P: Platform> Kernel<P> {
             }
             work.done.fetch_add(1, Ordering::Relaxed);
         }
-        self.in_tree(|tree, at| tree.finish(at, who));
     }
 
     /// Whether only the first CPU takes part.
