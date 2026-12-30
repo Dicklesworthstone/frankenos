@@ -3202,7 +3202,7 @@ PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 123),
     "format-controls": ("scripts/check_format.py", "FormatControls", 5),
     "gate-runs": ("scripts/test_gate_runs.py", "GateRuns", 5),
-    "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 9),
+    "gate-runs-repository": ("scripts/test_gate_runs.py", "GateRunsOnARepository", 10),
     "security-spec": ("scripts/test_security_spec.py", "SecuritySpec", 6),
     "graft-spec": ("scripts/test_graft_spec.py", "GraftSpec", 30),
     # The default GOV.07 command also compiles for two targets. Keep the

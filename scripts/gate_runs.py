@@ -7,8 +7,9 @@
 dsr starts `once` and `nightly` from timers on the build host (checks in repos.d/frankenos.yaml, run by `dsr quality`).
 A pass of `once` runs the gate at most once: on the newest commit, or, when a lane is red there, on a commit in the
 middle of those that nobody tested, until the first red one is known. Then it files one bead. A newer commit always
-goes first. `nightly` runs the scripts of registries/script_dispositions.toml that are due, on the newest commit. A row
-may name its `runs`, each as a line of arguments. `{efi:x86_64}` in one stands for a file that is built first (`recipe`).
+goes first. `nightly` runs the scripts of registries/script_dispositions.toml that are due, on the newest commit. A script
+is due too when its text, or that of a script it uses, changed since its last pass. A row may name its `runs`, each as a
+line of arguments. `{efi:x86_64}` in one stands for a file that is built first (`recipe`).
 After a complete run of the newest commit `once` prints the command that renders the status page from its report.
 
 It never pushes, changes the checkout or deletes anything. Exit codes are those of the gate, for the newest commit or
@@ -51,6 +52,8 @@ LANE = re.compile(rf"({PASS}|{FAIL}|{MISSING})  (\S.*)")
 COUNTS = re.compile(rf"{PASS}=(\d+)  {FAIL}=(\d+)  {MISSING}=(\d+)")
 # What a run in the registry of scripts wants built, as `recipe` reads it.
 BUILT = re.compile(r"\{([^{}]+)\}")
+# How a script names another one that it uses: an import, or the name of the file.
+USED = re.compile(r"^\s*(?:import|from)\s+(\w+)|[\"'/](\w+)\.py[\"']", re.M)
 # `nightly` calls this file with this word for its builds. One of them may take so long on its worker.
 BUILD, BUILD_LIMIT_S = "build", 1800
 SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -337,10 +340,11 @@ class Job:
                         pass
                 last = max(last, key=lambda each: each["date"], default=None)
                 due = last and datetime.date.fromisoformat(last["date"]) + datetime.timedelta(days=cadence)
+                why = last and self.changed(export, raw_path, last["commit"], commit) or ""
                 # A library `check_x.py` passes when the script that uses it does. It has nothing to run by itself.
-                goes = name.startswith("test_") and (not due or due <= today)
-                rows.append(dict(script=raw_path, run=run, ran=None if goes else "not due", why="", last_pass=last,
-                                 overdue=not due or today > due, kept=kept))
+                goes = name.startswith("test_") and (not due or due <= today or why != "")
+                rows.append(dict(script=raw_path, run=run, ran=None if goes else "not due", why=why if goes else "",
+                                 last_pass=last, overdue=not due or today > due, kept=kept))
         going = [row for row in rows if not row["ran"]]
         built = self.build(export, commit, sorted({name for row in going for name in BUILT.findall(row["run"])}), place,
                            lock, limit_s)
@@ -367,6 +371,18 @@ class Job:
                 )
                 row.update(ran=f"with {test}", last_pass=last_pass, overdue=overdue)
         return rows
+
+    def changed(self, export, script, since, commit):
+        """Why a pass of `script` on `since` says nothing about `commit`: its text or that of a script it uses is another
+        one now, or nobody knows that commit here. Otherwise nothing."""
+        path = export / script
+        body = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        names = {f"scripts/{one or two}.py" for one, two in USED.findall(body)}
+        ran = subprocess.run(["git", "diff", "--name-only", "--no-renames", since, commit, "--", script, *sorted(names)],
+                             cwd=self.repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        if ran.returncode:
+            return "its last pass is on a commit that is not here"
+        return ran.stdout and "changed since its last pass: " + " ".join(ran.stdout.split())
 
     def build(self, export, commit, names, place, lock, limit_s):
         """Build what `names` stand for. For each its file, or why there is none.

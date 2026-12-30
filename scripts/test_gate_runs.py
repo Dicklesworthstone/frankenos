@@ -494,10 +494,11 @@ class GateRunsOnARepository(unittest.TestCase):
         scripts = {"check_a": None, "test_a_e2e": 0, "test_b": 2, "test_c": 1, "test_d": 0, "test_gated": 1}
         for name, code in scripts.items():
             (self.at / f"repo/scripts/{name}.py").write_text(f"raise SystemExit({code or 0})\n")
-        old = "a" * 40
+        self.commits.append(self.commit(sum=4))
+        old, known = "a" * 40, self.commits[-1]
         rows = [f'[[scripts]]\npath = "scripts/{name}.py"\n' + (
             'disposition = "gated"\n' if name == "test_gated" else
-            f'disposition = "scheduled"\ncadence_days = 7\nlast_pass_commit = "{old}"\n'
+            f'disposition = "scheduled"\ncadence_days = 7\nlast_pass_commit = "{known if name == "test_d" else old}"\n'
             f'last_pass_date = "{"2026-12-20" if name == "test_d" else "2026-12-14"}"\n') for name in scripts]
         (self.at / "repo/registries").mkdir()
         (self.at / "repo/registries/script_dispositions.toml").write_text("\n".join(rows))
@@ -516,7 +517,7 @@ class GateRunsOnARepository(unittest.TestCase):
         self.assertEqual(nightly(day, 1), {
             "check_a": ("with scripts/test_a_e2e.py", new, day, False), "test_a_e2e": (P, new, day, False),
             "test_b": (M, old, "2026-12-14", True), "test_c": (F, old, "2026-12-14", True),
-            "test_d": ("not due", old, "2026-12-20", False)})
+            "test_d": ("not due", known, "2026-12-20", False)})
         # The next night has a new commit where nothing fails. What passed yesterday is not due.
         (self.at / "repo/scripts/test_c.py").write_text("raise SystemExit(0)\n")
         self.commits.append(self.commit(sum=4))
@@ -564,17 +565,17 @@ class GateRunsOnARepository(unittest.TestCase):
 
     def scheduled(self, **runs):
         """A commit with these scheduled scripts and an rch. Each script notes what it was given, and where it ran."""
-        rows = []
-        for name, words in runs.items():
+        for name in runs:
             (self.at / f"repo/scripts/{name}.py").write_text(
                 "import json, os, pathlib, subprocess, sys\n"
                 "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
                 "read = [pathlib.Path(w).read_text() if w.startswith('/') else w for w in sys.argv[1:]]\n"
                 "with pathlib.Path(os.environ['SMALL_GATE']).with_name('ran.txt').open('a') as f:\n"
                 f"    f.write(json.dumps(['{name}', head, read]) + '\\n')\n")
-            rows.append(f'[[scripts]]\npath = "scripts/{name}.py"\ndisposition = "scheduled"\ncadence_days = 7\n'
-                        f'last_pass_commit = "{"a" * 40}"\nlast_pass_date = "2026-12-14"\n'
-                        + (f"runs = {json.dumps(words)}\n" if words else ""))
+        self.commits.append(self.commit(sum=4))
+        rows = [f'[[scripts]]\npath = "scripts/{name}.py"\ndisposition = "scheduled"\ncadence_days = 7\n'
+                f'last_pass_commit = "{self.commits[-1]}"\nlast_pass_date = "2026-12-14"\n'
+                + (f"runs = {json.dumps(words)}\n" if words else "") for name, words in runs.items()]
         (self.at / "repo/registries").mkdir()
         (self.at / "repo/registries/script_dispositions.toml").write_text("\n".join(rows))
         (self.at / "bin").mkdir()
@@ -662,7 +663,36 @@ class GateRunsOnARepository(unittest.TestCase):
                              capture_output=True, text=True, timeout=120)
         self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
         self.assertRegex(ran.stdout, r"test_one\.py --new  passed  last pass \w{12} 2026-12-16\n")
-        self.assertRegex(ran.stdout, r"test_two\.py  not due  last pass a{12} 2026-12-14\n")
+        self.assertRegex(ran.stdout, rf"test_two\.py  not due  last pass {self.commits[-2][:12]} 2026-12-14\n")
+
+    def test_a_pass_says_nothing_about_a_text_that_was_written_later(self):
+        texts = {"test_uses": "import used\n", "test_names": "NAMED = 'scripts/named.py'\n", "test_alone": "", "test_lost": "",
+                 "used": "", "named": "", "apart": ""}
+        for name, text in texts.items():
+            (self.at / f"repo/scripts/{name}.py").write_text(text)
+        self.commits.append(self.commit(sum=4))
+        (self.at / "repo/registries").mkdir()
+        (self.at / "repo/registries/script_dispositions.toml").write_text("\n".join(
+            f'[[scripts]]\npath = "scripts/{name}.py"\ndisposition = "scheduled"\ncadence_days = 7\nlast_pass_date = "2026-12-20"\n'
+            f'last_pass_commit = "{"a" * 40 if name == "test_lost" else self.commits[-1]}"\n' for name in list(texts)[:4]))
+
+        def ran(today, *changed):
+            for name in changed:
+                (self.at / f"repo/scripts/{name}.py").write_text(texts[name] + f"# {today}\n")
+            self.commits.append(self.commit(sum=4))
+            done = subprocess.run(self.command("nightly", "--min-free-gib", "0", "--today", today), env=self.env,
+                                  capture_output=True, text=True, timeout=120)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            kept = json.loads((self.at / f"state/nightly/{today}-{self.commits[-1][:12]}.json").read_text())
+            self.assertEqual({row["ran"] for row in kept["scripts"] if not row["why"]}, {"not due"})
+            return {Path(row["script"]).stem: (row["ran"], row["why"]) for row in kept["scripts"] if row["why"]}
+
+        since = "changed since its last pass: scripts/"
+        self.assertEqual(ran("2026-12-21"), {"test_lost": (P, "its last pass is on a commit that is not here")})
+        self.assertEqual(ran("2026-12-22", "used", "apart"), {"test_uses": (P, f"{since}used.py")})
+        self.assertEqual(ran("2026-12-23", "named", "test_alone"), {
+            "test_names": (P, f"{since}named.py"), "test_alone": (P, f"{since}test_alone.py")})
+        self.assertEqual(ran("2026-12-24"), {})
 
     def test_a_nightly_pass_that_is_stopped_ends_its_builds(self):
         self.scheduled(test_one=["--efi {efi:x86_64}"])
