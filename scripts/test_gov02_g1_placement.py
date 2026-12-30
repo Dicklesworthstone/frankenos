@@ -331,7 +331,9 @@ def new_candidate_boundary_judge(
     require_expanded: bool = False,
     source_label: str = "candidate",
 ) -> dict:
-    """Independent live-candidate boundary judge: requires zero violations, all profiles, and optional expanded coverage."""
+    """Boundary judge for fixture trees: requires zero violations, all profiles, and optional expanded coverage.
+
+    A fixture tree has no boot item inventory. `observe_live_candidate` judges the live tree and requires it."""
     gate_rc, gate_env, gate_diag = inv_driver.run_inventory_rows(
         root,
         binary,
@@ -342,6 +344,7 @@ def new_candidate_boundary_judge(
         inventory_only=False,
         require_expanded=require_expanded,
         source_commit_override=source_label,
+        boot_inventory_required=False,
     )
     inv_rc, inv_env, inv_diag = inv_driver.run_inventory_rows(
         root,
@@ -353,6 +356,7 @@ def new_candidate_boundary_judge(
         inventory_only=True,
         require_expanded=require_expanded,
         source_commit_override=source_label,
+        boot_inventory_required=False,
     )
     if (type(gate_rc) is int and gate_rc == 2) or gate_env.get("status") == "unavailable" or (type(inv_rc) is int and inv_rc == 2):
         verdict = "unavailable"
@@ -421,6 +425,7 @@ def evaluate_pinned_presplit_control(binary: Path, work_dir: Path) -> tuple[bool
         None,
         inventory_only=False,
         source_commit_override=meta["source_commit"],
+        boot_inventory_required=False,
     )
     inv_rc, inv_env, inv_diag = inv_driver.run_inventory_rows(
         tree_dir,
@@ -431,6 +436,7 @@ def evaluate_pinned_presplit_control(binary: Path, work_dir: Path) -> tuple[bool
         None,
         inventory_only=True,
         source_commit_override=meta["source_commit"],
+        boot_inventory_required=False,
     )
     findings = inv_env.get("findings") or []
     observed_edges = {(f["package"], f["reason"], f["edge"]) for f in findings}
@@ -1503,19 +1509,39 @@ def run_case(case_id: str, binary: Path, scratch: Path) -> dict:
             ("fos-nucleus-region", "lib", "fos_nucleus_region", "Native", "x86_64-unknown-uefi", "0", "-", "crate", "crates/nucleus/fos-nucleus-region/src/nonexistent.rs"),
         ]
         rc_nosrc, diag_nosrc, _ = run_checker(binary, case_dir, missing_src_rows)
+        # The pinned tree has fos-boot and no boot item inventory: by default the driver refuses it.
+        meta, files_map, pinned_rows = load_presplit_fixture()
+        pinned_dir = case_dir / "pinned_without_inventory"
+        materialize_tree(pinned_dir, files_map)
+        rc_noinv, env_noinv, _ = inv_driver.run_inventory_rows(
+            pinned_dir,
+            binary,
+            pinned_rows,
+            [],
+            "all",
+            None,
+            inventory_only=False,
+            source_commit_override=meta["source_commit"],
+        )
         ok_controls = (
             rc_missing == 2
             and env_missing.get("status") == "unavailable"
             and bad_tsv_rc == 2
             and rc_nosrc == 2
             and "status=unavailable" in diag_nosrc
+            and rc_noinv == 2
+            and env_noinv.get("reason") == "MissingBootItemInventory"
         )
         observed_rc = 1 if ok_controls else 0
         matched = ok_controls
         extra["missing_bin_rc"] = rc_missing
         extra["malformed_tsv_rc"] = bad_tsv_rc
         extra["missing_source_rc"] = rc_nosrc
-        detail = f"missing_bin={rc_missing} bad_tsv={bad_tsv_rc} missing_src={rc_nosrc}({diag_nosrc})"
+        extra["missing_boot_inventory_rc"] = rc_noinv
+        detail = (
+            f"missing_bin={rc_missing} bad_tsv={bad_tsv_rc} missing_src={rc_nosrc}({diag_nosrc}) "
+            f"missing_boot_inventory={rc_noinv}"
+        )
 
     elif case_id == "negative-missing-profile-and-empty-graph-withhold-credit":
         write_fixture(case_dir, "crates/nucleus/fos-nucleus-region/src/lib.rs", "pub mod channel;\n")
@@ -2299,10 +2325,10 @@ def main() -> int:
             pin_tree = cmp_dir / "pinned_988a1f0"
             materialize_tree(pin_tree, files_map)
             old_pin_rc, old_pin_env, _ = inv_driver.run_inventory_rows(
-                pin_tree, old_bin, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"]
+                pin_tree, old_bin, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"], boot_inventory_required=False
             )
             new_pin_rc, new_pin_env, _ = inv_driver.run_inventory_rows(
-                pin_tree, binary, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"]
+                pin_tree, binary, prows, [], "all", None, inventory_only=True, source_commit_override=meta["source_commit"], boot_inventory_required=False
             )
             old_pin_findings, old_pin_err, old_pin_erc = _inventory_findings_or_error(
                 old_pin_rc, old_pin_env, "old_pinned_988a1f0"

@@ -402,7 +402,11 @@ def run_inventory_rows(
     source_commit_override: str | None = None,
     boot_inventory_path: Path | None = None,
     allow_open_boot_items: bool = False,
+    boot_inventory_required: bool = True,
 ) -> tuple[int, dict, str]:
+    """Judge `rows`. A tree with fos-boot needs its boot item inventory. Only a caller that judges the
+    placement of a fixture tree without one passes `boot_inventory_required=False`; no option of this
+    script does."""
     if not binary.is_file():
         return (
             2,
@@ -469,7 +473,7 @@ def run_inventory_rows(
             )
         has_fos_boot = any(r[0] == "fos-boot" for r in rows)
         effective_boot_inv: Path | None = boot_inventory_path
-        if effective_boot_inv is None and has_fos_boot:
+        if effective_boot_inv is None and has_fos_boot and boot_inventory_required:
             cand = root / "registries" / "fos_boot_item_inventory.toml"
             if cand.is_symlink() or not cand.is_file():
                 return (
