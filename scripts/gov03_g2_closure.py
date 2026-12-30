@@ -514,13 +514,12 @@ def check_g2_closures(
             if not isinstance(closure, dict) or closure.get("status") not in ("observed", "conflict"):
                 continue
             errors.extend(evaluate_target_policy(spec, closure, admitted))
-            if spec["surface"] == "shipped-service":
-                for rt in closure.get("runtimes", []):
-                    key = (rt["version"], rt["source_sha256"], rt["checksum"])
-                    runtimes_by_target.setdefault(target, {}).setdefault(key, []).append(cid)
-                for codec in closure.get("external_codecs", []):
-                    key = (codec["version"], codec["source_sha256"], codec["checksum"])
-                    codecs_by_target.setdefault(target, {}).setdefault(key, []).append(cid)
+            for rt in closure.get("runtimes", []):
+                key = (rt["version"], rt["source_sha256"], rt["checksum"])
+                runtimes_by_target.setdefault(target, {}).setdefault(key, []).append(cid)
+            for codec in closure.get("external_codecs", []):
+                key = (codec["version"], codec["source_sha256"], codec["checksum"])
+                codecs_by_target.setdefault(target, {}).setdefault(key, []).append(cid)
 
         if baseline is not None and not dual["unavailable"]:
             base_dual = baseline.get("consumers", {}).get(cid)
@@ -868,6 +867,80 @@ class Gov03G2UnitTests(unittest.TestCase):
         self.assertEqual({e["target"] for e in res_ring["errors"]}, set(LINUX_MUSL_TARGETS))
         self.assertTrue(all(e["code"] == "ForbiddenRingDependency" for e in res_ring["errors"]))
         self.assertEqual(res_ring["errors"][0]["dependency_path"], ["svc", "tls-shim", "ring"])
+
+        # Regression: aarch64-only pure-Rust build-dependency change MUST change aarch64 closure_sha256
+        # (keeping x86_64 unchanged) AND attribute the exact build-dep path in changed_nodes.
+        bd_base_ws = self.at / "bd-base"
+        bd_mut_ws = self.at / "bd-mut"
+        for ws_dir, with_bdep in ((bd_base_ws, False), (bd_mut_ws, True)):
+            ws_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "constellation.lock", ws_dir / "constellation.lock")
+            _write_rust_crate(
+                ws_dir / "build-helper",
+                "build-helper",
+                '[package]\nname = "build-helper"\nversion = "0.1.0"\nedition = "2024"\n',
+            )
+            extra_bd = (
+                '\n[target.\'cfg(target_arch = "aarch64")\'.build-dependencies]\n'
+                'build-helper = { path = "../build-helper" }\n'
+                if with_bdep
+                else ""
+            )
+            _write_rust_crate(
+                ws_dir / "helper",
+                "helper",
+                '[package]\nname = "helper"\nversion = "0.1.0"\nedition = "2024"\n' + extra_bd,
+            )
+            _write_rust_crate(
+                ws_dir / "svc",
+                "svc",
+                '[workspace]\n\n[package]\nname = "svc"\nversion = "0.1.0"\nedition = "2024"\n\n'
+                '[dependencies]\nhelper = { path = "../helper" }\n',
+            )
+            _generate_offline_lock(ws_dir / "svc" / "Cargo.toml")
+        bd_base = check_g2_closures(bd_base_ws, consumers=svc_spec)
+        self.assertEqual(bd_base["status"], "pass", bd_base)
+        bd_obs = check_g2_closures(bd_mut_ws, consumers=svc_spec, baseline=bd_base)
+        self.assertEqual(bd_obs["status"], "fail", bd_obs)
+        self.assertEqual(bd_obs["unchanged_targets"]["svc"], ["x86_64-unknown-linux-musl"])
+        self.assertEqual(len(bd_obs["divergences"]), 1)
+        bd_div = bd_obs["divergences"][0]
+        self.assertEqual(bd_div["target"], "aarch64-unknown-linux-musl")
+        self.assertEqual(len(bd_div["changed_nodes"]), 1)
+        self.assertEqual(bd_div["changed_nodes"][0]["package"], "build-helper")
+        self.assertEqual(bd_div["changed_nodes"][0]["change_kind"], "build_or_proc_package_added")
+        self.assertEqual(bd_div["changed_nodes"][0]["dependency_path"], ["svc", "helper", "build-helper"])
+
+        # Regression: cross-consumer RaptorQ / asupersync checks apply to shipped-native-service too.
+        native_rq_ws = self.at / "native-rq"
+        native_rq_ws.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "constellation.lock", native_rq_ws / "constellation.lock")
+        _write_rust_crate(
+            native_rq_ws / "raptorq",
+            "raptorq",
+            '[package]\nname = "raptorq"\nversion = "2.0.0"\nedition = "2024"\n',
+        )
+        _write_rust_crate(
+            native_rq_ws / "native-svc",
+            "native-svc",
+            '[workspace]\n\n[package]\nname = "native-svc"\nversion = "0.1.0"\nedition = "2024"\n\n'
+            '[dependencies]\nraptorq = { path = "../raptorq" }\n',
+        )
+        _generate_offline_lock(native_rq_ws / "native-svc" / "Cargo.toml")
+        native_spec = (
+            {
+                "id": "native-svc",
+                "manifest": "native-svc/Cargo.toml",
+                "package": "native-svc",
+                "surface": "shipped-native-service",
+                "targets": LINUX_MUSL_TARGETS,
+                "allow_external": False,
+                "allow_custom_build": False,
+            },
+        )
+        native_res = check_g2_closures(native_rq_ws, consumers=native_spec)
+        self.assertEqual(native_res["status"], "fail")
+        self.assertIn("CrossServiceExternalRaptorq", {e["code"] for e in native_res["errors"]})
 
     def test_missing_inputs_and_empty_consumers_return_did_not_run(self) -> None:
         empty = check_g2_closures(ROOT, consumers=())

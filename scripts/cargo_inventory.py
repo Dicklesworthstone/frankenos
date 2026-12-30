@@ -299,10 +299,10 @@ def _inventory_with_packages(data, consumer, tree):
     )
     report = dict(consumer=describe(root), normal_packages=len(paths), runtimes=runtimes,
                   external_codecs=codecs, storage=storage, conflicts=conflicts(runtimes, codecs))
-    return report, (packages, nodes, root, detailed_packages)
+    return report, (packages, nodes, root, detailed_packages, set(paths))
 
 
-def _walk_normal_and_build_graph(packages, nodes, root):
+def _walk_normal_and_build_graph(packages, nodes, root, normal_pkg_ids=()):
     """Walk normal and build edges (excluding dev) to find C tools, links, ring, Tokio, and build scripts."""
     root_pkg = packages[root]
     pure_blake3 = any(
@@ -322,6 +322,7 @@ def _walk_normal_and_build_graph(packages, nodes, root):
     tokio_paths = []
     external_crates = []
     git_revisions = {}
+    graph_packages = []
 
     while queue:
         pkg_id = queue.popleft()
@@ -331,6 +332,17 @@ def _walk_normal_and_build_graph(packages, nodes, root):
         raw_source = pkg["source"]
         feats = sorted(node["features"])
         route = ways[pkg_id]
+        src_kind = (raw_source or "path+local").partition("+")[0]
+        if pkg_id not in normal_pkg_ids:
+            graph_packages.append(
+                dict(
+                    package=name,
+                    version=pkg["version"],
+                    source=src_kind,
+                    features=feats,
+                    route=route,
+                )
+            )
         custom_build_targets = [t for t in pkg.get("targets", []) if "custom-build" in t["kind"]]
         if raw_source is not None:
             external_crates.append(dict(package=name, version=pkg["version"], route=route))
@@ -397,6 +409,10 @@ def _walk_normal_and_build_graph(packages, nodes, root):
         tokio_paths=sorted(tokio_paths, key=lambda r: r["route"]),
         external_crates=sorted(external_crates, key=lambda r: (r["package"], r["version"], r["route"])),
         git_revisions={k: sorted(v) for k, v in sorted(git_revisions.items())},
+        graph_packages=sorted(
+            graph_packages,
+            key=lambda r: (r["package"], r["version"], r["source"], r["route"], r["features"]),
+        ),
     )
 
 
@@ -418,10 +434,10 @@ def resolve_target_closure(manifest_path, package, target, features="", no_defau
         features=features,
         no_default_features=no_default_features,
     )
-    base, (packages, nodes, root, detailed_packages) = _inventory_with_packages(
+    base, (packages, nodes, root, detailed_packages, normal_pkg_ids) = _inventory_with_packages(
         pinned, package, consumer_tree(manifest, ns)
     )
-    build_audit = _walk_normal_and_build_graph(packages, nodes, root)
+    build_audit = _walk_normal_and_build_graph(packages, nodes, root, normal_pkg_ids)
     require(lock.read_bytes() == locked)
 
     # Canonicalize local path crate identities relative to the consumer manifest directory
@@ -462,6 +478,18 @@ def resolve_target_closure(manifest_path, package, target, features="", no_defau
         ],
         "c_build_paths": build_audit["c_build_paths"],
         "native_links": build_audit["native_links"],
+        "custom_builds": [
+            [r["package"], r["version"], r["source"], r["route"]]
+            for r in build_audit["custom_builds"]
+        ],
+        "ring_paths": build_audit["ring_paths"],
+        "tokio_paths": build_audit["tokio_paths"],
+        "external_crates": build_audit["external_crates"],
+        "git_revisions": build_audit["git_revisions"],
+        "graph_packages": [
+            [r["package"], r["version"], r["source"], r["features"], r["route"]]
+            for r in build_audit["graph_packages"]
+        ],
     }
     closure_sha256 = digest(json.dumps(digest_payload, sort_keys=True, separators=(",", ":")).encode())
 
@@ -607,6 +635,68 @@ def diff_dual_arch_closures(expected, observed):
                             removed_features=removed,
                         )
                     )
+        # Also attribute build-dependency and proc-macro changes excluded from `normal_packages`.
+        normal_pkg_versions = {
+            (p["package"], p["version"])
+            for p in (*exp.get("packages", []), *obs.get("packages", []))
+        }
+        exp_graph = {
+            (p["package"], p["version"], p["source"]): p
+            for p in exp.get("build_audit", {}).get("graph_packages", [])
+            if (p["package"], p["version"]) not in normal_pkg_versions
+        }
+        obs_graph = {
+            (p["package"], p["version"], p["source"]): p
+            for p in obs.get("build_audit", {}).get("graph_packages", [])
+            if (p["package"], p["version"]) not in normal_pkg_versions
+        }
+        for gkey in sorted(set(exp_graph.keys()) | set(obs_graph.keys())):
+            eg = exp_graph.get(gkey)
+            og = obs_graph.get(gkey)
+            if eg is None and og is not None:
+                changed_nodes.append(
+                    dict(
+                        package=og["package"],
+                        version=og["version"],
+                        change_kind="build_or_proc_package_added",
+                        dependency_path=og["route"],
+                        dependency_path_str=" -> ".join(og["route"]),
+                        expected_features=[],
+                        observed_features=og["features"],
+                        added_features=og["features"],
+                        removed_features=[],
+                    )
+                )
+            elif og is None and eg is not None:
+                changed_nodes.append(
+                    dict(
+                        package=eg["package"],
+                        version=eg["version"],
+                        change_kind="build_or_proc_package_removed",
+                        dependency_path=eg["route"],
+                        dependency_path_str=" -> ".join(eg["route"]),
+                        expected_features=eg["features"],
+                        observed_features=[],
+                        added_features=[],
+                        removed_features=eg["features"],
+                    )
+                )
+            elif eg is not None and og is not None and (eg["features"] != og["features"] or eg["route"] != og["route"]):
+                ef = eg["features"]
+                of = og["features"]
+                changed_nodes.append(
+                    dict(
+                        package=og["package"],
+                        version=og["version"],
+                        change_kind="build_or_proc_feature_set_changed" if ef != of else "build_or_proc_route_changed",
+                        dependency_path=og["route"],
+                        dependency_path_str=" -> ".join(og["route"]),
+                        expected_features=ef,
+                        observed_features=of,
+                        added_features=sorted(set(of) - set(ef)),
+                        removed_features=sorted(set(ef) - set(of)),
+                    )
+                )
         divergences.append(
             dict(
                 code="ArchClosureDrift",

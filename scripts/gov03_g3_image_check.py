@@ -221,6 +221,7 @@ def evaluate_image_closures(
         raptorq_obs: dict[tuple[str, str, str, str | None], list[dict[str, Any]]] = {}
         suite_obs: dict[str, dict[tuple[str, str, str, str | None], list[dict[str, Any]]]] = {}
         member_digests: list[list[str]] = []
+        reported_member_conflicts: list[dict[str, Any]] = []
 
         for entry in entries:
             mid = str(entry["member_id"])
@@ -236,6 +237,15 @@ def evaluate_image_closures(
                 }
                 arch_unavailable.append(err)
                 continue
+
+            if cl.get("status") == "conflict" or cl.get("conflicts"):
+                reported_member_conflicts.append(
+                    {
+                        "member": mid,
+                        "target": tgt,
+                        "conflicts": list(cl.get("conflicts", [])),
+                    }
+                )
 
             member_digests.append([mid, tgt, str(cl.get("closure_sha256", ""))])
 
@@ -378,6 +388,20 @@ def evaluate_image_closures(
                     }
                 )
 
+        # 4. Never silently pass a member closure that explicitly flagged status="conflict".
+        if not arch_conflicts and reported_member_conflicts:
+            for mc in reported_member_conflicts:
+                arch_conflicts.append(
+                    {
+                        "code": "MemberClosureConflict",
+                        "arch": arch,
+                        "member": mc["member"],
+                        "target": mc["target"],
+                        "member_conflicts": mc["conflicts"],
+                        "detail": f"{arch}: member `{mc['member']}` reported closure conflict {mc['conflicts']}",
+                    }
+                )
+
         arch_status = (
             "failed"
             if arch_conflicts
@@ -453,7 +477,7 @@ def check_workspace_image(
 ) -> dict[str, Any]:
     """Resolve every member of an image across all declared targets via real `cargo metadata`."""
     lock_path = constellation_lock or (workspace_root / "constellation.lock")
-    if not lock_path.is_file():
+    if lock_path.is_symlink() or not lock_path.is_file():
         return {
             "schema": SCHEMA_CHECK,
             "evidence": "Static",
@@ -463,7 +487,7 @@ def check_workspace_image(
             "failed_architectures": [],
             "unavailable_architectures": [],
             "conflicts": [],
-            "unavailable": [{"code": "MissingConstellationLock", "detail": "constellation.lock not found"}],
+            "unavailable": [{"code": "MissingConstellationLock", "detail": "constellation.lock missing or symlinked"}],
             "first_divergence": "image:MissingConstellationLock",
         }
     try:
@@ -484,7 +508,7 @@ def check_workspace_image(
 
     workspace_resolved = workspace_root.resolve()
     if image_manifest is not None:
-        if not image_manifest.is_file():
+        if image_manifest.is_symlink() or not image_manifest.is_file():
             return {
                 "schema": SCHEMA_CHECK,
                 "evidence": "Static",
@@ -494,7 +518,7 @@ def check_workspace_image(
                 "failed_architectures": [],
                 "unavailable_architectures": [],
                 "conflicts": [],
-                "unavailable": [{"code": "MissingImageManifest", "detail": "image manifest not found"}],
+                "unavailable": [{"code": "MissingImageManifest", "detail": "image manifest missing or symlinked"}],
                 "first_divergence": "image:MissingImageManifest",
             }
         try:
@@ -505,6 +529,7 @@ def check_workspace_image(
             if not isinstance(raw_members, list) or not raw_members:
                 raise ValueError("image manifest must contain a non-empty members list")
             members = []
+            seen_member_ids: set[str] = set()
             for idx, m in enumerate(raw_members):
                 if not isinstance(m, dict):
                     raise ValueError(f"image manifest member[{idx}] must be an object")
@@ -512,6 +537,10 @@ def check_workspace_image(
                     v = m.get(req_k)
                     if not isinstance(v, str) or not v.strip():
                         raise ValueError(f"image manifest member[{idx}] missing non-empty `{req_k}`")
+                mid_clean = m["id"].strip()
+                if mid_clean in seen_member_ids:
+                    raise ValueError(f"image manifest duplicate member id `{mid_clean}`")
+                seen_member_ids.add(mid_clean)
                 raw_targets = m.get("targets", list(g2.LINUX_MUSL_TARGETS))
                 if (
                     not isinstance(raw_targets, list)
@@ -1331,15 +1360,49 @@ class Gov03G3ImageCheckUnitTests(unittest.TestCase):
         )
         self.assertEqual(res_bad_status["status"], "did-not-run")
 
-        # Malformed image manifests (array JSON, empty targets, path traversal) fail closed as did-not-run.
+        # Member closure with status="conflict" MUST NEVER pass even if runtimes list has 1 entry.
+        res_member_conflict = evaluate_image_closures(
+            per_arch_closures={
+                "x86_64": [
+                    {
+                        "member_id": "svc_a",
+                        "target": "x86_64-unknown-linux-musl",
+                        "error": None,
+                        "closure": {
+                            "status": "conflict",
+                            "conflicts": ["multiple_asupersync_packages"],
+                            "closure_sha256": "a" * 64,
+                            "runtimes": [rt_ok],
+                            "external_codecs": [],
+                            "packages": [],
+                        },
+                    }
+                ]
+            },
+            target_asupersync_version="0.7.0",
+            suite_crates={"asupersync"},
+        )
+        self.assertEqual(res_member_conflict["status"], "failed")
+        self.assertEqual([c["code"] for c in res_member_conflict["conflicts"]], ["MemberClosureConflict"])
+
+        # Malformed image manifests (array JSON, empty targets, duplicate member ids, path traversal, symlinks) fail closed.
         with tempfile.TemporaryDirectory(prefix="fos-gov03-g3-malformed-", dir=os.getenv("BIG_SCRATCH") or None) as td:
             td_path = Path(td)
-            f_ok, _, _ = build_matched_image_fixture(td_path / "ws", defect="none")
+            f_ok, m_ok, _ = build_matched_image_fixture(td_path / "ws", defect="none")
             for name, payload in (
                 ("array.json", []),
                 (
                     "empty_targets.json",
                     {"members": [{"id": "svc_a", "manifest": "bins/svc_a/Cargo.toml", "package": "svc_a", "targets": []}]},
+                ),
+                (
+                    "dup_member.json",
+                    {
+                        "members": [
+                            {"id": "svc_a", "manifest": "bins/svc_a/Cargo.toml", "package": "svc_a"},
+                            {"id": "svc_a", "manifest": "bins/svc_b/Cargo.toml", "package": "svc_b"},
+                        ]
+                    },
                 ),
                 (
                     "traversal.json",
@@ -1351,6 +1414,11 @@ class Gov03G3ImageCheckUnitTests(unittest.TestCase):
                 bad_rep = check_workspace_image(f_ok, image_manifest=mp)
                 self.assertEqual(bad_rep["status"], "did-not-run", (name, bad_rep))
                 self.assertEqual(bad_rep["first_divergence"], "image:MalformedImageManifest", (name, bad_rep))
+            sym_manifest = td_path / "sym_manifest.json"
+            sym_manifest.symlink_to(m_ok)
+            sym_rep = check_workspace_image(f_ok, image_manifest=sym_manifest)
+            self.assertEqual(sym_rep["status"], "did-not-run", sym_rep)
+            self.assertEqual(sym_rep["first_divergence"], "image:MissingImageManifest", sym_rep)
 
     def test_matched_cargo_fixtures_control_and_both_notes_defects(self) -> None:
         base_dir = os.getenv("BIG_SCRATCH") or None
