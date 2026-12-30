@@ -104,8 +104,8 @@ path = "scripts/check_rel03.py"
 disposition = "scheduled"
 owner = "REL.03"
 cadence_days = 14
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "REL.03 G2 release verifier library exercised by scheduled scripts/test_rel03_e2e.py."
 
 [[scripts]]
@@ -212,8 +212,8 @@ path = "scripts/test_agt14_g3_e2e.py"
 disposition = "scheduled"
 owner = "AGT.14"
 cadence_days = 14
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "AGT.14 G3 evaluation suite (5.6s); scheduled bi-weekly."
 runs = ["--unit --e2e --fos-bin {bin:crates/tools/nervec:nervec}"]
 
@@ -302,8 +302,8 @@ path = "scripts/test_frm04_e2e.py"
 disposition = "scheduled"
 owner = "FRM.04"
 cadence_days = 14
-last_pass_commit = "53a88abdea3753e50697e04b3d239f751ef379cc"
-last_pass_date = "2026-12-19"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "Dual-ISA QEMU + RCH frame allocator/slab E2E; scheduled bi-weekly alongside Frame lanes."
 runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --fuzz-bin {bin:crates/lab/fos-fuzz:fos-fuzz}"]
 
@@ -312,8 +312,8 @@ path = "scripts/test_frm05_e2e.py"
 disposition = "scheduled"
 owner = "FRM.05"
 cadence_days = 14
-last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
-last_pass_date = "2026-12-21"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "Dual-ISA QEMU MMU/TLB shootdown E2E; scheduled bi-weekly alongside Frame lanes."
 runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --x86-stale-efi {efi:x86_64:lab-probe-no-invalidate} --arm-stale-efi {efi:aarch64:lab-probe-no-invalidate}"]
 
@@ -328,8 +328,8 @@ path = "scripts/test_frm06_cross_cpu_e2e.py"
 disposition = "scheduled"
 owner = "FRM.06"
 cadence_days = 14
-last_pass_commit = "49e6ca39f19952ffc7c832334badd817c23bb677"
-last_pass_date = "2026-12-22"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "Dual-ISA QEMU cross-CPU monotonic clock audit (fos-i1e28); scheduled bi-weekly alongside Frame SMP lanes."
 runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --skew-x86-efi {efi:x86_64:lab-clock-skew} --skew-arm-efi {efi:aarch64:lab-clock-skew} --unlocked-x86-efi {efi:x86_64:lab-clock-unlocked} --unlocked-arm-efi {efi:aarch64:lab-clock-unlocked}", "--kvm --x86-efi {efi:x86_64}"]
 
@@ -358,8 +358,8 @@ path = "scripts/test_frm09_e2e.py"
 disposition = "scheduled"
 owner = "FRM.09"
 cadence_days = 14
-last_pass_commit = "31aad5ea04bff3b76cad8320d6b41c20be60a356"
-last_pass_date = "2026-12-22"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "FRM.09 IOMMU/DMA/IRTE/quarantine contract E2E; scheduled bi-weekly alongside Frame lanes (native QEMU IOMMU remains did-not-run)."
 runs = ["--test-bin {test:crates/frame/fos-frame-api:frm09_iommu}"]
 
@@ -390,8 +390,8 @@ path = "scripts/test_frm12_e2e.py"
 disposition = "scheduled"
 owner = "FRM.12"
 cadence_days = 14
-last_pass_commit = "8b3c5ff1fc03d62cf3b595be0c21c34b11212578"
-last_pass_date = "2026-12-22"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "FRM.12 VMX/SVM/Arm EL2 virtualization extensions contract E2E; scheduled bi-weekly alongside Frame lanes (nested QEMU remains did-not-run)."
 runs = ["--test-bin {test:crates/frame/fos-frame-api:frm12_virt}"]
 
@@ -400,8 +400,8 @@ path = "scripts/test_frm14_e2e.py"
 disposition = "scheduled"
 owner = "FRM.14"
 cadence_days = 14
-last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
-last_pass_date = "2026-12-21"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "Dual-ISA QEMU shutdown/reboot/idle E2E; scheduled bi-weekly alongside Frame lanes."
 runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64}"]
 
@@ -410,8 +410,8 @@ path = "scripts/test_frm15_e2e.py"
 disposition = "scheduled"
 owner = "FRM.15"
 cadence_days = 14
-last_pass_commit = "fc21b9ee44e7e4a0e2867c3fef1cf0b1d3a37354"
-last_pass_date = "2026-12-22"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "FRM.15 16 KiB granule and Apple Silicon platform contract E2E; scheduled bi-weekly alongside Frame lanes (bare-metal Apple Silicon remains did-not-run)."
 runs = ["--test-bin {test:crates/frame/fos-frame-api:frm15_granule16k}"]
 
@@ -430,8 +430,8 @@ path = "scripts/test_frm17_e2e.py"
 disposition = "scheduled"
 owner = "FRM.17"
 cadence_days = 14
-last_pass_commit = "f341acfa9e872d39fe8369f7f2cd476228ee55ac"
-last_pass_date = "2026-12-21"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "Dual-ISA QEMU Frame seam conformance E2E; scheduled bi-weekly alongside Frame lanes."
 runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --sim-test-bin {test:crates/frame/fos-frame-api:frm05_frm17} --boot-test-bin {test:crates/frame/fos-boot:boot}"]
 
@@ -793,8 +793,8 @@ path = "scripts/test_nuc03_smp_e2e.py"
 disposition = "scheduled"
 owner = "NUC.03"
 cadence_days = 14
-last_pass_commit = "49e6ca39f19952ffc7c832334badd817c23bb677"
-last_pass_date = "2026-12-22"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "Dual-ISA QEMU lock-sharded per-CPU multicore scheduler verifier (fos-gmu0o.3.2); scheduled bi-weekly alongside Frame SMP lanes."
 runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64}"]
 
@@ -907,8 +907,8 @@ path = "scripts/test_rel03_e2e.py"
 disposition = "scheduled"
 owner = "REL.03"
 cadence_days = 14
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "REL.03 G2 local DSR release pipeline bundle verifier (6.7s); scheduled bi-weekly."
 runs = ["--fos-image-bin {bin:crates/tools/fos-image:fos-image}"]
 
