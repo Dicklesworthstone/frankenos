@@ -2309,6 +2309,8 @@ impl<H: Hardware> VmCore<H> {
             cell.word.join(object.0, HOLD, MAX_HOLDS, true)?;
             take_node(&mut index)
         };
+        // From here on only that keeps the object, and with it the region that gets the refund.
+        at.hook.yield_at("vm_object");
         let home = RegionKey(Key::unpack(cell.home.load(SeqCst)));
         node.into_iter().for_each(|node| self.give_node(node, home));
         self.hardware.reclaim(at);

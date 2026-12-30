@@ -247,6 +247,7 @@ fn fos_gmu0o_3_12_lab_any_two_ends_agree_with_the_reference() {
     reached(&total, &["seal", "page that a table in hand names"]);
     reached(&total, &["space that another call has ended"]);
     reached(&total, &["object that another call ends"]);
+    reached(&total, &["object with pages in another hand"]);
     reached(&total, &["fork without a place", "program without a space"]);
     reached(&total, &["busy with a program", "fork"]);
 }
@@ -359,6 +360,12 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
         (Campaign::Ends, Slip::Unnamed, [4, 7], "gave Err(Rule)"),
         (Campaign::Ends, Slip::LateReclaim, [1, 0], "the records say"),
         (Campaign::Ends, Slip::LateReclaim, [3, 8], "the records say"),
+        (
+            Campaign::Ends,
+            Slip::LosesPages,
+            [3, 10],
+            "ends without its",
+        ),
     ];
     for (campaign, slip, [first, second], words) in planted {
         let parts = match campaign {

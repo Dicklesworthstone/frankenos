@@ -30,7 +30,7 @@ use fos_frame_api::mmu;
 use fos_frame_api::space::{
     self, Machine, Over, PageNumber, Sealed, Space, SpaceCensus, Spaces, Words,
 };
-use fos_frame_sync::{AllocBudget, IrqMask, NoopYield, YieldHook};
+use fos_frame_sync::{AllocBudget, IrqMask, YieldHook};
 use fos_lab::cpu::{self, ScheduleMode};
 use fos_nucleus_vm::shared::{
     Above, AreaKey, At, Forked, Hardware, MAX_LOCKED_ROOTS, ObjectKey, Places, RECORDS_IN_A_STEP,
@@ -242,6 +242,8 @@ pub enum Slip {
     Unnamed,
     /// The machine looks for sealed pages on their way back only when an object ends.
     LateReclaim,
+    /// The machine does not say that a page of an object that ends has come back.
+    LosesPages,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -583,6 +585,8 @@ struct World {
     regions: Vec<(RegionKey, RegionId, Life)>,
     /// The page that an object page has.
     backing: BTreeMap<(ObjectId, u64), usize>,
+    /// The pages that a closed object had then, and has not given back yet.
+    leaving: BTreeMap<ObjectKey, BTreeSet<usize>>,
     /// The value of an object page in the reference, if it is not zero.
     values: BTreeMap<(ObjectId, u64), u64>,
     /// Counts the moments in which something was revoked.
@@ -1785,9 +1789,13 @@ impl World {
             _ if matches!(call.what, What::Fork(..)) => {}
             Step::Closed => {
                 self.live(&call.what, Life::Closing);
-                if matches!(call.what, What::DestroyObject(_)) {
+                if let What::DestroyObject(key) = call.what {
                     // Its pages go one after the other from here on, and nobody reaches one of them. So
                     // the reference has none any more.
+                    let id = self.object(key).map(|object| object.id);
+                    let has = self.backing.iter().filter(|(at, _)| Some(at.0) == id);
+                    let pages = has.map(|(_, &page)| page).collect();
+                    self.leaving.insert(key, pages);
                     let gone = self.ask_model(&call.what);
                     if gone != Ok(0) {
                         self.blame(|| {
@@ -1847,6 +1855,12 @@ impl World {
                 let life = self.life_of_object(key);
                 if life != Life::Closing {
                     self.blame(|| format!("CPU {cpu}: {key:x?} ends, and it is {life:?}"));
+                }
+                // One of them could still have some in hand. The next object in this place can have
+                // another home, and that would get the refund.
+                let left = self.leaving.remove(&key).unwrap_or_default();
+                if !left.is_empty() {
+                    self.blame(|| format!("CPU {cpu}: {key:x?} ends without its pages {left:x?}"));
                 }
                 self.live(&call.what, Life::Gone);
                 call.answer = Some(Ok(0));
@@ -2042,6 +2056,9 @@ impl World {
                     && self.life_of_object(key) != Life::Live =>
             {
                 self.count("object that another call ends");
+                if self.leaving.get(&key).is_some_and(|left| !left.is_empty()) {
+                    self.count("object with pages in another hand");
+                }
                 call.rival
             }
             (None, Err(VmError::Busy)) => {
@@ -2651,7 +2668,15 @@ impl Hardware for Board {
     fn give_frame(&self, Page(page, own): Page) -> bool {
         let last = self.spaces.give_page(own);
         let mut world = self.world();
-        world.cpus[CPU.get()].work.pages += 1;
+        let me = CPU.get();
+        world.cpus[me].work.pages += 1;
+        let what = world.cpus[me].call.as_ref().map(|call| call.what);
+        if let Some(What::DestroyObject(key)) = what
+            && world.slip != Slip::LosesPages
+            && let Some(left) = world.leaving.get_mut(&key)
+        {
+            left.remove(&page);
+        }
         let (holders, is_code) = (world.pages[page].0, world.is_code(page));
         world.pages[page].0 = holders.saturating_sub(1);
         if world.whole && last != (holders == 1 && !is_code) {
@@ -2901,19 +2926,41 @@ impl Hardware for Board {
 
 /// Counts how many locks a CPU has, as the interrupt mask of a real one does.
 #[derive(Default)]
-struct Nest(Cell<u32>);
+struct Nest {
+    locks: Cell<u32>,
+    /// How often another CPU could have run, while there is none.
+    pauses: Cell<u32>,
+}
+
+/// No sequence of calls without a virtual CPU has nearly as many pauses.
+const MOST_PAUSES: u32 = 1 << 24;
 
 impl IrqMask for Nest {
     fn save_and_mask(&self) -> bool {
-        self.0.replace(self.0.get() + 1) != 0
+        self.locks.replace(self.locks.get() + 1) != 0
     }
 
     fn restore(&self, _prev_masked: bool) {
-        self.0.set(self.0.get() - 1);
+        self.locks.set(self.locks.get() - 1);
     }
 
     fn is_masked(&self) -> bool {
-        self.0.get() != 0
+        self.locks.get() != 0
+    }
+}
+
+/// Where no virtual CPU runs, there is no schedule that ends. Without this, a call that waits for something
+/// that nobody does would run in circles for ever.
+impl YieldHook for Nest {
+    fn yield_at(&self, point: &'static str) {
+        if std::thread::panicking() {
+            return;
+        }
+        self.pauses.set(self.pauses.get() + 1);
+        assert!(
+            self.pauses.get() < MOST_PAUSES,
+            "a call with nobody else there does not end, at {point}"
+        );
     }
 }
 
@@ -4486,6 +4533,7 @@ fn machine_for(places: usize, cpus: usize, short: bool, whole: bool, slip: Slip)
         objects: Vec::new(),
         regions: Vec::new(),
         backing: BTreeMap::new(),
+        leaving: BTreeMap::new(),
         values: BTreeMap::new(),
         clock: 0,
         alone: true,
@@ -5332,11 +5380,9 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
     };
     let board = machine(cpus, campaign.is_short(seed), whole, slip);
     let mut places = PLACES;
-    if matches!(
-        campaign,
-        Campaign::Forks | Campaign::Loads | Campaign::Areas | Campaign::Ends
-    ) {
-        // A fork looks at each root slot, so there are only a few.
+    if campaign.cases().is_some() {
+        // A fork looks at each root slot, and so does each slice of an end. There are only a few here, or
+        // nearly all stops would lie before empty ones.
         places.roots = 4;
         board.world().ends = (USER_START, 4 * ROOT);
     }
@@ -5387,7 +5433,7 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
             board: core.hardware(),
         };
         if slip == Slip::Masked {
-            mask.0.set(1);
+            mask.locks.set(1);
         }
         let mut script = Script {
             campaign,
@@ -5448,20 +5494,27 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
     };
     let explore = || cpu::explore_with_mode(cpus, mode, seed, 1 << 17, on_cpu);
     let Ok(ran) = catch_unwind(AssertUnwindSafe(explore)) else {
-        let world = core.hardware().ram().world.lock();
-        let mut world = world.unwrap_or_else(PoisonError::into_inner);
-        world.blame(|| "a virtual CPU panicked".to_owned());
-        return Ok(world.outcome());
+        return Ok(after_panic(&core, "a virtual CPU panicked"));
     };
     if ran.is_err() && core.hardware().world().fault.is_none() {
         return Err(format!("fos-lab stopped: {:?}", ran.err()));
     }
     if core.hardware().world().fault.is_none() {
         core.hardware().world().alone = true;
-        clean_up(&mut core);
+        if catch_unwind(AssertUnwindSafe(|| clean_up(&mut core))).is_err() {
+            return Ok(after_panic(&core, "the clean-up after the run panicked"));
+        }
     }
     let outcome = core.hardware().world().outcome();
     Ok(outcome)
+}
+
+/// What a run has found that ended with a panic. The panic itself has said more.
+fn after_panic(core: &VmCore<Board>, what: &str) -> Outcome {
+    let world = core.hardware().ram().world.lock();
+    let mut world = world.unwrap_or_else(PoisonError::into_inner);
+    world.blame(|| what.to_owned());
+    world.outcome()
 }
 
 fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<Slots, VmError> {
@@ -5815,7 +5868,7 @@ fn rest(mask: &Nest) -> At<'_, Nest> {
     At {
         cpu: 0,
         mask,
-        hook: &NoopYield,
+        hook: mask,
     }
 }
 
