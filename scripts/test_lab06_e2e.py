@@ -1267,6 +1267,8 @@ class Lab06UnitTests(unittest.TestCase):
         for held_ms in (None, 0, 30_000, 31_000.0, True, "31000"):
             self.assertIsNone(lab06.host_held(held_ms))
         self.assertEqual(lab06.host_held(31_249), "the host held a disk request for 31.2 s, the kernel waits 30 s")
+        # A QEMU that crashed or gave up did not wait for the kernel.
+        self.assertEqual([lab06.host_held(31_000, code) is None for code in (None, 0, 1, -11)], [False, False, True, True])
 
         script = (
             "#!/usr/bin/env python3\n"
@@ -1281,21 +1283,31 @@ class Lab06UnitTests(unittest.TestCase):
             "    trace.write(line(*what))\n"
             "READ, WRITE, DONE = 'virtio_blk_handle_read', 'virtio_blk_handle_write', 'virtio_blk_req_complete'\n"
             "FILE, FILED = 'thread_pool_submit_aio', 'thread_pool_complete_aio'\n"
-            "print('BdsDxe: loading Boot0001\\nFOS_BOOT:loader x', flush=True)\n"
-            "if how == 'read': say(READ, '0xa', 31); say(READ, '0xb'); say(DONE, '0xb'); say(DONE, '0xa')\n"
-            "if how == 'write': say(WRITE, '0xa', 31); say(DONE, '0xa')\n"
-            "if how == 'flush': say(FILE, '0xa', 31); say(READ, '0xa'); say(DONE, '0xa'); say(FILED, '0xa'); say(DONE, '0xa')\n"
+            "if how in ('firmware', 'earlier', 'silent'): say(READ, '0xa', 31); say(DONE, '0xa'); say(FILE, '0xb', 31)\n"
+            "if how == 'earlier': time.sleep(2)\n"
+            "if how in ('firmware', 'earlier'): print('BdsDxe: loading Boot0001\\nFOS_BOOT:loader x fail'); sys.exit()\n"
+            "if how == 'pieces': say(READ, '0xa', 31); print('BdsDxe: loading Boot0001\\nFO', end='', flush=True); time.sleep(1)\n"
+            "print('S_BOOT:loader x' if how == 'pieces' else 'BdsDxe: loading Boot0001' if how == 'silent' else\n"
+            "      'BdsDxe: loading Boot0001\\nFOS_BOOT:loader x', flush=True)\n"
+            "if how == 'pieces': time.sleep(1); say(DONE, '0xa')\n"
+            "if how == 'stalled': say(READ, '0xa'); time.sleep(3); say(DONE, '0xa')\n"
+            "if how == 'read': say(READ, '0xa'); say(READ, '0xb'); say(DONE, '0xb'); say(DONE, '0xa', -60)\n"
+            "if how == 'write': say(WRITE, '0xa'); say(DONE, '0xa', -60)\n"
+            "if how == 'flush': say(FILE, '0xa'); say(READ, '0xa', -60); say(DONE, '0xa', -60); say(FILED, '0xa', -60); say(DONE, '0xa', -60)\n"
             "if how == 'split':\n"
-            "    text = line(READ, '0xa', 31)\n"
-            "    trace.write(text[:40]); trace.flush(); time.sleep(1); trace.write(text[40:]); say(DONE, '0xa')\n"
-            "if how == 'below': say(READ, '0xa', 29); say(DONE, '0xa')\n"
-            "if how == 'again': say(READ, '0xa', 31); say(READ, '0xa'); say(DONE, '0xa')\n"
+            "    text = line(READ, '0xa')\n"
+            "    trace.write(text[:40]); trace.flush(); time.sleep(1); trace.write(text[40:]); say(DONE, '0xa', -60)\n"
+            "if how == 'below': say(READ, '0xa'); say(DONE, '0xa', -29)\n"
+            "if how == 'again': say(READ, '0xa'); say(READ, '0xa', -60); say(DONE, '0xa', -60)\n"
             "if how == 'noise':\n"
             "    trace.write('yesterdayZ virtio_blk_handle_read vdev 0x1 req 0xa sector 0\\nqemu: a word\\n')\n"
-            "    say('virtio_blk_reset', '0xa', 31); say(DONE, '0xa')\n"
+            "    say('virtio_blk_reset', '0xa'); say(DONE, '0xa', -60)\n"
             "    trace.write('2026-12-26T03:58:23.814850Z virtio_blk_handle_read vdev 0x1 req 0xa')\n"
+            "if how == 'flood': say(READ, '0xb'); say(DONE, '0xb', -60)\n"
+            "while how == 'flood': say(READ, '0xa'); say(DONE, '0xa')\n"
             "if how == 'open': say(FILE, '0xa'); time.sleep(60)\n"
-            "if how == 'late': say(FILE, '0xa'); time.sleep(8); say(FILED, '0xa'); print('FOS_BOOT:handoff x')\n"
+            "if how == 'late':\n"
+            "    say(FILE, '0xa'); time.sleep(13); say(FILED, '0xa'); print('FOS_BOOT:handoff x', flush=True); time.sleep(3)\n"
             "while how == 'busy': say(READ, '0xa'); say(DONE, '0xa'); time.sleep(0.05)\n"
         )
         with mock.patch.object(lab06, "host_crowding", return_value=1.0), tempfile.TemporaryDirectory() as scratch, \
@@ -1305,21 +1317,44 @@ class Lab06UnitTests(unittest.TestCase):
             fake.chmod(0o755)
 
             def boot(how):
-                # `late` ends by itself after 8 s. With 10 s for all of it, a loaded host had 2 s to start Python.
+                # `late` runs for 16 s, one more than it has, and 13 of them do not count. A loaded host has 11 s to start Python.
                 return x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", Path(scratch) / f"{how}.img", "max",
-                                         ["how=" + how], "one", timeout_s=5.0, cap_s=60.0 if how == "late" else 10.0)
+                                         ["how=" + how], "one", timeout_s=5.0, cap_s={"late": 15.0, "flood": 60.0}.get(how, 10.0))
 
-            ends = {"read": (None, 31_000), "write": (None, 31_000), "flush": (None, 31_000), "split": (None, 31_000), "below": (None, 29_000),
-                    "again": (None, 0), "noise": (None, 0),
-                    # While the host has a request the guest's silence does not count. A guest that asks and
-                    # asks without a word is silent.
-                    "open": ("cap", 5_000), "late": (None, 7_900), "busy": ("quiet", 0)}
-            for (how, (stop, least)), res in zip(ends.items(), pool.map(boot, ends), strict=True):
+            long, short = (None, 55_000), (None, 0)
+            ends = {"read": long, "write": long, "flush": long, "split": long, "below": (None, 24_000), "again": short, "noise": short,
+                    # The firmware waited. That excuses no fault that our loader then reports, whether the watcher had read of
+                    # it before or not. It does if the loader never said a word. A request that lasts until after the first
+                    # word counts from that word on.
+                    "firmware": short, "earlier": short, "silent": (None, 31_000), "pieces": (None, 900),
+                    # The host stopped the watcher too. It heard the first word late, and the request after it still counts.
+                    "stalled": (None, 2_900),
+                    # Such a trace is not read to its end, so it excuses nothing.
+                    "flood": ("flood", 0),
+                    # While the host has a request, neither the guest's silence nor its time counts, up to as much again.
+                    # A guest that asks and asks without a word is silent.
+                    "open": ("cap", 10_000), "late": (None, 12_900), "busy": ("quiet", 0)}
+            class Child(subprocess.Popen):
+                """The watcher of two of the guests gets no processor from its first look until the guest has gone."""
+
+                def wait(self, timeout=None):
+                    return super().wait(None if {"how=firmware", "how=stalled"} & set(self.args) else timeout)
+
+            with mock.patch.object(lab06, "DISK_TRACE_BYTES", 1 << 20), mock.patch.object(lab06.subprocess, "Popen", Child):
+                results = list(pool.map(boot, ends))
+            for (how, (stop, least)), res in zip(ends.items(), results, strict=True):
                 with self.subTest(how=how):
                     self.assertEqual((res["stop"], res["returncode"]), (stop, None if stop else 0))
                     self.assertGreaterEqual(res["held_ms"], least - 1)
-                    self.assertLess(res["held_ms"], least + 5_500)
-                    self.assertIs(lab06.host_held(res["held_ms"]) is None, how not in ("read", "write", "flush", "split"))
+                    self.assertLess(res["held_ms"], least + 10_000 if how != "below" else 29_500)
+                    self.assertIs(lab06.host_held(res["held_ms"]) is None,
+                                  how not in ("read", "write", "flush", "split", "silent"))
+                    if stop:
+                        self.assertEqual(x86.case_divergence(res, "aarch64", "one", "pass", ()), {
+                            "cap": "guest shutdown timed out", "quiet": "guest fell silent before shutdown",
+                            "flood": "guest asked for the disk without an end"}[stop])
+        # What a test holds itself has to end before the kernel gives up, or its own hold would excuse a wrong guest.
+        self.assertLess(x86.StillDisk.SECONDS * 1000, lab06.DISK_WAIT_MS)
 
         inventory = x86.EXPECTED
         clean = inventory.index("fos-64e-721-clean-boot-rdrand")
@@ -1328,21 +1363,123 @@ class Lab06UnitTests(unittest.TestCase):
                   for i, cid in enumerate(inventory, 1)]
         # A guest that did all it should stays passed, however long it waited.
         self.assertEqual(x86.suite_status(x86.reconcile(inventory, events, "current", "t")), ("passed", 0))
-        held = dict(events[0], judged_verdict="failed", first_divergence="guest fell silent before shutdown")
-        for other, held_ms, expect, unrun in (
-            (events[1], 31_000, ("did-not-run", 2), [inventory[0]]), (events[1], 30_000, ("failed", 1), []),
-            (events[1], None, ("failed", 1), []), (dict(events[1], judged_verdict="failed"), 31_000, ("failed", 1), [inventory[0]]),
+        held = dict(events[0], judged_verdict="failed", first_divergence="guest fell silent before shutdown", spoiled=False)
+        for other, held_ms, code, expect, unrun in (
+            (events[1], 31_000, None, ("did-not-run", 2), [inventory[0]]), (events[1], 30_000, None, ("failed", 1), []),
+            (events[1], None, None, ("failed", 1), []), (events[1], 31_000, -11, ("failed", 1), []),
+            (dict(events[1], judged_verdict="failed"), 31_000, 0, ("failed", 1), [inventory[0]]),
         ):
-            counts = x86.reconcile(inventory, [dict(held, held_ms=held_ms), other, *events[2:]], "current", "t")
-            self.assertEqual((x86.suite_status(counts), counts["held"], counts["cases_unrun"]), (expect, unrun, len(unrun)))
+            counts = x86.reconcile(inventory, [dict(held, held_ms=held_ms, returncode=code), other, *events[2:]], "current", "t")
+            self.assertEqual((x86.suite_status(counts), list(counts["held"]), counts["cases_unrun"]), (expect, unrun, len(unrun)))
         # Without the clean case's capture its two replays did not run either.
         with tempfile.TemporaryDirectory() as scratch, mock.patch.object(x86, "current_git_tree", return_value="t"), \
                 mock.patch.dict(os.environ, {"FOS_FRAME_RUN": ""}):
             rows = [dict(ev) for ev in events[:-3]]
-            rows[clean].update(judged_verdict="failed", first_divergence="guest fell silent before shutdown")
+            rows[clean].update(judged_verdict="failed", first_divergence="guest fell silent before shutdown", spoiled=False)
             counts = x86.finish_suite(Path(scratch) / "events.jsonl", rows, inventory, "current", "t", "x86_64",
                                       "frm02-clean-1-current", [], "trap")
             self.assertEqual((x86.suite_status(counts), counts["cases_unrun"]), (("did-not-run", 2), 3))
+
+    def test_what_the_firmware_waited_for_is_told_from_what_the_kernel_waited_for(self) -> None:
+        # fos-viy14: orders of the events, with a clock of this test. One turn of the watcher is "hear" and then "read",
+        # and the host can stop the watcher before each of them.
+        from datetime import datetime, timezone
+        from unittest import mock
+
+        base, word = 1_798_000_000.0, b"BdsDxe: loading Boot0001\nFOS_BOOT:loader x\n"
+        lines = {"ask": "virtio_blk_handle_read vdev 0x1 req 0xa sector 0 nsectors 8",
+                 "done": "virtio_blk_req_complete vdev 0x1 req 0xa status 0", "error": "virtio_blk_req_complete vdev 0x1 req 0xa status 1",
+                 "more": "x" * 2_000}
+        slow = ((1, "read"), (2, "ask"), (39, "hear"), (39, "read"))
+        for name, held_ms, events in (
+            ("the kernel's ends between the two", 38_000, ((1, "hear"), (2, word), (3, "ask"), (41, "done"), (41, "read"), (42, "hear"))),
+            ("the kernel's is read a turn later", 38_000, ((1, "hear"), (2, word), (3, "ask"), (41, "read"), (41, "done"), (42, "hear"))),
+            ("the firmware's", 0, (*slow, (40, "done"), (41, "hear"), (41, "read"), (42, word), (43, "hear"))),
+            ("the firmware's ends with an error", 38_000, (*slow, (40, "error"), (41, "hear"), (41, "read"), (42, word), (43, "hear"))),
+            ("the kernel's ends with an error", 1_500, ((1, "ask"), (4, "done"), (5, "read"), (6, "hear"), (7, word), (7.5, "hear"),
+                                                        (8, "ask"), (9.5, "error"), (10, "read"))),
+            ("it lasts beyond the first word", 40_000, ((2, "ask"), (30, "hear"), (31, word), (32, "hear"), (70, "done"))),
+            # The slow request was read. After it the trace grew too long to be read to its end.
+            ("a part was not read", 0, ((1, word), (2, "hear"), (3, "ask"), (50, "done"), (51, "read"), (52, "more"))),
+        ):
+            clock = [base]
+            with (self.subTest(name), tempfile.TemporaryDirectory() as home, tempfile.TemporaryFile() as serial,
+                  mock.patch.object(lab06.time, "time", side_effect=lambda now=clock: now[0]),
+                  mock.patch.object(lab06, "DISK_TRACE_BYTES", 2_000)):
+                disk = lab06.DiskTrace(Path(home) / "one.trace")
+                for at, what in (*events, (100, "hear"), (100, "read")):
+                    clock[0] = base + at
+                    if what == "hear":
+                        disk.hear(serial.fileno())
+                    elif what == "read":
+                        disk.held()
+                    elif what in lines:
+                        with disk.path.open("a", encoding="utf-8") as trace:
+                            trace.write(f"{datetime.fromtimestamp(clock[0], timezone.utc):%Y-%m-%dT%H:%M:%S.%f}Z {lines[what]}\n")
+                    else:
+                        os.write(serial.fileno(), what)
+                disk.end()
+                self.assertEqual(disk.longest_ms, held_ms)
+
+    def test_both_boot_lanes_write_down_what_the_run_measured(self) -> None:
+        # fos-viy14: their own `main` with a stand-in for each guest. Nothing else reads what they take from the run.
+        import contextlib
+        from unittest import mock
+
+        import frame_evidence as frame
+        import test_frm02_e2e as x86
+        import test_frm03_e2e as arm
+
+        disk = bytes(512)
+
+        def image(path, *_rest, **_options):
+            path.write_bytes(disk)
+            return path
+
+        def lane(suite, held_ms, after):
+            def guest(_arch, _machine, _qemu, _firmware, img, *_rest, **_options):
+                img.write_bytes(after)
+                # A guest that ran for longer than the kernel waits is no sign of a slow disk.
+                return dict(argv=[], returncode=None, timed_out=True, stop="quiet", unreached=False, qemu_said="", held_ms=held_ms,
+                            elapsed_ms=99_000, marker_lines=[], component_trace=[], judged={}, console=None)
+
+            out = io.StringIO()
+            with tempfile.TemporaryDirectory() as home, contextlib.ExitStack() as patches:
+                efi, kept = Path(home) / "fos-boot.efi", Path(home) / "events.jsonl"
+                efi.write_bytes(b"MZ")
+                for patch in (
+                    mock.patch.object(x86.shutil, "which", return_value="qemu"), mock.patch.object(suite, "current_git_tree", return_value="t"),
+                    mock.patch.object(x86, "data_volume", return_value=None),
+                    mock.patch.object(x86, "current_git_tree", return_value="t"),
+                    mock.patch.object(lab06, "find_edk2_firmware", return_value="fw.fd"),
+                    mock.patch.multiple(frame, image_names=mock.Mock(return_value={}), stack_depth_x86=mock.Mock(return_value=(1, [])),
+                                        stack_depth=mock.Mock(return_value=(1, [])), thread_stack_record=mock.Mock(return_value=({}, None))),
+                    mock.patch.multiple(suite, build_fat16_esp_image=image, run_qemu_case=guest, disk_facts=mock.Mock(return_value=None),
+                                        safe_scratch_base=mock.Mock(return_value=Path(home))),
+                    mock.patch.dict(os.environ, {"FOS_FRAME_RUN": ""}), mock.patch.object(sys, "stdout", out),
+                    mock.patch.object(sys, "argv", ["lane", "--efi", str(efi), "--events", str(kept)]),
+                ):
+                    patches.enter_context(patch)
+                code = suite.main()
+                rows = [json.loads(line) for line in kept.read_text(encoding="utf-8").splitlines()]
+            return code, json.loads(out.getvalue()), rows[:-3]
+
+        # A guest that wrote its one record and was then held did nothing wrong. One that was to refuse did.
+        with mock.patch.object(x86, "data_volume", return_value=(1, 1, b"r" * 512)):
+            before, right = bytes(1024), bytes(512) + b"r" * 512
+            self.assertEqual([x86.spoiled(before, after, mode) for after, mode in (
+                (right, "pass"), (before, "pass"), (right, "refuse"), (before, "refuse"), (right[:-1] + b"x", "pass"))],
+                [False, False, True, False, True])
+        for suite in (x86, arm):
+            guests = len(suite.EXPECTED) - 3
+            for held_ms, after, code, held in ((7, disk, 1, 0), (31_000, disk, 2, guests), (31_000, disk[:-1] + b"x", 1, 0)):
+                with self.subTest(suite=suite.__name__, held_ms=held_ms, wrote=after != disk):
+                    got, summary, rows = lane(suite, held_ms, after)
+                    self.assertEqual((got, len(rows), len(summary["held"])), (code, guests, held))
+                    self.assertEqual({(row["held_ms"], row["elapsed_ms"], row["spoiled"]) for row in rows}, {(held_ms, 99_000, after != disk)})
+                    # Whoever reads the output learns what went wrong and how long the disk took.
+                    self.assertEqual(set(summary["held"].values()), {
+                        "the host held a disk request for 31.0 s, the kernel waits 30 s: guest fell silent before shutdown"} if held else set())
 
     def test_frame_suites_require_unique_current_results_and_precise_refusal(self) -> None:
         import test_frm02_e2e as x86

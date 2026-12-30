@@ -441,16 +441,27 @@ DISK_WAIT_MS = 30_000
 # file. A flush begins only in the second kind.
 DISK_EVENTS = {"virtio_blk_handle_read": True, "virtio_blk_handle_write": True, "virtio_blk_req_complete": False,
                "thread_pool_submit_aio": True, "thread_pool_complete_aio": False}
-_DISK_EVENT = re.compile(r"(\S+)Z (\w+) .*?\breq (0x[0-9a-f]+)\b")
+_DISK_EVENT = re.compile(r"(\S+)Z (\w+) .*?\breq (0x[0-9a-f]+)\b(?:.* status (\d+))?")
+# Two million lines. A guest that asks for more than that asks without an end, and must not fill the host's drive.
+DISK_TRACE_BYTES = 256 << 20
+# The first of these in the serial stream is the first word of our loader. It comes after the firmware's last request.
+FIRST_WORD = b"FOS_"
 
 
 class DiskTrace:
     """fos-viy14: how long the host took for the disk requests of one guest, from QEMU's own trace.
-    QEMU begins and ends every request, so a guest cannot make one look longer than it was."""
+    QEMU begins and ends every request, so a guest cannot make one look longer than it was.
+    Once our loader has said something, only the time after that counts: the firmware has all its answers by
+    then, and what the firmware waited for explains no fault of ours. Unless one of its answers was an error:
+    then our loader is right to refuse, and the firmware's time counts too."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.longest_ms = 0
+        self.flooded = self.refused = False
+        self.began: float | None = None
+        self._early: list[tuple[float, float]] = []
+        self._heard, self._looked = 0, time.time()
         self._open: dict[tuple[str, str], float] = {}
         self._at, self._rest = 0, b""
 
@@ -459,11 +470,33 @@ class DiskTrace:
                 *(arg for event in DISK_EVENTS for arg in ("-trace", event))]
 
     def _took(self, begun: float, ended: float) -> None:
-        self.longest_ms = max(self.longest_ms, int((ended - begun) * 1000))
+        # Our loader may have spoken, and nobody has listened yet. Shorter ones decide nothing.
+        if self.began is None and ended - begun >= 1.0:
+            self._early.append((begun, ended))
+        self.longest_ms = max(self.longest_ms, int((ended - max(begun, self.began or begun)) * 1000))
+
+    def hear(self, serial: int) -> None:
+        """Look for our loader's first word in what is new on the serial stream. The word may come in two pieces.
+        It came after the last look. If the host held this process too, that was long ago, and what the disk
+        took since then counts."""
+        if self.began is None:
+            looks, size = time.time(), os.fstat(serial).st_size
+            start = max(self._heard + 1 - len(FIRST_WORD), 0)
+            # pread leaves the offset alone that QEMU shares.
+            if FIRST_WORD in os.pread(serial, size - start, start):
+                self.began = self._looked
+                if not self.refused:
+                    self.longest_ms = 0
+                    for begun, ended in self._early:
+                        self._took(begun, ended)
+            self._heard, self._looked = size, looks
 
     def _read(self) -> None:
         try:
             with self.path.open("rb") as trace:
+                self.flooded = self.flooded or os.fstat(trace.fileno()).st_size > DISK_TRACE_BYTES
+                if self.flooded:
+                    return
                 trace.seek(self._at)
                 more = trace.read()
         except OSError:
@@ -484,6 +517,7 @@ class DiskTrace:
             if begins:
                 self._open[request] = at
             elif request in self._open:
+                self.refused = self.refused or match[4] not in (None, "0")
                 self._took(self._open.pop(request), at)
 
     def held(self) -> float:
@@ -496,12 +530,14 @@ class DiskTrace:
         self._read()
         for begun in self._open.values():
             self._took(begun, time.time())
+        if self.flooded:
+            self.longest_ms = 0  # a part of the trace was not read, so it says nothing
 
 
-def host_held(held_ms: object) -> str | None:
+def host_held(held_ms: object, returncode: object = None) -> str | None:
     """fos-viy14: why a case that did not pass says nothing about the kernel, or None if it does. The kernel
-    gives a request up after DISK_WAIT_MS and is right to refuse what needs it."""
-    if type(held_ms) is not int or held_ms <= DISK_WAIT_MS:
+    gives a request up after DISK_WAIT_MS and is right to refuse what needs it. That ends no QEMU with an error."""
+    if type(held_ms) is not int or held_ms <= DISK_WAIT_MS or returncode not in (0, None):
         return None
     return f"the host held a disk request for {held_ms / 1000:.1f} s, the kernel waits {DISK_WAIT_MS // 1000} s"
 
@@ -558,11 +594,12 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
                       said: list[str] | None = None) -> tuple[int | None, bytes, str | None]:
     """Run QEMU to its exit, to cap_sec, or (fos-t9jbc) until its serial stream has not grown for
     quiet_sec. Return the child status (None on either limit), the exact serial stream and the limit
-    that ended it: "quiet", "cap" or None.
+    that ended it: "quiet", "cap" or None, or "flood" for more disk requests than DISK_TRACE_BYTES of trace.
     Both limits are for a host with a processor for every thread. On a crowded one the firmware alone
     can stay silent for longer (fos-ay93u), so they grow with the most crowding seen during the run.
     That only delays giving up: a guest that prints too little still fails.
     Silence does not count while the host has had one request of `disk` for a second or more (fos-viy14).
+    That time does not count towards cap_sec either, up to as much again: a guest needs all of its time after it.
     `still` (fos-w6o81, fos-se9p4) receives the serial file descriptor before launch so it can
     inspect the serial stream synchronously when a guest disk request arrives.
     A REL.01 observer can copy the existing clock state to a nonblocking pipe.
@@ -584,17 +621,24 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
         errors.close()
         rc = stop = None
         try:
-            start = last = waited = time.monotonic()
-            seen, crowding = 0, 1.0
+            start = last = waited = now = time.monotonic()
+            seen, crowding, lost = 0, 1.0, 0.0
             while True:
-                now = time.monotonic()
+                before, now = now, time.monotonic()
                 size = os.fstat(serial.fileno()).st_size
                 if size != seen:
                     seen, last = size, now
-                if disk is not None and disk.held() >= 1.0:
-                    waited = now
+                if disk is not None:
+                    disk.hear(serial.fileno())
+                    if disk.held() >= 1.0:
+                        waited, lost = now, min(lost + now - before, cap_sec)
+                    if disk.flooded:
+                        stop = "flood"
+                        if observer is not None:
+                            observer.decision_ns = int(now * 1_000_000_000)
+                        break
                 crowding = max(crowding, host_crowding())
-                stop, limit = "cap", start + cap_sec * crowding
+                stop, limit = "cap", start + cap_sec * crowding + lost
                 if quiet_sec is not None and max(last, waited) + quiet_sec * crowding < limit:
                     stop, limit = "quiet", max(last, waited) + quiet_sec * crowding
                 if observer is not None:
@@ -614,6 +658,7 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
         finally:
             try:
                 if disk is not None:
+                    disk.hear(serial.fileno())
                     disk.end()
             finally:
                 try:

@@ -1199,6 +1199,18 @@ def image_divergence(before: bytes, after: bytes, mode: str) -> str | None:
     return None if after == before else "refused boot changed its disk"
 
 
+def spoiled(before: bytes, after: bytes, mode: str) -> bool:
+    """The guest wrote what no guest may write. A slow disk can only keep its one record from getting there."""
+    return after != before and image_divergence(before, after, mode) is not None
+
+
+def excused(event: dict) -> str | None:
+    """fos-viy14: why this case has no verdict although it went wrong, or None if it has one."""
+    if event["first_divergence"] is None or event.get("spoiled") is not False:
+        return None
+    return lab06.host_held(event.get("held_ms"), event.get("returncode"))
+
+
 def disk_facts(img: Path) -> tuple[tuple[int, int], tuple[int, int, int, int], tuple[int, int, bytes] | None]:
     """What the guest must read of its boot disk, sector 0 then the EFI System Partition, and what
     it must write on its data partition."""
@@ -1957,7 +1969,8 @@ def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tup
                     inventory: tuple[str, ...] | None = None,
                     disk_read: tuple | None = None) -> str | None:
     if res["timed_out"]:
-        return "guest fell silent before shutdown" if res["stop"] == "quiet" else "guest shutdown timed out"
+        return {"quiet": "guest fell silent before shutdown",
+                "flood": "guest asked for the disk without an end"}.get(res["stop"], "guest shutdown timed out")
     if res["returncode"] != 0:
         return f"QEMU exit {res['returncode']}" + first_words(res)
     if res.get("still"):
@@ -2067,7 +2080,7 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
     if tree == "unbound":
         errors.append("runner source tree is unbound")
     passed = 0
-    unreached, held = [], []
+    unreached, held = [], {}
     for step, ev in enumerate(events, 1):
         cid = ev["case"]
         if (type(ev.get("step")) is not int or (ev["run"], ev["tree"], ev["step"]) != (run, tree, step)
@@ -2076,8 +2089,8 @@ def reconcile(expected: tuple[str, ...], events: list[dict], run: str, tree: str
             errors.append(f"unexpected event {step} for {cid}")
         elif ev.get("unreached") is True and ev["first_divergence"] is None:
             unreached.append(cid)  # fos-zzfwd: stopped before the firmware handed over; did not run
-        elif ev["first_divergence"] is not None and lab06.host_held(ev.get("held_ms")):
-            held.append(cid)  # fos-viy14: the host held its disk for too long; did not run
+        elif why := excused(ev):
+            held[cid] = f"{why}: {ev['first_divergence']}"  # fos-viy14: did not run
         elif ev["first_divergence"] is not None:
             errors.append(f"{cid}: {ev['first_divergence']}")
         elif ev["judged_verdict"] != ("passed" if ev.get("mode") in ("pass", *SUPERVISED_MODES, *PAIR_MODES)
@@ -2105,8 +2118,7 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
     for event in events:
         event["embedding"] = "Native"
     # fos-zzfwd: replaying a capture that was never taken does not run either.
-    uncaptured = any((ev.get("unreached") is True or lab06.host_held(ev.get("held_ms")))
-                     and ev["attempt"] == clean_id for ev in events)
+    uncaptured = any((ev.get("unreached") is True or excused(ev)) and ev["attempt"] == clean_id for ev in events)
     controls = (
         (clean_id, [line for line in markers if not line.startswith(f"FOS_BOOT:{omitted} ")], "StageOutOfOrder"),
         ("foreign-" + run, markers, "ForeignAttemptMarker"),
@@ -2143,7 +2155,7 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
                 wire = {k: event[k] for k in keys}
                 if event["unreached"] and event["first_divergence"] is None:
                     wire["unreached" if event["returncode"] is None else "never_began"] = True
-                elif event["first_divergence"] is not None and lab06.host_held(event.get("held_ms")):
+                elif excused(event):
                     wire["held_ms"] = event["held_ms"]
                 print("row=frame " + json.dumps(wire, sort_keys=True))
     return counts
@@ -2448,7 +2460,7 @@ def main() -> int:
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
                 "unreached": res["unreached"], "qemu_said": res["qemu_said"],
-                "held_ms": res["held_ms"],
+                "held_ms": res["held_ms"], "spoiled": spoiled(before, img.read_bytes(), mode),
                 "first_divergence": div,
             }
         )

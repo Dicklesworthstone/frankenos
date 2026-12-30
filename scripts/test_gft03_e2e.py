@@ -357,6 +357,10 @@ class LifetimeMismatch(ValueError):
     """Only runner-owned diagnostics may enter the report."""
 
 
+class ChangedInputs(LifetimeMismatch):
+    """The files are not those of this tree. No slow disk excuses that."""
+
+
 def answers_digest(answers):
     return digest(json.dumps(answers, sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
 
@@ -495,25 +499,25 @@ def native(tool, images, timeout):
                      attempt=f"{run}-{arch}-lifetime", evidence_class="Native", target="fos-boot",
                      replay_cmd=replay, status="failed", first_divergence=None)
         events.append(event)
-        began = time.monotonic()
+        began, changed = time.monotonic(), False
         try:
             if tree == "unbound":
                 raise FileNotFoundError
             run_lifetime(tool, efi, event, timeout)
             check_lifetime_terminal(arch, event)
             if not inputs.matches(arch, event):
-                raise LifetimeMismatch("source, builder or EFI changed during observation")
+                raise ChangedInputs("source, builder or EFI changed during observation")
         except FileNotFoundError:
             event.update(status="did-not-run", first_divergence="missing input or guest")
         except subprocess.TimeoutExpired:
             event.update(status="did-not-run", first_divergence="timeout")
         except LifetimeMismatch as exc:
-            event["first_divergence"] = str(exc)
+            event["first_divergence"], changed = str(exc), isinstance(exc, ChangedInputs)
         except (OSError, KeyError, TypeError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             event["first_divergence"] = type(exc).__name__
         else:
             event["status"] = "passed"
-        if event["status"] == "failed":
+        if event["status"] == "failed" and not changed:
             end = wrong(event, event["first_divergence"])
             event.update(status=end["status"], first_divergence=end["detail"])
         event["elapsed_ms"] = int((time.monotonic() - began) * 1000)

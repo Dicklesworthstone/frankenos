@@ -43,6 +43,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -1552,11 +1553,15 @@ def esp_file(esp: bytes, path: tuple[bytes, ...]) -> bytes:
     return blob[:size]
 
 
+# With these somebody on the host ends QEMU. Any other signal is a crash of QEMU, and a guest can cause that.
+HOST_SIGNALS = {-signal.SIGHUP, -signal.SIGINT, -signal.SIGTERM, -signal.SIGKILL}
+
+
 def stop_kind(result: dict[str, Any]) -> str:
-    """How QEMU ended: the harness's guest deadline elapsed, a signal it did not send, or its exit."""
+    """How QEMU ended: the harness's guest deadline elapsed, somebody else on the host stopped it, or by itself."""
     if result["timed_out"]:
         return "deadline"
-    return "host" if result["returncode"] < 0 else "exit"
+    return "host" if result["returncode"] in HOST_SIGNALS else "exit"
 
 
 def no_guest_ran(result: dict[str, Any], before: bytes, after: bytes) -> bool:
@@ -1943,6 +1948,8 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
                  stages=result["judged"]["stages_passed"], returncode=result["returncode"],
                  stop=stop_kind(result), first_stage=lines[0][9:].split(" ", 1)[0] if lines else None,
                  held_ms=result["held_ms"],
+                 # What a program may write is judged later, and a slow disk can keep a part of it from getting there.
+                 spoiled=case not in PROGRAM_RUNS and frame.spoiled(before, after, event["mode"]),
                  after_sha256=hashlib.sha256(after).hexdigest(), replay_argv=result["argv"])
     grant = ("authority=validate init=withheld" if case not in GRANTED_CASES else
              "authority=execute init=pinned" if case in PROGRAM_CASES else
@@ -1966,7 +1973,8 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
                            f"QEMU exit {result['returncode']}" + frame.first_words(result))
         return
     if event["stop"] == "deadline":
-        why = "serial fell silent" if result["stop"] == "quiet" else "no shutdown within the cap"
+        why = {"quiet": "serial fell silent", "flood": "it asked for the disk without an end"}.get(
+            result["stop"], "no shutdown within the cap")
         raise ValueError(f"guest deadline: {why}, first stage {event['first_stage']}")
     if case in PROGRAM_RUNS:
         # Asked before what the program says: it may say that it was refused, with the packet long gone.
@@ -2084,7 +2092,8 @@ def run_guests(bin_path: Path, images: dict[str, Path], run: str, canary: str,
             except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
                 event["detail"] = str(exc)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-                held = host_held(event.get("held_ms"))
+                # No slow disk explains a write that no such guest may make.
+                held = None if event.get("spoiled") else host_held(event.get("held_ms"), event.get("returncode"))
                 event.update(status="did-not-run" if held else "failed", detail=f"{held}: {exc}" if held else str(exc))
             event["elapsed_ms"] = int((time.monotonic() - started) * 1000)
             # A passed case's disks are spent (~75 MB each, ~15 per run on $BIG_SCRATCH). Keep the

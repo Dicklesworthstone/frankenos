@@ -2268,7 +2268,7 @@ def wrong(event: dict[str, Any], why: str) -> dict[str, str]:
     """The end of a guest that did not do as Linux: no verdict if the host held its disk for too long (fos-viy14)."""
     from check_lab06 import host_held
 
-    held = host_held(event.get("held_ms"))
+    held = host_held(event.get("held_ms"), event.get("returncode"))
     return dict(status="did-not-run", detail=f"{held}: {why}") if held else dict(status="failed", detail=why)
 
 

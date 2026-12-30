@@ -871,7 +871,7 @@ def decode_milestone_samples(
         after = checked_digest("disk_after_sha256")
         terminal_stop = correlation.get("terminal_stop")
         terminal_rc = correlation.get("terminal_returncode")
-        if terminal_stop in ("deadline", "quiet", "cap"):
+        if terminal_stop in ("deadline", "quiet", "cap", "flood"):
             corr_failures.append(f"watchdog_stop:{terminal_stop}")
         elif terminal_stop == "host":
             unavailable.append("HostStoppedQemu")
@@ -888,7 +888,7 @@ def decode_milestone_samples(
         if watchdog is not None and terminal_stop == "exit":
             if not isinstance(watchdog, dict):
                 unavailable.append("InvalidTerminalWatchdogState")
-            elif watchdog.get("stop") in ("deadline", "quiet", "cap"):
+            elif watchdog.get("stop") in ("deadline", "quiet", "cap", "flood"):
                 corr_failures.append("watchdog_stop:" + watchdog["stop"])
             elif watchdog.get("stop") not in (None, "exit"):
                 unavailable.append("UnconfirmedWatchdogExit")
@@ -1158,7 +1158,7 @@ class DevLinuxMilestoneObserverTests(unittest.TestCase):
         for stop in ("host", "unknown", None):
             with self.subTest(unobserved=stop):
                 check(evidence | {"terminal_stop": stop}, "did-not-run")
-        for stop in ("deadline", "quiet", "cap"):
+        for stop in ("deadline", "quiet", "cap", "flood"):
             with self.subTest(stop=stop):
                 check(evidence | {"terminal_stop": stop, "terminal_returncode": None}, "contradiction")
                 check(evidence, "contradiction", meta={"terminal_watchdog_state": {"stop": stop}})

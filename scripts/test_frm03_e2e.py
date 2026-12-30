@@ -35,7 +35,7 @@ import frame_evidence  # noqa: E402
 from test_frm02_e2e import (  # noqa: E402
     LOADED, PAIR_MODES, SUPERVISED_MODES, build_fat16_esp_image, case_divergence, cleanup_case_artifacts,
     cleanup_suite_scratch, current_git_tree, disk_facts, finish_suite,
-    StillDisk, image_divergence, run_qemu_case, safe_scratch_base, suite_run, suite_status, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET,
+    StillDisk, image_divergence, run_qemu_case, safe_scratch_base, spoiled, suite_run, suite_status, probe_inputs, REFUSALS, VIRTIO_CONSOLE, VIRTIO_NET,
     VIRTIO_RNG, case_inventory, VIRT_NUMA_ARGS, VIRT_SMP_ARGS,
 )
 
@@ -377,7 +377,7 @@ def main() -> int:
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
                 "unreached": res["unreached"], "qemu_said": res["qemu_said"],
-                "held_ms": res["held_ms"],
+                "held_ms": res["held_ms"], "spoiled": spoiled(before, img.read_bytes(), mode),
                 "first_divergence": div,
             }
         )

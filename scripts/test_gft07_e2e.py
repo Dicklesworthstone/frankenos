@@ -181,6 +181,10 @@ class NetworkDivergence(ValueError):
     """A fixed failure reason safe to include in a replay record."""
 
 
+class ChangedInputs(NetworkDivergence):
+    """The files are not those of this tree. No slow disk excuses that."""
+
+
 class WindowEcho:
     """Advertise five bytes. Lose the first reopening until the blocked sender probes."""
 
@@ -948,7 +952,7 @@ def native(tool: Path, images: dict[str, Path | None], timeout: float) -> int:
             event = dict(arch=arch, unit=unit, case=case, run=run, step=len(events) + 1,
                          attempt=f"{run}-{arch}-{case}", evidence_class="Native", target="fos-boot",
                          replay_cmd=replay, status="failed", first_divergence=None)
-            began = time.monotonic()
+            began, changed = time.monotonic(), False
             events.append(event)
             try:
                 if tree == "unbound":
@@ -956,11 +960,11 @@ def native(tool: Path, images: dict[str, Path | None], timeout: float) -> int:
                 client_case(case, tool, efi, timeout, event)
                 check_terminal(arch, case, event)
                 if not inputs.matches(arch, event):
-                    raise NetworkDivergence("source, builder or EFI changed during observation")
+                    raise ChangedInputs("source, builder or EFI changed during observation")
             except FileNotFoundError:
                 event.update(status="did-not-run", first_divergence="missing verified input or guest")
             except NetworkDivergence as exc:
-                event["first_divergence"] = str(exc)
+                event["first_divergence"], changed = str(exc), isinstance(exc, ChangedInputs)
             except subprocess.TimeoutExpired:
                 event.update(status="did-not-run", first_divergence="timeout")
             except (OSError, KeyError, IndexError, TypeError, RuntimeError, ValueError, struct.error,
@@ -968,7 +972,7 @@ def native(tool: Path, images: dict[str, Path | None], timeout: float) -> int:
                 event["first_divergence"] = type(exc).__name__
             else:
                 event["status"] = "passed"
-            if event["status"] == "failed":
+            if event["status"] == "failed" and not changed:
                 end = wrong(event, event["first_divergence"])
                 event.update(status=end["status"], first_divergence=end["detail"])
             event["elapsed_ms"] = int((time.monotonic() - began) * 1000)
