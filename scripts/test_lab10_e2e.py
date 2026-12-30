@@ -151,6 +151,42 @@ def _contains_canary(obj: object, canary: str) -> bool:
     return False
 
 
+def _text_contains_canary(raw: bytes | str | None, canary: str) -> bool:
+    if not canary or not raw:
+        return False
+    if isinstance(raw, bytes):
+        if canary.encode() in raw:
+            return True
+        text = raw.decode("utf-8", errors="replace")
+    else:
+        text = raw
+        if canary in text:
+            return True
+    if "\\" in text:
+        try:
+            if _contains_canary(json.loads(text), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in text.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in text or "\\/" in text:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                text.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def make_scratch_dir() -> Path:
     raw = os.environ.get("BIG_SCRATCH", "").strip()
     root_res = ROOT.resolve()
@@ -473,8 +509,10 @@ def run_tlc_traces(scratch: Path) -> dict:
             [sys.executable, "-IB", str(ROOT / "scripts/test_fos_refine.py"), "Trace"],
             cwd=ROOT, capture_output=True, timeout=120, check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return dict(summary, reason="trace suite unavailable or timed out")
+    except subprocess.TimeoutExpired:
+        return dict(summary, status="failed", reason="trace suite timed out")
+    except OSError:
+        return dict(summary, reason="trace suite unavailable")
     if proc.returncode == 2:
         return dict(summary, reason="provide Java and FOS_TLC_JAR")
     log = scratch / "tlc-traces.jsonl"
@@ -613,6 +651,9 @@ def manifest_digest() -> str | None:
 
 def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
             landing_run: uuid.UUID | None = None) -> int:
+    if events_path is not None and events_path.is_symlink():
+        print(json.dumps({"status": "failed", "reason": "refusing symlink events path"}, sort_keys=True))
+        return 1
     run_id = str(landing_run) if landing_run else f"lab10-{uuid.uuid4().hex[:8]}"
     attempt = "attempt-1"
     scratch = make_scratch_dir()
@@ -625,6 +666,7 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
         env = os.environ.copy()
         env["FOS_LAB10_CANARY_TOKEN"] = canary
         t0 = time.monotonic()
+        timed_out = False
         try:
             proc = subprocess.run(
                 [sys.executable, "-IB", str(CHECKER_SCRIPT), *cli_args],
@@ -632,7 +674,8 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
             )
             code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
-            code, stdout, stderr = None, _to_bytes(exc.stdout), _to_bytes(exc.stderr)
+            timed_out = True
+            code, stdout, stderr = 124, _to_bytes(exc.stdout), _to_bytes(exc.stderr)
         except OSError:
             code, stdout, stderr = None, b"", b""
         elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -644,8 +687,8 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
         except (ValueError, RecursionError):
             payload = None
         leaked = (
-            canary.encode() in stdout
-            or canary.encode() in stderr
+            _text_contains_canary(stdout, canary)
+            or _text_contains_canary(stderr, canary)
             or (payload is not None and _contains_canary(payload, canary))
         )
 
@@ -657,8 +700,10 @@ def run_e2e(events_path: Path | None, lane: str, tree: str, search_seconds: int,
         fixture = sha256_bytes(f"{case_id}:{' '.join(cli_args)}".encode())[:16]
         if leaked:
             divergence = "canary leaked"
+        elif timed_out:
+            divergence = "checker timed out"
         elif unavailable:
-            divergence = "checker unavailable or timed out" if code is None else "fixture unavailable"
+            divergence = "checker unavailable" if code is None else "fixture unavailable"
         elif code != expected_exit:
             divergence = f"exit expected {expected_exit}, observed {code}"
         elif payload is None:
@@ -1106,8 +1151,21 @@ class Lab10UnitTests(unittest.TestCase):
         self.assertNotIn(tok, escaped)
         decoded = _strict_json_loads(escaped)
         self.assertTrue(_contains_canary(decoded, tok))
+        self.assertTrue(_text_contains_canary(b"stderr: \\u0043ANARY_LAB10_deadbeef", tok))
         self.assertFalse(_contains_canary({"msg": "clean"}, tok))
         self.assertEqual(genmc.run_pair(self._scratch(), {})["status"], "did-not-run")
+        # Trace suite timeout must fail (not did-not-run), while OSError stays did-not-run.
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["x"], 1)):
+            self.assertEqual(run_tlc_traces(self._scratch())["status"], "failed")
+        with mock.patch.object(subprocess, "run", side_effect=OSError("missing")):
+            self.assertEqual(run_tlc_traces(self._scratch())["status"], "did-not-run")
+        # Symlink --events output path must be refused.
+        sym_dir = self._scratch()
+        real_ev = sym_dir / "real.jsonl"
+        real_ev.write_text("", encoding="utf-8")
+        sym_ev = sym_dir / "sym.jsonl"
+        sym_ev.symlink_to(real_ev)
+        self.assertEqual(run_e2e(sym_ev, "bounded-readiness", "unbound", 1), 1)
 
     def test_trace_verdict_binds_first_mismatch_and_denominator(self) -> None:
         clean = dict(case="lt0-clean", expected_steps=9, steps=9, states=10, status="passed", exit=0)

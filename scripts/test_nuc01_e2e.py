@@ -760,6 +760,56 @@ def git_tree_short() -> str:
         return "unbound"
 
 
+def _obj_contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and canary in k:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _text_contains_canary(text: str | bytes | None, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    s = text.decode("utf-8", errors="replace") if isinstance(text, bytes) else text
+    if canary in s:
+        return True
+    if "\\" in s:
+        try:
+            if _obj_contains_canary(json.loads(s), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in s.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _obj_contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in s or "\\/" in s:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                s.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def run_cli_case(binary: Path, name: str, args: list[str], canary: str = "") -> dict:
     env = os.environ.copy()
     env["FOS_NUC01_CANARY"] = canary
@@ -774,9 +824,7 @@ def run_cli_case(binary: Path, name: str, args: list[str], canary: str = "") -> 
             env=env,
         )
     except subprocess.TimeoutExpired as exc:
-        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        leaked = bool(canary) and (canary in out_s or canary in err_s)
+        leaked = _text_contains_canary(exc.stdout, canary) or _text_contains_canary(exc.stderr, canary)
         return {
             "case": name,
             "command": [str(binary), *args],
@@ -798,7 +846,7 @@ def run_cli_case(binary: Path, name: str, args: list[str], canary: str = "") -> 
             "payload": None,
             "stderr": str(exc),
         }
-    leaked = bool(canary) and (canary in proc.stdout or canary in proc.stderr)
+    leaked = _text_contains_canary(proc.stdout, canary) or _text_contains_canary(proc.stderr, canary)
     if leaked:
         return {
             "case": name,
@@ -822,6 +870,17 @@ def run_cli_case(binary: Path, name: str, args: list[str], canary: str = "") -> 
             try:
                 # Require a single JSON object on stdout; preceding error/garbage lines fail closed.
                 payload = _decode_unique(raw)
+                if _obj_contains_canary(payload, canary):
+                    return {
+                        "case": name,
+                        "command": [str(binary), *args],
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                        "status": "failed",
+                        "reason": "canary leaked",
+                        "returncode": proc.returncode,
+                        "payload": None,
+                        "stderr": "",
+                    }
             except (ValueError, RecursionError) as exc:
                 ok = False
                 parse_reason = f"parse error: {exc}"
@@ -968,6 +1027,16 @@ def run_unit_tests() -> int:
         ev = run_cli_case(leak_bin, "fos_zkltf_scenario", ["scenario"], canary="CANARY_UNIT_SECRET")
         assert ev["status"] == "failed" and ev["reason"] == "canary leaked", ev
         assert "CANARY_UNIT_SECRET" not in json.dumps(ev), ev
+
+        esc_leak_bin = tmp / "esc_leak.py"
+        esc_leak_bin.write_text(
+            '#!/usr/bin/env python3\nimport os\nc = os.environ["FOS_NUC01_CANARY"]\nprint(\'{"leak":"\\\\u0043\' + c[1:] + \'"}\')\n',
+            encoding="utf-8",
+        )
+        esc_leak_bin.chmod(esc_leak_bin.stat().st_mode | stat.S_IXUSR)
+        ev_esc = run_cli_case(esc_leak_bin, "fos_zkltf_scenario", ["scenario"], canary="CANARY_UNIT_ESC")
+        assert ev_esc["status"] == "failed" and ev_esc["reason"] == "canary leaked" and ev_esc["payload"] is None, ev_esc
+        assert "CANARY_UNIT_ESC" not in json.dumps(ev_esc), ev_esc
 
     print(json.dumps({"unit_tests": "passed", "harness": "test_nuc01_e2e.py"}, indent=2))
     return 0

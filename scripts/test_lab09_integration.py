@@ -205,7 +205,8 @@ def match_inventory(
 ) -> list[dict[str, object]]:
     """Return every mismatch in frozen inventory order; an empty list means exact match."""
     out: list[dict[str, object]] = []
-    valid_trees = {t for t in trees if t and t != "unbound"}
+    valid_trees = {t for t in trees if isinstance(t, str) and t and t != "unbound"}
+    valid_runs = {r for r in runs if isinstance(r, str) and r and r != "None"}
 
     def bad(code: str, cell: dict, expected: object, observed: object) -> None:
         out.append(
@@ -225,7 +226,11 @@ def match_inventory(
             out.append(dict(code="ForeignCell", scope=None, name=None,
                             expected="cell dict", observed=type(cell).__name__, replay=None))
             continue
-        identity = (cell.get("scope"), cell.get("name"))
+        scope, name = cell.get("scope"), cell.get("name")
+        if not isinstance(scope, str) or not isinstance(name, str):
+            bad("ForeignCell", cell, "string (scope, name) identity", f"{scope!r} {name!r}")
+            continue
+        identity = (scope, name)
         producer = EXPECTED.get(identity)
         if producer is None:
             bad("ForeignCell", cell, "an identity in the frozen LAB.09 inventory", f"{identity[0]} {identity[1]}")
@@ -236,18 +241,19 @@ def match_inventory(
             bad(code, cell, producer, cell.get("producer"))
             continue
         run_val = cell.get("run")
-        if not isinstance(run_val, str) or not run_val or run_val not in runs:
+        if not isinstance(run_val, str) or not run_val or run_val not in valid_runs:
             bad("StaleResult", cell, "a run launched by this integration", run_val)
             continue
-        if cell.get("tree") not in valid_trees:
-            bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
+        tree_val = cell.get("tree")
+        if not isinstance(tree_val, str) or tree_val not in valid_trees:
+            bad("StaleResult", cell, "this checkout's tree", tree_val)
             continue
         binaries = cell.get("binaries")
-        if binaries is not None and not isinstance(binaries, dict):
-            bad("StaleBinary", cell, "binaries metadata dict", type(binaries).__name__)
+        if not isinstance(binaries, dict) or not binaries:
+            bad("StaleBinary", cell, "non-empty binaries metadata dict", binaries)
             continue
         stale = sorted(
-            bname for bname, rec in (binaries or {}).items()
+            bname for bname, rec in binaries.items()
             if not isinstance(rec, dict) or rec.get("stale") is not False
         )
         if stale:
@@ -274,16 +280,71 @@ def match_inventory(
             )
 
     order = {identity: i for i, identity in enumerate(EXPECTED)}
-    out.sort(key=lambda m: order.get((m["scope"], m["name"]), len(order)))
+
+    def _sort_key(mismatch: dict[str, object]) -> int:
+        sc, nm = mismatch.get("scope"), mismatch.get("name")
+        if isinstance(sc, str) and isinstance(nm, str):
+            return order.get((sc, nm), len(order))
+        return len(order)
+
+    out.sort(key=_sort_key)
     return out
 
 
-def _blob_contains(blob: bytes | str | None, needle: bytes) -> bool:
-    if not blob:
+def _obj_contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
         return False
-    if isinstance(blob, str):
-        blob = blob.encode("utf-8", errors="replace")
-    return needle in blob
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and canary in k:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _blob_contains(blob: bytes | str | None, needle: bytes) -> bool:
+    if not blob or not needle:
+        return False
+    canary = needle.decode("utf-8", errors="replace")
+    if isinstance(blob, bytes):
+        if needle in blob:
+            return True
+        text = blob.decode("utf-8", errors="replace")
+    else:
+        text = blob
+        if canary in text:
+            return True
+    if "\\" in text:
+        try:
+            if _obj_contains_canary(json.loads(text), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in text.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _obj_contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in text or "\\/" in text:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                text.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
 
 
 def is_legacy_substitution_refused(rc2: int | None, rep2: object, rc1: int | None, rep1: object) -> bool:
@@ -319,16 +380,20 @@ def run_cli(cmd: list[str], canary: str, timeout: int = 300) -> tuple[int | None
         proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         leaked = _blob_contains(exc.stdout, needle) or _blob_contains(exc.stderr, needle)
-        return None, None, b"", leaked, int((time.monotonic() - started) * 1000)
+        return 124, None, b"", leaked, int((time.monotonic() - started) * 1000)
     except OSError:
         return None, None, b"", False, int((time.monotonic() - started) * 1000)
-    leaked = needle in proc.stdout or needle in proc.stderr
+    leaked = _blob_contains(proc.stdout, needle) or _blob_contains(proc.stderr, needle)
     try:
         parsed = base._strict_json_loads(proc.stdout)
     except (ValueError, UnicodeDecodeError, RecursionError):
         parsed = None
+    if parsed is not None and _obj_contains_canary(parsed, canary):
+        leaked = True
     elapsed = int((time.monotonic() - started) * 1000)
-    return proc.returncode, parsed if isinstance(parsed, dict) else None, proc.stdout, leaked, elapsed
+    if leaked:
+        return proc.returncode, None, b"", True, elapsed
+    return proc.returncode, parsed if isinstance(parsed, dict) else None, proc.stdout, False, elapsed
 
 
 def run_fresh_replay(cmd: list[str], canary: str, timeout: int = 300) -> dict[str, object]:
@@ -447,13 +512,20 @@ def main(argv: list[str] | None = None) -> int:
             rc: int | None = proc.returncode
             summary = base.last_json(proc.stdout)
             stderr_tail = proc.stderr[-2000:]
-            leaked = canary in proc.stdout or canary in proc.stderr
+            leaked = (
+                _blob_contains(proc.stdout, needle)
+                or _blob_contains(proc.stderr, needle)
+                or (summary is not None and _obj_contains_canary(summary, canary))
+            )
         except subprocess.TimeoutExpired as exc:
             leaked = _blob_contains(exc.stdout, needle) or _blob_contains(exc.stderr, needle)
-            rc, summary, stderr_tail = None, None, f"did not finish within {timeout}s"
+            rc, summary, stderr_tail = 124, None, f"did not finish within {timeout}s"
         except OSError as exc:
             rc, summary, stderr_tail, leaked = None, None, f"failed to invoke: {exc}", False
         elapsed = int((time.monotonic() - started) * 1000)
+        if leaked:
+            summary = None
+            stderr_tail = "<redacted: canary leaked>"
         res = (
             "failed"
             if leaked
@@ -573,8 +645,10 @@ def main(argv: list[str] | None = None) -> int:
         rc, report, raw, leak, elapsed = run_cli(cmd, canary, timeout=300)
         efi_elapsed += elapsed
         efi_leaked = efi_leaked or leak
-        if rc is None or report is None:
+        if rc is None:
             efi_unrun = True
+        elif report is None:
+            efi_failed = True
         else:
             efi_layouts[f"{arch}/{page}"] = report
             if rc != 0 or report.get("status") != "passed":
@@ -653,7 +727,7 @@ def main(argv: list[str] | None = None) -> int:
     rc_o, rep_o, _, leak_o, el_o = run_cli(omit_cmd, canary, timeout=120)
     rc_f, rep_f, _, leak_f, el_f = run_cli(camp_cmd, canary, timeout=300)
     camp_leaked = leak_c or leak_o or leak_f
-    camp_unrun = any(x is None for x in (rc_c, rep_c, rc_o, rep_o, rc_f, rep_f))
+    camp_unrun = any(x is None for x in (rc_c, rc_o, rc_f))
     unfuzzed_refused = is_unfuzzed_target_refused(rc_o, rep_o)
     camp_observed = dict(
         corpus=rep_c,
@@ -667,7 +741,7 @@ def main(argv: list[str] | None = None) -> int:
         else "did-not-run"
         if camp_unrun
         else "passed"
-        if (rc_c == 0 and rc_f == 0 and unfuzzed_refused)
+        if (rc_c == 0 and rc_f == 0 and isinstance(rep_c, dict) and isinstance(rep_f, dict) and unfuzzed_refused)
         else "failed"
     )
     events.append(
@@ -967,6 +1041,17 @@ class Lab09IntegrationUnitTests(unittest.TestCase):
                 ("StaleBinary", "fuzz", "handle_ops-campaign"),
             ],
         )
+        # Empty/omitted binaries dict and unhashable identity/tree fields must fail closed cleanly.
+        for bad_bins in (None, {}):
+            c_bin, t_bin, r_bin = _inventory()
+            c_bin[_find(c_bin, "product", "FRM.01")]["binaries"] = bad_bins
+            self.assertEqual(self.codes(c_bin, t_bin, r_bin), [("StaleBinary", "product", "FRM.01")])
+        c_unh, t_unh, r_unh = _inventory()
+        c_unh.append(dict(c_unh[0], scope=["bad"], name="x"))
+        c_unh[_find(c_unh, "product", "NUC.01")]["tree"] = ["bad-tree"]
+        codes_unh = self.codes(c_unh, t_unh, r_unh)
+        self.assertIn(("StaleResult", "product", "NUC.01"), codes_unh)
+        self.assertIn(("ForeignCell", ["bad"], "x"), codes_unh)
 
     def test_foreign_wrong_producer_failed_and_empty_cells_never_pass(self) -> None:
         cells, trees, runs = _inventory()
@@ -1068,9 +1153,17 @@ class Lab09IntegrationUnitTests(unittest.TestCase):
         timeout_exc = subprocess.TimeoutExpired(["x"], 1, output=b"leaked " + canary.encode(), stderr=b"")
         with mock.patch.object(subprocess, "run", side_effect=timeout_exc):
             rc, parsed, _, leaked, _ = run_cli(["x"], canary, timeout=1)
-        self.assertIsNone(rc)
+        self.assertEqual(rc, 124)
         self.assertIsNone(parsed)
         self.assertTrue(leaked)
+
+        # JSON-escaped canary (\u0043...) must also trigger canary detection and redact output.
+        escaped = b'{"msg":"\\u0043ANARY_TEST_123"}'
+        with mock.patch.object(
+            subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, stdout=escaped, stderr=b"")
+        ):
+            rc_e, parsed_e, raw_e, leaked_e, _ = run_cli(["x"], canary, timeout=1)
+        self.assertEqual((rc_e, parsed_e, raw_e, leaked_e), (0, None, b"", True))
 
         rc2, parsed2, raw2, leaked2, _ = run_cli(["/nonexistent/fos-missing-bin-xyz"], canary, timeout=1)
         self.assertEqual((rc2, parsed2, raw2, leaked2), (None, None, b"", False))

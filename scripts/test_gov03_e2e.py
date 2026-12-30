@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -419,6 +420,46 @@ class Gov03UnitTests(unittest.TestCase):
             self.assertIn("UntrustedGitSource", codes)
             self.assertIn("CBuildPath", codes)
 
+    def test_runner_strict_json_timeout_canary_and_symlink_controls(self) -> None:
+        from unittest import mock
+
+        # Strict JSON decoding rejects duplicate keys, NaN, and non-dict root JSON.
+        self.assertEqual(_strict_json_loads('{"ok": true}'), {"ok": True})
+        for bad in ('{"a": 1, "a": 2}', '{"x": NaN}', '["list"]'):
+            with mock.patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, stdout=bad, stderr="")
+            ):
+                rc, _, _, parsed = run_checker(["--check"])
+            self.assertEqual(rc, 0)
+            self.assertIsNone(parsed)
+
+        # Timeout yields exit 124 (failed), OSError yields -1 (never unhandled crash).
+        with mock.patch.object(
+            subprocess, "run", side_effect=subprocess.TimeoutExpired(["x"], 1, output="partial", stderr="")
+        ):
+            rc_t, out_t, _, parsed_t = run_checker(["--check"])
+        self.assertEqual((rc_t, out_t, parsed_t), (124, "partial", None))
+
+        with mock.patch.object(subprocess, "run", side_effect=OSError("missing")):
+            rc_o, _, err_o, parsed_o = run_checker(["--check"])
+        self.assertEqual((rc_o, parsed_o), (-1, None))
+        self.assertIn("exec error", err_o)
+
+        # JSON-escaped canary (\u0043...) is detected even without raw substring match.
+        tok = "CANARY_GOV03_SECRET"
+        escaped = '{"err": "\\u0043ANARY_GOV03_SECRET"}'
+        self.assertNotIn(tok, escaped)
+        self.assertTrue(_text_contains_canary(escaped, tok))
+        self.assertFalse(_text_contains_canary('{"err": "clean"}', tok))
+
+        # Symlink --events output path is refused fail-closed.
+        with tempfile.TemporaryDirectory(prefix="fos-gov03-sym-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            real_ev = Path(td) / "real.jsonl"
+            real_ev.write_text("", encoding="utf-8")
+            sym_ev = Path(td) / "sym.jsonl"
+            sym_ev.symlink_to(real_ev)
+            self.assertEqual(run_e2e_suite(sym_ev), 1)
+
 
 # ---------------------------------------------------------------------------
 # E2E harness helpers
@@ -485,22 +526,108 @@ def plant_stacker(ws: Path) -> str:
     return after
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_json_constant,
+    )
+
+
+def _coerce_text(value: str | bytes | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def _obj_contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and canary in k:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _text_contains_canary(text: str | bytes | None, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    s = _coerce_text(text)
+    if canary in s:
+        return True
+    if "\\" in s:
+        try:
+            if _obj_contains_canary(json.loads(s), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in s.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _obj_contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in s or "\\/" in s:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                s.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def run_checker(args: list[str], env_extra: dict[str, str] | None = None) -> tuple[int, str, str, dict[str, Any] | None]:
     env = os.environ.copy()
     if env_extra:
         env.update(env_extra)
-    proc = subprocess.run(
-        [sys.executable, "-IB", str(CHECKER), *args],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(CHECKER), *args],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return 124, _coerce_text(exc.stdout), _coerce_text(exc.stderr), None
+    except OSError as exc:
+        return -1, "", f"exec error: {exc}", None
     parsed: dict[str, Any] | None = None
     try:
-        parsed = json.loads(proc.stdout)
-    except json.JSONDecodeError:
+        obj = _strict_json_loads(proc.stdout)
+        if isinstance(obj, dict):
+            parsed = obj
+    except (ValueError, RecursionError):
         parsed = None
     return proc.returncode, proc.stdout, proc.stderr, parsed
 
@@ -512,6 +639,17 @@ def _error_codes(payload: dict[str, Any] | None) -> list[str]:
 
 
 def run_e2e_suite(events_path: Path | None) -> int:
+    if events_path is not None and events_path.is_symlink():
+        print(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "reason": "refusing symlink events path",
+                },
+                indent=2,
+            )
+        )
+        return 1
     if not CHECKER.is_file() or not LOCK_FILE.is_file() or not PLAN_FILE.is_file():
         print(
             json.dumps(
@@ -573,10 +711,16 @@ def run_e2e_suite(events_path: Path | None) -> int:
             cli_args, env_extra={"FOS_GOV03_CANARY_TOKEN": canary}
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        leaked = (canary in stdout) or (canary in stderr)
-        codes = _error_codes(payload)
+        leaked = (
+            _text_contains_canary(stdout, canary)
+            or _text_contains_canary(stderr, canary)
+            or (payload is not None and _obj_contains_canary(payload, canary))
+        )
+        codes = [] if leaked else _error_codes(payload)
         divergence: str | None = None
-        if rc != expected_exit:
+        if leaked:
+            divergence = "canary leaked"
+        elif rc != expected_exit:
             divergence = f"exit code expected {expected_exit}, observed {rc}"
         elif payload is None:
             divergence = f"non-JSON stdout: {stdout[:200]!r}"
@@ -593,7 +737,7 @@ def run_e2e_suite(events_path: Path | None) -> int:
             expected={"exit": expected_exit},
             observed={
                 "exit": rc,
-                "status": payload.get("status") if isinstance(payload, dict) else None,
+                "status": None if leaked else (payload.get("status") if isinstance(payload, dict) else None),
                 "error_codes": codes,
             },
             divergence=divergence,

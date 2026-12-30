@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -76,6 +77,78 @@ def current_tree_hash() -> str:
     return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else "unknown-tree"
 
 
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _strict_json_loads(raw: str) -> Any:
+    return json.loads(
+        raw,
+        object_pairs_hook=_unique_json_object,
+        parse_constant=_reject_json_constant,
+    )
+
+
+def _obj_contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and canary in k:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _text_contains_canary(text: str | bytes | None, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    if canary in text:
+        return True
+    if "\\" in text:
+        try:
+            if _obj_contains_canary(json.loads(text), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in text.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _obj_contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in text or "\\/" in text:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                text.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def reconcile_events(
     events: list[dict[str, Any]],
     *,
@@ -94,13 +167,17 @@ def reconcile_events(
     first_divergence: str | None = None
 
     for ev in events:
+        if not isinstance(ev, dict):
+            foreign.append(f"<non-dict:{type(ev).__name__}>")
+            first_divergence = first_divergence or f"malformed_event:{type(ev).__name__}"
+            continue
         cid = ev.get("case")
         att = ev.get("attempt")
         if ev.get("run") != expected_run or ev.get("tree") != expected_tree:
             mixed_binding.append(f"{cid}:run={ev.get('run')}:tree={ev.get('tree')}")
             first_divergence = first_divergence or f"mixed_binding:{cid}"
             continue
-        if cid not in expected_ids or att not in required_attempts:
+        if not isinstance(cid, str) or type(att) is not int or cid not in expected_ids or att not in required_attempts:
             foreign.append(f"{cid}@attempt={att}")
             first_divergence = first_divergence or f"foreign_event:{cid}@attempt={att}"
             continue
@@ -436,6 +513,44 @@ class Lab07UnitTests(unittest.TestCase):
         self.assertFalse(
             reconcile_events(mixed, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
         )
+        # Non-dict events, unhashable case IDs, and bool attempt (True == 1) must fail closed cleanly.
+        self.assertFalse(
+            reconcile_events(["not-a-dict", *valid], expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]  # type: ignore[list-item]
+        )
+        unhashable = [*valid, {"run": "r1", "tree": "t1", "attempt": 1, "case": ["c1"], "passed": True, "leaked_canary": False}]
+        self.assertFalse(
+            reconcile_events(unhashable, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
+        bool_att = [dict(valid[0], attempt=True), *valid[1:]]
+        self.assertFalse(
+            reconcile_events(bool_att, expected_cases=sample_cases, expected_run="r1", expected_tree="t1")["ok"]
+        )
+        # Escaped canary detection, timeout-as-failed, and symlink --events-out refusal.
+        canary = "CANARY_LAB07_SECRET"
+        escaped_json = '{"msg":"\\u0043ANARY_LAB07_SECRET"}'
+        self.assertNotIn(canary, escaped_json)
+        self.assertTrue(_text_contains_canary(escaped_json, canary))
+        self.assertFalse(_text_contains_canary('{"msg":"clean"}', canary))
+        from unittest import mock
+
+        with mock.patch.object(
+            subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["x"], 1, output=escaped_json.encode(), stderr=b""),
+        ):
+            rc_t, _, _, _, lk_t = run_case_subprocess("c1", canary)
+        self.assertEqual(rc_t, 124)
+        self.assertTrue(lk_t)
+        with mock.patch.object(subprocess, "run", side_effect=OSError("missing")):
+            rc_o, _, _, _, lk_o = run_case_subprocess("c1", canary)
+        self.assertIsNone(rc_o)
+        self.assertFalse(lk_o)
+        with tempfile.TemporaryDirectory(prefix="fos-lab07-sym-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            target = Path(td) / "real.jsonl"
+            target.write_text("", encoding="utf-8")
+            sym = Path(td) / "sym.jsonl"
+            sym.symlink_to(target)
+            self.assertEqual(run_e2e(events_out=sym), 1)
 
     def test_placeholder_decision_ids_cannot_authorize_shrinkage_or_floor_lowering(self) -> None:
         reg = lab07.canonical_tier0_g1_registry()
@@ -516,26 +631,37 @@ class Lab07UnitTests(unittest.TestCase):
             self.assertEqual(rep_ok["verdict"], "passed", valid_dec)
 
 
-def run_case_subprocess(case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
+def run_case_subprocess(case_id: str, canary: str) -> tuple[int | None, str, str, int, bool]:
     env = os.environ.copy()
     env["FOS_LAB07_CANARY"] = canary
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [sys.executable, "-IB", str(CHECKER), "--case", case_id],
-        cwd=str(ROOT),
-        capture_output=True,
-        env=env,
-        check=False,
-        timeout=30,
-    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-IB", str(CHECKER), "--case", case_id],
+            cwd=str(ROOT),
+            capture_output=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        leaked = _text_contains_canary(exc.stdout, canary) or _text_contains_canary(exc.stderr, canary)
+        return 124, "", "timeout", elapsed_ms, leaked
+    except OSError as exc:
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return None, "", f"exec_error:{exc.strerror or type(exc).__name__}", elapsed_ms, False
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
-    leaked = canary in out or canary in err
+    leaked = _text_contains_canary(out, canary) or _text_contains_canary(err, canary)
     return proc.returncode, out, err, elapsed_ms, leaked
 
 
 def run_e2e(events_out: Path | None = None) -> int:
+    if events_out is not None and events_out.is_symlink():
+        print(json.dumps({"verdict": "failed", "reason": "refusing symlink events_out path"}))
+        return 1
     if (
         not CHECKER.is_file()
         or not lab07.DEFAULT_ROSTER_PATH.is_file()
@@ -569,20 +695,31 @@ def run_e2e(events_out: Path | None = None) -> int:
             expected_v = "matched=true"
             observed_v = f"rc={rc}"
             reason = "ok"
-            try:
-                payload = json.loads(out)
-                expected_v = str(payload.get("expected_verdict", "matched=true"))
-                rep = payload.get("report", {})
-                observed_v = (
-                    f"{rep.get('verdict')}/{rep.get('reason_code')}"
-                    if isinstance(rep, dict) and "verdict" in rep
-                    else "compound-matched"
-                )
-                matched = rc == 0 and deterministic and not lk and payload.get("matched") is True
-                if not matched:
-                    reason = f"rc={rc} det={deterministic} leaked={lk} err={err[:120]!r}"
-            except json.JSONDecodeError as exc:
-                reason = f"invalid_json:{exc}"
+            if lk:
+                observed_v = "redacted"
+                reason = "canary_leaked"
+            else:
+                try:
+                    payload = _strict_json_loads(out)
+                    if not isinstance(payload, dict):
+                        raise ValueError(f"expected JSON object, got {type(payload).__name__}")
+                    if _obj_contains_canary(payload, canary):
+                        lk = True
+                        observed_v = "redacted"
+                        reason = "canary_leaked"
+                    else:
+                        expected_v = str(payload.get("expected_verdict", "matched=true"))
+                        rep = payload.get("report", {})
+                        observed_v = (
+                            f"{rep.get('verdict')}/{rep.get('reason_code')}"
+                            if isinstance(rep, dict) and "verdict" in rep
+                            else "compound-matched"
+                        )
+                        matched = rc == 0 and deterministic and not lk and payload.get("matched") is True
+                        if not matched:
+                            reason = f"rc={rc} det={deterministic} leaked={lk} err={err[:120]!r}"
+                except (ValueError, RecursionError) as exc:
+                    reason = f"invalid_json:{exc}"
             if not matched and first_divergence is None:
                 first_divergence = f"{case_id}@attempt={attempt}:{reason}"
             events.append({
@@ -606,12 +743,17 @@ def run_e2e(events_out: Path | None = None) -> int:
 
     # Honest exit-2 negative control on unknown case.
     rc_bad, out_bad, err_bad, _, lk_bad = run_case_subprocess("unknown-foreign-lab07-case", canary)
-    unknown_exit2 = rc_bad == 2 and not lk_bad and canary not in out_bad and canary not in err_bad
+    unknown_exit2 = (
+        rc_bad == 2
+        and not lk_bad
+        and not _text_contains_canary(out_bad, canary)
+        and not _text_contains_canary(err_bad, canary)
+    )
     if not unknown_exit2 and first_divergence is None:
         first_divergence = f"unknown_case_rc={rc_bad}"
 
     jsonl_text = "\n".join(json.dumps(ev, sort_keys=True) for ev in events) + "\n"
-    log_leaked_canary = canary in jsonl_text
+    log_leaked_canary = _text_contains_canary(jsonl_text, canary)
     if log_leaked_canary and first_divergence is None:
         first_divergence = "canary_leaked_in_events_jsonl"
 
