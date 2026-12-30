@@ -2040,7 +2040,6 @@ impl WorkerCtx<'_> {
                     c.double_trees_by_pre.insert(pre_dig, existing.clone());
                     Some(existing)
                 } else {
-                    c.seen_replay_paths.insert(replay_key, Vec::new());
                     None
                 }
             } else {
