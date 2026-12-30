@@ -25,6 +25,24 @@ from typing import Any
 # Minimum independent complete ABBA blocks required for a performance claim (§30.1).
 MIN_ABBA_BLOCKS = 6
 EXPECTED_ABBA_ORDER = ("incumbent", "candidate", "candidate", "incumbent")
+NON_DURABLE_EXACT = frozenset({"none", "off", "disabled", "volatile", "async", "unsafe"})
+NON_DURABLE_MARKERS = (
+    "volatile",
+    "non-durable",
+    "nondurable",
+    "non_durable",
+    "no-fsync",
+    "no_fsync",
+    "nofsync",
+    "unsynced",
+    "fsync=off",
+    "fsync=0",
+)
+
+
+def _is_non_durable_mode(mode: str) -> bool:
+    norm = mode.strip().casefold()
+    return norm in NON_DURABLE_EXACT or any(m in norm for m in NON_DURABLE_MARKERS)
 
 # Exact two-sided Student-t 95% critical values by degrees of freedom (df = n - 1).
 T_CRIT_95: dict[int, float] = {
@@ -363,6 +381,18 @@ def check_incumbent_contract(pair: dict[str, Any]) -> dict[str, Any]:
             "qualifies_product_performance": False,
             "code": "ASYMMETRIC_DURABILITY",
             "detail": f"candidate durability={cand_dur!r} != incumbent durability={inc_dur!r}",
+            "ratio_computed": False,
+            "ratio": None,
+        }
+
+    # Doctrine C9: a non-durable mode may NEVER be reported as a benchmark result even when matched!
+    if _is_non_durable_mode(cand_dur):
+        return {
+            "status": "failed",
+            "embedding": "FixtureReadiness",
+            "qualifies_product_performance": False,
+            "code": "NON_DURABLE_MODE_FORBIDDEN",
+            "detail": f"non-durable durability mode {cand_dur!r} is prohibited as a benchmark result (C9)",
             "ratio_computed": False,
             "ratio": None,
         }

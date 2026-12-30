@@ -173,6 +173,7 @@ ALLOWED_EMBEDDINGS: frozenset[str] = frozenset({"Static", "Simulated", "Hosted",
 HARDWARE_ELIGIBLE_EMBEDDINGS: frozenset[str] = frozenset({"Native", "Hardware", "ObservedLive"})
 HOSTED_ELIGIBLE_EMBEDDINGS: frozenset[str] = frozenset({"Hosted", "Native", "Hardware", "ObservedLive"})
 UEFI_GUEST_TARGETS: frozenset[str] = frozenset({"x86_64-unknown-uefi", "aarch64-unknown-uefi"})
+HARDWARE_TARGETS: frozenset[str] = frozenset({"x86_64-reference-hw", "aarch64-vm-host"})
 HOSTED_TARGETS: frozenset[str] = frozenset({"hosted-linux-x86_64"})
 DEFAULT_FIXTURE_HMAC_KEY_ID = "rel07-public-inventory-hmac-v2"
 
@@ -595,14 +596,25 @@ def evaluate_g3_qualification(
         if embedding not in ALLOWED_EMBEDDINGS:
             add_violation("INVALID_EMBEDDING", row_label, f"unknown embedding {embedding!r}")
         elif verdict == "passed":
-            if rkind in ("criterion", "terminal_task") and embedding == "Simulated":
+            if rkind == "terminal_task" and embedding in ("Simulated", "Static"):
                 add_violation(
                     "INVALID_EMBEDDING_FOR_CLAIM",
                     row_label,
-                    f"{rkind} {subj} cannot pass with Simulated embedding",
+                    f"{rkind} {subj} cannot pass with {embedding} embedding",
                 )
             elif rkind == "criterion" and (
-                crit_spec[subj]["requires_hardware"] or target in UEFI_GUEST_TARGETS
+                embedding == "Simulated"
+                or (embedding == "Static" and target != "workspace-tcb-census")
+            ):
+                add_violation(
+                    "INVALID_EMBEDDING_FOR_CLAIM",
+                    row_label,
+                    f"{rkind} {subj} target {target} cannot pass with {embedding} embedding",
+                )
+            elif rkind == "criterion" and (
+                crit_spec[subj]["requires_hardware"]
+                or target in UEFI_GUEST_TARGETS
+                or target in HARDWARE_TARGETS
             ) and embedding not in HARDWARE_ELIGIBLE_EMBEDDINGS:
                 add_violation(
                     "INVALID_EMBEDDING_FOR_CLAIM",

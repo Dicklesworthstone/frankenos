@@ -111,6 +111,17 @@ class Lab08UnitTests(unittest.TestCase):
         self.assertFalse(res["ratio_computed"])
         self.assertIsNone(res["ratio"])
 
+        # Doctrine C9: matched non-durable modes must STILL be rejected before computing any ratio!
+        for bad_mode in ("buffered-volatile", "non-durable", "no-fsync", "none", "disabled"):
+            with self.subTest(bad_mode=bad_mode):
+                non_dur = lab08.make_valid_incumbent_pair()
+                non_dur["candidate"]["durability"] = bad_mode
+                non_dur["incumbent"]["durability"] = bad_mode
+                r_nd = lab08.check_incumbent_contract(non_dur)
+                self.assertEqual((r_nd["status"], r_nd["code"]), ("failed", "NON_DURABLE_MODE_FORBIDDEN"))
+                self.assertFalse(r_nd["ratio_computed"])
+                self.assertIsNone(r_nd["ratio"])
+
         same_os = lab08.make_valid_incumbent_pair()
         same_os["incumbent"]["os"] = "frankenos"
         r_self = lab08.check_incumbent_contract(same_os)

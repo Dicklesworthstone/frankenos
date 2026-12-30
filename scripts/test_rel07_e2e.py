@@ -361,12 +361,16 @@ class Rel07UnitTests(unittest.TestCase):
         sim_hw["evidence_rows"][0]["signature_hex"] = rel07.sign_evidence_row(sim_hw["evidence_rows"][0], secret=secret, key_id="k-prod-sim")
         self.assertEqual(rel07.evaluate_g3_qualification(sim_hw, keyring=keyring)["code"], "INVALID_EMBEDDING_FOR_CLAIM")
 
-        # 4. Non-hardware UEFI criteria, hosted criteria, and terminal tasks must NEVER pass with Simulated/Static!
+        # 4. Non-hardware UEFI criteria, reference-hardware criteria, hosted criteria, and terminal tasks
+        #    must NEVER pass with Simulated/Static (or Hosted on bare-metal reference hardware)!
         for rkind, subj, tgt, bad_emb in (
             ("criterion", "G3-CRIT-05", "x86_64-unknown-uefi", "Simulated"),
             ("criterion", "G3-CRIT-03", "x86_64-unknown-uefi", "Static"),
+            ("criterion", "G3-CRIT-10", "x86_64-reference-hw", "Static"),
+            ("criterion", "G3-CRIT-10", "x86_64-reference-hw", "Hosted"),
             ("criterion", "G3-CRIT-10", "hosted-linux-x86_64", "Static"),
             ("terminal_task", "VMM.07", "task:VMM.07", "Simulated"),
+            ("terminal_task", "VMM.07", "task:VMM.07", "Static"),
         ):
             mut = copy.deepcopy(bundle)
             for row in mut["evidence_rows"]:

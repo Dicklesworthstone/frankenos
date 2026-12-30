@@ -658,6 +658,23 @@ def run_cargo_audit_on_lock(
     vuln_list = vuln_tbl["list"]
     if not all(isinstance(item, dict) for item in vuln_list):
         return None, f"cargo-audit JSON has non-object entry in vulnerabilities.list on {lock_path}"
+    for item in vuln_list:
+        adv = item.get("advisory")
+        pkg = item.get("package")
+        versions = item.get("versions")
+        if not isinstance(adv, dict) or not isinstance(adv.get("id"), str) or not adv["id"].strip():
+            return None, f"cargo-audit JSON vulnerability missing string advisory.id on {lock_path}"
+        if pkg is not None and not isinstance(pkg, dict):
+            return None, f"cargo-audit JSON vulnerability has non-object package on {lock_path}"
+        pkg_name = (pkg or {}).get("name", adv.get("package"))
+        if not isinstance(pkg_name, str) or not pkg_name.strip():
+            return None, f"cargo-audit JSON vulnerability missing string package name on {lock_path}"
+        if versions is not None:
+            if not isinstance(versions, dict):
+                return None, f"cargo-audit JSON vulnerability has non-object versions on {lock_path}"
+            patched = versions.get("patched")
+            if patched is not None and not isinstance(patched, list):
+                return None, f"cargo-audit JSON vulnerability has non-list versions.patched on {lock_path}"
     if "found" in vuln_tbl and (
         not isinstance(vuln_tbl["found"], bool) or vuln_tbl["found"] != bool(vuln_list)
     ):
@@ -675,8 +692,21 @@ def run_cargo_audit_on_lock(
                 not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries)
             ):
                 return None, f"cargo-audit JSON warnings.{kind} must be a list of objects on {lock_path}"
+            for entry in entries or ():
+                if entry.get("package") is not None and not isinstance(entry.get("package"), dict):
+                    return None, f"cargo-audit JSON warnings.{kind} has non-object package on {lock_path}"
+                if entry.get("advisory") is not None and not isinstance(entry.get("advisory"), dict):
+                    return None, f"cargo-audit JSON warnings.{kind} has non-object advisory on {lock_path}"
+                if entry.get("versions") is not None:
+                    if not isinstance(entry.get("versions"), dict):
+                        return None, f"cargo-audit JSON warnings.{kind} has non-object versions on {lock_path}"
+                    patched = entry["versions"].get("patched")
+                    if patched is not None and not isinstance(patched, list):
+                        return None, f"cargo-audit JSON warnings.{kind} has non-list versions.patched on {lock_path}"
     has_unsound = isinstance(raw_warnings, dict) and any(
-        isinstance(e.get("advisory"), dict) and e["advisory"].get("id")
+        isinstance(e.get("advisory"), dict)
+        and isinstance(e["advisory"].get("id"), str)
+        and bool(e["advisory"]["id"].strip())
         for e in (raw_warnings.get("unsound") or [])
     )
     if proc.returncode == 1 and not vuln_list and not has_unsound:
@@ -808,18 +838,19 @@ def audit_repository(
     excused_findings: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     lock_summaries: list[dict[str, Any]] = []
+    lock_errors: list[str] = []
 
     for rel_lock in locks:
         lock_path = repo / rel_lock
         lock_pkgs, lock_deps, pkg_err = _lock_package_graph(lock_path)
         if pkg_err is not None or lock_pkgs is None or lock_deps is None:
-            base_report["why"] = pkg_err or f"unreadable lockfile {rel_lock}"
-            return base_report
+            lock_errors.append(pkg_err or f"unreadable lockfile {rel_lock}")
+            continue
 
         raw, audit_err = run_cargo_audit_on_lock(audit_cmd, db_dir, lock_path, timeout_s=timeout_s)
         if audit_err is not None or raw is None:
-            base_report["why"] = audit_err or f"cargo-audit failed on {rel_lock}"
-            return base_report
+            lock_errors.append(audit_err or f"cargo-audit failed on {rel_lock}")
+            continue
 
         lockfile_tbl = raw.get("lockfile")
         raw_dep_count = lockfile_tbl.get("dependency-count") if isinstance(lockfile_tbl, dict) else None
@@ -857,12 +888,17 @@ def audit_repository(
                         continue
                     pkg = entry.get("package") or {}
                     adv = entry.get("advisory") or {}
-                    if kind == "unsound" and isinstance(adv, dict) and adv.get("id"):
+                    if (
+                        kind == "unsound"
+                        and isinstance(adv, dict)
+                        and isinstance(adv.get("id"), str)
+                        and adv["id"].strip()
+                    ):
                         lock_findings.append(
                             {
                                 "lock": rel_lock,
                                 "kind": "unsound",
-                                "id": str(adv.get("id", "")),
+                                "id": adv["id"].strip(),
                                 "package": str(pkg.get("name", adv.get("package", ""))),
                                 "version": str(pkg.get("version", "")),
                                 "title": str(adv.get("title", "")),
@@ -917,28 +953,32 @@ def audit_repository(
             }
         )
 
-    stale_exceptions = [
-        {
-            "code": "StaleException",
-            "id": exc["id"],
-            "crate": exc["crate"],
-            "lock": exc["lock"],
-            "project": exc["project"],
-            "bead": exc["bead"],
-            "source": exc["source"],
-            "location": exc["location"],
-            "message": f"exception {exc['id']} at {exc['location']} did not match any finding in any tracked Cargo.lock",
-        }
-        for idx, exc in enumerate(exceptions)
-        if idx not in matched_exception_indices
-    ]
+    stale_exceptions = (
+        []
+        if lock_errors
+        else [
+            {
+                "code": "StaleException",
+                "id": exc["id"],
+                "crate": exc["crate"],
+                "lock": exc["lock"],
+                "project": exc["project"],
+                "bead": exc["bead"],
+                "source": exc["source"],
+                "location": exc["location"],
+                "message": f"exception {exc['id']} at {exc['location']} did not match any finding in any tracked Cargo.lock",
+            }
+            for idx, exc in enumerate(exceptions)
+            if idx not in matched_exception_indices
+        ]
+    )
 
     unexcused_findings.sort(key=lambda f: (f["lock"], f["id"], f["package"], f["version"]))
     excused_findings.sort(key=lambda f: (f["lock"], f["id"], f["package"], f["version"]))
     warnings.sort(key=lambda w: (w["lock"], w["kind"], w["package"], w["version"], w["id"] or ""))
 
     base_report.update(
-        locks_scanned=len(locks),
+        locks_scanned=len(lock_summaries),
         locks=lock_summaries,
         unexcused_findings=unexcused_findings,
         excused_findings=excused_findings,
@@ -958,8 +998,13 @@ def audit_repository(
         fail_parts.append(f"{len(stale_exceptions)} stale exception(s): {ids}")
 
     if fail_parts:
+        if lock_errors:
+            fail_parts.extend(lock_errors)
         base_report["verdict"] = FAIL
         base_report["why"] = "; ".join(fail_parts)
+    elif lock_errors:
+        base_report["verdict"] = MISSING
+        base_report["why"] = "; ".join(lock_errors)
     else:
         base_report["verdict"] = PASS
         warn_counts: dict[str, int] = {}
@@ -1430,13 +1475,17 @@ class AdvisoryAuditUnitTests(unittest.TestCase):
         self.assertIn("missing on disk", r_missing_lock["why"])
         self._commit_files({"sub/Cargo.lock": CLEAN_LOCK})
 
-        # 7. Exit 1 with zero findings, inconsistent found/count, or malformed warnings must fail closed (did not run).
+        # 7. Exit 1 with zero findings, inconsistent found/count, malformed nested entries, or malformed warnings must fail closed (did not run).
         for idx, (rc_val, payload) in enumerate(
             (
                 (1, {"vulnerabilities": {"found": False, "count": 0, "list": []}, "warnings": {}}),
                 (0, {"vulnerabilities": {"found": True, "count": 0, "list": []}, "warnings": {}}),
                 (0, {"vulnerabilities": {"found": False, "count": 1, "list": []}, "warnings": {}}),
                 (0, {"vulnerabilities": {"found": False, "count": 0, "list": []}, "warnings": "bad"}),
+                (1, {"vulnerabilities": {"found": True, "count": 1, "list": [{"advisory": "bad", "package": {"name": "demo"}}]}}),
+                (1, {"vulnerabilities": {"found": True, "count": 1, "list": [{"advisory": {"id": "   "}, "package": {"name": "demo"}}]}}),
+                (1, {"vulnerabilities": {"found": True, "count": 1, "list": [{"advisory": {"id": "RUSTSEC-2026-0620"}, "package": {"name": "demo"}, "versions": {"patched": "1.0"}}]}}),
+                (0, {"vulnerabilities": {"found": False, "count": 0, "list": []}, "warnings": {"yanked": [{"package": "bad"}]}}),
             )
         ):
             bad_bin = self.at / f"bad-audit-{idx}"
@@ -1447,6 +1496,15 @@ class AdvisoryAuditUnitTests(unittest.TestCase):
             bad_bin.chmod(0o755)
             r_bad_tool = audit_repository(self.repo, fresh_db, today, cargo_audit=str(bad_bin))
             self.assertEqual(r_bad_tool["verdict"], MISSING, (idx, r_bad_tool))
+
+        # 8. Confirmed unexcused finding on lock #1 MUST NOT be downgraded to did-not-run if lock #2 is unreadable!
+        self._commit_files({"Cargo.lock": VULNERABLE_CURVE_LOCK, "sub/Cargo.lock": "not valid toml = [[["})
+        r_partial_fail = audit_repository(self.repo, fresh_db, today)
+        self.assertEqual(r_partial_fail["verdict"], FAIL, r_partial_fail)
+        self.assertEqual([f["id"] for f in r_partial_fail["unexcused_findings"]], ["RUSTSEC-2026-0620"])
+        self.assertEqual(r_partial_fail["locks_scanned"], 1)
+        self.assertEqual(r_partial_fail["stale_exceptions"], [])
+        self._commit_files({"Cargo.lock": CLEAN_LOCK, "sub/Cargo.lock": CLEAN_LOCK})
 
     def test_fetch_runs_once_per_night_and_yanked_warnings_are_shown_without_failing(self) -> None:
         origin = self.at / "origin-db"
