@@ -2178,6 +2178,16 @@ impl Script<'_> {
         } else {
             slots.regions[pick] = region;
         }
+        drop(slots);
+        // By chance alone hardly a region with a name would get one below it, and then no handle
+        // could move up to it.
+        if let Ok(Got::Opened(_, name)) = got
+            && let Some(table) = table.filter(|table| table.region == own)
+            && self.one_in(3)
+        {
+            self.open_region(MemberKey::first(region));
+            self.promote(who, table, name, region);
+        }
     }
 
     /// Somebody uses a handle to a region.
@@ -2504,6 +2514,7 @@ impl Script<'_> {
                 (Rights::DUPLICATE, kind.allows_duplicate()),
                 (Rights::DERIVE_REVOCABLE, kind.allows_derive_revocable()),
                 (Rights::TRANSFER, kind.allows_transfer()),
+                (Rights::ACCEPT_ENTRY, kind == ObjectKind::Region),
             ] {
                 if !allowed {
                     rights = rights.without(right);
@@ -3102,6 +3113,11 @@ fn every_right() -> Rights {
     all.fold(Rights::NONE, |all, (right, _)| all.union(*right))
 }
 
+/// Those of them that an object can have that stands for no region.
+fn every_plain_right() -> Rights {
+    every_right().without(Rights::ACCEPT_ENTRY)
+}
+
 /// When the time of `side` ends, and that of `region` ends twice as late.
 const LATE: u64 = 1_000_000;
 
@@ -3178,7 +3194,7 @@ impl Cast {
         // Two objects of `region`, and one of `child` that `region` has a handle to.
         let lower = made!(script, Table, What::MakeTable(child, 8, 3));
         let memory = CreateOptions {
-            initial_rights: all,
+            initial_rights: every_plain_right(),
             ..CreateOptions::memory_object(7, 1)
         };
         let own = made!(script, Handle, What::Create(here, table, region, memory));
@@ -3187,7 +3203,7 @@ impl Cast {
                 nondelegable: true,
                 ..EntryFlags::ordinary()
             },
-            initial_rights: all.without(Rights::REHOME),
+            initial_rights: every_plain_right().without(Rights::REHOME),
             ..CreateOptions::value_cell(8)
         };
         let once = made!(script, Handle, What::Create(here, table, region, once));
@@ -3473,7 +3489,7 @@ impl Cast {
                 self.table,
                 self.region,
                 CreateOptions {
-                    initial_rights: every_right(),
+                    initial_rights: every_plain_right(),
                     ..CreateOptions::memory_object(1, 1)
                 },
             ),
@@ -3482,7 +3498,7 @@ impl Cast {
                 self.table,
                 self.side,
                 CreateOptions {
-                    initial_rights: every_right(),
+                    initial_rights: every_plain_right(),
                     ..CreateOptions::memory_object(2, 0)
                 },
             ),

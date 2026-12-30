@@ -1510,6 +1510,9 @@ fn a_use_stays_with_its_region() {
         .with(Rights::DMA)
         .with(Rights::DUPLICATE)
         .with(Rights::DERIVE);
+    let accepts = all.with(Rights::ACCEPT_ENTRY);
+    let made = m.make(who, table, thing, accepts, Marks::default());
+    assert_eq!(made, Err(Refusal::Denied), "only a region takes entries");
     let (_, plain) = m
         .make(who, table, thing, all, Marks::default())
         .expect("object");

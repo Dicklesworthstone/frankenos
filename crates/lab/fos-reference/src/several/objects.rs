@@ -367,6 +367,7 @@ impl Model {
             || (rights.has(Rights::DUPLICATE) && !kind.duplicates())
             || (rights.has(Rights::DERIVE) && !kind.duplicates())
             || (rights.has(Rights::TRANSFER) && !kind.travels())
+            || (rights.has(Rights::ACCEPT_ENTRY) && kind != Kind::Region)
         {
             return Err(Refusal::Denied);
         }
