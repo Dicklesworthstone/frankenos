@@ -206,7 +206,11 @@ Frame enter it. The contract is `LoadedImage`:
   record and the hash before it, so what is left can be checked without what
   is gone. Nucleus checks the whole log before the first record of a boot and
   whenever `/proc/self/witness` is read, which shows the newest records that
-  fit 3 KiB. After that it checks the block it appends to. A log that does not
+  fit 3 KiB. After that it checks the block it appends to. A disk that has refused
+  a record can still show it, and lose it when the power goes (`fos-v5cdz`). So if
+  the next record begins a block, the one with the newest record is written once
+  more before that. If the disk refuses it again, there is no record, and a call
+  that asks for the log first changes nothing. A log that does not
   check is refused, and so is every call that has to record something.
 * The Atlas view is built from the text of that log and keeps the records' own
   numbers. Two limits can take the oldest records from it, each without the

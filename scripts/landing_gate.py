@@ -1501,6 +1501,7 @@ ISOLATED = {
                 "nucleus::tests::init_supervisor_orders_the_native_restart",
                 "nucleus::tests::init_supervisor_refuses_overlap_and_a_second_restart",
                 "nucleus::tests::fos_2yv79_the_audit_log_goes_on_in_its_oldest_block",
+                "nucleus::tests::fos_v5cdz_a_refused_record_does_not_break_the_log",
                 "nucleus::tests::fos_tm82l_large_files_change_in_place_and_keep_every_byte",
                 "nucleus::tests::fos_tm82l_ext4_reads_place_each_extent_and_never_show_old_blocks",
                 "nucleus::tests::fos_a5chj_a_pinned_file_loads_like_memory_and_only_with_its_digest",

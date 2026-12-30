@@ -6747,6 +6747,37 @@ fn audit_check<B: BlockBackend<SECTOR>>(
     Ok(newest)
 }
 
+/// Where the record after `newest` goes, as [`AuditArea::place`] says it.
+///
+/// If the disk has refused the last record, it can show that one without holding
+/// it. The log would then end before it once the power is gone, and a record in
+/// the next block would follow nothing. So the block of `newest` is written once
+/// more before another one is begun.
+#[inline(never)]
+fn audit_next<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    area: AuditArea,
+    newest: WitnessSummary,
+    budget: &mut AllocBudget,
+) -> Result<(u32, usize), &'static str> {
+    let (index, at) = area.place(newest.count + 1);
+    if at == WITNESS_REC_BYTES {
+        if newest.count >= AUDIT_LAST {
+            return Err("witness_full");
+        }
+        if area.refused && newest.count > 0 {
+            let last = area.place(newest.count).0;
+            let block = audit_read(backend, area, last, budget)?;
+            // It may have stopped showing that record since the log was read.
+            if audit_block(&block)? != newest {
+                return Err("witness_tampered");
+            }
+            audit_write(backend, area, last, &block, budget)?;
+        }
+    }
+    Ok((index, at))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn witness_append_backend<B: BlockBackend<SECTOR>>(
@@ -6763,12 +6794,9 @@ fn witness_append_backend<B: BlockBackend<SECTOR>>(
         None => audit_check(backend, area, budget)?,
     };
     let seq = newest.count + 1;
-    let (index, at) = area.place(seq);
+    let (index, at) = audit_next(backend, area, newest, budget)?;
     let mut block = [0u8; SECTOR];
     if at == WITNESS_REC_BYTES {
-        if seq > AUDIT_LAST {
-            return Err("witness_full");
-        }
         block[..8].copy_from_slice(AUDIT_HEAD_MAGIC);
         ext4_put_u32(&mut block, 8, seq);
         block[32..WITNESS_REC_BYTES].copy_from_slice(&newest.head_hash);
@@ -6807,10 +6835,7 @@ fn witness_ready_backend<B: BlockBackend<SECTOR>>(
     budget: &mut AllocBudget,
 ) -> Result<WitnessSummary, &'static str> {
     let newest = audit_check(backend, area, budget)?;
-    let (index, at) = area.place(newest.count + 1);
-    if at == WITNESS_REC_BYTES && newest.count >= AUDIT_LAST {
-        return Err("witness_full");
-    }
+    let (index, _) = audit_next(backend, area, newest, budget)?;
     if area.refused {
         let block = audit_read(backend, area, index, budget)?;
         audit_write(backend, area, index, &block, budget)?;
@@ -26921,6 +26946,142 @@ mod tests {
             let bad = good.replacen(part, other, 1);
             let got = atlas_from_log(bad.as_bytes(), 3, budget).map(|_| ());
             assert_eq!(got, Err(-LINUX_EIO), "{bad}");
+        }
+    }
+
+    /// The disk refuses a record of the log, whichever one it is. Whenever the power goes after that,
+    /// the log can be checked, and it has each record that a call was told is there (`fos-v5cdz`).
+    #[test]
+    fn fos_v5cdz_a_refused_record_does_not_break_the_log() {
+        type Names = std::vec::Vec<std::string::String>;
+        let new_area = |blocks| AuditArea {
+            first_lba: 2,
+            blocks,
+            known: None,
+            refused: false,
+        };
+        let append = |disk: &mut RawDisk, area: &mut AuditArea, name: &str| {
+            let budget = &mut AllocBudget::unlimited();
+            let (kind, allow) = (WITNESS_KIND_EXT4_MKDIR, WITNESS_DECISION_ALLOW);
+            let wrote = witness_append_backend(disk, *area, kind, allow, 0, name, budget);
+            area.remember(wrote)
+        };
+        let ready = |disk: &mut RawDisk, area: &mut AuditArea| {
+            let found = witness_ready_backend(disk, *area, &mut AllocBudget::unlimited());
+            area.remember(found)
+        };
+        // A log that has taken so many records, each with one write, and their names.
+        let filled = |blocks: u32, count: u32| {
+            let budget = &mut AllocBudget::unlimited();
+            let mut disk = RawDisk {
+                disk: SimDisk::<SECTOR>::try_new(8, budget).unwrap(),
+                shown: std::collections::BTreeMap::new(),
+                refused: Refused::Unwritten,
+                bad: (0..0, 0),
+                stores: Vec::new(),
+                reads: Vec::new(),
+                unreadable: 0..0,
+                requests: [0; 2],
+                log: None,
+            };
+            let (mut area, mut told) = (new_area(blocks), Names::new());
+            for number in 1..=count {
+                let name = std::format!("n{number}");
+                append(&mut disk, &mut area, &name).unwrap();
+                assert_eq!(disk.requests[1], number as usize);
+                told.push(name);
+            }
+            (disk, area, told)
+        };
+        // The number of the newest record, and the names that are left, if the power goes now.
+        let after_boot = |disk: &mut RawDisk, blocks: u32| {
+            let shown = core::mem::take(&mut disk.shown);
+            let (mut text, budget) = ([0u8; 3072], &mut AllocBudget::unlimited());
+            let read = witness_read_text_backend(disk, new_area(blocks), &mut text, budget);
+            disk.shown = shown;
+            let (newest, used) = read?;
+            let lines = core::str::from_utf8(&text[..used]).unwrap().lines();
+            let name = |line: &str| {
+                let (_, rest) = line.split_once(" target=").unwrap();
+                std::string::String::from(rest.split(' ').next().unwrap())
+            };
+            Ok::<_, &'static str>((newest.count, lines.map(name).collect::<Names>()))
+        };
+        for blocks in 1..=3 {
+            for before in 0..=(blocks + 1) * AUDIT_PER_BLOCK {
+                for case in 0..16 {
+                    let ways = [
+                        Refused::Lost,
+                        Refused::Unwritten,
+                        Refused::Stored,
+                        Refused::Shown,
+                    ];
+                    let (refused, asks, times) = (ways[case / 4], case % 2 == 1, 1 + case / 2 % 2);
+                    let what = std::format!(
+                        "blocks={blocks} before={before} {refused:?} asks={asks} times={times}"
+                    );
+                    let (mut disk, mut area, mut told) = filled(blocks, before);
+                    let sector = 2 + u64::from(area.place(before + 1).0);
+                    disk.refused = refused;
+                    disk.bad = (sector..sector + 1, times as u32);
+                    for nth in 0..times + 9 {
+                        let (name, left) = (std::format!("r{nth}"), disk.bad.1);
+                        let is_ready = if asks && nth > 0 {
+                            ready(&mut disk, &mut area).map(|_| ())
+                        } else {
+                            Ok(())
+                        };
+                        let done = is_ready.and_then(|()| append(&mut disk, &mut area, &name));
+                        // One that is lost without a word shows only if it would have changed the disk.
+                        let is_refused = disk.bad.1 < left;
+                        let is_seen = refused != Refused::Lost || nth == 0;
+                        if is_seen {
+                            assert_eq!(is_refused, nth < times, "{what} {nth}");
+                            assert_eq!(done.is_err(), is_refused, "{what} {nth} {done:?}");
+                        }
+                        assert!(is_refused || done.is_ok(), "{what} {nth} {done:?}");
+                        if done.is_ok() {
+                            told.push(name);
+                        }
+
+                        let (newest, names) = after_boot(&mut disk, blocks)
+                            .unwrap_or_else(|why| panic!("{what} {nth}: {why}"));
+                        // Only what was refused can be there besides.
+                        let more = newest as usize - told.len();
+                        assert!(more <= times.min(nth + 1), "{what} {nth} {names:?}");
+                        if done.is_ok() {
+                            assert_eq!(names.last(), told.last(), "{what} {nth}");
+                        }
+                        let kept: Names = names
+                            .iter()
+                            .filter(|name| told.contains(*name))
+                            .cloned()
+                            .collect();
+                        assert!(told.ends_with(&kept), "{what} {nth} {names:?}");
+                        assert!(names.len() - kept.len() <= more, "{what} {nth} {names:?}");
+                    }
+                }
+            }
+        }
+
+        // Somebody reads the log while the disk shows what it has refused, and then it does not show
+        // it any more. The next record does not go behind one that is not there.
+        let (mut disk, mut area, mut told) = filled(3, AUDIT_PER_BLOCK - 1);
+        (disk.refused, disk.bad) = (Refused::Shown, (2..3, 1));
+        assert!(append(&mut disk, &mut area, "refused").is_err());
+        let budget = &mut AllocBudget::unlimited();
+        let read = witness_read_text_backend(&mut disk, area, &mut [0; 3072], budget);
+        let newest = read.unwrap().0;
+        assert_eq!(newest.count, AUDIT_PER_BLOCK);
+        area.known = Some(newest);
+        disk.shown.clear();
+        let early = append(&mut disk, &mut area, "early");
+        assert_eq!(early, Err("witness_tampered"));
+        for name in ["one", "two"] {
+            append(&mut disk, &mut area, name).unwrap();
+            told.push(name.into());
+            let (newest, names) = after_boot(&mut disk, 3).unwrap();
+            assert_eq!((newest as usize, &names), (told.len(), &told));
         }
     }
 
