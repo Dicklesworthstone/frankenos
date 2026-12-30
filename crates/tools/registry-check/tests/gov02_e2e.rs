@@ -567,6 +567,215 @@ fn check_cli_standalone_conflict_and_symlink_controls(root: &Path, bin: &str) {
             "expected InvalidArguments for non-UTF-8 --as-of-date, got: {stderr}"
         );
     }
+
+    // Negative 7 (`C-07`): Cargo build output `target/` at crate root (next to `Cargo.toml`) is
+    // skipped, but Rust source submodule `src/target/*.rs` MUST be scanned by page-size lint.
+    let target_submod_root = tmp.join("c07-target-submod");
+    let demo_crate = target_submod_root.join("crates/nucleus/fos-demo");
+    std::fs::create_dir_all(demo_crate.join("src/target")).expect("create src/target dir");
+    std::fs::create_dir_all(demo_crate.join("target")).expect("create crate target dir");
+    std::fs::write(
+        demo_crate.join("Cargo.toml"),
+        "[package]\nname = \"fos-demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write demo Cargo.toml");
+    std::fs::write(
+        demo_crate.join("src/lib.rs"),
+        "pub fn ok() -> usize { 1 }\n",
+    )
+    .expect("write demo lib.rs");
+    std::fs::write(
+        demo_crate.join("target/generated.rs"),
+        "pub const PAGE_SIZE: usize = 4096;\n",
+    )
+    .expect("write crate target/generated.rs");
+    let c07_crates_arg = target_submod_root.join("crates");
+    let c07_crates_str = c07_crates_arg.to_str().expect("utf8 c07 crates");
+    let c07_clean = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "--check-page-size-literals",
+            "--crates-root",
+            c07_crates_str,
+        ])
+        .output()
+        .expect("run C-07 crate target/ skip check");
+    assert_eq!(
+        c07_clean.status.code(),
+        Some(0),
+        "crate-root target/ must be skipped, stdout={}, stderr={}",
+        String::from_utf8_lossy(&c07_clean.stdout),
+        String::from_utf8_lossy(&c07_clean.stderr)
+    );
+    std::fs::write(
+        demo_crate.join("src/target/mod.rs"),
+        "pub const PAGE_SIZE: usize = 4096;\n",
+    )
+    .expect("write demo src/target/mod.rs");
+    let c07_caught = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "--check-page-size-literals",
+            "--crates-root",
+            c07_crates_str,
+        ])
+        .output()
+        .expect("run C-07 src/target/ scan check");
+    let c07_stderr = String::from_utf8_lossy(&c07_caught.stderr);
+    assert_eq!(
+        c07_caught.status.code(),
+        Some(1),
+        "src/target/mod.rs must be scanned and rejected, stderr={c07_stderr}"
+    );
+    assert!(
+        c07_stderr.contains("src/target/mod.rs") && c07_stderr.contains("PageSizeConstLiteral"),
+        "expected PageSizeConstLiteral on src/target/mod.rs, got: {c07_stderr}"
+    );
+
+    // Negative 8 (`#19`): orphaned auxiliary flags (`--plan`, `--source-root`, `--as-of-date`,
+    // `--crates-root`) without their consuming mode MUST fail closed (exit 2).
+    let plan_str = root
+        .join("COMPREHENSIVE_PLAN_FOR_FRANKENOS.md")
+        .to_str()
+        .expect("utf8 plan")
+        .to_owned();
+    for (label, args, token) in [
+        (
+            "orphaned-plan",
+            vec![
+                "--root",
+                root_str,
+                "--check-scripts",
+                "--as-of-date",
+                "2026-12-22",
+                "--plan",
+                plan_str.as_str(),
+            ],
+            "OrphanedGateAuxArg",
+        ),
+        (
+            "orphaned-source-root",
+            vec![
+                "--root",
+                root_str,
+                "--check-scripts",
+                "--as-of-date",
+                "2026-12-22",
+                "--source-root",
+                root_str,
+            ],
+            "OrphanedGateAuxArg",
+        ),
+        (
+            "orphaned-as-of-date",
+            vec![
+                "--root",
+                root_str,
+                "--gate",
+                "G0",
+                "--as-of-date",
+                "2026-12-22",
+            ],
+            "OrphanedScriptsAuxArg",
+        ),
+        (
+            "orphaned-crates-root",
+            vec![
+                "--root",
+                root_str,
+                "--gate",
+                "G0",
+                "--crates-root",
+                c07_crates_str,
+            ],
+            "OrphanedCratesRootArg",
+        ),
+    ] {
+        let out = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("run orphaned aux flag control");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "orphaned flag {label} must exit 2, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains(token),
+            "expected {token} for {label}, got: {stderr}"
+        );
+    }
+
+    // Negative 9 (`#20`): `--crates-root` with an arbitrary directory basename (not literally
+    // `"crates"`) MUST still normalize keys under `crates/...` so page-size lint scans it.
+    let custom_crates = tmp.join("custom_crates_dir");
+    let custom_demo = custom_crates.join("nucleus/fos-custom/src");
+    std::fs::create_dir_all(&custom_demo).expect("create custom crates dir");
+    std::fs::write(
+        custom_demo.join("lib.rs"),
+        "pub const PAGE_SIZE: usize = 4096;\n",
+    )
+    .expect("write custom lib.rs");
+    let custom_out = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "--check-page-size-literals",
+            "--crates-root",
+            custom_crates.to_str().expect("utf8 custom crates"),
+        ])
+        .output()
+        .expect("run custom --crates-root basename check");
+    let custom_stderr = String::from_utf8_lossy(&custom_out.stderr);
+    assert_eq!(
+        custom_out.status.code(),
+        Some(1),
+        "custom --crates-root basename must be scanned and catch PageSizeConstLiteral, stderr={custom_stderr}"
+    );
+    assert!(
+        custom_stderr.contains("crates/nucleus/fos-custom/src/lib.rs")
+            && custom_stderr.contains("PageSizeConstLiteral"),
+        "expected normalized crates/... finding, got: {custom_stderr}"
+    );
+
+    // Negative 10 (`#21`): nested `src/sub/main.rs` MUST map to `crate::sub::main` (never `crate::sub`).
+    let mod_root = tmp.join("nested-main-mod");
+    let boot_sub = mod_root.join("crates/frame/fos-boot/src/sub");
+    std::fs::create_dir_all(&boot_sub).expect("create nested fos-boot sub dir");
+    std::fs::write(
+        mod_root.join("crates/frame/fos-boot/src/main.rs"),
+        "mod sub;\nfn boot_entry() {}\n",
+    )
+    .expect("write fos-boot main.rs");
+    std::fs::write(boot_sub.join("main.rs"), "pub fn nested_main_helper() {}\n")
+        .expect("write fos-boot sub/main.rs");
+    let inv_file = mod_root.join("inv.toml");
+    std::fs::write(
+        &inv_file,
+        "[meta]\nschema = \"fos.boot.item_inventory.v1\"\npackage = \"fos-boot\"\n\n\
+         [[item]]\nfile = \"crates/frame/fos-boot/src/main.rs\"\nmodule = \"crate\"\nkind = \"fn\"\nname = \"boot_entry\"\nclass = \"kernel_mechanism\"\nowner = \"fos-boot\"\nstatus = \"permitted\"\n\n\
+         [[item]]\nfile = \"crates/frame/fos-boot/src/sub/main.rs\"\nmodule = \"crate::sub::main\"\nkind = \"fn\"\nname = \"nested_main_helper\"\nclass = \"kernel_mechanism\"\nowner = \"fos-boot\"\nstatus = \"permitted\"\n",
+    )
+    .expect("write boot inventory toml");
+    let mod_out = Command::new(bin)
+        .args([
+            "--root",
+            mod_root.to_str().expect("utf8 mod root"),
+            "--boot-item-inventory",
+            inv_file.to_str().expect("utf8 inv file"),
+        ])
+        .output()
+        .expect("run nested sub/main.rs module path check");
+    assert_eq!(
+        mod_out.status.code(),
+        Some(0),
+        "sub/main.rs must resolve to module crate::sub::main, stdout={}, stderr={}",
+        String::from_utf8_lossy(&mod_out.stdout),
+        String::from_utf8_lossy(&mod_out.stderr)
+    );
 }
 
 #[test]

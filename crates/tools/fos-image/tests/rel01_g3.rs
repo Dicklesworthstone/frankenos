@@ -341,58 +341,109 @@ fn assert_wave10_cli_and_installer_regressions(bin: &str, root: &Path, base_spec
     assert!(!cmp_lim.identical);
     assert_eq!(cmp_lim.attributed_input.as_deref(), Some("slot_limits"));
 
-    // 2. compare_image_files must fail closed on non-regular files (directories).
+    // 2. compare_image_files must fail closed on non-regular files (directories) via is_file().
     let img_ok = root.join("w10-ok.img");
-    fs::write(&img_ok, &built_base.image_bytes).expect("write w10-ok.img");
+    let build_ok = Command::new(bin)
+        .args([
+            "build",
+            "--arch",
+            "x86_64",
+            "--out",
+            &img_ok.display().to_string(),
+        ])
+        .output()
+        .expect("build w10-ok.img via CLI");
+    assert!(
+        build_ok.status.success(),
+        "fos-image build failed: {}",
+        String::from_utf8_lossy(&build_ok.stderr)
+    );
     assert!(
         compare_image_files(&img_ok, &img_ok)
             .expect("compare identical")
             .identical
     );
-    assert!(compare_image_files(root, &img_ok).is_err());
+    let non_reg_err = compare_image_files(root, &img_ok)
+        .expect_err("directory must be rejected by compare_image_files");
+    assert!(
+        non_reg_err.contains("is not a regular file"),
+        "expected is_file() refusal, got: {non_reg_err}"
+    );
+    // Verify the CLI-built image actually passes clean verify and inspect-journal before
+    // testing duplicate flags (H-07: prevents key-mismatch shadowing).
+    let img_ok_s = img_ok.display().to_string();
+    let clean_verify = Command::new(bin)
+        .args(["verify", "--image", &img_ok_s, "--arch", "x86_64"])
+        .output()
+        .expect("clean verify");
+    assert!(
+        clean_verify.status.success(),
+        "clean verify failed: {}",
+        String::from_utf8_lossy(&clean_verify.stderr)
+    );
+    let clean_inspect = Command::new(bin)
+        .args(["inspect-journal", "--image", &img_ok_s])
+        .output()
+        .expect("clean inspect-journal");
+    assert!(
+        clean_inspect.status.success(),
+        "clean inspect-journal failed: {}",
+        String::from_utf8_lossy(&clean_inspect.stderr)
+    );
 
     // 3. Duplicate single-valued flags across build / verify / stage-trial / inspect-journal
-    //    must fail closed instead of silently overriding earlier values.
+    //    must fail closed with the exact duplicate-flag diagnostic (H-07).
     let dup_out = root.join("w10-dup.img");
     let dup_out_s = dup_out.display().to_string();
-    let img_ok_s = img_ok.display().to_string();
-    let dup_cases: &[&[&str]] = &[
-        &[
-            "build", "--arch", "x86_64", "--arch", "aarch64", "--out", &dup_out_s,
-        ],
-        &[
-            "verify",
-            "--image",
-            &img_ok_s,
-            "--arch",
-            "x86_64",
-            "--min-floor",
-            "5",
-            "--min-floor",
-            "1",
-        ],
-        &[
-            "stage-trial",
-            "--image",
-            &img_ok_s,
-            "--arch",
-            "x86_64",
-            "--trial-id",
-            "10",
-            "--trial-id",
-            "20",
-        ],
-        &[
-            "inspect-journal",
-            "--image",
-            &img_ok_s,
-            "--expected-gen",
-            "9",
-            "--expected-gen",
-            "1",
-        ],
+    let dup_cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "build", "--arch", "x86_64", "--arch", "aarch64", "--out", &dup_out_s,
+            ],
+            "provide --arch once",
+        ),
+        (
+            &[
+                "verify",
+                "--image",
+                &img_ok_s,
+                "--arch",
+                "x86_64",
+                "--min-floor",
+                "5",
+                "--min-floor",
+                "1",
+            ],
+            "provide --min-floor once",
+        ),
+        (
+            &[
+                "stage-trial",
+                "--image",
+                &img_ok_s,
+                "--arch",
+                "x86_64",
+                "--trial-id",
+                "10",
+                "--trial-id",
+                "20",
+            ],
+            "provide --trial-id once",
+        ),
+        (
+            &[
+                "inspect-journal",
+                "--image",
+                &img_ok_s,
+                "--expected-gen",
+                "9",
+                "--expected-gen",
+                "1",
+            ],
+            "provide --expected-gen once",
+        ),
     ];
-    for args in dup_cases {
+    for (args, expected_msg) in dup_cases {
         let out = Command::new(bin)
             .args(*args)
             .output()
@@ -401,6 +452,11 @@ fn assert_wave10_cli_and_installer_regressions(bin: &str, root: &Path, base_spec
             out.status.code(),
             Some(1),
             "duplicate flag case unexpectedly succeeded: {args:?}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_msg),
+            "duplicate flag case {args:?} missing expected stderr `{expected_msg}`: {stderr}"
         );
     }
     assert!(
@@ -666,20 +722,77 @@ fn disposable_guardrails_atomic_writes_and_slot_b_protection() {
         ino_before, ino_after,
         "stage-trial must atomically replace via rename rather than truncating in place"
     );
+    // H-08: point symlink at a REAL valid fos-image build image so refusal proves
+    // validate_disposable_target / read_disposable_file fired (not GPT validation on 12 bytes).
+    let valid_sym_target = root.join("cli-valid-sym-target.img");
+    let build_sym_t = Command::new(&bin)
+        .args([
+            "build",
+            "--arch",
+            "x86_64",
+            "--out",
+            &valid_sym_target.display().to_string(),
+        ])
+        .output()
+        .expect("build valid_sym_target");
+    assert!(build_sym_t.status.success());
+    let sym_target_bytes_before = fs::read(&valid_sym_target).expect("read sym target before");
+    let sym_target_ino_before = fs::symlink_metadata(&valid_sym_target)
+        .expect("meta sym target before")
+        .ino();
+    let valid_link = root.join("valid-link.img");
+    symlink(&valid_sym_target, &valid_link).expect("symlink to valid image");
     let stage_sym = Command::new(&bin)
         .args([
             "stage-trial",
             "--image",
-            &link.display().to_string(),
+            &valid_link.display().to_string(),
             "--arch",
             "x86_64",
         ])
         .output()
-        .expect("run stage-trial on symlink");
+        .expect("run stage-trial on symlink to valid image");
     assert!(!stage_sym.status.success(), "stage-trial accepted symlink");
+    let stage_sym_stderr = String::from_utf8_lossy(&stage_sym.stderr);
+    assert!(
+        stage_sym_stderr.contains("RealDeviceTargetForbidden"),
+        "stage-trial symlink refusal must report RealDeviceTargetForbidden: {stage_sym_stderr}"
+    );
     assert_eq!(
-        fs::read(&victim).expect("victim after stage-trial"),
-        b"do-not-touch"
+        fs::read(&valid_sym_target).expect("valid_sym_target bytes unchanged"),
+        sym_target_bytes_before
+    );
+    assert_eq!(
+        fs::symlink_metadata(&valid_sym_target)
+            .expect("meta sym target after")
+            .ino(),
+        sym_target_ino_before
+    );
+
+    // Regression for installer.rs COLD-JOURNAL excluded_trial_id/excluded_digest byte offsets
+    // (144..184, not 104..144): non-zero excluded_digest at 152..184 with excluded_trial_id == 0
+    // at 144..152 MUST fail closed in unkeyed journal validation.
+    let mut bad_excl_bytes = sym_target_bytes_before;
+    let bad_gpt = validate_gpt_image(&bad_excl_bytes).expect("gpt");
+    let cold_part = bad_gpt.partition("COLD-JOURNAL").expect("COLD-JOURNAL");
+    let seg1_off = cold_part.byte_offset() + fos_image::journal::JOURNAL_SEG1_OFFSET;
+    bad_excl_bytes[seg1_off + 144..seg1_off + 152].fill(0);
+    bad_excl_bytes[seg1_off + 152] = 0xAA;
+    let bad_excl_img = root.join("bad-excl-offset.img");
+    fs::write(&bad_excl_img, &bad_excl_bytes).expect("write bad_excl_img");
+    let excl_res = install_to_disposable_image(
+        &bad_excl_img,
+        &target_prov,
+        &built,
+        &prov,
+        InstallCutStage::AfterSlotBWrite,
+    );
+    assert!(
+        matches!(
+            excl_res,
+            Err(InstallerError::VerificationFailed(ref msg)) if msg.contains("excluded digest without failed trial ID")
+        ),
+        "expected COLD-JOURNAL excluded-digest offset refusal, got: {excl_res:?}"
     );
 
     // 6. AfterSlotBWrite MUST refuse to tear SLOT-B when COLD-JOURNAL shows SLOT-B is committed!

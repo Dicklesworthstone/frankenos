@@ -794,9 +794,9 @@ fn assert_refusal_is_error(
             "{label}: observer mutator refusal must be PERMISSION_DENIED: {reply:?}"
         );
     } else {
-        assert!(
-            !code.is_empty(),
-            "{label}: session refusal error.code must be non-empty: {reply:?}"
+        assert_eq!(
+            code, "LEASE_REQUIRED",
+            "{label}: unleased authenticated mutator refusal must be LEASE_REQUIRED: {reply:?}"
         );
     }
     let text_block = res

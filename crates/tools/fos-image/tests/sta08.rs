@@ -11,6 +11,7 @@ use fos_image::update::{
     SignedSlotManifest, SlotStatus, UpdateEngine, UpdateError, WarmHealthDeclaration,
     run_sta08_case,
 };
+use fos_kernel_crypto::sha256::sha256;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -863,9 +864,17 @@ fn check_migration_cuts(mut eng: UpdateEngine, root: &[u8; 32], admin: &[u8; 32]
         );
     }
 
-    // Regression: G0 fixture public key MUST be refused as root/admin trust anchor across
-    // UpdateEngine::bootstrap, SignedSlotManifest, SignedChannelIndex, and FloorTransitionAuth.
-    let g0_root_seed = [0x11u8; 32];
+    // Regression (`C-04`): G0 fixture public key MUST be refused as root/admin trust anchor across
+    // UpdateEngine::bootstrap, SignedSlotManifest, SignedChannelIndex, and FloorTransitionAuth
+    // EVEN WHEN signed with the real public G0 fixture test seed so the denylist is never shadowed
+    // by a wrong-key signature mismatch.
+    let g0_root_seed = sha256(b"frankenos public probe test seed v1");
+    assert_eq!(
+        public_key_from_seed(&g0_root_seed),
+        G0_FIXTURE_TEST_PUBLIC_KEY,
+        "public G0 test seed must derive G0_FIXTURE_TEST_PUBLIC_KEY"
+    );
+    let other_root_seed = [0x11u8; 32];
     let g0_payload = b"G0-KEY-TEST-PAYLOAD".to_vec();
     let g0_man = SignedSlotManifest::create_signed(
         "1.0.0",
@@ -876,6 +885,16 @@ fn check_migration_cuts(mut eng: UpdateEngine, root: &[u8; 32], admin: &[u8; 32]
         FormatTable::v1(),
         &g0_root_seed,
     );
+    let other_man = SignedSlotManifest::create_signed(
+        "1.0.0",
+        "g0-other",
+        &g0_payload,
+        1,
+        false,
+        FormatTable::v1(),
+        &other_root_seed,
+    );
+    assert!(other_man.verify_signature(&public_key_from_seed(&other_root_seed)));
     assert!(!g0_man.verify_signature(&G0_FIXTURE_TEST_PUBLIC_KEY));
     let g0_chan = SignedChannelIndex::create_signed("stable", &g0_man, 100, 200, &g0_root_seed);
     assert_eq!(
@@ -900,11 +919,11 @@ fn check_migration_cuts(mut eng: UpdateEngine, root: &[u8; 32], admin: &[u8; 32]
     assert!(matches!(
         UpdateEngine::bootstrap(
             "host-g0",
-            public_key_from_seed(&g0_root_seed),
+            public_key_from_seed(&other_root_seed),
             G0_FIXTURE_TEST_PUBLIC_KEY,
             [0x33u8; 32],
             [0x44u8; 32],
-            g0_man.clone(),
+            other_man,
             g0_payload.clone(),
         ),
         Err(UpdateError::InvalidFloorAuthorization)
@@ -913,7 +932,7 @@ fn check_migration_cuts(mut eng: UpdateEngine, root: &[u8; 32], admin: &[u8; 32]
         UpdateEngine::bootstrap(
             "host-g0",
             G0_FIXTURE_TEST_PUBLIC_KEY,
-            public_key_from_seed(&g0_root_seed),
+            public_key_from_seed(&other_root_seed),
             [0x33u8; 32],
             [0x44u8; 32],
             g0_man,

@@ -87,7 +87,11 @@ fn collect_rust_files_recursive(
             return Err("symlink in crates dir".to_owned());
         }
         if path.is_dir() {
-            if path.file_name().and_then(|s| s.to_str()) == Some("target") {
+            // Skip Cargo build output `target/` at workspace or crate root, but NEVER skip
+            // Rust source submodule directories named `src/target/` (`C-07`).
+            let is_cargo_target_dir = path.file_name().and_then(|s| s.to_str()) == Some("target")
+                && (path == base_root.join("target") || dir.join("Cargo.toml").is_file());
+            if is_cargo_target_dir {
                 continue;
             }
             collect_rust_files_recursive(base_root, &path, out)?;
@@ -126,10 +130,11 @@ fn load_crates_rust_files(
     if !crates_root.is_dir() {
         return Err("crates root is not a directory".to_owned());
     }
-    let parent = crates_root
-        .parent()
-        .ok_or_else(|| "crates_root has no parent".to_owned())?;
-    collect_rust_files_recursive(parent, crates_root, &mut out)?;
+    let mut rel_files = BTreeMap::new();
+    collect_rust_files_recursive(crates_root, crates_root, &mut rel_files)?;
+    for (rel, content) in rel_files {
+        out.insert(format!("crates/{rel}"), content);
+    }
     Ok(out)
 }
 
@@ -592,8 +597,7 @@ fn module_path_for_file(src_root_dir: &Path, file: &Path) -> String {
         *last = stem.to_owned();
     }
     if parts.last().map(String::as_str) == Some("mod")
-        || parts.last().map(String::as_str) == Some("lib")
-        || parts.last().map(String::as_str) == Some("main")
+        || (parts.len() == 1 && matches!(parts.first().map(String::as_str), Some("lib" | "main")))
     {
         parts.pop();
     }
@@ -1157,6 +1161,20 @@ fn run() -> ExitCode {
         eprintln!(
             "registry-check status=unavailable group=BootItemInventory reason=MissingBootItemInventory"
         );
+        return ExitCode::from(2);
+    }
+    if (plan_path.is_some() || source_root.is_some()) && target_gate.is_none() {
+        eprintln!("registry-check status=unavailable group=Invariants reason=OrphanedGateAuxArg");
+        return ExitCode::from(2);
+    }
+    if as_of_date.is_some() && !check_scripts {
+        eprintln!(
+            "registry-check status=unavailable group=ScriptDispositions reason=OrphanedScriptsAuxArg"
+        );
+        return ExitCode::from(2);
+    }
+    if crates_root.is_some() && !check_scripts && !check_page_size_literals_flag {
+        eprintln!("registry-check status=unavailable reason=OrphanedCratesRootArg");
         return ExitCode::from(2);
     }
 

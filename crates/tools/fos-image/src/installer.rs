@@ -594,8 +594,8 @@ fn cold_journal_slot_status(
         };
         let trial_id = u64::from_le_bytes(seg[64..72].try_into().unwrap_or([0; 8]));
         let candidate_digest = &seg[72..104];
-        let excluded_trial_id = u64::from_le_bytes(seg[104..112].try_into().unwrap_or([0; 8]));
-        let excluded_digest = &seg[112..144];
+        let excluded_trial_id = u64::from_le_bytes(seg[144..152].try_into().unwrap_or([0; 8]));
+        let excluded_digest = &seg[152..184];
         if excluded_trial_id == 0 && excluded_digest.iter().any(|&b| b != 0) {
             return Err(InstallerError::VerificationFailed(
                 "COLD-JOURNAL segment has excluded digest without failed trial ID".into(),

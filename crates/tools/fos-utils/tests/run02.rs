@@ -477,6 +477,107 @@ fn fos_bzo5_cp_tree_preserves_symlink_identity_and_rm_quarantines_outside_branch
         fs::read_to_string(&hl_orig).expect("read hl_orig"),
         "precious-data"
     );
+    // Regressions: `cp` rejects non-regular files (FIFO deadlock prevention) on both source and
+    // destination, `cp` rejects trailing-slash non-directory destinations even in `--dry-run`,
+    // and `du` deduplicates hard-linked files by `(dev, ino)` instead of double-counting.
+    let cp_trailing_missing = run_utility(
+        "cp",
+        &[
+            "--dry-run".into(),
+            hl_orig.display().to_string(),
+            format!("{}/", root.join("no_such_cp_dir").display()),
+        ],
+        None,
+    );
+    assert_eq!(
+        cp_trailing_missing.exit_code, 1,
+        "cp --dry-run regular file to nonexistent trailing-slash path must fail closed"
+    );
+    let cp_trailing_file = run_utility(
+        "cp",
+        &[
+            "--dry-run".into(),
+            hl_orig.display().to_string(),
+            format!("{}/", keep_victim.display()),
+        ],
+        None,
+    );
+    assert_eq!(
+        cp_trailing_file.exit_code, 1,
+        "cp --dry-run regular file to existing-file trailing-slash path must fail closed"
+    );
+    let cp_link_trailing = run_utility(
+        "cp",
+        &[
+            "-P".into(),
+            "--dry-run".into(),
+            src.join("link.txt").display().to_string(),
+            format!("{}/", root.join("no_such_link_dir").display()),
+        ],
+        None,
+    );
+    assert_eq!(
+        cp_link_trailing.exit_code, 1,
+        "cp -P --dry-run symlink to nonexistent trailing-slash path must fail closed"
+    );
+
+    let fifo_path = root.join("test.fifo");
+    let mkfifo_status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("invoke mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo must create named pipe");
+    let cp_from_fifo = run_utility(
+        "cp",
+        &[
+            fifo_path.display().to_string(),
+            root.join("fifo_copy.txt").display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(
+        cp_from_fifo.exit_code, 1,
+        "cp from FIFO must fail closed instead of blocking forever"
+    );
+    let cp_to_fifo = run_utility(
+        "cp",
+        &[hl_orig.display().to_string(), fifo_path.display().to_string()],
+        None,
+    );
+    assert_eq!(
+        cp_to_fifo.exit_code, 1,
+        "cp onto FIFO destination must fail closed instead of blocking forever"
+    );
+
+    let du_hl_dir = root.join("du_hardlinks");
+    fs::create_dir_all(&du_hl_dir).expect("mkdir du_hardlinks");
+    let du_a = du_hl_dir.join("a.bin");
+    let du_b = du_hl_dir.join("b.bin");
+    fs::write(&du_a, vec![0x5Au8; 100]).expect("write du_a");
+    fs::hard_link(&du_a, &du_b).expect("hard_link du_b");
+    let du_dir_out = run_utility("du", &["-sb".into(), du_hl_dir.display().to_string()], None);
+    assert_eq!(du_dir_out.exit_code, 0);
+    assert_eq!(
+        du_dir_out.stdout.trim(),
+        format!("100\t{}", du_hl_dir.display()),
+        "du must deduplicate hard links inside a directory"
+    );
+    let du_args_out = run_utility(
+        "du",
+        &[
+            "-sb".into(),
+            du_a.display().to_string(),
+            du_b.display().to_string(),
+        ],
+        None,
+    );
+    assert_eq!(du_args_out.exit_code, 0);
+    assert_eq!(
+        du_args_out.stdout,
+        format!("100\t{}\n0\t{}\n", du_a.display(), du_b.display()),
+        "du must deduplicate hard links across multiple target arguments"
+    );
+
     let find_dir = root.join("find_val_case");
     fs::create_dir_all(&find_dir).expect("mkdir find_val_case");
     fs::write(find_dir.join("--dry-run"), "x").expect("write --dry-run file");

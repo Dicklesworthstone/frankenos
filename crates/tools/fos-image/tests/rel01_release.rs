@@ -944,6 +944,7 @@ fn rel03_scripts_read_2a_release_records_and_pass_unit_suite() {
                 "test_rel03_e2e.Rel03UnitTests.test_fos_fqgs5_signed_headers_and_metadata_never_qualify",
                 "test_rel03_e2e.Rel03UnitTests.test_fos_mirt9_rejects_text_fixtures_swaps_links_permissions_extra_files_and_placeholders",
                 "test_rel03_e2e.Rel03UnitTests.test_fos_mirt9_1e6x4_consumer_binding_rotation_relocation_and_interruption",
+                "test_rel03_e2e.Rel03UnitTests.test_wave4_rel03_hardening_controls",
             ])
             .stdin(Stdio::null())
             .output()

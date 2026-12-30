@@ -612,6 +612,12 @@ fn copy_tree(
 
     let ft = meta.file_type();
     if ft.is_symlink() {
+        if dst.to_string_lossy().ends_with('/') {
+            return Err(format!(
+                "destination `{}` ends with `/` and is not an existing directory",
+                dst.display()
+            ));
+        }
         let same_link = matches!(
             (link_preserving_canonical(src), link_preserving_canonical(dst)),
             (Some(canon_src), Some(canon_dst)) if canon_src == canon_dst
@@ -711,6 +717,18 @@ fn copy_tree(
         }
         return Ok(());
     }
+    if !ft.is_file() {
+        return Err(format!(
+            "cannot copy non-regular file `{}`",
+            src.display()
+        ));
+    }
+    if dst.to_string_lossy().ends_with('/') {
+        return Err(format!(
+            "destination `{}` ends with `/` and is not an existing directory",
+            dst.display()
+        ));
+    }
     if depth == 0
         && let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
@@ -721,12 +739,21 @@ fn copy_tree(
             parent.display()
         ));
     }
-    if fs::metadata(dst).is_ok_and(|m| m.is_dir()) {
-        return Err(format!(
-            "cannot overwrite directory `{}` with non-directory `{}`",
-            dst.display(),
-            src.display()
-        ));
+    if let Ok(dm) = fs::metadata(dst) {
+        if dm.is_dir() {
+            return Err(format!(
+                "cannot overwrite directory `{}` with non-directory `{}`",
+                dst.display(),
+                src.display()
+            ));
+        }
+        if !dm.file_type().is_file() {
+            return Err(format!(
+                "cannot overwrite non-regular file `{}` with `{}`",
+                dst.display(),
+                src.display()
+            ));
+        }
     }
     ops.push(format!("copy {} -> {}", src.display(), dst.display()));
     let same_path = matches!(
@@ -2345,9 +2372,10 @@ fn cmd_du(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
         targets.push(PathBuf::from("."));
     }
     let mut rows = Vec::new();
+    let mut seen_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
     for target in &targets {
         let mut total: u64 = 0;
-        if let Err(e) = sum_bytes(target, &mut total) {
+        if let Err(e) = sum_bytes(target, &mut total, &mut seen_inodes) {
             return CmdOutput::err("du", json, 1, "IO_ERROR", &e);
         }
         rows.push(format!("{total}\t{}", target.display()));
@@ -2355,14 +2383,21 @@ fn cmd_du(args: &[String], json: bool, limit: Option<usize>) -> CmdOutput {
     format_rows("du", json, false, limit, rows)
 }
 
-fn sum_bytes(path: &Path, total: &mut u64) -> Result<(), String> {
+fn sum_bytes(
+    path: &Path,
+    total: &mut u64,
+    seen_inodes: &mut BTreeSet<(u64, u64)>,
+) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if meta.file_type().is_dir() {
         for entry_res in fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
             let entry = entry_res.map_err(|e| format!("{}: {e}", path.display()))?;
-            sum_bytes(&entry.path(), total)?;
+            sum_bytes(&entry.path(), total, seen_inodes)?;
         }
     } else {
+        if meta.nlink() > 1 && !seen_inodes.insert((meta.dev(), meta.ino())) {
+            return Ok(());
+        }
         *total = total.saturating_add(meta.len());
     }
     Ok(())
