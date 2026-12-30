@@ -47,8 +47,8 @@ path = "scripts/check_hst05.py"
 disposition = "scheduled"
 owner = "HST.05"
 cadence_days = 14
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "HST.05 G2 readiness library exercised by scheduled scripts/test_hst05_e2e.py."
 
 [[scripts]]
@@ -62,8 +62,8 @@ path = "scripts/check_lab07.py"
 disposition = "scheduled"
 owner = "LAB.07"
 cadence_days = 7
-last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
-last_pass_date = "2026-12-28"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "LAB.07 G1 readiness library exercised by scheduled scripts/test_lab07_e2e.py."
 
 [[scripts]]
@@ -71,8 +71,8 @@ path = "scripts/check_lab08.py"
 disposition = "scheduled"
 owner = "LAB.08"
 cadence_days = 7
-last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
-last_pass_date = "2026-12-28"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "LAB.08 G1 readiness library exercised by scheduled scripts/test_lab08_e2e.py."
 
 [[scripts]]
@@ -113,8 +113,8 @@ path = "scripts/check_rel07.py"
 disposition = "scheduled"
 owner = "REL.07"
 cadence_days = 14
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "REL.07 G3 qualification library exercised by scheduled scripts/test_rel07_e2e.py."
 
 [[scripts]]
@@ -128,8 +128,8 @@ path = "scripts/check_sec09.py"
 disposition = "scheduled"
 owner = "SEC.09"
 cadence_days = 14
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "SEC.09 G2 readiness library exercised by scheduled scripts/test_sec09_e2e.py."
 
 [[scripts]]
@@ -348,8 +348,8 @@ path = "scripts/test_frm08_e2e.py"
 disposition = "scheduled"
 owner = "FRM.08"
 cadence_days = 14
-last_pass_commit = "9d48f7d119b62449b416f12eb1e6f36e5806377b"
-last_pass_date = "2026-12-16"
+last_pass_commit = "f00e6e42b1e913d26f65c1ff220f752dd7fb9f6f"
+last_pass_date = "2026-12-30"
 reason = "Dual-ISA QEMU context-switch/trap E2E; scheduled bi-weekly alongside Frame lanes."
 runs = ["--x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --x86-nmi-keep-ac-efi {efi:x86_64:lab-nmi-keep-ac} --x86-nmi-forget-efi {efi:x86_64:lab-nmi-forget-last}", "--kvm --x86-efi {efi:x86_64} --arm-efi {efi:aarch64} --x86-nmi-keep-ac-efi {efi:x86_64:lab-nmi-keep-ac} --x86-nmi-forget-efi {efi:x86_64:lab-nmi-forget-last}"]
 
@@ -590,8 +590,8 @@ path = "scripts/test_hst05_e2e.py"
 disposition = "scheduled"
 owner = "HST.05"
 cadence_days = 14
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "HST.05 G2 readiness hosted-native parity suite; scheduled bi-weekly."
 
 [[scripts]]
@@ -653,8 +653,8 @@ path = "scripts/test_lab07_e2e.py"
 disposition = "scheduled"
 owner = "LAB.07"
 cadence_days = 7
-last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
-last_pass_date = "2026-12-28"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "LAB.07 G1 readiness conformance suite (3.9s); scheduled weekly."
 
 [[scripts]]
@@ -662,8 +662,8 @@ path = "scripts/test_lab08_e2e.py"
 disposition = "scheduled"
 owner = "LAB.08"
 cadence_days = 7
-last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
-last_pass_date = "2026-12-28"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "LAB.08 G1 readiness fixture suite; scheduled weekly."
 
 [[scripts]]
@@ -699,8 +699,8 @@ path = "scripts/test_lab10_g1_e2e.py"
 disposition = "scheduled"
 owner = "LAB.10"
 cadence_days = 7
-last_pass_commit = "825450f6f15664c2b343bd82d0e432aec8691dc2"
-last_pass_date = "2026-12-28"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "Bounded G1 model checker + M7 Lean kernel proof (18.6s); scheduled weekly beside TLC lane."
 
 [[scripts]]
@@ -929,8 +929,8 @@ path = "scripts/test_rel07_e2e.py"
 disposition = "scheduled"
 owner = "REL.07"
 cadence_days = 14
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "REL.07 G3 qualification table verifier; scheduled bi-weekly."
 
 [[scripts]]
@@ -1010,8 +1010,8 @@ path = "scripts/test_sec09_e2e.py"
 disposition = "scheduled"
 owner = "SEC.09"
 cadence_days = 14
-last_pass_commit = "ac17836a22c0474eba2b38abe98ea4a7c106e86e"
-last_pass_date = "2026-12-21"
+last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
+last_pass_date = "2026-12-29"
 reason = "SEC.09 G2 readiness executable-admission fixture suite; scheduled bi-weekly."
 
 [[scripts]]
