@@ -162,6 +162,8 @@ def _is_cut(obj: Any) -> bool:
 
 def load_frankensqlite_pin(lock_path: Path = CONSTELLATION_LOCK) -> dict[str, Any]:
     """Read the pinned `frankensqlite` entry and its UCR rows from `constellation.lock` (`fos-q8ii`)."""
+    if lock_path.is_symlink():
+        raise ValueError(f"symlinked constellation.lock refused: {lock_path}")
     if not lock_path.is_file():
         raise FileNotFoundError(f"missing constellation.lock at {lock_path}")
     data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
@@ -251,7 +253,7 @@ def linked_revisions(manifest: str, lock: str) -> dict[str, set[str]]:
         pname = package.get("name")
         if isinstance(pname, str) and pname.startswith("fsqlite"):
             src = package.get("source")
-            rev = src.rpartition("#")[2] if isinstance(src, str) and "#" in src else ""
+            rev = src.rpartition("#")[2] if isinstance(src, str) and src.startswith("git+") and "#" in src else ""
             resolved.add(rev)
     return {"named": named, "resolved": resolved}
 
@@ -284,6 +286,11 @@ def pin_agrees(pin: dict[str, Any], linked: dict[str, set[str]]) -> bool:
 
 def admitted_closure() -> dict[str, Any]:
     """What Cargo resolved for `atlasd`, as GOV.03 admits it (`fos-y2bn3`). Otherwise the error names the crates."""
+    if CONSTELLATION_LOCK.is_symlink():
+        raise ValueError(f"symlinked constellation.lock refused: {CONSTELLATION_LOCK}")
+    for candidate in (ATLASD / "Cargo.toml", ATLASD / "Cargo.lock"):
+        if candidate.is_symlink():
+            raise ValueError(f"symlinked atlasd manifest/lock refused: {candidate}")
     lock = tomllib.loads(CONSTELLATION_LOCK.read_text(encoding="utf-8"))
     errors, closure = check_linked_closure(ATLASD / "Cargo.toml", ROOT, lock)
     if errors:
@@ -309,6 +316,8 @@ def judge_graph(metadata: dict[str, Any], commit: str) -> tuple[list[str], dict[
     for one in built:
         package, features = packages[one], nodes[one]["features"]
         name, source = package["name"], package["source"] or "path"
+        if name == "tokio" or name.startswith("tokio-"):
+            problems.append(f"forbidden tokio dependency, {name}: {ways[one]}")
         if package["links"]:
             problems.append(f"links the library {package['links']}: {ways[one]}")
         # A build script can compile and link whatever it likes, with a tool that no list of ours has.
@@ -316,10 +325,11 @@ def judge_graph(metadata: dict[str, Any], commit: str) -> tuple[list[str], dict[
         known = source == CRATES_IO and script in KNOWN_BUILD_SCRIPTS
         if any("custom-build" in target["kind"] for target in package["targets"]) and not known:
             problems.append(f"has a build script that is not known, {script} ({source}): {ways[one]}")
-        if name.startswith("fsqlite") and not source.endswith(f"#{commit}"):
+        if name.startswith("fsqlite") and not (source.startswith("git+") and source.endswith(f"#{commit}")):
             problems.append(f"another FrankenSQLite, {source}: {ways[one]}")
         for dep in nodes[one]["deps"]:
-            if all(kind["kind"] == "dev" for kind in dep["dep_kinds"]):
+            dep_kinds = dep.get("dep_kinds") or []
+            if dep_kinds and all(kind.get("kind") == "dev" for kind in dep_kinds):
                 continue
             tool = packages[dep["pkg"]]["name"]
             way = f"{ways[one]} -> {tool}"
@@ -342,6 +352,9 @@ def resolved_graphs(atlasd: Path = ATLASD) -> dict[str, Any]:
     commit = load_frankensqlite_pin(CONSTELLATION_LOCK)["observed_commit"]
     if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
         raise ValueError(f"invalid frankensqlite commit in constellation.lock: {commit!r}")
+    for candidate in (atlasd / "Cargo.toml", atlasd / "Cargo.lock"):
+        if candidate.is_symlink():
+            raise ValueError(f"symlinked atlasd manifest/lock refused: {candidate}")
 
     def graph(target: str) -> tuple[list[str], dict[str, Any]]:
         command = ["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", target]
@@ -870,6 +883,9 @@ def ends(events: list[Record], batch: int) -> dict[int, str]:
 
 def case_pin() -> dict[str, Any]:
     pin = load_frankensqlite_pin()
+    for candidate in (ATLASD / "Cargo.toml", ATLASD / "Cargo.lock"):
+        if candidate.is_symlink():
+            raise ValueError(f"symlinked atlasd manifest/lock refused: {candidate}")
     linked = linked_revisions(
         (ATLASD / "Cargo.toml").read_text(encoding="utf-8"), (ATLASD / "Cargo.lock").read_text(encoding="utf-8")
     )

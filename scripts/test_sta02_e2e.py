@@ -111,6 +111,13 @@ class Sta02UnitTests(unittest.TestCase):
 
         lock_registry = '[[package]]\nname = "fsqlite"\nversion = "0.1.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n'
         self.assertEqual(sta02.linked_revisions(f'[dependencies]\nfsqlite = {{ rev = "{commit}" }}\n', lock_registry)["resolved"], {""})
+        lock_non_git_hash = f'[[package]]\nname = "fsqlite"\nversion = "0.1.0"\nsource = "registry+https://evil.example/index#{commit}"\n'
+        self.assertEqual(sta02.linked_revisions(f'[dependencies]\nfsqlite = {{ rev = "{commit}" }}\n', lock_non_git_hash)["resolved"], {""})
+        with tempfile.TemporaryDirectory(prefix="fos-sta02-sym-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+            sym = Path(td) / "constellation.lock"
+            sym.symlink_to(sta02.CONSTELLATION_LOCK)
+            with self.assertRaises(ValueError):
+                sta02.load_frankensqlite_pin(sym)
 
         # GraphMissingError in check_sta02.main() must exit 2 did_not_run (never uncaught traceback!).
         buf = io.StringIO()
@@ -248,6 +255,29 @@ class Sta02UnitTests(unittest.TestCase):
             ({"script": "atlasd"}, "atlasd 1.0.0 (path): atlasd"),
         ):
             self.assertEqual(judged(**change), [f"{unknown}, {script}"])
+
+        # Empty dep_kinds must NOT bypass dependency checks, tokio must be rejected, and non-git fsqlite sources fail!
+        empty_kinds_meta = {
+            "packages": [
+                {"id": "atlasd", "name": "atlasd", "version": "1.0.0", "links": None, "targets": [], "source": None, "dependencies": []},
+                {"id": "fsqlite", "name": "fsqlite", "version": "1.0.0", "links": None, "targets": [], "source": f"registry+https://evil#{commit}", "dependencies": []},
+                {"id": "tokio-util", "name": "tokio-util", "version": "0.7.0", "links": None, "targets": [], "source": sta02.CRATES_IO, "dependencies": []},
+                {"id": "cc", "name": "cc", "version": "1.0.0", "links": None, "targets": [], "source": sta02.CRATES_IO, "dependencies": []},
+            ],
+            "resolve": {
+                "root": "atlasd",
+                "nodes": [
+                    {"id": "atlasd", "features": [], "deps": [{"pkg": "fsqlite", "dep_kinds": []}]},
+                    {"id": "fsqlite", "features": [], "deps": [{"pkg": "tokio-util", "dep_kinds": []}, {"pkg": "cc", "dep_kinds": []}]},
+                    {"id": "tokio-util", "features": [], "deps": []},
+                    {"id": "cc", "features": [], "deps": []},
+                ],
+            },
+        }
+        hard_problems, _ = sta02.judge_graph(empty_kinds_meta, commit)
+        self.assertTrue(any("another FrankenSQLite" in p for p in hard_problems), hard_problems)
+        self.assertTrue(any("forbidden tokio dependency, tokio-util" in p for p in hard_problems), hard_problems)
+        self.assertTrue(any("needs a C compiler: atlasd -> fsqlite -> cc" in p for p in hard_problems), hard_problems)
 
     def test_a_refused_graph_withholds_the_whole_run(self) -> None:
         """`fos-y2bn3`: with a `cargo` that says what the test wants. No case may start, and there is always a record."""

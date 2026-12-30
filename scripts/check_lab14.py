@@ -103,6 +103,7 @@ def parse_nerve_contract_independently(src: str) -> dict[str, Any]:
     iface_name = iface_m.group(1)
     iface_major = int(iface_m.group(2))
 
+    declared_methods = re.findall(r"\bmethod\s+([a-zA-Z0-9_]+)\s*\(", cleaned)
     methods: dict[str, dict[str, Any]] = {}
     block_re = re.compile(
         r"\bmethod\s+([a-zA-Z0-9_]+)\s*\([^)]*\)\s*(?:->\s*[^{]+)?\{([^}]*)\}",
@@ -112,9 +113,9 @@ def parse_nerve_contract_independently(src: str) -> dict[str, Any]:
         mname, body = m.group(1), m.group(2)
         if mname in methods:
             raise ValueError(f"duplicate method `{mname}` in nerve source")
-        eff = re.search(r"\beffect\s+(R[0-3])\s*;", body)
-        if not eff:
-            raise ValueError(f"method `{mname}` missing required effect class")
+        effs = re.findall(r"\beffect\s+([^\s;]+)\s*;", body)
+        if len(effs) != 1 or effs[0] not in EFFECT_RANK:
+            raise ValueError(f"method `{mname}` requires exactly one valid effect class (found {effs!r})")
         reqs = [r.strip() for r in re.findall(r"\brequires\s+([^;]+);", body)]
         errs_raw = re.findall(r"\berrors\s+([^;]+);", body)
         parsed_errs: list[str] = []
@@ -123,13 +124,15 @@ def parse_nerve_contract_independently(src: str) -> dict[str, Any]:
         idem_m = re.search(r"\bidempotency\s+([a-zA-Z0-9_]+)\s*;", body)
         methods[mname] = {
             "name": mname,
-            "effect": eff.group(1),
+            "effect": effs[0],
             "requires": sorted(reqs),
             "idempotency": idem_m.group(1) if idem_m else "natural",
             "dry_run": bool(re.search(r"\bdry_run\s*;", body)),
             "errors": sorted(set(parsed_errs)),
         }
 
+    if len(declared_methods) != len(methods):
+        raise ValueError("unclosed, malformed, or duplicate method block in nerve source")
     if not methods:
         raise ValueError("no methods parsed from nerve source")
 
@@ -815,6 +818,8 @@ def run_co_mutation_drill(
 
 
 def run_named_case(case_id: str, nerve_path: Path) -> tuple[int, dict[str, Any]]:
+    if nerve_path.is_symlink():
+        return 1, {"status": "failed", "code": "SYMLINK_REFUSED", "path": str(nerve_path)}
     if not nerve_path.is_file():
         return 2, {"status": "did-not-run", "code": "MISSING_NERVE_SOURCE", "path": str(nerve_path)}
     contract = parse_nerve_contract_independently(nerve_path.read_text(encoding="utf-8"))
@@ -1098,8 +1103,19 @@ def judge_bundle(contract: dict[str, Any], directory: Path) -> list[dict[str, st
     def fault(code: str, where: str, detail: Any = "") -> None:
         faults.append({"code": code, "where": where, "detail": str(detail)[:300]})
 
-    files = {path.name: path.read_bytes() for path in sorted(directory.iterdir()) if path.is_file()} if (
-        directory.is_dir()) else {}
+    if directory.is_symlink():
+        return [{"code": "SYMLINK_REFUSED", "where": "bundle", "detail": "bundle directory is a symlink"}]
+    files: dict[str, bytes] = {}
+    if directory.is_dir():
+        for path in sorted(directory.iterdir()):
+            if path.is_symlink():
+                fault("SYMLINK_REFUSED", path.name, "symlink not permitted in bundle")
+            elif not path.is_file():
+                fault("UNLISTED_ARTIFACT", path.name, "unexpected non-file entry in bundle")
+            else:
+                files[path.name] = path.read_bytes()
+    if faults:
+        return faults
     if "manifest.json" not in files:
         return [{"code": "ABSENT_ARTIFACT", "where": "manifest.json", "detail": "nothing says what belongs here"}]
     try:
@@ -1190,24 +1206,111 @@ def judge_method(contract: dict[str, Any], row: dict[str, Any], where: str, faul
                 fault("INPUT_CHANGED", where, f"{name} is no decimal text")
 
 
+def _strip_rust_block_and_nondoc_comments(src: str) -> str:
+    """Strip Rust nested block comments (`/* ... */`) and non-doc line comments while preserving `///` doc lines."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if i + 1 < n and src[i] == "/" and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif i + 1 < n and src[i] == "*" and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            is_doc = i + 2 < n and src[i + 2] == "/" and (i + 3 >= n or src[i + 3] != "/")
+            start = i
+            while i < n and src[i] != "\n":
+                i += 1
+            if is_doc:
+                out.append(src[start:i])
+            continue
+        prev_ident = i > 0 and (src[i - 1].isalnum() or src[i - 1] == "_")
+        if not prev_ident and (ch == "r" or (ch in ("b", "c") and nxt == "r")):
+            j = i + (2 if ch in ("b", "c") else 1)
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                end_seq = '"' + ("#" * hashes)
+                end_pos = src.find(end_seq, j + 1)
+                pos = n if end_pos == -1 else end_pos + len(end_seq)
+                out.append(src[i:pos])
+                i = pos
+                continue
+        if ch == '"' or (not prev_ident and ch in ("b", "c") and nxt == '"'):
+            start = i
+            i += 2 if ch in ("b", "c") else 1
+            while i < n:
+                if src[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if src[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            out.append(src[start:i])
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def judge_rust(contract: dict[str, Any], binding: str, fault: Any) -> None:
     """The types and the trait that a client is compiled with: its decoder has to know every result."""
-    types = {kind: {name: body for name, body in re.findall(rf"pub {kind} (\w+) \{{\n(.*?)\n\}}", binding, re.DOTALL)}
-             for kind in ("enum", "struct")}
+    cleaned = _strip_rust_block_and_nondoc_comments(binding)
+    types: dict[str, dict[str, list[str]]] = {"enum": {}, "struct": {}}
+    for kind in ("enum", "struct"):
+        for name, body in re.findall(rf"pub {kind} (\w+) \{{\n(.*?)\n\}}", cleaned, re.DOTALL):
+            types[kind].setdefault(name, []).append(body)
     for name, variants in contract["enum"].items():
-        said = re.findall(r"^    (\w+)", types["enum"].get(name, ""), re.MULTILINE)
+        bodies = types["enum"].get(name, [])
+        if len(bodies) > 1:
+            fault("ENUM_CHANGED", f"ipc_binding.rs: {name}", f"duplicate enum definition ({len(bodies)}x)")
+            continue
+        said = re.findall(r"^    (\w+)", bodies[0] if bodies else "", re.MULTILINE)
         if said != variants:
             fault("ENUM_CHANGED", f"ipc_binding.rs: {name}", f"{said} for {variants}")
     for name, fields in contract["record"].items():
-        said = dict(re.findall(r"^    pub (\w+): (.+),$", types["struct"].get(name, ""), re.MULTILINE))
+        bodies = types["struct"].get(name, [])
+        if len(bodies) > 1:
+            fault("RESULT_CHANGED", f"ipc_binding.rs: {name}", f"duplicate struct definition ({len(bodies)}x)")
+            continue
+        field_pairs = re.findall(r"^    pub (\w+): (.+),$", bodies[0] if bodies else "", re.MULTILINE)
+        said = dict(field_pairs)
         want = {field: rust_type(contract, f["type"]) for field, f in fields.items()}
-        if said != want:
+        if len(field_pairs) != len(said) or said != want:
             fault("RESULT_CHANGED", f"ipc_binding.rs: {name}", sorted(set(said.items()) ^ set(want.items())))
-    calls = {name: (effect, args, result) for effect, name, args, result in re.findall(
-        r"/// Effect class: (\w+)\n    fn (\w+)\(&mut self, (.*?)\) -> Result<(.*), String>;", binding)}
+    calls: dict[str, tuple[str, str, str]] = {}
+    dup_calls: set[str] = set()
+    for effect, name, args, result in re.findall(
+        r"/// Effect class: (\w+)\n    fn (\w+)\(&mut self, (.*?)\) -> Result<(.*), String>;",
+        cleaned,
+    ):
+        if name in calls:
+            dup_calls.add(name)
+        else:
+            calls[name] = (effect, args, result)
+    for name in sorted(dup_calls):
+        fault("METHODS_CHANGED", f"ipc_binding.rs: {name}", "duplicate method definition")
     for name, method in contract["methods"].items():
         args = ", ".join(f"{p}: {rust_type(contract, f['type'])}" for p, f in method["params"].items())
         want = (method["effect"], args, rust_type(contract, method["returns"]))
+        if name in dup_calls:
+            calls.pop(name, None)
+            continue
         if calls.pop(name, None) != want:
             fault("CALL_CHANGED", f"ipc_binding.rs: {name}", f"not {want}")
     for name in calls:
@@ -1607,11 +1710,82 @@ def may_activate(verdict: dict[str, Any], subjects: dict[str, str]) -> str | Non
                     and type(faults) is int and faults == 0) else "it did not pass"
 
 
+def _run_self_tests() -> int:
+    import os
+    import tempfile
+    import unittest
+
+    class CheckLab14HardeningTests(unittest.TestCase):
+        def test_parser_rejects_duplicate_effect_and_unclosed_method(self) -> None:
+            src = LEASE_NERVE.read_text(encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_nerve_contract_independently(src.replace("effect R2;", "effect R2; effect R0;", 1))
+            with self.assertRaises(ValueError):
+                parse_nerve_contract_independently(src + "\nmethod unclosed() -> bool { effect R0;\n")
+
+        def test_judge_bundle_rejects_symlinks_and_subdirs_and_run_case_refuses_symlink(self) -> None:
+            contract = read_contract(LEASE_NERVE.read_text(encoding="utf-8"))
+            with tempfile.TemporaryDirectory(prefix="lab14-hard-", dir=os.getenv("BIG_SCRATCH") or None) as td:
+                root = Path(td)
+                sym_nerve = root / "link.nerve"
+                sym_nerve.symlink_to(LEASE_NERVE)
+                rc, payload = run_named_case("fos-ll5c-clean-binding-verified", sym_nerve)
+                self.assertEqual((rc, payload["code"]), (1, "SYMLINK_REFUSED"))
+
+                bundle = root / "bundle"
+                bundle.mkdir()
+                (bundle / "manifest.json").write_text("{}", encoding="utf-8")
+                (bundle / "extra_dir").mkdir()
+                f_dir = judge_bundle(contract, bundle)
+                self.assertTrue(any(f["code"] == "UNLISTED_ARTIFACT" and f["where"] == "extra_dir" for f in f_dir), f_dir)
+
+                bundle_sym = root / "bundle_sym"
+                bundle_sym.mkdir()
+                (bundle_sym / "manifest.json").symlink_to(LEASE_NERVE)
+                f_sym = judge_bundle(contract, bundle_sym)
+                self.assertEqual(f_sym[0]["code"], "SYMLINK_REFUSED")
+
+                dir_link = root / "bundle_link"
+                dir_link.symlink_to(bundle_sym)
+                self.assertEqual(judge_bundle(contract, dir_link)[0]["code"], "SYMLINK_REFUSED")
+
+        def test_judge_rust_rejects_duplicates_and_block_comment_spoofing(self) -> None:
+            contract = read_contract(LEASE_NERVE.read_text(encoding="utf-8"))
+            faults: list[dict[str, str]] = []
+            binding = (
+                "pub enum HandoffState {\n    Bogus,\n}\n"
+                "pub enum HandoffState {\n    SyncPending,\n    Ready,\n    Failed,\n}\n"
+                "/*\n/// Effect class: R1\n    fn acquire(&mut self, dir: String) -> Result<Lease, String>;\n*/\n"
+            )
+            judge_rust(contract, binding, lambda c, w, d="": faults.append({"code": c, "where": w, "detail": str(d)}))
+            self.assertTrue(any(f["code"] == "ENUM_CHANGED" and "duplicate" in f["detail"] for f in faults), faults)
+            self.assertTrue(any(f["code"] == "CALL_CHANGED" and "acquire" in f["where"] for f in faults), faults)
+
+            dup_fn_faults: list[dict[str, str]] = []
+            dup_fn = (
+                "/// Effect class: R0\n    fn acquire(&mut self, bad: u32) -> Result<u32, String>;\n"
+                "/// Effect class: R1\n    fn acquire(&mut self, dir: String) -> Result<Lease, String>;\n"
+            )
+            judge_rust(contract, dup_fn, lambda c, w, d="": dup_fn_faults.append({"code": c, "where": w, "detail": str(d)}))
+            self.assertTrue(
+                any(f["code"] == "METHODS_CHANGED" and "duplicate" in f["detail"] for f in dup_fn_faults),
+                dup_fn_faults,
+            )
+
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CheckLab14HardeningTests)
+    return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LAB.14 G1 independent Nerve validator")
-    parser.add_argument("--case", required=True, help="Frozen LAB.14 case ID to execute")
+    parser.add_argument("--case", help="Frozen LAB.14 case ID to execute")
     parser.add_argument("--nerve", default=str(LEASE_NERVE), help="Path to .nerve contract")
+    parser.add_argument("--self-test", action="store_true", help="Run validator hardening self-tests")
     args = parser.parse_args(argv)
+    if args.self_test:
+        return _run_self_tests()
+    if not args.case:
+        parser.error("either --case or --self-test is required")
     rc, payload = run_named_case(args.case, Path(args.nerve))
     print(json.dumps(payload, indent=2, sort_keys=True))
     return rc

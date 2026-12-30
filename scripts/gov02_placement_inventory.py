@@ -80,6 +80,21 @@ def git_tree_digest(root: Path) -> str:
     return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else "unbound"
 
 
+def _strict_json_loads(raw: str) -> object:
+    def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        out: dict[str, object] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> object:
+        raise ValueError(f"non-finite JSON constant: {token!r}")
+
+    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+
+
 def cargo_metadata(manifest: Path, target_triple: str | None = None) -> dict:
     cmd = [
         "cargo",
@@ -98,7 +113,10 @@ def cargo_metadata(manifest: Path, target_triple: str | None = None) -> dict:
         raise RuntimeError(
             f"cargo metadata failed for {manifest} ({target_triple or 'host'}): {res.stderr.strip()}"
         )
-    return json.loads(res.stdout)
+    parsed = _strict_json_loads(res.stdout)
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"cargo metadata emitted non-object JSON for {manifest}")
+    return parsed
 
 
 def extract_closure_rows(
@@ -109,7 +127,10 @@ def extract_closure_rows(
     root_package: str | None = None,
     include_non_production: bool = False,
 ) -> tuple[list[tuple[str, str, str, str, str, str, str, str, str]], dict]:
-    manifest = (root / manifest_rel).resolve()
+    raw_manifest = root / manifest_rel
+    if raw_manifest.is_symlink():
+        raise RuntimeError(f"symlinked manifest refused: {manifest_rel}")
+    manifest = raw_manifest.resolve()
     if not manifest.is_file():
         return [], {"manifest": manifest_rel, "status": "missing"}
     data = cargo_metadata(manifest, target_triple if target_triple != "host" else None)
@@ -134,7 +155,8 @@ def extract_closure_rows(
         if not node:
             continue
         for dep in node.get("deps", []):
-            if any(k.get("kind") in (None, "build") for k in dep.get("dep_kinds", [])):
+            dep_kinds = dep.get("dep_kinds") or []
+            if not dep_kinds or any(k.get("kind") in (None, "build") for k in dep_kinds):
                 stack.append(dep["pkg"])
 
     rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
@@ -156,7 +178,8 @@ def extract_closure_rows(
             direct_all_deps_set.add(pkg_ident)
             if isinstance(ext_ident, str) and ext_ident:
                 direct_all_deps_set.add(ext_ident)
-            if any(k.get("kind") in (None, "build") for k in d.get("dep_kinds", [])):
+            dep_kinds = d.get("dep_kinds") or []
+            if not dep_kinds or any(k.get("kind") in (None, "build") for k in dep_kinds):
                 direct_normal_deps_set.add(pkg_ident)
                 if isinstance(ext_ident, str) and ext_ident:
                     direct_normal_deps_set.add(ext_ident)
@@ -191,7 +214,12 @@ def extract_closure_rows(
             ):
                 continue
 
-            src_abs = Path(tgt["src_path"]).resolve()
+            raw_src_path = Path(tgt["src_path"])
+            if raw_src_path.is_symlink():
+                raise RuntimeError(
+                    f"symlinked target source file refused for {pkg['name']}: {raw_src_path}"
+                )
+            src_abs = raw_src_path.resolve()
             try:
                 src_rel = src_abs.relative_to(root_resolved).as_posix()
             except ValueError as exc:
@@ -326,10 +354,10 @@ def check_profile_coverage(
         if r[5] in ("1", "true"):
             src = Path(r[8])
             resolved = src if src.is_absolute() else (root / src)
-            if not resolved.is_file():
+            if resolved.is_symlink() or not resolved.is_file():
                 return (
                     False,
-                    "MissingExpandedSource",
+                    "SymlinkExpandedSource" if resolved.is_symlink() else "MissingExpandedSource",
                     {
                         "missing_profiles": missing_profiles,
                         "missing_expanded_source": r[8],
@@ -413,6 +441,32 @@ def run_inventory_rows(
         tsv_path.write_text(tsv_text, encoding="utf-8")
         profile_tsv_sha = hashlib.sha256(tsv_text.encode("utf-8")).hexdigest()
 
+        if manifest_path is not None and manifest_path.is_symlink():
+            return (
+                2,
+                {
+                    "status": "unavailable",
+                    "checker_verdict": "unavailable",
+                    "reason": "SymlinkManifest",
+                    "error": f"symlinked placement manifest refused: {manifest_path}",
+                    "profile": profile,
+                    "closures": closures,
+                },
+                "registry-check status=unavailable reason=SymlinkManifest",
+            )
+        if boot_inventory_path is not None and boot_inventory_path.is_symlink():
+            return (
+                2,
+                {
+                    "status": "unavailable",
+                    "checker_verdict": "unavailable",
+                    "reason": "SymlinkBootItemInventory",
+                    "error": f"symlinked boot item inventory refused: {boot_inventory_path}",
+                    "profile": profile,
+                    "closures": closures,
+                },
+                "registry-check status=unavailable reason=SymlinkBootItemInventory",
+            )
         has_fos_boot = any(r[0] == "fos-boot" for r in rows)
         effective_boot_inv: Path | None = boot_inventory_path
         if effective_boot_inv is None and has_fos_boot:
@@ -472,8 +526,8 @@ def run_inventory_rows(
                 combined,
             )
         try:
-            report = json.loads(json_out.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            report = _strict_json_loads(json_out.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
             fail_rc = 1 if proc.returncode == 1 else 2
             fail_status = "failed" if fail_rc == 1 else "unavailable"
             return (
@@ -515,8 +569,8 @@ def run_inventory_rows(
                     combined,
                 )
             try:
-                boot_item_report = json.loads(boot_json_out.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                boot_item_report = _strict_json_loads(boot_json_out.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError):
                 fail_rc = 1 if proc.returncode == 1 else 2
                 fail_status = "failed" if fail_rc == 1 else "unavailable"
                 return (
@@ -636,7 +690,12 @@ def run_inventory_rows(
                 + (" --allow-open-boot-items" if allow_open_boot_items else "")
             ),
         }
-        return proc.returncode, envelope, combined
+        effective_rc = (
+            1
+            if effective_status == "failed"
+            else (2 if effective_status == "unavailable" else proc.returncode)
+        )
+        return effective_rc, envelope, combined
 
 
 def run_inventory(
@@ -671,16 +730,17 @@ def run_inventory(
             f"registry-check status=unavailable reason=MissingManifest missing={','.join(missing_manifests)}",
         )
     if expanded_tsv is not None:
-        if not expanded_tsv.is_file():
+        if expanded_tsv.is_symlink() or not expanded_tsv.is_file():
             return (
                 2,
                 {
                     "status": "unavailable",
                     "checker_verdict": "unavailable",
-                    "reason": "MissingExpandedTsv",
-                    "error": f"expanded TSV not found: {expanded_tsv}",
+                    "reason": "SymlinkExpandedTsv" if expanded_tsv.is_symlink() else "MissingExpandedTsv",
+                    "error": f"expanded TSV missing or symlink: {expanded_tsv}",
                 },
-                "registry-check status=unavailable reason=MissingExpandedTsv",
+                "registry-check status=unavailable reason="
+                + ("SymlinkExpandedTsv" if expanded_tsv.is_symlink() else "MissingExpandedTsv"),
             )
         rows = sorted(set(rows) | set(load_tsv_rows(expanded_tsv)))
     return run_inventory_rows(

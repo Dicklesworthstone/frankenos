@@ -2107,6 +2107,101 @@ def _run_unit_tests() -> int:
             self.assertIsNone(err_ok)
             self.assertEqual(rc_ok, 0)
 
+        def test_gov02_placement_inventory_hardening(self) -> None:
+            from unittest import mock
+
+            with tempfile.TemporaryDirectory(dir=_select_scratch_base()) as td:
+                root = Path(td) / "repo"
+                (root / "crates/a/src").mkdir(parents=True)
+                (root / "crates/a/src/lib.rs").write_text("pub fn a() {}\n", encoding="utf-8")
+                (root / "crates/a/Cargo.toml").write_text('[package]\nname = "a"\n', encoding="utf-8")
+                (root / "crates/b/src").mkdir(parents=True)
+                (root / "crates/b/src/lib.rs").write_text("pub fn b() {}\n", encoding="utf-8")
+
+                # 1. Empty dep_kinds must NOT drop a dependency from reachability or direct_normal_deps!
+                fake_meta = {
+                    "packages": [
+                        {
+                            "id": "a 0.1.0",
+                            "name": "a",
+                            "source": None,
+                            "targets": [{"kind": ["lib"], "name": "a", "src_path": str(root / "crates/a/src/lib.rs")}],
+                        },
+                        {
+                            "id": "b 0.1.0",
+                            "name": "b",
+                            "source": None,
+                            "targets": [{"kind": ["lib"], "name": "b", "src_path": str(root / "crates/b/src/lib.rs")}],
+                        },
+                    ],
+                    "resolve": {
+                        "nodes": [
+                            {"id": "a 0.1.0", "deps": [{"pkg": "b 0.1.0", "name": "b", "dep_kinds": []}]},
+                            {"id": "b 0.1.0", "deps": []},
+                        ]
+                    },
+                    "workspace_members": ["a 0.1.0"],
+                }
+                with mock.patch.object(inv_driver, "cargo_metadata", return_value=fake_meta):
+                    rows, _ = inv_driver.extract_closure_rows(root, "crates/a/Cargo.toml", "Hosted", "host")
+                pkgs = {r[0]: r[6] for r in rows}
+                self.assertIn("b", pkgs)
+                self.assertEqual(pkgs["a"], "b")
+
+                # 2. Symlinked manifest and symlinked expanded source fail closed.
+                sym_manifest = root / "crates/a/SymCargo.toml"
+                sym_manifest.symlink_to(root / "crates/a/Cargo.toml")
+                with self.assertRaises(RuntimeError):
+                    inv_driver.extract_closure_rows(root, "crates/a/SymCargo.toml", "Hosted", "host")
+
+                sym_exp = root / "crates/a/src/sym_exp.rs"
+                sym_exp.symlink_to(root / "crates/a/src/lib.rs")
+                cov_ok, cov_reason, _ = inv_driver.check_profile_coverage(
+                    root,
+                    [("a", "lib", "a", "Hosted", "host", "1", "-", "crate", str(sym_exp))],
+                    "hosted",
+                    require_expanded=True,
+                )
+                self.assertFalse(cov_ok)
+                self.assertEqual(cov_reason, "SymlinkExpandedSource")
+
+                # 3. run_inventory_rows must NEVER return rc=0 when effective_status == "failed"!
+                fake_bin = root / "fake-registry-check"
+                fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_bin.chmod(0o755)
+                bad_report = {
+                    "status": "failed",
+                    "targets_scanned": 1,
+                    "files_scanned": 1,
+                    "edges_observed": 1,
+                    "authorized_mechanism_modules": 0,
+                    "misplaced_service_modules": 1,
+                    "misplaced_graft_modules": 0,
+                    "misplaced_lab_modules": 0,
+                    "violations_count": 1,
+                    "findings": [{"reason": "SameCratePolicyBypass"}],
+                    "inventory": [],
+                }
+
+                def fake_run(cmd, **_kwargs):
+                    out_p = Path(cmd[cmd.index("--placement-json") + 1])
+                    out_p.write_text(json.dumps(bad_report), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "status=passed\n", "")
+
+                with mock.patch.object(inv_driver.subprocess, "run", side_effect=fake_run):
+                    rc_eff, env_eff, _ = inv_driver.run_inventory_rows(
+                        root,
+                        fake_bin,
+                        [("a", "lib", "a", "Hosted", "host", "0", "-", "crate", "crates/a/src/lib.rs")],
+                        [],
+                        "hosted",
+                        None,
+                        inventory_only=False,
+                        source_commit_override="deadbeef",
+                    )
+                self.assertEqual(rc_eff, 1)
+                self.assertEqual(env_eff["status"], "failed")
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(Gov02G1PlacementUnitTests)
     res = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if res.wasSuccessful() else 1
