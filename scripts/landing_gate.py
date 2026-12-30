@@ -2849,7 +2849,7 @@ ISOLATED = {
     ),
 }
 # How many files scripts/check_format.py excuses. Whoever formats some lowers it, and nobody raises it.
-STILL_UNFORMATTED = 63
+STILL_UNFORMATTED = 62
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 123),
     "format-controls": ("scripts/check_format.py", "FormatControls", 5),

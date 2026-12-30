@@ -403,12 +403,12 @@ EMPTY_VIEW = "fos_b327_isolated_witness_depot_and_empty_atlas_rebuild"
 ATLAS_LIVE = Probe("hosted-plane-test", "hst02", EMPTY_VIEW, {
     # Live sequence, starting bytes, rebuilt sequence, roots, equal digest,
     # byte-identical saved view and untouched Witness.
-    "atlas-live": (4, 0, "4-0-4-1-true-true-true"),
-    "atlas-tail": (4, 4, "3-3-true"),
+    "atlas-live": (5, 0, "5-0-5-1-true-true-true"),
+    "atlas-tail": (5, 5, "4-4-true"),
     # Refusal and preservation of both the damaged log and last good view.
-    "atlas-payload": (4, 2, "true-true-true"),
-    "atlas-extra": (4, 1, "true-true-true"),
-    "atlas-crlf": (4, 1, "true-true-true"),
+    "atlas-payload": (5, 2, "true-true-true"),
+    "atlas-extra": (5, 1, "true-true-true"),
+    "atlas-crlf": (5, 1, "true-true-true"),
 }, seed="crates/services/hosted-plane/tests/hst02.rs#" + EMPTY_VIEW, embedding="Hosted")
 ATLAS_CUT = Probe("hosted-plane-test", "sta01_hosted_mmr", "fos_im684_atlas_rebuild_uses_only_the_verified_mmr_cut", {
     "atlas-cut": (2, 0, "1-2-2"),

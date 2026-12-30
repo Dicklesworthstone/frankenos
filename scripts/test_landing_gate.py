@@ -335,9 +335,9 @@ class Landing(unittest.TestCase):
             "atlas-cut 2 0 1-2-2", "atlas-unsettled 2 2 true-true", "atlas-short 2 2 true-true",
         ]})
         live = block("hst02", {g1.EMPTY_VIEW: [
-            "atlas-live 4 0 4-0-4-1-true-true-true", "atlas-tail 4 4 3-3-true",
-            "atlas-payload 4 2 true-true-true", "atlas-extra 4 1 true-true-true",
-            "atlas-crlf 4 1 true-true-true",
+            "atlas-live 5 0 5-0-5-1-true-true-true", "atlas-tail 5 5 4-4-true",
+            "atlas-payload 5 2 true-true-true", "atlas-extra 5 1 true-true-true",
+            "atlas-crlf 5 1 true-true-true",
         ]})
         passed = dict.fromkeys(("fos-nucleus-region-test", "hosted-plane-test", "sta01_mmr",
                                 "nuc02_e2e", "sta01_hosted_mmr", "hst02"), gate.PASS)
@@ -354,8 +354,8 @@ class Landing(unittest.TestCase):
         self.assertEqual(judge(region, live), (gate.MISSING, gate.MISSING))
         self.assertEqual(judge(region, cuts), (gate.PASS, gate.MISSING))
         self.assertEqual(judge(region, cuts + live), (gate.PASS, gate.PASS))
-        self.assertEqual(judge(region, live.replace("atlas-extra 4 1 true-true-true",
-                                                   "atlas-extra 4 1 true-true-false")),
+        self.assertEqual(judge(region, live.replace("atlas-extra 5 1 true-true-true",
+                                                   "atlas-extra 5 1 true-true-false")),
                          (gate.MISSING, gate.FAIL))
         self.assertEqual(judge(region.replace("110,115", "110,110"), cuts + live), (gate.FAIL, gate.FAIL))
         self.assertEqual(judge(region.replace("4-4-0", "4-3-0"), cuts + live), (gate.FAIL, gate.PASS))
@@ -676,28 +676,28 @@ class Landing(unittest.TestCase):
         self.assertEqual((live.fixture, live.embedding), ("hst02", "Hosted"))
         self.assertEqual(live.seed, "crates/services/hosted-plane/tests/hst02.rs#" + live.case)
         observed_view = {
-            "atlas-live": (4, 0, "4-0-4-1-true-true-true"),
-            "atlas-tail": (4, 4, "3-3-true"),
-            "atlas-payload": (4, 2, "true-true-true"),
-            "atlas-extra": (4, 1, "true-true-true"),
-            "atlas-crlf": (4, 1, "true-true-true"),
+            "atlas-live": (5, 0, "5-0-5-1-true-true-true"),
+            "atlas-tail": (5, 5, "4-4-true"),
+            "atlas-payload": (5, 2, "true-true-true"),
+            "atlas-extra": (5, 1, "true-true-true"),
+            "atlas-crlf": (5, 1, "true-true-true"),
         }
         self.assertEqual(replay(live, observed_view), gate.PASS)
         for name in observed_view:
             partial = {k: v for k, v in observed_view.items() if k != name}
             self.assertEqual(replay(live, partial), gate.MISSING)
         for name, wrong in (
-            ("atlas-live", (4, 0, "4-1-4-1-true-true-true")),
-            ("atlas-live", (4, 0, "4-0-4-1-true-false-true")),
-            ("atlas-tail", (4, 4, "3-4-true")),
-            ("atlas-payload", (4, 1, "true-true-true")),
-            ("atlas-payload", (4, 2, "false-true-true")),
-            ("atlas-extra", (4, 1, "true-false-true")),
-            ("atlas-crlf", (4, 1, "true-true-false")),
+            ("atlas-live", (5, 0, "5-1-5-1-true-true-true")),
+            ("atlas-live", (5, 0, "5-0-5-1-true-false-true")),
+            ("atlas-tail", (5, 5, "4-5-true")),
+            ("atlas-payload", (5, 1, "true-true-true")),
+            ("atlas-payload", (5, 2, "false-true-true")),
+            ("atlas-extra", (5, 1, "true-false-true")),
+            ("atlas-crlf", (5, 1, "true-true-false")),
         ):
             with self.subTest(name=name, wrong=wrong):
                 self.assertEqual(replay(live, observed_view | {name: wrong}), gate.FAIL)
-        self.assertEqual(replay(live, {"atlas-extra": (4, 1, "true-true-false")}), gate.FAIL)
+        self.assertEqual(replay(live, {"atlas-extra": (5, 1, "true-true-false")}), gate.FAIL)
 
         lanes = {"lanes-Whole": (152, 0, "33"), "lanes-Shared": (152, 0, "35")}
         self.assertEqual(replay(campaigns, lanes), gate.PASS)
