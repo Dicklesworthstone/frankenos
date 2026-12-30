@@ -23,6 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -288,8 +289,10 @@ _RUST_IGNORE_ATTR_RE = re.compile(
     r"^#\[\s*(?:(?:core|std)::prelude::(?:v1|rust_2015|rust_2018|rust_2021|rust_2024)::)?ignore\b"
 )
 _RUST_CFG_IGNORE_RE = re.compile(r"^#\[\s*cfg_attr\s*\([^]]*\bignore\b")
+_RUST_CFG_ATTR_CFG_RE = re.compile(r"^#\[\s*cfg_attr\s*\([^]]*,\s*cfg\s*\(", re.DOTALL)
 _RUST_CFG_ATTR_RE = re.compile(r"^#\[\s*cfg\s*\((.*)\)\s*\]$", re.DOTALL)
 _RUST_CFG_TEST_ONLY_RE = re.compile(r"^\s*(?:test|all\s*\(\s*test\s*\))\s*$")
+_RUST_MACRO_RULES_OPEN_RE = re.compile(r"\bmacro_rules!\s*[A-Za-z_][A-Za-z0-9_]*\s*([(\[{])")
 _RUST_MACRO_RULES_BEFORE_BRACE_RE = re.compile(r"\bmacro_rules!\s*[A-Za-z_][A-Za-z0-9_]*\s*$")
 
 
@@ -322,12 +325,45 @@ def _extract_preceding_attrs(cleaned_src: str, pos: int) -> list[str]:
 
 
 def _attr_disables_item(attr: str, *, allow_cfg_test: bool) -> bool:
+    if _RUST_CFG_ATTR_CFG_RE.match(attr):
+        return True
     m = _RUST_CFG_ATTR_RE.match(attr)
     if not m:
         return False
     if allow_cfg_test and _RUST_CFG_TEST_ONLY_RE.match(m.group(1)):
         return False
     return True
+
+
+def _python_has_live_symbol(source: str, sym: str) -> bool:
+    """Return True iff `sym` appears in active Python code (never comments or standalone docstrings)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    docstring_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                docstring_nodes.add(id(node.body[0].value))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == sym:
+            return True
+        if isinstance(node, ast.Name) and node.id == sym:
+            return True
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstring_nodes
+            and sym in node.value
+        ):
+            return True
+    return False
 
 
 def _brace_depths(cleaned_src: str) -> list[int]:
@@ -344,44 +380,85 @@ def _brace_depths(cleaned_src: str) -> list[int]:
 
 
 def _mask_inactive_blocks(cleaned_src: str, *, allow_cfg_test: bool) -> str:
-    """Replace contents of `macro_rules!` and disabled `#[cfg(...)]` brace blocks with spaces."""
+    """Replace contents of `macro_rules!` (any delimiter) and disabled `#[cfg(...)]` brace blocks with spaces."""
     out = list(cleaned_src)
     n = len(cleaned_src)
+    # Pass 1: mask all `macro_rules! name (...)`, `[...]`, and `{...}` bodies regardless of delimiter.
+    closers = {"(": ")", "[": "]", "{": "}"}
+    for m in _RUST_MACRO_RULES_OPEN_RE.finditer(cleaned_src):
+        open_ch = m.group(1)
+        close_ch = closers[open_ch]
+        open_idx = m.end() - 1
+        depth = 1
+        j = open_idx + 1
+        while j < n and depth > 0:
+            ch = cleaned_src[j]
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+            if depth > 0 and out[j] != "\n":
+                out[j] = " "
+            j += 1
+
+    # Pass 2: mask `{ ... }` bodies guarded by disabled `#[cfg(...)]` / `#[cfg_attr(..., cfg(...))]`
+    # outer attributes, skipping any preceding inner attributes (`#![...]`) which lack trailing `;`.
+    masked = "".join(out)
     i = 0
     while i < n:
-        if cleaned_src[i] != "{":
+        if masked[i] != "{":
             i += 1
             continue
-        # Check if this `{` belongs to `macro_rules! name { ... }` or a disabled item/mod header.
         hdr_start = i
-        while hdr_start > 0 and cleaned_src[hdr_start - 1] not in ";{}":
+        while hdr_start > 0 and masked[hdr_start - 1] not in ";{}":
             hdr_start -= 1
-        header = cleaned_src[hdr_start:i]
+        header = masked[hdr_start:i]
         is_macro = bool(_RUST_MACRO_RULES_BEFORE_BRACE_RE.search(header))
         item_start = hdr_start
-        while item_start < i and cleaned_src[item_start].isspace():
+        while item_start < i and masked[item_start].isspace():
             item_start += 1
-        # Collect leading `#[...]` attributes at the start of this item header.
+        # Collect outer `#[...]` attributes while skipping leading inner `#![...]` attributes.
         header_attrs: list[str] = []
         p = item_start
-        while p < i and cleaned_src[p : p + 2] == "#[":
-            d = 0
-            q = p + 1
-            while q < i:
-                if cleaned_src[q] == "[":
-                    d += 1
-                elif cleaned_src[q] == "]":
-                    d -= 1
-                    if d == 0:
-                        q += 1
-                        break
-                q += 1
-            if d != 0:
-                break
-            header_attrs.append(cleaned_src[p:q])
-            p = q
-            while p < i and cleaned_src[p].isspace():
-                p += 1
+        while p < i:
+            if masked[p : p + 3] == "#![":
+                d = 0
+                q = p + 2
+                while q < i:
+                    if masked[q] == "[":
+                        d += 1
+                    elif masked[q] == "]":
+                        d -= 1
+                        if d == 0:
+                            q += 1
+                            break
+                    q += 1
+                if d != 0:
+                    break
+                p = q
+                while p < i and masked[p].isspace():
+                    p += 1
+                continue
+            if masked[p : p + 2] == "#[":
+                d = 0
+                q = p + 1
+                while q < i:
+                    if masked[q] == "[":
+                        d += 1
+                    elif masked[q] == "]":
+                        d -= 1
+                        if d == 0:
+                            q += 1
+                            break
+                    q += 1
+                if d != 0:
+                    break
+                header_attrs.append(masked[p:q])
+                p = q
+                while p < i and masked[p].isspace():
+                    p += 1
+                continue
+            break
         is_disabled = is_macro or any(
             _attr_disables_item(a, allow_cfg_test=allow_cfg_test) for a in header_attrs
         )
@@ -391,9 +468,9 @@ def _mask_inactive_blocks(cleaned_src: str, *, allow_cfg_test: bool) -> str:
         depth = 1
         j = i + 1
         while j < n and depth > 0:
-            if cleaned_src[j] == "{":
+            if masked[j] == "{":
                 depth += 1
-            elif cleaned_src[j] == "}":
+            elif masked[j] == "}":
                 depth -= 1
             if depth > 0 and out[j] != "\n":
                 out[j] = " "
@@ -691,6 +768,8 @@ def evaluate_invariants(
         if spec_tpl.local_file(root, sv_file):
             if sv_path.endswith(".rs"):
                 sv_ok = count_live_checks(root, ((sv_path, sv_sym),)) >= 1
+            elif sv_path.endswith(".py"):
+                sv_ok = _python_has_live_symbol(sv_file.read_text("utf-8"), sv_sym)
             else:
                 sv_ok = sv_sym in sv_file.read_text("utf-8")
         if not sv_ok:
@@ -1629,6 +1708,36 @@ class G0InvariantsEvidenceTests(unittest.TestCase):
             self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-09"]))
             lab_lib.write_text("#[cfg(any())]\npub fn replay() {}\n", "utf-8")
             self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-09"]))
+            # Inner `#![forbid(unsafe_code)]` before disabled `#[cfg(any())]` block, `macro_rules!`
+            # with `(...)`/`[...]` delimiters, and `#[cfg_attr(..., cfg(...))]` must all be masked.
+            oracle_rs.write_text(
+                "#![forbid(unsafe_code)]\n#[cfg(any())]\npub enum Fault { Budget }\n",
+                "utf-8",
+            )
+            self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-07"]))
+            lab_lib.write_text("macro_rules! fake ( () => { pub fn replay() {} }; );\n", "utf-8")
+            self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-09"]))
+            lab_lib.write_text("#[cfg_attr(all(), cfg(any()))]\npub fn replay() {}\n", "utf-8")
+            self.assertFalse(checker_symbol_exists(box_enum, G0_INVARIANTS["FOS-INV-09"]))
+            tfile.write_text(
+                "#![forbid(unsafe_code)]\n#[cfg(any())]\nmod dead {\n"
+                "    #[test]\n    fn fos_vfw_live_census_and_foreign_reference_survival() {}\n}\n",
+                "utf-8",
+            )
+            self.assertEqual(count_live_checks(box_ign, G0_INVARIANTS["FOS-INV-05"]["checks"]), 1)
+            tfile.write_text(
+                "macro_rules! fake [ () => { #[test] fn fos_vfw_live_census_and_foreign_reference_survival() {} }; ];\n",
+                "utf-8",
+            )
+            self.assertEqual(count_live_checks(box_ign, G0_INVARIANTS["FOS-INV-05"]["checks"]), 1)
+            # Comment-only or docstring-only Python seeded_violation must fail closed.
+            box_py = Path(tmp) / "py_comment_sv"
+            _copy_invariants_sandbox(ROOT, box_py)
+            (box_py / "scripts/test_gov02_e2e.py").write_text(
+                '"""fn3-missing-ledger-site"""\n# fn3-missing-ledger-site\nCASES = {}\n',
+                "utf-8",
+            )
+            self.assertEqual(evaluate_invariants(box_py)["rows"]["FOS-INV-01"]["reason"], "MissingSeededViolation")
 
             # 4c2. Rust 2024 prelude #[core::prelude::rust_2024::ignore] & #[cfg(any())] mod block
             #      must drop live check counts.

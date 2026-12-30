@@ -41,6 +41,11 @@ import unittest
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import test_spec_template as _spec_tpl  # noqa: E402
+
 CRATE_DIR = ROOT / "crates" / "drivers" / "fos-drv-virtio"
 
 FROZEN_DRV04_TESTS: tuple[str, ...] = (
@@ -162,15 +167,16 @@ def git_tree_short() -> str:
 
 
 def _strip_rust_comments(text: str) -> str:
-    without_block = _BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
-    return "\n".join(line.split("//", 1)[0] for line in without_block.splitlines())
+    return _spec_tpl.strip_rust_comments_and_strings(text)
 
 
 def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
     errors: list[str] = []
     src_dir = crate_dir / "src"
+    if src_dir.is_symlink():
+        return [f"symlinked {src_dir}"]
     lib_rs = src_dir / "lib.rs"
-    if not lib_rs.is_file():
+    if lib_rs.is_symlink() or not lib_rs.is_file():
         return [f"missing {lib_rs}"]
     lib_clean_lines = [line.strip() for line in _strip_rust_comments(lib_rs.read_text(encoding="utf-8")).splitlines()]
     if "#![no_std]" not in lib_clean_lines:
@@ -179,6 +185,9 @@ def check_unsafe_hygiene(crate_dir: Path) -> list[str]:
         errors.append("src/lib.rs missing active #![forbid(unsafe_code)]")
     for rs in sorted(src_dir.rglob("*.rs")):
         rel = rs.relative_to(crate_dir).as_posix()
+        if rs.is_symlink():
+            errors.append(f"{rel}: symlink not permitted")
+            continue
         clean = _strip_rust_comments(rs.read_text(encoding="utf-8"))
         for lineno, line in enumerate(clean.splitlines(), start=1):
             code = line.strip()
@@ -648,6 +657,12 @@ class TestDrv04Harness(unittest.TestCase):
             sub.mkdir()
             (sub / "evil.rs").write_text("#![allow(unsafe_code)]\n", encoding="utf-8")
             self.assertTrue(check_unsafe_hygiene(crate))
+            (sub / "evil.rs").write_text('pub fn s() { let _ = "http://"; unsafe {} }\n', encoding="utf-8")
+            self.assertTrue(check_unsafe_hygiene(crate))
+            (sub / "evil.rs").write_text('pub fn s2() { let _ = "/*"; unsafe {} let _ = "*/"; }\n', encoding="utf-8")
+            self.assertTrue(check_unsafe_hygiene(crate))
+            (sub / "evil.rs").write_text('pub fn ok() { let _ = "unsafe"; /* a /* b */ unsafe {} */ }\n', encoding="utf-8")
+            self.assertEqual(check_unsafe_hygiene(crate), [])
 
 
 def run_self_test() -> int:
