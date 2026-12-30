@@ -37,6 +37,11 @@ pub trait Dma {
         self.read(addr, &mut b)?;
         Ok(u16::from_le_bytes(b))
     }
+    /// Full StoreLoad (Dekker) barrier ordered between driver flag/index stores
+    /// and subsequent device flag/index reads (virtio 1.2 §§2.7.7–2.7.8).
+    /// Sequential lab/mock implementations may leave this as a no-op; native
+    /// shared-memory implementations must issue a full memory barrier.
+    fn fence(&self) {}
 }
 
 /// One descriptor: a device address range, device-writable or not.
@@ -206,9 +211,13 @@ impl SplitRing {
     /// Update `avail.flags` (`AVAIL_F_NO_INTERRUPT` cleared when `enabled` is true,
     /// set when false) so callers can switch between polled and interrupt-driven modes.
     pub fn set_interrupts(&mut self, dma: &mut impl Dma, enabled: bool) -> Result<(), RingError> {
+        if self.stopped.is_some() {
+            return Err(RingError::Memory);
+        }
         let flags = if enabled { 0 } else { AVAIL_F_NO_INTERRUPT };
         dma.write(self.layout.avail, &flags.to_le_bytes())
             .map_err(|MemError| RingError::Memory)?;
+        dma.fence();
         self.avail_flags = flags;
         Ok(())
     }
@@ -414,6 +423,7 @@ impl SplitRing {
     /// Whether the device asked to be notified (`used.flags`). A read
     /// failure answers yes: a spurious notification is harmless.
     pub fn needs_kick(&self, dma: &impl Dma) -> bool {
+        dma.fence();
         let mut flags = [0u8; 2];
         dma.read(self.layout.used, &mut flags).is_err()
             || u16::from_le_bytes(flags) & USED_F_NO_NOTIFY == 0

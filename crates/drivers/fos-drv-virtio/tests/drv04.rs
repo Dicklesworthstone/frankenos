@@ -777,7 +777,99 @@ fn drv04_refusals_change_nothing() {
         Nic::new(zero_pairs, HEADER, 2, 2).err(),
         Some(NetError::Config)
     );
+    let mut mq_zero = NicInfo::new(
+        F_VERSION_1 | NET_F_CTRL_VQ | NET_F_MQ | NET_F_STATUS | NET_F_MTU,
+        &cfg,
+    )
+    .unwrap();
+    mq_zero.max_pairs = 0;
+    assert_eq!(mq_zero.control_queue(), None);
     assert_eq!(Nic::new(info, HEADER, 2, 2).err(), Some(NetError::Config));
+
+    // Console::post must preserve sticky Stopped precedence even when buffer overlaps a live TX.
+    {
+        use fos_drv_virtio::console::{Console, StreamAnomaly, StreamError};
+        let mut con = Console::new(F_VERSION_1, &[], 2, 2).unwrap();
+        let mut cq = Q {
+            limit: 4,
+            ..Q::default()
+        };
+        let buf = Data {
+            buffer: FRAMES,
+            offset: 0,
+            len: 64,
+        };
+        con.write(&mut cq, buf).unwrap();
+        assert_eq!(
+            con.complete_tx(Completion {
+                token: Token(999),
+                written: 0,
+            }),
+            Err(StreamError::Stopped(StreamAnomaly::UnknownToken(Token(
+                999
+            ))))
+        );
+        assert_eq!(
+            con.post(&mut cq, buf),
+            Err(StreamError::Stopped(StreamAnomaly::UnknownToken(Token(
+                999
+            ))))
+        );
+    }
+
+    // SplitRing Dekker fence + set_interrupts refusal when ring is stopped.
+    {
+        use core::cell::Cell;
+        use fos_drv_virtio::ring::{Dma, Layout, RingAnomaly, RingError, SplitRing};
+        struct FenceDma {
+            mem: [u8; 4096],
+            fences: Cell<usize>,
+        }
+        impl Dma for FenceDma {
+            fn write(&mut self, addr: u64, bytes: &[u8]) -> Result<(), MemError> {
+                let start = addr as usize;
+                self.mem
+                    .get_mut(start..start + bytes.len())
+                    .ok_or(MemError)?
+                    .copy_from_slice(bytes);
+                Ok(())
+            }
+            fn read(&self, addr: u64, out: &mut [u8]) -> Result<(), MemError> {
+                let start = addr as usize;
+                out.copy_from_slice(self.mem.get(start..start + out.len()).ok_or(MemError)?);
+                Ok(())
+            }
+            fn fence(&self) {
+                self.fences.set(self.fences.get() + 1);
+            }
+        }
+        let mut dma = FenceDma {
+            mem: [0; 4096],
+            fences: Cell::new(0),
+        };
+        let layout = Layout {
+            size: 4,
+            desc: 0x100,
+            avail: 0x200,
+            used: 0x300,
+        };
+        let mut ring = SplitRing::new(&mut dma, layout).unwrap();
+        assert_eq!(dma.fences.get(), 0);
+        let _ = ring.needs_kick(&dma);
+        assert_eq!(dma.fences.get(), 1);
+        ring.set_interrupts(&mut dma, false).unwrap();
+        assert_eq!(dma.fences.get(), 2);
+        // Trigger an IndexJump anomaly so the ring becomes stopped.
+        dma.write(layout.used + 2, &1u16.to_le_bytes()).unwrap();
+        assert_eq!(
+            ring.reap(&dma),
+            Err(RingAnomaly::IndexJump {
+                advanced: 1,
+                in_flight: 0,
+            })
+        );
+        assert_eq!(ring.set_interrupts(&mut dma, true), Err(RingError::Memory));
+    }
     // A queue returning a duplicate live token must quarantine Nic while keeping census intact.
     struct DupQueue;
     impl Queue for DupQueue {

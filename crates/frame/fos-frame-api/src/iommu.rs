@@ -723,7 +723,6 @@ struct DmaMappingSlot {
     len: u64,
     grant_rights: DmaRights,
     direction: DmaDirection,
-    needs_bounce: bool,
     state: MappingState,
 }
 
@@ -915,43 +914,54 @@ impl IommuController {
         dmar: &Dmar,
         firmware_trust_domain: u16,
     ) -> Result<usize, IommuError> {
-        let mut added = 0usize;
-        for rmrr in dmar.rmrrs() {
-            let len = rmrr
-                .limit
-                .checked_sub(rmrr.base)
-                .and_then(|d| d.checked_add(1))
-                .ok_or(IommuError::InvalidReservedWindow)?;
-            let scopes = dmar.scopes_of(rmrr.scope_start, rmrr.scope_count);
-            for scope in scopes {
-                let dev_id = match scope.scope_type {
-                    DmarScopeType::PciEndpoint => {
-                        let [(dev, func)] = *scope.path() else {
+        let saved_count = self.reserved_count;
+        let res = (|| -> Result<usize, IommuError> {
+            let mut added = 0usize;
+            for rmrr in dmar.rmrrs() {
+                let len = rmrr
+                    .limit
+                    .checked_sub(rmrr.base)
+                    .and_then(|d| d.checked_add(1))
+                    .ok_or(IommuError::InvalidReservedWindow)?;
+                let scopes = dmar.scopes_of(rmrr.scope_start, rmrr.scope_count);
+                if scopes.is_empty() {
+                    return Err(IommuError::InvalidReservedWindow);
+                }
+                for scope in scopes {
+                    let dev_id = match scope.scope_type {
+                        DmarScopeType::PciEndpoint => {
+                            let [(dev, func)] = *scope.path() else {
+                                return Err(IommuError::InvalidReservedWindow);
+                            };
+                            DeviceId::from_bdf(scope.start_bus, dev, func)
+                        }
+                        DmarScopeType::PciSubHierarchy => {
                             return Err(IommuError::InvalidReservedWindow);
-                        };
-                        DeviceId::from_bdf(scope.start_bus, dev, func)
-                    }
-                    DmarScopeType::PciSubHierarchy => {
-                        return Err(IommuError::InvalidReservedWindow);
-                    }
-                    _ => continue,
-                };
-                self.add_reserved_window(ReservedWindow {
-                    segment: rmrr.segment,
-                    base: rmrr.base,
-                    len,
-                    kind: ReservedWindowKind::DmarRmrr,
-                    scope: ReservedWindowScope::SingleDevice(dev_id),
-                    unity_mapped: true,
-                    readable: true,
-                    writable: true,
-                    exclusion_range: false,
-                    firmware_trust_domain,
-                })?;
-                added += 1;
+                        }
+                        _ => return Err(IommuError::InvalidReservedWindow),
+                    };
+                    self.add_reserved_window(ReservedWindow {
+                        segment: rmrr.segment,
+                        base: rmrr.base,
+                        len,
+                        kind: ReservedWindowKind::DmarRmrr,
+                        scope: ReservedWindowScope::SingleDevice(dev_id),
+                        unity_mapped: true,
+                        readable: true,
+                        writable: true,
+                        exclusion_range: false,
+                        firmware_trust_domain,
+                    })?;
+                    added += 1;
+                }
             }
+            Ok(added)
+        })();
+        if res.is_err() {
+            self.reserved_count = saved_count;
+            self.recompute_isolation_groups();
         }
-        Ok(added)
+        res
     }
 
     /// Ingest every IVMD entry from a validated AMD-Vi `Ivrs` table (`fos-jkt9`).
@@ -961,33 +971,41 @@ impl IommuController {
         segment: u16,
         firmware_trust_domain: u16,
     ) -> Result<usize, IommuError> {
-        let mut added = 0usize;
-        for ivmd in ivrs.ivmds() {
-            let scope = match ivmd.scope {
-                IvmdScope::AllPeripherals => ReservedWindowScope::AllPeripherals,
-                IvmdScope::SingleDevice => {
-                    ReservedWindowScope::SingleDevice(DeviceId(ivmd.device_id))
-                }
-                IvmdScope::DeviceRange => ReservedWindowScope::DeviceRange {
-                    start: DeviceId(ivmd.device_id),
-                    end: DeviceId(ivmd.aux_data),
-                },
-            };
-            self.add_reserved_window(ReservedWindow {
-                segment,
-                base: ivmd.start_addr,
-                len: ivmd.mem_length,
-                kind: ReservedWindowKind::IvrsIvmd,
-                scope,
-                unity_mapped: ivmd.unity_mapped,
-                readable: ivmd.readable,
-                writable: ivmd.writable,
-                exclusion_range: ivmd.exclusion_range,
-                firmware_trust_domain,
-            })?;
-            added += 1;
+        let saved_count = self.reserved_count;
+        let res = (|| -> Result<usize, IommuError> {
+            let mut added = 0usize;
+            for ivmd in ivrs.ivmds() {
+                let scope = match ivmd.scope {
+                    IvmdScope::AllPeripherals => ReservedWindowScope::AllPeripherals,
+                    IvmdScope::SingleDevice => {
+                        ReservedWindowScope::SingleDevice(DeviceId(ivmd.device_id))
+                    }
+                    IvmdScope::DeviceRange => ReservedWindowScope::DeviceRange {
+                        start: DeviceId(ivmd.device_id),
+                        end: DeviceId(ivmd.aux_data),
+                    },
+                };
+                self.add_reserved_window(ReservedWindow {
+                    segment,
+                    base: ivmd.start_addr,
+                    len: ivmd.mem_length,
+                    kind: ReservedWindowKind::IvrsIvmd,
+                    scope,
+                    unity_mapped: ivmd.unity_mapped,
+                    readable: ivmd.readable,
+                    writable: ivmd.writable,
+                    exclusion_range: ivmd.exclusion_range,
+                    firmware_trust_domain,
+                })?;
+                added += 1;
+            }
+            Ok(added)
+        })();
+        if res.is_err() {
+            self.reserved_count = saved_count;
+            self.recompute_isolation_groups();
         }
-        Ok(added)
+        res
     }
 
     /// Returns true if any firmware reserved window excludes `[paddr, paddr + len)` from the frame allocator.
@@ -1335,18 +1353,35 @@ impl IommuController {
             if m.domain_id == domain_id && iova < m.iova + m.len && m.iova < iova + len {
                 return Err(IommuError::OverlappingIova);
             }
-            if !bounce_storage && !m.needs_bounce {
-                let existing_writable = matches!(
-                    m.direction,
-                    DmaDirection::FromDevice | DmaDirection::Bidirectional
-                );
-                if new_writable || existing_writable {
-                    let old_cl_start = m.paddr & !(DMA_CACHE_LINE_BYTES - 1);
-                    let old_cl_end = (m.paddr + m.len).saturating_add(DMA_CACHE_LINE_BYTES - 1)
-                        & !(DMA_CACHE_LINE_BYTES - 1);
-                    if new_cl_start < old_cl_end && old_cl_start < new_cl_end {
-                        return Err(IommuError::SharedCacheLine);
+            if paddr < m.paddr + m.len && m.paddr < paddr + len {
+                match m.state {
+                    MappingState::Quarantined => return Err(IommuError::DomainQuarantined),
+                    MappingState::PendingInvalidation {
+                        iommu_invalidated,
+                        device_atc_invalidated,
+                        ..
+                    } => {
+                        if !iommu_invalidated {
+                            return Err(IommuError::PendingIommuInvalidation);
+                        }
+                        if !device_atc_invalidated {
+                            return Err(IommuError::PendingDeviceInvalidation);
+                        }
+                        return Err(IommuError::PendingPlatformDrain);
                     }
+                    MappingState::Active | MappingState::Retired => {}
+                }
+            }
+            let existing_writable = matches!(
+                m.direction,
+                DmaDirection::FromDevice | DmaDirection::Bidirectional
+            );
+            if new_writable || existing_writable {
+                let old_cl_start = m.paddr & !(DMA_CACHE_LINE_BYTES - 1);
+                let old_cl_end = (m.paddr + m.len).saturating_add(DMA_CACHE_LINE_BYTES - 1)
+                    & !(DMA_CACHE_LINE_BYTES - 1);
+                if new_cl_start < old_cl_end && old_cl_start < new_cl_end {
+                    return Err(IommuError::SharedCacheLine);
                 }
             }
         }
@@ -1376,7 +1411,6 @@ impl IommuController {
             len,
             grant_rights,
             direction,
-            needs_bounce: bounce_storage,
             state: MappingState::Active,
         });
         if let Some(d) = self.find_domain_mut(domain_id) {
@@ -2384,17 +2418,18 @@ mod audit_tests {
         );
 
         // FromDevice allows device writes, MUST refuse device reads even with ReadWrite grant.
-        ctrl.map_dma(
-            dom_a,
-            0x1001_0000,
-            0x8001_0000,
-            4096,
-            DmaRights::ReadWrite,
-            DmaDirection::FromDevice,
-            Granule::Page4K,
-            false,
-        )
-        .unwrap();
+        let reg_w = ctrl
+            .map_dma(
+                dom_a,
+                0x1001_0000,
+                0x8001_0000,
+                4096,
+                DmaRights::ReadWrite,
+                DmaDirection::FromDevice,
+                Granule::Page4K,
+                false,
+            )
+            .unwrap();
         assert_eq!(
             ctrl.simulate_device_dma(dev_a, 0x1001_0000, 64, true),
             Ok(0x8001_0000)
@@ -2402,6 +2437,74 @@ mod audit_tests {
         assert_eq!(
             ctrl.simulate_device_dma(dev_a, 0x1001_0000, 64, false),
             Err(IommuError::DmaFault(DmaFaultKind::ReadPermissionDenied))
+        );
+
+        // Passing `bounce_storage = true` MUST NOT bypass writable cache-line aliasing checks.
+        assert_eq!(
+            ctrl.map_dma(
+                dom_b,
+                0x2001_0000,
+                0x8001_0000,
+                4096,
+                DmaRights::ReadOnly,
+                DmaDirection::ToDevice,
+                Granule::Page4K,
+                true,
+            ),
+            Err(IommuError::SharedCacheLine)
+        );
+
+        // Remapping a frame while unmap invalidation is still pending MUST fail closed.
+        let tok_w = ctrl.begin_unmap_dma(&reg_w).unwrap();
+        assert_eq!(
+            ctrl.map_dma(
+                dom_b,
+                0x2001_0000,
+                0x8001_0000,
+                4096,
+                DmaRights::ReadOnly,
+                DmaDirection::ToDevice,
+                Granule::Page4K,
+                false,
+            ),
+            Err(IommuError::PendingIommuInvalidation)
+        );
+        ctrl.complete_iommu_invalidation(&tok_w, true).unwrap();
+        assert_eq!(
+            ctrl.map_dma(
+                dom_b,
+                0x2001_0000,
+                0x8001_0000,
+                4096,
+                DmaRights::ReadOnly,
+                DmaDirection::ToDevice,
+                Granule::Page4K,
+                false,
+            ),
+            Err(IommuError::PendingPlatformDrain)
+        );
+        ctrl.complete_platform_drain(&tok_w, true).unwrap();
+        assert_eq!(ctrl.retire_dma_frame(tok_w), Ok(0x8001_0000));
+
+        // After topology quarantine, a new domain MUST NOT remap a quarantined physical frame.
+        let tgen2 = ctrl.notify_topology_change();
+        let dev_c = DeviceId::from_bdf(0, 4, 0);
+        ctrl.register_device(test_dev(dev_c, 1)).unwrap();
+        let dom_c = ctrl
+            .admit_group(PrincipalId(3), &[dev_c], tgen2, false)
+            .unwrap();
+        assert_eq!(
+            ctrl.map_dma(
+                dom_c,
+                0x3000_0000,
+                0x8000_0000,
+                4096,
+                DmaRights::ReadOnly,
+                DmaDirection::ToDevice,
+                Granule::Page4K,
+                false,
+            ),
+            Err(IommuError::DomainQuarantined)
         );
     }
 
@@ -2483,5 +2586,52 @@ mod audit_tests {
             ctrl.ingest_dmar_rmrrs(&dmar_sub, 1),
             Err(IommuError::InvalidReservedWindow)
         );
+
+        // Non-PCI / unknown scope types (e.g. IOAPIC=3) must fail closed rather than skip.
+        let (raw_ioapic, len_ioapic) = build_dmar(3, &[(0x1C, 0)]);
+        let dmar_ioapic = parse_dmar(&raw_ioapic[..len_ioapic]).unwrap();
+        assert_eq!(
+            ctrl.ingest_dmar_rmrrs(&dmar_ioapic, 1),
+            Err(IommuError::InvalidReservedWindow)
+        );
+
+        // Failed multi-RMRR ingestion MUST roll back earlier windows atomically.
+        let mut multi = [0u8; 192];
+        let drhd_len = 16;
+        let rmrr1_len = 32; // valid 1-hop PCI endpoint scope (len 8)
+        let rmrr2_len = 32; // invalid sub-hierarchy scope (type 2, len 8)
+        let total = 48 + drhd_len + rmrr1_len + rmrr2_len;
+        multi[0..4].copy_from_slice(b"DMAR");
+        multi[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        multi[8] = 1;
+        multi[36] = 47;
+        multi[48..50].copy_from_slice(&0u16.to_le_bytes());
+        multi[50..52].copy_from_slice(&(drhd_len as u16).to_le_bytes());
+        multi[52] = 1;
+        multi[56..64].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        let r1 = 48 + drhd_len;
+        multi[r1..r1 + 2].copy_from_slice(&1u16.to_le_bytes());
+        multi[r1 + 2..r1 + 4].copy_from_slice(&(rmrr1_len as u16).to_le_bytes());
+        multi[r1 + 8..r1 + 16].copy_from_slice(&0x7E10_0000u64.to_le_bytes());
+        multi[r1 + 16..r1 + 24].copy_from_slice(&0x7E10_0FFFu64.to_le_bytes());
+        multi[r1 + 24] = 1;
+        multi[r1 + 25] = 8;
+        multi[r1 + 30] = 0x1D;
+        let r2 = r1 + rmrr1_len;
+        multi[r2..r2 + 2].copy_from_slice(&1u16.to_le_bytes());
+        multi[r2 + 2..r2 + 4].copy_from_slice(&(rmrr2_len as u16).to_le_bytes());
+        multi[r2 + 8..r2 + 16].copy_from_slice(&0x7E20_0000u64.to_le_bytes());
+        multi[r2 + 16..r2 + 24].copy_from_slice(&0x7E20_0FFFu64.to_le_bytes());
+        multi[r2 + 24] = 2;
+        multi[r2 + 25] = 8;
+        multi[r2 + 30] = 0x1E;
+        let sum: u8 = multi[..total].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        multi[9] = 0u8.wrapping_sub(sum);
+        let dmar_multi = parse_dmar(&multi[..total]).unwrap();
+        assert_eq!(
+            ctrl.ingest_dmar_rmrrs(&dmar_multi, 1),
+            Err(IommuError::InvalidReservedWindow)
+        );
+        assert!(!ctrl.is_allocator_excluded(0x7E10_0000, 4096));
     }
 }

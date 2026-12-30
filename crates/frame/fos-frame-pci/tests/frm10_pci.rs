@@ -3787,6 +3787,8 @@ enum NvmeFault {
     FatalOnEnable,
     EnableTimeout,
     BadCqeCid,
+    BadCqeSqid,
+    BadCqeSqhd,
     NonZeroCqeStatus,
     DropCompletion,
     ZeroNamespaces,
@@ -3954,6 +3956,16 @@ impl<'a> FakeNvme<'a> {
                 1u16,
             )
         };
+        let out_sqid = if self.fault == NvmeFault::BadCqeSqid {
+            sq_id ^ 1
+        } else {
+            sq_id
+        };
+        let out_sqhd = if self.fault == NvmeFault::BadCqeSqhd {
+            depth
+        } else {
+            sq_head
+        };
         let out_cid = if self.fault == NvmeFault::BadCqeCid {
             cid ^ 1
         } else {
@@ -3966,8 +3978,8 @@ impl<'a> FakeNvme<'a> {
         };
         let status_phase = (out_sc << 1) | (*phase & 1);
         let mut cqe = [0u8; 16];
-        cqe[8..10].copy_from_slice(&sq_head.to_le_bytes());
-        cqe[10..12].copy_from_slice(&sq_id.to_le_bytes());
+        cqe[8..10].copy_from_slice(&out_sqhd.to_le_bytes());
+        cqe[10..12].copy_from_slice(&out_sqid.to_le_bytes());
         cqe[12..14].copy_from_slice(&out_cid.to_le_bytes());
         cqe[14..16].copy_from_slice(&status_phase.to_le_bytes());
         let addr = cq_pa + u64::from(*tail) * 16;
@@ -5959,6 +5971,99 @@ fn verify_nvme_audit_regressions(ecam: Ecam, pages: [u64; fos_frame_pci::nvme::N
         assert_eq!(loan.close(), Ok(probe));
         let fs = probe.fs.expect("ext4 bgdt slack summary");
         assert_eq!(fs.error, Some("ext4_bounds"));
+    }
+
+    // 6. CQE SQID and SQHD validation must fail closed without accepting mismatched completions.
+    for (fault, want_err) in [
+        (NvmeFault::BadCqeSqid, "nvme_cqe_sqid"),
+        (NvmeFault::BadCqeSqhd, "nvme_cqe_sqhd"),
+    ] {
+        let (cell, nvme_fn, nc) = build_nvme(false);
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            pages,
+            9,
+            vec![0; 512],
+        );
+        sim.fault = fault;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, pages, sim).unwrap();
+        assert_eq!(probe_readonly_bounded(&mut loan, 32), Err(want_err));
+        assert_eq!(loan.close(), Err(want_err));
+    }
+
+    // 7. ext4 unsupported s_feature_incompat (e.g. RECOVER=0x4, INLINE_DATA=0x8000) must fail closed.
+    for bad_incompat in [0x0004u32, 0x8000u32] {
+        let (cell, nvme_fn, nc) = build_nvme(false);
+        let lx_first = 2048u64;
+        let lx_blocks = 1024u64;
+        let mut disk = make_gpt(
+            34,
+            4095,
+            4096,
+            &[(GPT_TYPE_LINUX_ROOT_X64, lx_first, lx_first + lx_blocks - 1)],
+        );
+        let mut sb = vec![0u8; 512];
+        sb[0..4].copy_from_slice(&64u32.to_le_bytes());
+        sb[4..8].copy_from_slice(&128u32.to_le_bytes());
+        sb[24..28].copy_from_slice(&2u32.to_le_bytes());
+        sb[32..36].copy_from_slice(&64u32.to_le_bytes());
+        sb[40..44].copy_from_slice(&32u32.to_le_bytes());
+        sb[56..58].copy_from_slice(&0xEF53u16.to_le_bytes());
+        sb[76..80].copy_from_slice(&1u32.to_le_bytes());
+        sb[88..90].copy_from_slice(&256u16.to_le_bytes());
+        sb[96..100].copy_from_slice(&(0x0002u32 | 0x0040 | bad_incompat).to_le_bytes());
+        disk.insert(lx_first + 2, sb);
+
+        let mut sim = FakeNvme::new(
+            ecam,
+            nvme_fn,
+            vec![],
+            NVME_BAR0,
+            &cell,
+            pages,
+            9,
+            disk[&0].clone(),
+        );
+        sim.disk = disk;
+        let mut loan = LentNvme::with_bridges(nc.claim, nc.bridges, pages, sim).unwrap();
+        let probe = probe_readonly(&mut loan).unwrap();
+        assert_eq!(loan.close(), Ok(probe));
+        let fs = probe.fs.expect("ext4 incompat summary");
+        assert_eq!(fs.error, Some("ext4_incompat"));
+    }
+
+    // 8. Vanished COMMAND register (u32::MAX) before write must refuse without writing garbage.
+    {
+        struct VanishingCmd {
+            writes: usize,
+        }
+        impl ConfigRead for VanishingCmd {
+            fn read32(&mut self, _f: Function, offset: u16) -> u32 {
+                match offset {
+                    0x00 => 0x1042_1AF4,
+                    0x04 => u32::MAX,
+                    0x0C => 0,
+                    _ => 0,
+                }
+            }
+        }
+        impl ConfigSpace for VanishingCmd {
+            fn write32(&mut self, _f: Function, _offset: u16, _value: u32) {
+                self.writes += 1;
+            }
+        }
+        let target = at(0, 7, 0);
+        let mut cfg = VanishingCmd { writes: 0 };
+        assert_eq!(
+            set_command(&mut cfg, target, COMMAND_MEMORY, true),
+            Err(PciError::Absent(target))
+        );
+        assert_eq!(size_bars(&mut cfg, target), Err(PciError::Absent(target)));
+        assert_eq!(cfg.writes, 0);
     }
 }
 

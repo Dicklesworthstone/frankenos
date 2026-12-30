@@ -94,8 +94,19 @@ const MAX_EXT4_SYMLINK_HOPS: usize = 2;
 
 const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_ROOT_INO: u32 = 2;
+const EXT4_FEATURE_INCOMPAT_FILETYPE: u32 = 0x0002;
+const EXT4_FEATURE_INCOMPAT_EXTENTS: u32 = 0x0040;
 const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
+const EXT4_FEATURE_INCOMPAT_FLEX_BG: u32 = 0x0200;
+const EXT4_FEATURE_INCOMPAT_CSUM_SEED: u32 = 0x2000;
+const EXT4_FEATURE_INCOMPAT_SUPPORTED: u32 = EXT4_FEATURE_INCOMPAT_FILETYPE
+    | EXT4_FEATURE_INCOMPAT_EXTENTS
+    | EXT4_FEATURE_INCOMPAT_64BIT
+    | EXT4_FEATURE_INCOMPAT_FLEX_BG
+    | EXT4_FEATURE_INCOMPAT_CSUM_SEED;
+const EXT4_ENCRYPT_FL: u32 = 0x0000_0800;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+const EXT4_INLINE_DATA_FL: u32 = 0x1000_0000;
 const EXT4_EXTENT_MAGIC: u16 = 0xF30A;
 const EXT4_S_IFMT: u16 = 0xF000;
 const EXT4_S_IFDIR: u16 = 0x4000;
@@ -301,10 +312,12 @@ impl QueuePair {
         for iter in 0..poll_limit {
             let status_phase = loan.load_u16_acquire(cqe_pa + 14).ok_or("nvme_dma_read")?;
             if (status_phase & 1) == self.phase {
-                let mut cid_bytes = [0u8; 2];
-                loan.page_read(cqe_pa + 12, &mut cid_bytes)
+                let mut dw2_cid = [0u8; 6];
+                loan.page_read(cqe_pa + 8, &mut dw2_cid)
                     .ok_or("nvme_dma_read")?;
-                let got_cid = u16::from_le_bytes(cid_bytes);
+                let sqhd = u16::from_le_bytes([dw2_cid[0], dw2_cid[1]]);
+                let sqid = u16::from_le_bytes([dw2_cid[2], dw2_cid[3]]);
+                let got_cid = u16::from_le_bytes([dw2_cid[4], dw2_cid[5]]);
 
                 self.cq_head += 1;
                 if self.cq_head == self.depth {
@@ -314,6 +327,12 @@ impl QueuePair {
                 loan.write(self.cq_doorbell(bar0, stride), 4, u32::from(self.cq_head))
                     .ok_or("nvme_doorbell")?;
 
+                if sqid != self.qid {
+                    return Err("nvme_cqe_sqid");
+                }
+                if sqhd >= self.depth {
+                    return Err("nvme_cqe_sqhd");
+                }
                 if got_cid != cid {
                     return Err("nvme_cqe_cid");
                 }
@@ -1414,7 +1433,16 @@ fn fat_lookup_dir_cluster<P: Port>(
 ) -> Result<Option<FatEntry>, &'static str> {
     let clus_bytes = fat.cluster_bytes()?;
     let mut clus = start_clus;
+    let mut visited = [0u32; 64];
+    let mut seen = 0usize;
     for _ in 0..MAX_FAT_CHAIN_STEPS {
+        if visited[..seen].contains(&clus) {
+            return Err("fat_loop");
+        }
+        if seen < visited.len() {
+            visited[seen] = clus;
+            seen += 1;
+        }
         let base = fat.cluster_byte_off(clus)?;
         let (found, ended) = fat_scan_dir_span(reader, fat, base, clus_bytes, want)?;
         if found.is_some() || ended {
@@ -1441,8 +1469,17 @@ fn fat_digest_file<P: Port>(
     let clus_bytes = fat.cluster_bytes()?;
     let mut rem = u64::from(capped);
     let mut clus = entry.first_clus;
+    let mut visited = [0u32; 64];
+    let mut seen = 0usize;
     let mut buf = [0u8; 64];
     for _ in 0..MAX_FAT_CHAIN_STEPS {
+        if visited[..seen].contains(&clus) {
+            return Err("fat_loop");
+        }
+        if seen < visited.len() {
+            visited[seen] = clus;
+            seen += 1;
+        }
         let base = fat.cluster_byte_off(clus)?;
         let take_clus = rem.min(clus_bytes);
         let mut off = 0u64;
@@ -1628,6 +1665,9 @@ fn ext4_parse_super<P: Port>(
         raw_inode_size
     };
 
+    if (incompat & !EXT4_FEATURE_INCOMPAT_SUPPORTED) != 0 {
+        return Err("ext4_incompat");
+    }
     let is_64bit = (incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0;
     let mut desc_size = 32u16;
     let mut blocks_hi = 0u32;
@@ -1756,6 +1796,9 @@ fn ext4_read_inode<P: Port>(
     };
     let blocks_lo = u32::from_le_bytes([raw[0x1C], raw[0x1D], raw[0x1E], raw[0x1F]]);
     let flags = u32::from_le_bytes([raw[0x20], raw[0x21], raw[0x22], raw[0x23]]);
+    if (flags & (EXT4_ENCRYPT_FL | EXT4_INLINE_DATA_FL)) != 0 {
+        return Err("ext4_incompat");
+    }
     let file_acl = u32::from_le_bytes([raw[0x68], raw[0x69], raw[0x6A], raw[0x6B]]);
     let mut i_block = [0u8; 60];
     i_block.copy_from_slice(&raw[0x28..0x64]);

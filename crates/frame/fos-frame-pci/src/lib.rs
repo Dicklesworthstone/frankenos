@@ -2326,7 +2326,11 @@ pub fn set_command(
     if cfg.read32(f, 0) & 0xFFFF == 0xFFFF {
         return Err(PciError::Absent(f));
     }
-    let command = low_half(cfg.read32(f, COMMAND));
+    let before = cfg.read32(f, COMMAND);
+    if before == u32::MAX {
+        return Err(PciError::Absent(f));
+    }
+    let command = low_half(before);
     let wanted = if on { command | bits } else { command & !bits };
     cfg.write32(f, COMMAND, u32::from(wanted));
     let dword = cfg.read32(f, COMMAND);
@@ -2364,7 +2368,11 @@ pub fn size_bars(cfg: &mut impl ConfigSpace, f: Function) -> Result<[Option<Bar>
     }
     // The status half is write-one-to-clear: write zeros there so pending
     // error bits survive.
-    let command = cfg.read32(f, COMMAND) & 0xFFFF;
+    let before = cfg.read32(f, COMMAND);
+    if before == u32::MAX {
+        return Err(PciError::Absent(f));
+    }
+    let command = before & 0xFFFF;
     cfg.write32(f, COMMAND, command & !DECODE);
     // A BAR probed while its function decodes would answer at the probe's
     // all-ones address: confirm decoding is off first.

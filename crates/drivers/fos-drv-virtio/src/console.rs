@@ -191,6 +191,7 @@ impl Console {
 
     /// Post one buffer for input.
     pub fn post(&mut self, queue: &mut impl Queue, buffer: Data) -> Result<(), StreamError> {
+        self.inbound.running()?;
         if self
             .tx
             .values()

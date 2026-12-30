@@ -180,7 +180,7 @@ impl NicInfo {
 
     /// The control queue's index, after every pair's queues.
     pub fn control_queue(&self) -> Option<u16> {
-        (self.control && self.max_pairs <= MAX_PAIRS).then(|| 2 * self.max_pairs)
+        (self.control && (1..=MAX_PAIRS).contains(&self.max_pairs)).then(|| 2 * self.max_pairs)
     }
 
     /// Largest frame including the Ethernet header.

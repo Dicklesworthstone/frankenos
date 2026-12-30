@@ -1213,7 +1213,17 @@ impl ShootdownDomain {
             last_gen,
         };
         self.icache_synced_gen[cpu] = 0;
-        self.pending_shootdown_mask &= !(1u8 << cpu);
+        let bit = 1u8 << cpu;
+        self.pending_shootdown_mask &= !bit;
+        if let HugeSplitState::Splitting {
+            target_mask,
+            acked_mask,
+            ..
+        } = &mut self.split
+        {
+            *target_mask &= !bit;
+            *acked_mask &= !bit;
+        }
         Ok(())
     }
 
@@ -1224,7 +1234,17 @@ impl ShootdownDomain {
         }
         self.cpus[cpu] = CpuLifecycle::Offline;
         self.icache_synced_gen[cpu] = 0;
-        self.pending_shootdown_mask &= !(1u8 << cpu);
+        let bit = 1u8 << cpu;
+        self.pending_shootdown_mask &= !bit;
+        if let HugeSplitState::Splitting {
+            target_mask,
+            acked_mask,
+            ..
+        } = &mut self.split
+        {
+            *target_mask &= !bit;
+            *acked_mask &= !bit;
+        }
         Ok(())
     }
 
@@ -1253,11 +1273,20 @@ impl ShootdownDomain {
         if cpu >= self.cpu_count {
             return Err(MmuError::InvalidCpu);
         }
-        if (self.pending_shootdown_mask & (1u8 << cpu)) == 0 {
+        let bit = 1u8 << cpu;
+        if (self.pending_shootdown_mask & bit) == 0 {
             return Err(MmuError::StaleShootdownAck);
         }
-        self.pending_shootdown_mask &= !(1u8 << cpu);
-        if let CpuLifecycle::Active { cached_gen, .. } = &mut self.cpus[cpu] {
+        self.pending_shootdown_mask &= !bit;
+        let pending_split_ack = matches!(
+            self.split,
+            HugeSplitState::Splitting {
+                target_mask,
+                acked_mask,
+                ..
+            } if ((target_mask & !acked_mask) & bit) != 0
+        );
+        if !pending_split_ack && let CpuLifecycle::Active { cached_gen, .. } = &mut self.cpus[cpu] {
             *cached_gen = self.root_gen;
         }
         Ok(())
@@ -1269,6 +1298,20 @@ impl ShootdownDomain {
     pub fn wake_cpu(&mut self, cpu: usize, omit_wake_flush: bool) -> Result<bool, MmuError> {
         if cpu >= self.cpu_count {
             return Err(MmuError::InvalidCpu);
+        }
+        let bit = 1u8 << cpu;
+        if matches!(self.cpus[cpu], CpuLifecycle::Active { root, .. } if root == self.root) {
+            let pending_split_ack = matches!(
+                self.split,
+                HugeSplitState::Splitting {
+                    target_mask,
+                    acked_mask,
+                    ..
+                } if ((target_mask & !acked_mask) & bit) != 0
+            );
+            if (self.pending_shootdown_mask & bit) != 0 || pending_split_ack {
+                return Ok(false);
+            }
         }
         let prior_gen = match self.cpus[cpu] {
             CpuLifecycle::Active { cached_gen, .. } => cached_gen,
@@ -1553,6 +1596,9 @@ impl ShootdownDomain {
     ) -> Result<u8, MmuError> {
         if cpu >= self.cpu_count {
             return Err(MmuError::InvalidCpu);
+        }
+        if !matches!(self.cpus[cpu], CpuLifecycle::Active { root, .. } if root == self.root) {
+            return Err(MmuError::CpuNotActive);
         }
         if !fence_completed {
             return Err(MmuError::MissingPendingFence);
@@ -2257,5 +2303,44 @@ mod audit_tests {
         // Parked CPU 1 MUST observe stale root_gen and flush on wake (FOS-INV-27).
         assert_eq!(dom.wake_cpu(1, false), Ok(true));
         assert_eq!(dom.wake_flushes, 1);
+
+        // Active CPU with both data shootdown and huge split pending MUST NOT advance
+        // cached_gen on ack_data_shootdown alone or via wake_cpu bypass.
+        let mut dom2 = ShootdownDomain::new(3, RootId(9), 0x40_0000, 0x50_0000).unwrap();
+        let data_mask = dom2.invalidate_data(0xDEAD_BEEF).unwrap();
+        assert_eq!(data_mask, 0b111);
+        let (split_gen2, split_mask2) = dom2
+            .begin_huge_split(huge_va, Granule::Page4K, false, 0x500_F00D)
+            .unwrap();
+        assert_eq!(split_mask2, 0b111);
+        assert_eq!(dom2.wake_cpu(0, false), Ok(false));
+        assert!(matches!(
+            dom2.access_data(0, 0x40_0000),
+            Err(MmuError::StaleTranslationOnWake { cpu: 0, .. })
+        ));
+        dom2.ack_data_shootdown(0).unwrap();
+        assert!(matches!(
+            dom2.access_data(0, 0x40_0000),
+            Err(MmuError::StaleTranslationOnWake { cpu: 0, .. })
+        ));
+        assert_eq!(dom2.wake_cpu(0, false), Ok(false));
+        dom2.ack_huge_split(0, split_gen2, true).unwrap();
+        assert_eq!(dom2.access_data(0, 0x40_0000), Ok(0xDEAD_BEEF));
+
+        // Parking / offlining CPUs mid-split retires their pending target bits and
+        // refuses subsequent ack_huge_split from non-active CPUs.
+        dom2.park_cpu(1).unwrap();
+        dom2.offline_cpu(2).unwrap();
+        assert_eq!(
+            dom2.ack_huge_split(1, split_gen2, true),
+            Err(MmuError::CpuNotActive)
+        );
+        assert_eq!(
+            dom2.ack_huge_split(2, split_gen2, true),
+            Err(MmuError::CpuNotActive)
+        );
+        dom2.finish_huge_split(split_gen2, false).unwrap();
+        assert_eq!(dom2.wake_cpu(1, false), Ok(true));
+        assert_eq!(dom2.access_data(1, 0x40_0000), Ok(0xDEAD_BEEF));
     }
 }

@@ -410,12 +410,14 @@ impl El2GuestContext {
     }
 
     /// True if `spsr_el2` targets a valid AArch64 guest privilege level (`M[4:0]` = EL0t/EL1t/EL1h only;
-    /// rejects AArch32 `M[4]=1` as well as EL2/EL3 host modes).
+    /// rejects AArch32 `M[4]=1`, EL2/EL3 host modes, `IL` bit 20, and reserved upper 32 bits).
     pub const fn is_valid_guest_spsr(&self) -> bool {
-        matches!(
-            self.spsr_el2 & 0x1F,
-            ARM64_GUEST_SPSR_EL0T | ARM64_GUEST_SPSR_EL1T | ARM64_GUEST_SPSR_EL1H
-        )
+        (self.spsr_el2 >> 32) == 0
+            && (self.spsr_el2 & (1 << 20)) == 0
+            && matches!(
+                self.spsr_el2 & 0x1F,
+                ARM64_GUEST_SPSR_EL0T | ARM64_GUEST_SPSR_EL1T | ARM64_GUEST_SPSR_EL1H
+            )
     }
 }
 
@@ -973,7 +975,14 @@ impl VirtController {
             .filter(|(prev_id, _)| *prev_id != vcpu_id)
             .map(|(_, ctx)| ctx);
 
+        let offline_cpu_mask = self.offline_cpu_mask;
         let v = self.find_vcpu_mut(vcpu_id).ok_or(VirtError::VcpuNotFound)?;
+        if v.running {
+            return Err(VirtError::VcpuStillRunning);
+        }
+        if (offline_cpu_mask & (1u64 << v.loaded_cpu)) != 0 {
+            return Err(VirtError::TargetCpuOffline);
+        }
         if !v.el2_ctx.is_valid_guest_spsr() {
             return Err(VirtError::IllegalGuestReturnState);
         }
@@ -1015,6 +1024,9 @@ impl VirtController {
         if self.find_vm(vm_id).is_none() {
             return Err(VirtError::VmNotFound);
         }
+        if perm == Stage2Perm::None {
+            return Err(VirtError::InvalidAddressRange);
+        }
         let page = granule.page_bytes();
         if len == 0
             || !gpa.is_multiple_of(page)
@@ -1048,6 +1060,9 @@ impl VirtController {
                 return Err(VirtError::OverlappingGpa);
             }
             if hpa < m.hpa + m.len && m.hpa < hpa + len {
+                if matches!(m.state, Stage2State::PendingInvalidation { .. }) {
+                    return Err(VirtError::PendingStage2Invalidation);
+                }
                 if m.mem_type != mem_type {
                     return Err(VirtError::IncompatibleMemoryType);
                 }
@@ -1055,6 +1070,11 @@ impl VirtController {
                     || (perm == Stage2Perm::ReadWrite && m.perm == Stage2Perm::ReadExec);
                 if wx_alias {
                     return Err(VirtError::ExecutableRequiresWriterExclusion);
+                }
+                if m.vm_id != vm_id
+                    && (perm == Stage2Perm::ReadWrite || m.perm == Stage2Perm::ReadWrite)
+                {
+                    return Err(VirtError::IncompatibleMemoryType);
                 }
             }
         }
@@ -1592,5 +1612,144 @@ mod audit_tests {
         ctrl.save_vcpu_snapshot(vcpu, VcpuSnapshot::empty(), false, None)
             .unwrap();
         assert_eq!(ctrl.verify_invariants(), Ok(()));
+
+        // EL2 SPSR validation must reject IL bit 20 and reserved upper bits.
+        let mut il_ctx = El2GuestContext::empty();
+        il_ctx.spsr_el2 = ARM64_GUEST_SPSR_EL1H | (1 << 20);
+        assert!(!il_ctx.is_valid_guest_spsr());
+        let mut hi_ctx = El2GuestContext::empty();
+        hi_ctx.spsr_el2 = ARM64_GUEST_SPSR_EL1H | (1u64 << 32);
+        assert!(!hi_ctx.is_valid_guest_spsr());
+
+        // Arm EL2 entry checks running/offline gates; stage-2 checks None, PendingInvalidation,
+        // and cross-VM ReadWrite HPA aliasing while permitting cross-VM Read-only sharing.
+        let arm_host = VirtHostCaps::new(
+            VirtArch::ArmEl2Vhe,
+            Provenance::Simulated,
+            true,
+            true,
+            SAVE_BASE_GPRS,
+            8,
+            2,
+        );
+        let mut arm = VirtController::new(arm_host).unwrap();
+        let vm1 = arm
+            .create_vm(
+                VmCapabilitySet::new(VirtArch::ArmEl2Vhe, SAVE_BASE_GPRS),
+                CpuFeaturePolicy::default_deny(0),
+            )
+            .unwrap();
+        let vm2 = arm
+            .create_vm(
+                VmCapabilitySet::new(VirtArch::ArmEl2Vhe, SAVE_BASE_GPRS),
+                CpuFeaturePolicy::default_deny(0),
+            )
+            .unwrap();
+        let v1 = arm.create_vcpu(vm1, 0).unwrap();
+        arm.find_vcpu_mut(v1).unwrap().running = true;
+        assert_eq!(
+            arm.el2_enter_and_exit(v1, El2ExitReason::WfiTrap),
+            Err(VirtError::VcpuStillRunning)
+        );
+        arm.find_vcpu_mut(v1).unwrap().running = false;
+        arm.set_cpu_offline(0, true).unwrap();
+        assert_eq!(
+            arm.el2_enter_and_exit(v1, El2ExitReason::WfiTrap),
+            Err(VirtError::TargetCpuOffline)
+        );
+        arm.set_cpu_offline(0, false).unwrap();
+
+        assert_eq!(
+            arm.vm_map_guest(
+                vm1,
+                0x1000_0000,
+                0x8000_0000,
+                4096,
+                Stage2Perm::None,
+                Stage2MemType::NormalWb,
+                Granule::Page4K,
+                false,
+                false,
+                false,
+            ),
+            Err(VirtError::InvalidAddressRange)
+        );
+        arm.vm_map_guest(
+            vm1,
+            0x1000_0000,
+            0x8000_0000,
+            4096,
+            Stage2Perm::ReadWrite,
+            Stage2MemType::NormalWb,
+            Granule::Page4K,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            arm.vm_map_guest(
+                vm2,
+                0x2000_0000,
+                0x8000_0000,
+                4096,
+                Stage2Perm::Read,
+                Stage2MemType::NormalWb,
+                Granule::Page4K,
+                false,
+                false,
+                false,
+            ),
+            Err(VirtError::IncompatibleMemoryType)
+        );
+        arm.record_stage2_tlb_fill(vm1, 0x1000_0000, 0).unwrap();
+        let tok = arm.begin_unmap_stage2(vm1, 0x1000_0000).unwrap();
+        assert_eq!(
+            arm.vm_map_guest(
+                vm2,
+                0x2000_0000,
+                0x8000_0000,
+                4096,
+                Stage2Perm::Read,
+                Stage2MemType::NormalWb,
+                Granule::Page4K,
+                false,
+                false,
+                false,
+            ),
+            Err(VirtError::PendingStage2Invalidation)
+        );
+        arm.complete_stage2_invalidation(&tok, 0, Stage2InvalidationKind::ArmIpas2ThenVmalle1Is)
+            .unwrap();
+        assert_eq!(arm.retire_stage2_frame(tok), Ok(0x8000_0000));
+
+        // Cross-VM read-only sharing of NormalWb HPA remains valid.
+        arm.vm_map_guest(
+            vm1,
+            0x1001_0000,
+            0x8001_0000,
+            4096,
+            Stage2Perm::Read,
+            Stage2MemType::NormalWb,
+            Granule::Page4K,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        arm.vm_map_guest(
+            vm2,
+            0x2001_0000,
+            0x8001_0000,
+            4096,
+            Stage2Perm::Read,
+            Stage2MemType::NormalWb,
+            Granule::Page4K,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(arm.verify_invariants(), Ok(()));
     }
 }
