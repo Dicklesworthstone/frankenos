@@ -1228,14 +1228,16 @@ fn warnings_of(reply: &JsonValue) -> Vec<JsonValue> {
 
 const MAX_DYNAMIC_REPLY_BYTES: u64 = 1_048_576;
 
-/// Tell the plane whose secret this is.
+/// Tell the plane whose secret this is, and whether the session can only read.
 fn introduce(
     sock: &Path,
     principal: &str,
     secret: &str,
+    read_only: bool,
     deadline: Deadline,
 ) -> io::Result<JsonValue> {
     let id = format!("nervec-fos-session-{:016x}", unique());
+    let limit = read_only.then_some(("read_only", JsonValue::Bool(true)));
     let frame = jobj(vec![
         ("request_id", jstr(&id)),
         ("surface", jstr("fos")),
@@ -1244,7 +1246,7 @@ fn introduce(
         ("op_id", jstr(&id)),
         ("method", jstr("session.register")),
         ("session", jstr(secret)),
-        ("args", jobj(vec![])),
+        ("args", jobj(limit.into_iter().collect())),
     ]);
     let mut stream = UnixStream::connect(sock)?;
     stream.set_read_timeout(Some(deadline.patience()))?;
@@ -2650,6 +2652,12 @@ impl FosRuntime {
                 );
             }
         };
+        if wire_method == "session.register"
+            && let Some(own) = &mut own_session
+        {
+            let limit = ("read_only", JsonValue::Bool(true));
+            own.register_as(wire_args.contains(&limit));
+        }
         let connect_sock = resolved_sock.as_deref().unwrap_or(sock_path);
         if let Err(err) = check_unix_socket_path(connect_sock) {
             return self.err_reply(
@@ -2872,10 +2880,17 @@ impl FosRuntime {
                     connect_sock,
                     eff_principal,
                     own.secret().unwrap_or_default(),
+                    own.read_only(),
                     deadline,
                 )
                 .map(Some),
                 Some((Err(e), _)) => Err(e),
+                Some((Ok(Next::Answer), own))
+                    if wire_method == "session.register"
+                        && parsed.get("ok") == Some(&JsonValue::Bool(true)) =>
+                {
+                    own.registered().map(|()| None)
+                }
                 Some((Ok(Next::Answer), _)) | None => Ok(None),
             };
             match introduced {

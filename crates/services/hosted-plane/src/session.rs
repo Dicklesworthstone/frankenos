@@ -268,6 +268,8 @@ pub struct Caller {
     pub peer: Peer,
     /// The number of its session.
     pub session: Option<String>,
+    /// That session can only read (`fos-j446s`).
+    pub read_only: bool,
     /// The digest of a secret that this request introduces, and of the secret of
     /// the session that starts the new one.
     pub(crate) introduces: Option<(String, Option<String>)>,
@@ -295,6 +297,8 @@ pub struct Session {
     pub principal: String,
     pub spawner: Option<String>,
     pub operator: bool,
+    /// It can only read, and so can every session that it starts.
+    pub read_only: bool,
     pub issued_ms: Option<u64>,
     pub last_renewed_ms: Option<u64>,
     pub expires_ms: u64,
@@ -540,13 +544,31 @@ impl Sessions {
                             )));
                         }
                     };
-                    if let Some(parent) = spawner.as_deref()
-                        && !self.by_id.contains_key(parent)
-                    {
-                        return Err(PlaneError::ChainTampered(format!(
-                            "unknown or cyclic spawner `{parent}` for session `{id}` at seq {}",
-                            rec.seq
-                        )));
+                    // Absent in every record of a session with all rights, so that no digest
+                    // of an older log or view changes.
+                    let read_only = match rec.payload.get("read_only") {
+                        None => false,
+                        Some(JsonValue::Bool(true)) => true,
+                        Some(_) => {
+                            return Err(PlaneError::ChainTampered(format!(
+                                "invalid `read_only` for session `{id}` at seq {}",
+                                rec.seq
+                            )));
+                        }
+                    };
+                    if let Some(parent) = spawner.as_deref() {
+                        let Some(started_by) = self.by_id.get(parent) else {
+                            return Err(PlaneError::ChainTampered(format!(
+                                "unknown or cyclic spawner `{parent}` for session `{id}` at seq {}",
+                                rec.seq
+                            )));
+                        };
+                        if started_by.read_only && !read_only {
+                            return Err(PlaneError::ChainTampered(format!(
+                                "session `{id}` at seq {} has more rights than `{parent}`, which started it",
+                                rec.seq
+                            )));
+                        }
                     }
                     let operator = match rec.payload.get("channel") {
                         Some(JsonValue::Str(c)) if c == "operator" => true,
@@ -668,6 +690,7 @@ impl Sessions {
                         principal: rec.principal.clone(),
                         spawner: spawner.clone(),
                         operator,
+                        read_only,
                         issued_ms,
                         last_renewed_ms: None,
                         expires_ms,
@@ -1010,6 +1033,7 @@ impl Sessions {
                 operator,
                 peer,
                 session: Some(id.clone()),
+                read_only: own.read_only,
                 introduces: None,
             },
             clock_behind,
@@ -1089,13 +1113,21 @@ impl Sessions {
     }
 
     /// The new session that a request introduces, or the one that an earlier try
-    /// of the same client got. Its reply can have been lost.
+    /// of the same client got. Its reply can have been lost. No try changes what a
+    /// session may do.
     pub(crate) fn introduced<'a>(
         &'a self,
         caller: &'a Caller,
+        read_only: bool,
         now_ms: u64,
     ) -> Result<Introduced<'a>, WorkflowError> {
         let Some((digest, spawner)) = &caller.introduces else {
+            if read_only {
+                return Err(refuse(
+                    "INVALID_ARGUMENT",
+                    "`read_only` limits a session, and a name without a secret has none",
+                ));
+            }
             return Ok(Introduced::NameOnly);
         };
         if let Some(id) = self.by_digest.get(digest) {
@@ -1106,6 +1138,14 @@ impl Sessions {
                     "SESSION_MISMATCH",
                     "this session belongs to another principal or to another socket",
                 ));
+            }
+            if known.read_only != read_only {
+                let why = if known.read_only {
+                    "this session is read-only until it ends. End it with `session.end`, then introduce one with all rights"
+                } else {
+                    "this session has all rights until it ends. End it with `session.end`, then introduce a read-only one"
+                };
+                return Err(refuse("SESSION_MISMATCH", why));
             }
             return Ok(Introduced::Known(id));
         }
@@ -1124,6 +1164,12 @@ impl Sessions {
                 ));
             };
             self.alive(id, now_ms)?;
+            if self.by_id[id].read_only && !read_only {
+                return Err(refuse(
+                    "PERMISSION_DENIED",
+                    "a read-only session starts only read-only sessions. Send `read_only: true`",
+                ));
+            }
             for session in self.line(id) {
                 expires_ms = expires_ms.min(session.expires_ms);
             }
@@ -1142,6 +1188,7 @@ impl Sessions {
         Ok(Introduced::New {
             digest,
             started_by,
+            read_only,
             issued_ms: now_ms,
             expires_ms,
         })
@@ -1248,6 +1295,7 @@ pub(crate) enum Introduced<'a> {
     New {
         digest: &'a str,
         started_by: Option<&'a str>,
+        read_only: bool,
         issued_ms: u64,
         expires_ms: u64,
     },
@@ -1271,6 +1319,7 @@ fn fields_of(
     let Introduced::New {
         digest,
         started_by,
+        read_only,
         issued_ms,
         expires_ms,
     } = new
@@ -1284,7 +1333,7 @@ fn fields_of(
     let processes = kept.map_or(JsonValue::Null, |processes| {
         JsonValue::Array(processes.iter().map(Process::to_json).collect())
     });
-    vec![
+    let mut fields = vec![
         ("secret_digest", JsonValue::str_val(*digest)),
         (
             "spawner",
@@ -1303,7 +1352,11 @@ fn fields_of(
                 ("processes", processes),
             ]),
         ),
-    ]
+    ];
+    if *read_only {
+        fields.push(("read_only", JsonValue::Bool(true)));
+    }
+    fields
 }
 
 /// The sender of a request that introduces a secret.
@@ -1344,6 +1397,7 @@ pub(crate) fn newcomer(
         operator,
         peer,
         session: None,
+        read_only: false,
         introduces: Some((own, secret("spawner")?)),
     })
 }
@@ -1459,11 +1513,33 @@ mod tests {
             (operator, processes): (bool, &[Process]),
             at: u64,
         ) -> Result<String, &'static str> {
+            self.begin(principal, own, spawner, (operator, processes), (at, false))
+        }
+
+        /// A session of an agent that can only read.
+        fn reader(
+            &mut self,
+            principal: &str,
+            own: u8,
+            spawner: Option<u8>,
+        ) -> Result<String, &'static str> {
+            self.begin(principal, own, spawner, AGENT, (NOW, true))
+        }
+
+        fn begin(
+            &mut self,
+            principal: &str,
+            own: u8,
+            spawner: Option<u8>,
+            (operator, processes): (bool, &[Process]),
+            (at, read_only): (u64, bool),
+        ) -> Result<String, &'static str> {
             let mut frame = vec![("session", JsonValue::str_val(secret(own)))];
             frame.extend(spawner.map(|n| ("spawner", JsonValue::str_val(secret(n)))));
             let caller = newcomer(&JsonValue::obj(frame), principal, operator, Peer::default());
             let caller = caller.map_err(|e| e.code)?;
-            let new = self.sessions.introduced(&caller, at).map_err(|e| e.code)?;
+            let new = self.sessions.introduced(&caller, read_only, at);
+            let new = new.map_err(|e| e.code)?;
             if let Introduced::Known(id) = new {
                 return Ok(id.to_owned());
             }
@@ -1519,6 +1595,77 @@ mod tests {
 
     /// Nobody knows anything about its processes.
     const AGENT: (bool, &[Process]) = (false, &[]);
+
+    /// The log holds the limit of a session, and a record that takes it away is damage
+    /// (`fos-j446s`).
+    #[test]
+    fn fos_j446s_the_log_keeps_the_limit_of_a_session() {
+        let limit = |log: &Log, id: &str| log.sessions.by_id[id].read_only;
+        let mut log = Log::default();
+        let full = log.introduce("ann", 1, None, AGENT).unwrap();
+        let reader = log.reader("eve", 2, None).unwrap();
+        // Whoever has all rights can start one with fewer, and only that way round.
+        let below = log.reader("kid", 3, Some(1)).unwrap();
+        let last = log.reader("last", 4, Some(2)).unwrap();
+        assert_eq!(
+            [&full, &reader, &below, &last].map(|id| limit(&log, id)),
+            [false, true, true, true]
+        );
+        assert_eq!(
+            log.introduce("more", 5, Some(2), AGENT),
+            Err("PERMISSION_DENIED")
+        );
+        assert_eq!(
+            log.introduce("eve", 2, None, AGENT),
+            Err("SESSION_MISMATCH")
+        );
+        assert_eq!(log.reader("ann", 1, None), Err("SESSION_MISMATCH"));
+        assert!(log.who(2, "eve", false).read_only && !log.who(1, "ann", false).read_only);
+
+        // The same records give the same sessions.
+        let mut again = Sessions::default();
+        for rec in &log.records {
+            again.apply(rec).unwrap();
+        }
+        for id in [&full, &reader, &below, &last] {
+            assert_eq!(again.by_id[id].read_only, limit(&log, id), "{id}");
+        }
+
+        // A changed record is not taken in.
+        let kid = log.records.last().unwrap();
+        let changed = |value: Option<JsonValue>| {
+            let JsonValue::Object(mut fields) = kid.payload.clone() else {
+                panic!("a record has fields");
+            };
+            fields.remove("read_only");
+            fields.extend(value.map(|value| ("read_only".to_owned(), value)));
+            WitnessRecord {
+                payload: JsonValue::Object(fields),
+                ..kid.clone()
+            }
+        };
+        let before = || {
+            let mut before = Sessions::default();
+            for rec in &log.records[..log.records.len() - 1] {
+                before.apply(rec).unwrap();
+            }
+            before
+        };
+        assert!(
+            before()
+                .apply(&changed(Some(JsonValue::Bool(true))))
+                .is_ok()
+        );
+        for wrong in [
+            None,
+            Some(JsonValue::Bool(false)),
+            Some(JsonValue::Null),
+            Some(JsonValue::str_val("true")),
+        ] {
+            let shown = format!("{wrong:?}");
+            assert!(before().apply(&changed(wrong)).is_err(), "{shown}");
+        }
+    }
 
     #[test]
     fn fos_9is0m_1_only_a_live_session_of_that_name_is_a_caller() {
@@ -2599,6 +2746,7 @@ mod tests {
             operator: false,
             peer: Peer::default(),
             session: Some(parent_id.clone()),
+            read_only: false,
             introduces: None,
         };
         assert_eq!(

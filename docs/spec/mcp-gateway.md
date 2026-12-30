@@ -155,7 +155,10 @@ arguments, effect class, approvals, operation log and envelope.
   `fos_catalogue_invoke` calls one by its name. Neither shows a method that
   only a person may call (`approval.vote`) or that is always refused, and
   neither lists `CompatAlias` names (which stay out of `tools/list` and
-  `fos_catalogue_search` to preserve model context).
+  `fos_catalogue_search` to preserve model context). A read-only session
+  (`fos-j446s`, [hosted-plane.md](hosted-plane.md)) gets only the methods that
+  it may call from both. Any other is refused with `PERMISSION_DENIED`, under
+  its own name and under a compatibility alias.
 * **Compatibility aliases (`CompatAlias`, plan §23.7, `fos-lvb12.1`):** Every
   row in `migration::COMPAT_ALIASES` is recognized on `tools/call` (directly or
   via `fos_catalogue_invoke`) over both legacy MCP and `2026-07-28`. On an

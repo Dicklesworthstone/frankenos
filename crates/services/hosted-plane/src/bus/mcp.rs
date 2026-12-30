@@ -80,11 +80,11 @@ impl Who {
         }
     }
 
-    fn check(&self, host: &HostedState, peer: Peer) -> Result<(), String> {
+    fn check(&self, host: &HostedState, peer: Peer) -> Result<Caller, String> {
         let (secret, name) = (Some(self.secret.as_str()), self.principal.as_str());
         let caller = host.sessions.caller(secret, name, false, peer, now_ms());
         let refused = |e: super::WorkflowError| format!("{}: {}", e.code, e.message);
-        caller.map(|_| ()).map_err(refused)
+        caller.map_err(refused)
     }
 
     /// The name of an operation whose caller gave it none. The same call with the
@@ -1275,7 +1275,9 @@ fn dispatch(
     };
     let introduced = |host: &HostedState| -> Result<Option<Who>, String> {
         let who = Who::presented(meta)?;
-        who.as_ref().map_or(Ok(()), |who| who.check(host, from))?;
+        if let Some(who) = &who {
+            who.check(host, from)?;
+        }
         Ok(who)
     };
     let (modern, who) = match session {
@@ -1379,10 +1381,11 @@ fn dispatch(
         }
         let tools = match &who {
             Some(who) => {
-                if let Err(why) = who.check(host, from) {
-                    return Some(error(id, -32600, &why));
-                }
-                let listed = host.offered().filter(|method| method.core);
+                let caller = match who.check(host, from) {
+                    Ok(caller) => caller,
+                    Err(why) => return Some(error(id, -32600, &why)),
+                };
+                let listed = host.offered(caller.read_only).filter(|method| method.core);
                 listed.map(Contract::tool).chain(catalogue()).collect()
             }
             None if can_read => vec![tool.clone()],
@@ -1520,10 +1523,12 @@ fn dispatch(
     if !only(params, &["name", "arguments", "_meta"]) || args.as_object().is_none() {
         return Some(bad());
     }
-    if let Some(who) = &who
-        && let Err(why) = who.check(host, from)
-    {
-        return Some(error(id, -32600, &why));
+    let mut read_only = false;
+    if let Some(who) = &who {
+        match who.check(host, from) {
+            Ok(caller) => read_only = caller.read_only,
+            Err(why) => return Some(error(id, -32600, &why)),
+        }
     }
     if !known_tool(name) {
         return Some(error(reply_id, -32602, &format!("unknown tool `{name}`")));
@@ -1540,7 +1545,7 @@ fn dispatch(
                 return Some(bad());
             }
             let posture = MediationPosture::from_participating(who.participating);
-            let found = found(host, query, offset);
+            let found = found(host, read_only, query, offset);
             let env = HostedState::ok_envelope(&key, posture, "mcp", found);
             return Some(success(reply_id, modern, result_of(env, None)));
         }
@@ -1584,6 +1589,7 @@ fn dispatch(
                     || args.as_object().is_none()
                     || HostedState::validate_posture_claim(args).is_err()
                     || dry_run_early
+                    || (read_only && !contract.for_readers())
                 {
                     forward(host, contract.name, args.clone())
                 } else {
@@ -1803,14 +1809,14 @@ fn catalogue() -> [J; 2] {
 
 /// The methods whose name or description has all these words, listed ones too,
 /// after the first `offset` of them.
-fn found(host: &HostedState, query: &str, offset: u64) -> J {
+fn found(host: &HostedState, read_only: bool, query: &str, offset: u64) -> J {
     let words: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
     let fits = |method: &&'static Contract| {
         let text = format!("{} {} {}", method.name, method.tool_name(), method.about);
         let text = text.to_lowercase();
         words.iter().all(|word| text.contains(word))
     };
-    let all: Vec<_> = host.offered().filter(fits).collect();
+    let all: Vec<_> = host.offered(read_only).filter(fits).collect();
     let offset = usize::try_from(offset).unwrap_or(all.len());
     let shown = all.iter().skip(offset).take(SHOWN);
     let next = offset.saturating_add(SHOWN);
@@ -10691,6 +10697,115 @@ mod tests {
 
         assert!(guard_a.server.take().unwrap().shutdown().unwrap());
         assert!(guard_n.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// The gateway offers a read-only session only what it may call. Whoever calls something
+    /// else anyway is refused, by its own name, through the catalogue and by the names of
+    /// Agent Mail, and the log stays as it was (`fos-j446s`).
+    #[test]
+    fn fos_j446s_a_read_only_session_sees_and_calls_only_reads_over_mcp_sock() {
+        let (root, ws, server, _) = start_workspace_plane("j446s-mcp");
+        let sock = server.mcp_socket().to_path_buf();
+        let mut client = FosUnixClient::new(server.nerve_socket().to_owned());
+        let guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(server),
+        };
+        let limit = J::obj(vec![("read_only", J::Bool(true))]);
+        let own = client.call("eve", true, "in", "session.register", limit);
+        assert_eq!(own.unwrap().get("ok"), Some(&J::Bool(true)));
+        let secret = client.secret_of("eve").unwrap();
+        let known = read_log(&guard.root).len();
+
+        let ask = |method: &str, params: Vec<(&str, J)>| {
+            let request = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(1)),
+                ("method", text(method)),
+                ("params", J::obj(params)),
+            ]);
+            let reply = request_as(&sock, ("eve", &secret, true), &request).unwrap();
+            reply
+                .get("result")
+                .unwrap_or_else(|| panic!("{method}: {reply:?}"))
+                .clone()
+        };
+        let call = |name: &str, arguments: J| {
+            let op_id = J::obj(vec![(OP_ID_KEY, text(&format!("op-{name}")))]);
+            let params = vec![
+                ("name", text(name)),
+                ("arguments", arguments),
+                ("_meta", op_id),
+            ];
+            ask("tools/call", params)
+                .get("structuredContent")
+                .unwrap()
+                .clone()
+        };
+        let methods = |tools: &J| -> Vec<&'static Contract> {
+            let tools = tools.get("tools").and_then(J::as_array).unwrap().iter();
+            let named = tools.filter_map(|tool| tool.get("_meta")?.get("fos/method")?.as_str());
+            named
+                .map(|name| Method::named(name).unwrap().contract())
+                .collect()
+        };
+        let refused = |reply: &J| {
+            let error = reply.get("error");
+            let of = |key| {
+                error
+                    .and_then(|e| e.get(key))
+                    .and_then(J::as_str)
+                    .unwrap_or("")
+            };
+            of("code") == "PERMISSION_DENIED" && of("message").contains("read-only")
+        };
+
+        let listed = methods(&ask("tools/list", vec![]));
+        assert!(!listed.is_empty() && listed.iter().all(|of| of.for_readers()));
+        let (mut found, mut offset) = (vec![], Some(0));
+        while let Some(from) = offset {
+            let page = call(SEARCH, J::obj(vec![("offset", J::Int(from))]));
+            let page = page.get("data").unwrap();
+            found.extend(methods(page));
+            offset = page.get("next_offset").and_then(J::as_i64);
+        }
+        let mut found: Vec<&str> = found.iter().map(|of| of.name).collect();
+        found.sort_unstable();
+        let all = crate::methods::CONTRACTS
+            .iter()
+            .filter(|of| of.for_readers())
+            .map(|of| of.name);
+        let mut all: Vec<&str> = all.collect();
+        all.sort_unstable();
+        assert_eq!(found, all);
+
+        for contract in crate::methods::CONTRACTS
+            .iter()
+            .filter(|of| !of.for_readers())
+        {
+            // This one no agent can call here.
+            if contract.name == "approval.vote" {
+                continue;
+            }
+            let name = contract.tool_name();
+            let reply = call(&name, J::obj(vec![]));
+            // It has its session already, and does not get another.
+            if contract.name == "session.register" {
+                assert_eq!(reply.get("ok"), Some(&J::Bool(false)), "{reply:?}");
+                continue;
+            }
+            assert!(refused(&reply), "{name}: {reply:?}");
+            let through = J::obj(vec![("name", text(&name)), ("arguments", J::obj(vec![]))]);
+            let reply = call(INVOKE, through);
+            assert!(refused(&reply), "{name}: {reply:?}");
+        }
+        for (alias, target, _) in HANDWRITTEN_COMPAT_ALIASES.iter().filter(|row| row.2) {
+            let reads = Method::named(target).unwrap().contract().for_readers();
+            let reply = call(alias, J::obj(vec![]));
+            assert_eq!(refused(&reply), !reads, "{alias}: {reply:?}");
+        }
+        assert_eq!(read_log(&guard.root).len(), known);
     }
 
     /// `fos-lvb12.1`: swapping `acknowledge_message` and `mark_message_read` in

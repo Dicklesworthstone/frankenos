@@ -2,8 +2,8 @@
 //!
 //! The client makes the secret and introduces it with `session.register`. Each `fos`
 //! command is a process of its own, so the secret stays in a file that only this user
-//! can read, one for each socket and principal. `nervec` and `fos-sh` both use this
-//! file. It knows nothing about the wire: the caller sends, and `after` says what the
+//! can read, one for each socket and principal, and with it whether the session can only
+//! read (`fos-j446s`). `nervec` and `fos-sh` both use this file. It knows nothing about the wire: the caller sends, and `after` says what the
 //! code of a refusal means for the session.
 
 use crate::codegen::duration_ms;
@@ -126,6 +126,9 @@ const SESSION_LOCK_POLL_MIN: Duration = Duration::from_millis(1);
 const SESSION_LOCK_POLL_MAX: Duration = Duration::from_millis(20);
 const SECRET: &str = "fos-session-";
 const DIGITS: usize = 64;
+/// Follows the secret of a read-only session in its file. A client that does not know
+/// it takes the file for none, and never the session for one with all rights.
+const READ_ONLY: &str = " read-only";
 /// Maximum byte length of a session file or socket folder component, kept below the
 /// 255-byte filesystem component limit (`NAME_MAX`). Sibling lock and staging files use
 /// the fixed names `.lock` and `.new`, not suffixes appended to this component.
@@ -360,6 +363,10 @@ pub struct PlaneSession {
     /// Canonical socket path verified when this session was opened.
     socket: Option<PathBuf>,
     secret: Option<String>,
+    /// Whether the session of this secret can only read, and so the next one.
+    read_only: bool,
+    /// The same, as the user asks for it with `session.register`.
+    wanted: Option<bool>,
     tries: u8,
 }
 
@@ -385,7 +392,7 @@ impl PlaneSession {
                 "principal must not be empty",
             ));
         }
-        let (store_root, file, resolved_socket, secret) = match store {
+        let (store_root, file, resolved_socket, saved) = match store {
             Some(store) => {
                 let me = current_uid()?;
                 check_dir_trust(&store, me)?;
@@ -401,8 +408,8 @@ impl PlaneSession {
                 let sock_dir = store.join(file_name_bytes(resolved_sock.as_os_str().as_bytes()));
                 let dir_exists = check_dir_trust(&sock_dir, me)?;
                 let file = sock_dir.join(file_name(principal));
-                let secret = if dir_exists { read(&file)? } else { None };
-                (Some(store), Some(file), Some(resolved_sock), secret)
+                let saved = if dir_exists { read(&file)? } else { None };
+                (Some(store), Some(file), Some(resolved_sock), saved)
             }
             None => (None, None, resolved, None),
         };
@@ -410,7 +417,9 @@ impl PlaneSession {
             store: store_root,
             file,
             socket: resolved_socket,
-            secret,
+            read_only: saved.as_ref().is_some_and(|saved| saved.read_only),
+            secret: saved.map(|saved| saved.secret),
+            wanted: None,
             tries: 0,
         })
     }
@@ -422,12 +431,25 @@ impl PlaneSession {
             file: None,
             socket: None,
             secret: Some(new_secret()?),
+            read_only: false,
+            wanted: None,
             tries: 0,
         })
     }
 
     pub fn secret(&self) -> Option<&str> {
         self.secret.as_deref()
+    }
+
+    /// Whether `session.register` has to ask for a read-only session.
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// The user sends `session.register` and says there whether the session can only
+    /// read. Every other command keeps to what the file says.
+    pub fn register_as(&mut self, read_only: bool) {
+        self.wanted = Some(read_only);
     }
 
     /// The canonical socket path that was checked when this session was opened, if the socket existed.
@@ -449,17 +471,18 @@ impl PlaneSession {
         if let Some(store) = &self.store {
             check_dir_trust(store, current_uid()?)?;
         }
+        let read_only = self.wanted.unwrap_or(self.read_only);
         match &self.file {
             Some(file) => {
-                let old = self.secret.as_deref().filter(|_| used_up);
-                self.secret = Some(keep_in(
-                    self.store.as_deref(),
-                    file,
-                    old,
-                    SESSION_LOCK_TIMEOUT,
-                )?);
+                // The plane does not know this secret either way, so nobody loses a session.
+                let given_up = used_up || read_only != self.read_only;
+                let old = self.secret.as_deref().filter(|_| given_up);
+                let store = self.store.as_deref();
+                let saved = keep_in(store, file, old, read_only, SESSION_LOCK_TIMEOUT)?;
+                self.read_only = saved.read_only;
+                self.secret = Some(saved.secret);
             }
-            None if self.secret.is_some() => {}
+            None if self.secret.is_some() => self.read_only = read_only,
             None => {
                 return Err(io::Error::other(
                     "there is no place to keep the secret of this session. Set `FOS_SESSION_DIR` or `HOME`",
@@ -467,6 +490,28 @@ impl PlaneSession {
             }
         }
         Ok(Next::Introduce)
+    }
+
+    /// The plane has registered this session as the user asked for it. If the file says
+    /// something else about it, the plane did not know the secret. Then the file follows,
+    /// so that the next session is like this one.
+    pub fn registered(&mut self) -> io::Result<()> {
+        let Some(read_only) = self.wanted.filter(|wanted| *wanted != self.read_only) else {
+            return Ok(());
+        };
+        if let (Some(file), Some(secret)) = (&self.file, &self.secret) {
+            let store = self.store.as_deref();
+            change(store, file, SESSION_LOCK_TIMEOUT, |saved| match saved {
+                // Another command has taken the next secret.
+                Some(other) if other.secret != *secret => Ok((other, false)),
+                _ => {
+                    let secret = secret.clone();
+                    Ok((Saved { secret, read_only }, true))
+                }
+            })?;
+        }
+        self.read_only = read_only;
+        Ok(())
     }
 }
 
@@ -541,8 +586,15 @@ fn file_name(text: &str) -> String {
     file_name_bytes(text.as_bytes())
 }
 
+/// What a file says about a session.
+#[derive(Debug, PartialEq, Eq)]
+struct Saved {
+    secret: String,
+    read_only: bool,
+}
+
 /// The secret in a file. A file that holds something else is as good as none.
-fn read(file: &Path) -> io::Result<Option<String>> {
+fn read(file: &Path) -> io::Result<Option<Saved>> {
     let me = current_uid()?;
     let opened = match OpenOptions::new()
         .read(true)
@@ -618,13 +670,18 @@ fn read(file: &Path) -> io::Result<Option<String>> {
     if text.len() > MAX_SESSION_FILE_BYTES as usize {
         return Ok(None);
     }
-    let secret = text.trim_end();
+    let line = text.trim_end();
+    let limited = line.strip_suffix(READ_ONLY);
+    let secret = limited.unwrap_or(line);
     let digits = secret.strip_prefix(SECRET).unwrap_or("");
     let whole = digits.len() == DIGITS
         && digits
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
-    Ok(whole.then(|| secret.to_owned()))
+    Ok(whole.then(|| Saved {
+        secret: secret.to_owned(),
+        read_only: limited.is_some(),
+    }))
 }
 
 fn lock_within(lock: &File, limit: Duration) -> io::Result<()> {
@@ -865,17 +922,35 @@ fn open_private_lock(lock_path: &Path, me: u32) -> io::Result<File> {
 
 #[cfg(test)]
 fn keep_within(file: &Path, old: Option<&str>, lock_timeout: Duration) -> io::Result<String> {
-    keep_in(None, file, old, lock_timeout)
+    keep_in(None, file, old, false, lock_timeout).map(|saved| saved.secret)
 }
 
-/// The secret in this file, or a new one if there is none or only this `old` one.
-/// Commands that run at the same time get the same.
+/// The secret in this file, or a new one with this limit if there is none or only this
+/// `old` one. Commands that run at the same time get the same.
 fn keep_in(
     store: Option<&Path>,
     file: &Path,
     old: Option<&str>,
+    read_only: bool,
     lock_timeout: Duration,
-) -> io::Result<String> {
+) -> io::Result<Saved> {
+    change(store, file, lock_timeout, |saved| {
+        if let Some(saved) = saved.filter(|saved| Some(&*saved.secret) != old) {
+            return Ok((saved, false));
+        }
+        let secret = new_secret()?;
+        Ok((Saved { secret, read_only }, true))
+    })
+}
+
+/// What the file says in the end. `choose` sees what it says now, and tells whether its
+/// answer has to be written. Nobody else changes the file meanwhile.
+fn change(
+    store: Option<&Path>,
+    file: &Path,
+    lock_timeout: Duration,
+    choose: impl FnOnce(Option<Saved>) -> io::Result<(Saved, bool)>,
+) -> io::Result<Saved> {
     let me = current_uid()?;
     let dir = file.parent().ok_or(io::ErrorKind::InvalidInput)?;
     if let Some(store) = store {
@@ -886,10 +961,10 @@ fn keep_in(
     let lock_path = dir.join(".lock");
     let lock = open_private_lock(&lock_path, me)?;
     lock_within(&lock, lock_timeout)?;
-    if let Some(secret) = read(file)?.filter(|secret| Some(&**secret) != old) {
-        return Ok(secret);
+    let (saved, is_new) = choose(read(file)?)?;
+    if !is_new {
+        return Ok(saved);
     }
-    let secret = new_secret()?;
     let new_path = dir.join(".new");
     match fs::remove_file(&new_path) {
         Ok(()) => {}
@@ -904,7 +979,9 @@ fn keep_in(
         .open(&new_path)?;
     new.set_permissions(fs::Permissions::from_mode(0o600))?;
     // Without its secret, a name stays taken until the session ends.
-    if let Err(e) = writeln!(new, "{secret}").and_then(|()| new.sync_all()) {
+    let limit = if saved.read_only { READ_ONLY } else { "" };
+    let line = format!("{}{limit}", saved.secret);
+    if let Err(e) = writeln!(new, "{line}").and_then(|()| new.sync_all()) {
         drop(new);
         drop(fs::remove_file(&new_path));
         return Err(e);
@@ -912,7 +989,7 @@ fn keep_in(
     drop(new);
     fs::rename(&new_path, file)?;
     dir_file.sync_all()?;
-    Ok(secret)
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -1261,6 +1338,74 @@ mod tests {
         drop(fs::remove_dir_all(&dir));
     }
 
+    /// The file says whether a session can only read. The next session in its place can do
+    /// no more, unless the user asks for that (`fos-j446s`).
+    #[test]
+    fn fos_j446s_a_session_file_keeps_the_limit() {
+        let dir = PathBuf::from("/tmp").join(format!("r{:x}{:08x}", std::process::id(), unique()));
+        let (store, sock) = (dir.join("store"), dir.join("nerve.sock"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&sock, "").unwrap();
+        let open = || PlaneSession::kept_in(Some(store.clone()), &sock, "eve").unwrap();
+        let file = open().file.unwrap();
+        let said = || fs::read_to_string(&file).unwrap();
+        let limited = |own: &PlaneSession| format!("{} read-only\n", own.secret().unwrap());
+
+        // The user asks for one that can only read, and there is none yet.
+        let mut own = open();
+        own.register_as(true);
+        assert_eq!(
+            own.after(Some("SESSION_REQUIRED")).unwrap(),
+            Next::Introduce
+        );
+        own.registered().unwrap();
+        assert!(own.read_only());
+        assert_eq!(said(), limited(&own));
+
+        // The server is a new one, and later the session is over.
+        let mut later = open();
+        assert_eq!(
+            later.after(Some("SESSION_UNKNOWN")).unwrap(),
+            Next::Introduce
+        );
+        assert!(later.read_only() && later.secret() == own.secret());
+        assert_eq!(later.after(Some("SESSION_ENDED")).unwrap(), Next::Introduce);
+        assert!(later.read_only() && later.secret() != own.secret());
+        assert_eq!(said(), limited(&later));
+
+        // To ask for all rights does nothing while that session lasts.
+        let mut wide = open();
+        wide.register_as(false);
+        assert_eq!(wide.after(Some("SESSION_MISMATCH")).unwrap(), Next::Answer);
+        assert_eq!(said(), limited(&later));
+        assert_eq!(wide.after(Some("SESSION_ENDED")).unwrap(), Next::Introduce);
+        assert!(!wide.read_only() && wide.secret() != later.secret());
+        assert_eq!(said(), format!("{}\n", wide.secret().unwrap()));
+
+        // A server that did not know this secret took it as read-only at once.
+        let mut again = open();
+        again.register_as(true);
+        again.registered().unwrap();
+        assert!(again.secret() == wide.secret() && open().read_only());
+        assert_eq!(said(), limited(&again));
+
+        // Meanwhile another command took the next secret, and its limit stays.
+        let mut late = open();
+        late.register_as(false);
+        let mut other = open();
+        assert_eq!(other.after(Some("SESSION_ENDED")).unwrap(), Next::Introduce);
+        late.registered().unwrap();
+        assert_eq!(said(), limited(&other));
+
+        // Anything else beside the secret is no session, and so none with all rights.
+        for wrong in [" read-onl", " read-only x", "read-only", " full"] {
+            fs::write(&file, format!("{}{wrong}\n", other.secret().unwrap())).unwrap();
+            let found = open();
+            assert!(found.secret().is_none() && !found.read_only(), "{wrong}");
+        }
+        drop(fs::remove_dir_all(&dir));
+    }
+
     #[test]
     fn plane_session_256_capitals_and_long_socket_dir_work_from_intro_to_end() {
         use std::os::unix::fs::symlink;
@@ -1480,10 +1625,13 @@ mod tests {
             alice_mode, 0o600,
             "session file must be 0600, not inherit leftover .new mode"
         );
-        assert_eq!(
-            read(&alice_file).unwrap().as_deref(),
-            Some(sec_alice.as_str())
-        );
+        let kept = |secret: String| {
+            Some(Saved {
+                secret,
+                read_only: false,
+            })
+        };
+        assert_eq!(read(&alice_file).unwrap(), kept(sec_alice));
 
         // 2. A leftover `.new` symlink must be unlinked, never followed to overwrite its target.
         let decoy = dir.join("decoy.txt");
@@ -1504,7 +1652,7 @@ mod tests {
             "session file must be a regular file, not a symlink"
         );
         assert_eq!(bob_meta.permissions().mode() & 0o777, 0o600);
-        assert_eq!(read(&bob_file).unwrap().as_deref(), Some(sec_bob.as_str()));
+        assert_eq!(read(&bob_file).unwrap(), kept(sec_bob));
 
         drop(fs::remove_dir_all(&dir));
     }
@@ -2113,6 +2261,7 @@ mod tests {
             Some(&store_sym),
             &store_sym.join("sock").join("alice"),
             None,
+            false,
             Duration::from_secs(1),
         )
         .expect_err("keep_in must refuse symlinked store");
@@ -2216,8 +2365,10 @@ mod tests {
             .expect("keep_within replaces oversized file");
         assert!(fresh.starts_with(SECRET));
         assert_eq!(
-            read(&alice_file).expect("read fresh").as_deref(),
-            Some(fresh.as_str())
+            read(&alice_file)
+                .expect("read fresh")
+                .map(|saved| saved.secret),
+            Some(fresh)
         );
 
         drop(fs::remove_dir_all(&base));

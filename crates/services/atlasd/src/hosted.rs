@@ -8563,6 +8563,14 @@ pub(crate) mod tests {
                 "agent:eve",
                 introduced("s-eve", "agent", None, (3_000_000, 3_500_000)),
             ),
+            (
+                "agent:ron",
+                with(
+                    introduced("s-ron", "agent", None, (3_000_000, 89_400_000)),
+                    "read_only",
+                    JsonValue::Bool(true),
+                ),
+            ),
         ] {
             log.add(who, &format!("op-{who}"), REGISTER, payload);
         }
@@ -8674,6 +8682,20 @@ pub(crate) mod tests {
                 REGISTER,
                 introduced("s-new", "agent", Some("s-none"), (4_000_000, 90_400_000)),
                 "unknown or cyclic spawner",
+            ),
+            // The limit of a session (`fos-j446s`): it is there or it is not, and a session
+            // that can only read starts none that can do more.
+            (
+                "agent:new",
+                REGISTER,
+                with(new(), "read_only", JsonValue::Bool(false)),
+                "invalid `read_only`",
+            ),
+            (
+                "agent:new",
+                REGISTER,
+                introduced("s-new", "agent", Some("s-ron"), (4_000_000, 89_400_000)),
+                "has more rights than",
             ),
         ];
 

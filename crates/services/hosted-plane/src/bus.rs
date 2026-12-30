@@ -144,6 +144,30 @@ fn needs_a_person(method: Method, args: &JsonValue) -> bool {
     let named = args.get("name").is_some_and(|n| *n != JsonValue::Null);
     !for_every_process(method) || (method == Method::SessionEnd && named)
 }
+/// Why this caller may not ask for that, if its session can only read (`fos-j446s`). To
+/// name an approval uses it up, and to name a session ends the one of somebody else.
+fn more_than_reading(caller: &Caller, method: Method, args: &JsonValue) -> Option<WorkflowError> {
+    let named = |key| args.get(key).is_some_and(|value| *value != JsonValue::Null);
+    let name = method.contract().name;
+    let why: String = if !caller.read_only {
+        return None;
+    } else if method == Method::ServiceToken {
+        "this session is read-only, and whoever has the token of a service can act as it".into()
+    } else if !method.contract().for_readers() {
+        format!("this session is read-only, and `{name}` can change something. Nothing was done")
+    } else if named("approval_op_id") {
+        "this session is read-only, and a call with `approval_op_id` uses up that approval".into()
+    } else if method == Method::SessionEnd && named("name") {
+        "a read-only session ends only itself. Leave out `name`".into()
+    } else {
+        return None;
+    };
+    Some(WorkflowError::new(
+        "PERMISSION_DENIED",
+        why,
+        JsonValue::Null,
+    ))
+}
 /// Whether the answer tells no more than an agent may know: nothing of the end of the log,
 /// and not where it is damaged.
 fn tells_little(caller: &Caller, method: Method) -> bool {
@@ -8390,9 +8414,10 @@ impl HostedState {
     ) -> DispatchOutcome {
         let alias = args.get("alias").and_then(JsonValue::as_str);
         let alias = alias.unwrap_or(&caller.principal);
+        let read_only = args.get("read_only") == Some(&JsonValue::Bool(true));
         let new = self
             .refuse_protected([alias])
-            .and_then(|()| self.sessions.introduced(caller, now_ms()));
+            .and_then(|()| self.sessions.introduced(caller, read_only, now_ms()));
         let new = match new {
             Ok(new) => new,
             Err(e) => return Self::refusal(request_id, posture, surface, &e),
@@ -8427,6 +8452,7 @@ impl HostedState {
         let recorded = shown.and_then(|s| s.event_seqs.first());
         let session = self.sessions.get(&session_id);
         let expires = session.map_or(JsonValue::Null, |s| JsonValue::from(s.expires_ms));
+        let read_only = session.is_some_and(|s| s.read_only);
         DispatchOutcome::Reply(Self::ok_envelope(
             request_id,
             posture,
@@ -8436,6 +8462,7 @@ impl HostedState {
                 ("principal", JsonValue::str_val(&caller.principal)),
                 ("alias", text(|s| &s.alias)),
                 ("zone_id", text(|s| &s.zone_id)),
+                ("read_only", JsonValue::Bool(read_only)),
                 (
                     "witness_seq",
                     recorded.map_or(JsonValue::Null, |seq| JsonValue::from(*seq)),
@@ -15120,6 +15147,11 @@ impl HostedState {
             Ok(caller) => caller,
             Err(e) => return Self::refusal(&req_id, posture, surface, &e),
         };
+        // Before anything else looks at the request, also outside of a turn, or finds the
+        // answer to an earlier one.
+        if let Some(refusal) = asked.and_then(|asked| more_than_reading(&caller, asked, &args)) {
+            return Self::refusal(&req_id, posture, surface, &refusal);
+        }
         // A client that names the interface was made from it. Another version may
         // mean something else by the same words.
         let made_for = req.get("interface").filter(|v| **v != JsonValue::Null);
@@ -15159,10 +15191,13 @@ impl HostedState {
         )
     }
 
-    /// The methods that an agent can use on this plane.
-    fn offered(&self) -> impl Iterator<Item = &'static Contract> {
+    /// The methods that an agent can use on this plane, or one whose session can only read.
+    fn offered(&self, read_only: bool) -> impl Iterator<Item = &'static Contract> {
         let bound = self.workspace_root.is_some();
-        let usable = |of: &&Contract| !matches!(of.authority, Authority::Vote | Authority::Never);
+        let usable = move |of: &&Contract| {
+            !matches!(of.authority, Authority::Vote | Authority::Never)
+                && (!read_only || of.for_readers())
+        };
         let served = CONTRACTS.iter().filter(usable);
         served.filter(move |of| bound || !of.name.starts_with("workspace."))
     }
@@ -16071,8 +16106,9 @@ fn as_sent(method: &str, args: JsonValue) -> JsonValue {
     }
 }
 
-/// The secrets of the sessions of this process, by socket and principal.
-static SECRETS: Mutex<BTreeMap<(PathBuf, String), String>> = Mutex::new(BTreeMap::new());
+/// The secrets of the sessions of this process, by socket and principal, and whether
+/// the session can only read.
+static SECRETS: Mutex<BTreeMap<(PathBuf, String), (String, bool)>> = Mutex::new(BTreeMap::new());
 
 /// Real `fos` CLI Unix-socket client speaking Nerve envelopes over `nerve.sock`. It
 /// takes and gives numbers where a definition has them, and sends the wide ones as
@@ -16103,26 +16139,42 @@ impl FosUnixClient {
     /// The secret of this principal. Until the server knows it, only
     /// `session.register` can use it.
     fn secret_of(&self, principal: &str) -> Result<String, PlaneError> {
+        self.own_session(principal, None).map(|(secret, _)| secret)
+    }
+
+    /// The same, and whether that session can only read. `asked` is what the first
+    /// request to introduce it says, and every later introduction says the same.
+    fn own_session(
+        &self,
+        principal: &str,
+        asked: Option<bool>,
+    ) -> Result<(String, bool), PlaneError> {
         let mut known = SECRETS.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (self.sock_path.clone(), principal.to_owned());
-        if let Some(secret) = known.get(&key) {
-            return Ok(secret.clone());
+        if let Some(own) = known.get(&key) {
+            return Ok(own.clone());
         }
         let secret = session::new_secret().map_err(|e| PlaneError::Io(e.to_string()))?;
-        known.insert(key, secret.clone());
-        Ok(secret)
+        let own = (secret, asked.unwrap_or(false));
+        known.insert(key, own.clone());
+        Ok(own)
     }
 
     /// Tell the server about this principal. The first request of a new one does
     /// this by itself.
     pub fn introduce(&self, principal: &str) -> Result<(), PlaneError> {
+        let (secret, read_only) = self.own_session(principal, None)?;
         let frame = JsonValue::obj(vec![
             ("request_id", JsonValue::str_val("introduce")),
             ("surface", JsonValue::str_val("fos")),
             ("principal", JsonValue::str_val(principal)),
             ("tool_participating", JsonValue::Bool(true)),
-            ("session", JsonValue::str_val(self.secret_of(principal)?)),
+            ("session", JsonValue::str_val(secret)),
             ("method", JsonValue::str_val("session.register")),
+            (
+                "args",
+                JsonValue::obj(vec![("read_only", JsonValue::Bool(read_only))]),
+            ),
         ]);
         let reply = roundtrip_unix(&self.sock_path, &frame)?;
         let code = reply.get("error").and_then(|e| e.get("code"));
@@ -16142,7 +16194,9 @@ impl FosUnixClient {
         method: &str,
         args: JsonValue,
     ) -> Result<JsonValue, PlaneError> {
-        let secret = self.secret_of(principal)?;
+        let read_only = args.get("read_only") == Some(&JsonValue::Bool(true));
+        let asked = (method == "session.register").then_some(read_only);
+        let (secret, _) = self.own_session(principal, asked)?;
         self.pending.register(request_id, method)?;
         let req = JsonValue::obj(vec![
             ("request_id", JsonValue::str_val(request_id)),
@@ -16176,6 +16230,13 @@ impl FosUnixClient {
             .and_then(JsonValue::as_str)
             .unwrap_or("<missing>");
         self.pending.resolve(request_id, observed)?;
+        if asked.is_some() && reply.get("ok") == Some(&JsonValue::Bool(true)) {
+            let mut known = SECRETS.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = (self.sock_path.clone(), principal.to_owned());
+            if let Some(own) = known.get_mut(&key) {
+                own.1 = read_only;
+            }
+        }
         Ok(Way::Back.reply(reply, Method::named(method)))
     }
 
@@ -28406,6 +28467,11 @@ while True:
             "every method in CONTRACTS must be exercised"
         );
 
+        // Of these a read-only session may only renew and end itself (`fos-j446s`).
+        let read = |method: &&str| Method::named(method).unwrap().contract().for_readers();
+        let of_readers: Vec<&str> = writers.iter().copied().filter(read).collect();
+        assert_eq!(of_readers, ["session.end", "session.renew"]);
+
         let exempt_map: BTreeMap<&str, &str> = EXEMPT_UNKEYED_WRITERS.iter().copied().collect();
         let mut unkeyed_unexempt = Vec::new();
         for &method in &writers {
@@ -28432,6 +28498,334 @@ while True:
                 "exempt method `{method}` did not write to any log when run"
             );
         }
+    }
+
+    /// One request at a socket, as a client sends it: `who` holds the principal and its
+    /// secrets. Nobody can say which process this is. A request whose work goes on outside
+    /// of the turn has no reply yet.
+    fn at_socket(
+        plane: &mut Plane,
+        operator: bool,
+        who: &[(&'static str, &str)],
+        op_id: &str,
+        method: &str,
+        args: Args,
+    ) -> JsonValue {
+        let mut request = words(who);
+        request.extend([
+            ("request_id", text("r")),
+            ("op_id", text(op_id)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("method", text(method)),
+            ("args", JsonValue::obj(args)),
+        ]);
+        let nobody = crate::session::Peer::default();
+        let request = JsonValue::obj(request);
+        match plane.state.answer("fos", &request, operator, nobody) {
+            DispatchOutcome::Reply(reply) => reply,
+            DispatchOutcome::Later(_) => JsonValue::Null,
+            DispatchOutcome::DropConnection => panic!("no reply to {method}"),
+        }
+    }
+
+    /// Whether the reply says that a read-only session may not do this.
+    fn only_reads(reply: &JsonValue) -> bool {
+        let why = reply.get("error").and_then(|e| e.get("message"));
+        let why = why.and_then(JsonValue::as_str).unwrap_or("");
+        code(reply) == "PERMISSION_DENIED" && why.contains("read-only")
+    }
+
+    fn limited() -> Args {
+        vec![("read_only", JsonValue::Bool(true))]
+    }
+
+    /// What a request could have changed: the ends of the three logs, and every file.
+    fn all_of(plane: &Plane) -> ([u64; 3], [BTreeMap<PathBuf, Vec<u8>>; 2]) {
+        let files = [&plane.root, &plane.ws].map(|dir| snapshot_tree(dir));
+        (plane.state.log_ends(), files)
+    }
+
+    /// A session that can only read asks for every method at both sockets: with nothing,
+    /// as a preview and with an argument that does not exist. What could change something
+    /// is refused before any of that matters, and nothing changes (`fos-j446s`).
+    #[test]
+    fn fos_j446s_a_read_only_session_changes_nothing_at_either_socket() {
+        let mut plane = Plane::new("j446s-all");
+        fs::write(plane.ws.join("a"), "one").unwrap();
+        data(&plane.call("ann", "workspace.lease.acquire", words(&[("path", "a")])));
+        let mut refused = [0, 0];
+        for operator in [false, true] {
+            let secret = crate::session::new_secret().unwrap();
+            let who = [("principal", "eve"), ("session", secret.as_str())];
+            let own = format!("own-{operator}");
+            let own = at_socket(
+                &mut plane,
+                operator,
+                &who,
+                &own,
+                "session.register",
+                limited(),
+            );
+            assert_eq!(data(&own).get("read_only"), Some(&JsonValue::Bool(true)));
+            let before = all_of(&plane);
+            for contract in CONTRACTS.iter().filter(|of| of.name != "session.end") {
+                let method = Method::named(contract.name).unwrap();
+                let served = if operator {
+                    FOR_OPERATORS.contains(&method)
+                } else {
+                    method != Method::ApprovalVote
+                };
+                let flag = |name| vec![(name, JsonValue::Bool(true))];
+                for (nth, args) in [vec![], flag("dry_run"), flag("reset")]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let op_id = format!("{operator}-{}-{nth}", contract.name);
+                    let reply = at_socket(&mut plane, operator, &who, &op_id, contract.name, args);
+                    let shown = format!("{operator} {} {nth}: {reply:?}", contract.name);
+                    if !served {
+                        assert_eq!(code(&reply), "WRONG_CHANNEL", "{shown}");
+                    } else if method == Method::SessionRegister {
+                        // It does not widen itself.
+                        assert_ne!(code(&reply), "ok", "{shown}");
+                    } else {
+                        assert_eq!(only_reads(&reply), !contract.for_readers(), "{shown}");
+                        refused[usize::from(operator)] += usize::from(only_reads(&reply));
+                    }
+                }
+            }
+            assert!(all_of(&plane) == before, "something changed at {operator}");
+        }
+        // At the socket for people that is `approval.vote` and `atlas.rebuild`.
+        let others = CONTRACTS.iter().filter(|of| !of.for_readers()).count();
+        assert_eq!(refused, [3 * (others - 2), 3 * 2]);
+        plane.remove();
+    }
+
+    /// Some reads do more than read: to name an approval uses it up, the token of a service
+    /// lets its owner act as the service, and to name a session ends that of somebody else.
+    /// Its own session the caller can renew and end, and after that its name is free.
+    #[test]
+    fn fos_j446s_a_read_uses_up_no_approval_and_gives_out_no_token() {
+        let mut plane = Plane::new("j446s-reads");
+        let (ann, eve) = (
+            crate::session::new_secret().unwrap(),
+            crate::session::new_secret().unwrap(),
+        );
+        let ann = [("principal", "ann"), ("session", ann.as_str())];
+        let eve = [("principal", "eve"), ("session", eve.as_str())];
+        data(&at_socket(
+            &mut plane,
+            false,
+            &ann,
+            "a",
+            "session.register",
+            vec![],
+        ));
+        data(&at_socket(
+            &mut plane,
+            false,
+            &eve,
+            "e",
+            "session.register",
+            limited(),
+        ));
+        let before = all_of(&plane);
+        let approved = ("approval_op_id", "p");
+        for (nth, (method, args)) in [
+            (
+                "capsule.assemble",
+                words(&[("clearance", "public"), approved]),
+            ),
+            (
+                "crash.view",
+                words(&[("crash_id", "c"), ("clearance", "operator"), approved]),
+            ),
+            ("service.token", words(&[("name", "example"), approved])),
+            ("service.token", words(&[("name", "example")])),
+            ("session.end", words(&[("name", "ann")])),
+            ("session.end", words(&[("name", "eve")])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply = at_socket(&mut plane, false, &eve, &format!("n{nth}"), method, args);
+            assert!(only_reads(&reply), "{method}: {reply:?}");
+        }
+        assert!(all_of(&plane) == before);
+        // The same words from somebody with all rights get another answer.
+        let token = words(&[("name", "example")]);
+        let reply = at_socket(&mut plane, false, &ann, "t", "service.token", token);
+        assert!(!only_reads(&reply), "{reply:?}");
+
+        let public = vec![
+            ("clearance", text("public")),
+            ("approval_op_id", JsonValue::Null),
+        ];
+        let reply = at_socket(&mut plane, false, &eve, "c", "capsule.assemble", public);
+        assert_eq!(code(&reply), "ok", "{reply:?}");
+        data(&at_socket(
+            &mut plane,
+            false,
+            &eve,
+            "r",
+            "session.renew",
+            vec![],
+        ));
+        data(&at_socket(
+            &mut plane,
+            false,
+            &eve,
+            "o",
+            "session.end",
+            vec![],
+        ));
+        let next = crate::session::new_secret().unwrap();
+        let next = [("principal", "eve"), ("session", next.as_str())];
+        let own = data(&at_socket(
+            &mut plane,
+            false,
+            &next,
+            "x",
+            "session.register",
+            vec![],
+        ));
+        assert_eq!(own.get("read_only"), Some(&JsonValue::Bool(false)));
+        plane.remove();
+    }
+
+    /// The log keeps the answer to a change for whoever repeats it. A read-only session of
+    /// the same principal does not get it, also not from the next server.
+    #[test]
+    fn fos_j446s_a_read_only_session_gets_no_stored_answer_of_a_change() {
+        let mut plane = Plane::new("j446s-stored");
+        let (first, second) = (
+            crate::session::new_secret().unwrap(),
+            crate::session::new_secret().unwrap(),
+        );
+        let first = [("principal", "ann"), ("session", first.as_str())];
+        let second = [("principal", "ann"), ("session", second.as_str())];
+        let take = |plane: &mut Plane, who: &[(&'static str, &str)]| {
+            let args = words(&[("path", "x"), ("idempotency_key", "k")]);
+            at_socket(plane, false, who, "take", "lease.acquire", args)
+        };
+        data(&at_socket(
+            &mut plane,
+            false,
+            &first,
+            "in",
+            "session.register",
+            vec![],
+        ));
+        data(&take(&mut plane, &first));
+        // Whoever has all rights gets it again.
+        assert_eq!(code(&take(&mut plane, &first)), "ok");
+        data(&at_socket(
+            &mut plane,
+            false,
+            &first,
+            "out",
+            "session.end",
+            vec![],
+        ));
+        data(&at_socket(
+            &mut plane,
+            false,
+            &second,
+            "in-2",
+            "session.register",
+            limited(),
+        ));
+        for restarted in [false, true] {
+            if restarted {
+                plane.restart();
+            }
+            let before = all_of(&plane);
+            let reply = take(&mut plane, &second);
+            assert!(only_reads(&reply), "{restarted}: {reply:?}");
+            let paths = vec![("paths", JsonValue::Array(vec![text("x")]))];
+            let op_id = format!("look-{restarted}");
+            data(&at_socket(
+                &mut plane,
+                false,
+                &second,
+                &op_id,
+                "lease.check",
+                paths,
+            ));
+            assert!(all_of(&plane) == before, "{restarted}");
+        }
+        plane.remove();
+    }
+
+    /// The limit holds until the session ends. No repetition of `session.register` changes
+    /// it, and no session that this one starts has more rights.
+    #[test]
+    fn fos_j446s_no_introduction_widens_a_read_only_session() {
+        let mut plane = Plane::new("j446s-widen");
+        let secrets: Vec<String> = (0..4)
+            .map(|_| crate::session::new_secret().unwrap())
+            .collect();
+        let eve = [("principal", "eve"), ("session", secrets[0].as_str())];
+        let bob = [("principal", "bob"), ("session", secrets[1].as_str())];
+        let kid = [
+            ("principal", "kid"),
+            ("session", secrets[2].as_str()),
+            ("spawner", secrets[0].as_str()),
+        ];
+        let flag = |value| vec![("read_only", value)];
+        let mut nth = 0;
+        let mut ask = |plane: &mut Plane, who: &[(&'static str, &str)], args: Args| {
+            nth += 1;
+            at_socket(
+                plane,
+                false,
+                who,
+                &format!("in-{nth}"),
+                "session.register",
+                args,
+            )
+        };
+        data(&ask(&mut plane, &eve, limited()));
+        data(&ask(&mut plane, &bob, vec![]));
+        let known = plane.state.witness.records().len();
+        let limits = |plane: &Plane| -> Vec<_> {
+            let records = plane.state.witness.records().iter();
+            let made = records.filter(|rec| rec.kind == WitnessKind::SessionRegister);
+            made.map(|rec| rec.payload.get("read_only").cloned())
+                .collect()
+        };
+        // A session with all rights has the same record as before there were others.
+        assert_eq!(limits(&plane), [Some(JsonValue::Bool(true)), None]);
+
+        let (yes, no) = (JsonValue::Bool(true), JsonValue::Bool(false));
+        for (who, args, expected) in [
+            (&eve[..], vec![], "SESSION_MISMATCH"),
+            (&eve[..], flag(no.clone()), "SESSION_MISMATCH"),
+            (&eve[..], flag(yes.clone()), "ok"),
+            (&bob[..], flag(yes.clone()), "SESSION_MISMATCH"),
+            (&bob[..], flag(no.clone()), "ok"),
+            (&kid[..], vec![], "PERMISSION_DENIED"),
+            (&kid[..], flag(no), "PERMISSION_DENIED"),
+            (&kid[..], flag(text("yes")), "INVALID_ARGUMENT"),
+        ] {
+            let reply = ask(&mut plane, who, args);
+            assert_eq!(code(&reply), expected, "{who:?}: {reply:?}");
+        }
+        // A name without a secret has no session that could be limited.
+        let reply = plane.call("op", "session.register", flag(yes));
+        assert_eq!(code(&reply), "INVALID_ARGUMENT", "{reply:?}");
+        assert_eq!(
+            plane.state.witness.records().len(),
+            known,
+            "nothing is written"
+        );
+
+        data(&ask(&mut plane, &kid, limited()));
+        let publish = words(&[("domain", "d"), ("root_name", "r"), ("content", "c")]);
+        let reply = at_socket(&mut plane, false, &kid, "p", "depot.publish", publish);
+        assert!(only_reads(&reply), "{reply:?}");
+        plane.remove();
     }
 
     /// `u64` values above `i64::MAX` in `bus.rs`
@@ -28584,7 +28978,7 @@ while True:
     #[test]
     fn lane1_sixth_p3_password_login_is_not_offered_in_catalogue() {
         let mut plane = Plane::new("sixth-p3-pw");
-        let offered: Vec<&str> = plane.state.offered().map(|c| c.name).collect();
+        let offered: Vec<&str> = plane.state.offered(false).map(|c| c.name).collect();
         assert!(
             !offered.contains(&"identity.password-login"),
             "always-refused identity.password-login must not be offered in catalogue"

@@ -1509,6 +1509,9 @@ impl PlaneClient {
             None => PlaneSession::of(&self.sock_path, principal)
                 .map_err(|e| map_session_err("connect", e))?,
         };
+        if method == "session.register" {
+            session.register_as(args.get("read_only") == Some(&JsonVal::Bool(true)));
+        }
         if session.secret().is_none() {
             // A caller without a saved session will resend with a 76-byte session secret
             // (`fos-session-` + 64 hex chars) after `session.register`; refuse before opening
@@ -1578,6 +1581,10 @@ impl PlaneClient {
                     match reply {
                         Ok(rep) => {
                             self.heard = true;
+                            if method == "session.register" {
+                                let kept = session.registered();
+                                kept.map_err(|e| map_session_err("a session with", e))?;
+                            }
                             return Ok(rep);
                         }
                         Err(err @ PlaneError::Remote { .. }) => {
@@ -1638,7 +1645,11 @@ impl PlaneClient {
                 return reply;
             }
             let own_op = format!("fos-sh-session-{:016x}", unique());
-            let (secret, reg_args) = (session.secret(), JsonVal::obj(vec![]));
+            let limit = session
+                .read_only()
+                .then_some(("read_only", JsonVal::Bool(true)));
+            let reg_args = JsonVal::obj(limit.into_iter().collect());
+            let secret = session.secret();
             let known = self.exchange(
                 &target_sock,
                 principal,

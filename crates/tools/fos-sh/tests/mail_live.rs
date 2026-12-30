@@ -1349,6 +1349,88 @@ fn fos_lvb12_1_live_pagination_with_mid_walk_arrival() {
     assert_eq!(ev_ids.iter().collect::<BTreeSet<_>>().len(), 5);
 }
 
+/// A session that can only read, from the file that all clients share: the shell shows what
+/// there is, and the plane refuses every change, also after its restart and when the next
+/// session takes the place of this one (`fos-j446s`).
+#[test]
+fn fos_j446s_a_read_only_session_reads_and_never_changes_from_the_shell() {
+    use nervec::plane_session::{Next, PlaneSession};
+
+    let (fos_sh_bin, hosted_bin) = find_programs();
+    let mut plane = LivePlane::start("ro-shell", fos_sh_bin, hosted_bin);
+    let log = plane.profile.join("witness.log");
+    let session = |plane: &LivePlane| {
+        let store = Some(plane.sessions.clone());
+        PlaneSession::kept_in(store, &plane.nerve_sock(), "eve").expect("session of eve")
+    };
+    fos_json_ok(
+        &plane.run_fos("fos mail send eve 'for you' --body 'read this' --actor ann --json"),
+        "ann sends",
+    );
+    // `nervec fos session register --read-only` leaves this in the file.
+    let mut own = session(&plane);
+    own.register_as(true);
+    let next = own.after(Some("SESSION_REQUIRED")).expect("keep a session");
+    assert_eq!(next, Next::Introduce);
+
+    let look = |plane: &LivePlane, label: &str| {
+        let inbox = fos_json_ok(&plane.run_fos("fos mail inbox --actor eve --json"), label);
+        let letters = inbox.get("messages").and_then(JsonVal::as_array);
+        assert_eq!(letters.map(<[JsonVal]>::len), Some(1), "[{label}]");
+    };
+    let refused = |plane: &LivePlane, label: &str| {
+        let before = fs::read(&log).expect("read the log");
+        for script in [
+            "fos mail send ann 'back' --body 'no' --actor eve --json",
+            "fos lease acquire eve a.txt --json",
+            "fos edit eve a.txt changed --json",
+        ] {
+            let out = plane.run_fos(script);
+            let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert_eq!(out.status.code(), Some(5), "[{label}] {script}: {shown}");
+            let reply = parse_json(shown.trim()).expect("a refusal is JSON");
+            let error = |key| reply.get("error").and_then(|e| e.get(key));
+            let code = error("code").and_then(JsonVal::as_str);
+            assert_eq!(
+                code,
+                Some("PERMISSION_DENIED"),
+                "[{label}] {script}: {shown}"
+            );
+        }
+        assert!(
+            fs::read(&log).expect("read the log") == before,
+            "[{label}] the log grew"
+        );
+        let file = fs::read_to_string(plane.workspace.join("a.txt")).expect("read a.txt");
+        assert_eq!(file, "initial\n", "[{label}]");
+    };
+    look(&plane, "eve reads");
+    refused(&plane, "eve");
+    plane.restart();
+    look(&plane, "eve reads after a restart");
+    refused(&plane, "eve after a restart");
+
+    // Its session is over. The next command introduces another one with the same limit.
+    let secret = own.secret().expect("secret of eve").to_owned();
+    let line = parse_json(&format!(
+        r#"{{"request_id":"r","surface":"fos","principal":"eve","session":"{secret}","op_id":"eve-out","method":"session.end","args":{{}}}}"#
+    ));
+    let mut nerve = BufReader::new(UnixStream::connect(plane.nerve_sock()).expect("connect"));
+    writeln!(
+        nerve.get_mut(),
+        "{}",
+        line.expect("a request").to_json_string()
+    )
+    .expect("send session.end");
+    let mut ended = String::new();
+    nerve.read_line(&mut ended).expect("read the reply");
+    let ended = parse_json(ended.trim()).expect("the reply is JSON");
+    assert_eq!(ended.get("ok"), Some(&JsonVal::Bool(true)), "{ended:?}");
+    look(&plane, "eve reads with the next session");
+    assert_ne!(session(&plane).secret(), Some(secret.as_str()));
+    refused(&plane, "eve with the next session");
+}
+
 /// The scenario of AGT.06 for G1: a lease and the other names of its file, the sender of a letter,
 /// the cursor after a killed server, what a refusal tells, and the plane's own account of it. The
 /// script also has to see each fault that it puts between the clients and the server.

@@ -952,7 +952,9 @@ impl HostedState {
         // looks for. What it decides without them does not count.
         match method {
             Method::SessionRegister => {
-                let new = self.sessions.introduced(caller, now_ms()).ok()?;
+                let read_only = args.get("read_only") == Some(&JsonValue::Bool(true));
+                let new = self.sessions.introduced(caller, read_only, now_ms());
+                let new = new.ok()?;
                 if matches!(new, Introduced::New { .. }) {
                     drop(session::record_of(&new, caller, &self.look()));
                 }
@@ -1290,6 +1292,28 @@ pub(crate) mod tests {
             let reply = fork.join().unwrap();
             assert_eq!(code(&reply), "ok", "{reply:?}");
         });
+        assert_eq!(plane.seen(), (0, 1));
+        plane.remove();
+    }
+
+    /// A read-only session is refused before any work outside of a turn begins. If it
+    /// were not, the copy would wait here until the time of the request is over.
+    #[test]
+    fn fos_j446s_a_read_only_session_starts_no_copy() {
+        let plane = Running::new("j446s-copy");
+        let store = Arc::clone(&plane.store);
+        let still = store.lock().unwrap();
+        let limit = JsonValue::obj(vec![("read_only", JsonValue::Bool(true))]);
+        let own = plane
+            .client()
+            .call("eve", true, "in", "session.register", limit);
+        assert_eq!(code(&own.unwrap()), "ok");
+        let reply = plane.fork("eve", "new", JsonValue::Int(2000));
+        assert_eq!(code(&reply), "PERMISSION_DENIED", "{reply:?}");
+        assert_eq!(plane.seen(), (0, 0));
+        drop(still);
+        let reply = plane.fork("ann", "new", JsonValue::Null);
+        assert_eq!(code(&reply), "ok", "{reply:?}");
         assert_eq!(plane.seen(), (0, 1));
         plane.remove();
     }

@@ -167,6 +167,16 @@ impl Contract {
         matches!(self.method, Method::AtlasRebuild | Method::WorkspaceEdit)
     }
 
+    /// Whether a read-only session may use it (`fos-j446s`). Whoever has the token of a
+    /// service can act as that service.
+    pub(crate) fn for_readers(&self) -> bool {
+        match self.method {
+            Method::ServiceToken => false,
+            Method::SessionEnd | Method::SessionRenew => true,
+            _ => self.effect == Effect::R0,
+        }
+    }
+
     fn is_secret(&self, name: &str) -> bool {
         let mut secrets = self.params.iter().filter(|param| param.is_secret());
         secrets.any(|param| param.name == name)

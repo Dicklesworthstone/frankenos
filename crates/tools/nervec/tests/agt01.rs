@@ -11968,6 +11968,98 @@ fn nervec_schema_and_wire_match_real_plane_contract_arguments() {
     );
 }
 
+/// `nervec fos session register --read-only` (`fos-j446s`): the plane refuses every change of
+/// that session, the file remembers the limit, a second introduction cannot widen it, and the
+/// next session in its place has the same one.
+#[test]
+fn fos_j446s_nervec_keeps_a_session_read_only() {
+    use std::process::Command;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve repo root");
+    let nerve = repo_root.join("nerve/plane.nerve");
+    let (guard, root, sessions, nerve_sock) = start_hosted_plane_workspace("read-only", &[]);
+    let run_fos = |who: &str, method: &[&str]| -> (Option<i32>, JsonValue) {
+        let out = Command::new(env!("CARGO_BIN_EXE_nervec"))
+            .args(["fos", "--nerve", nerve.to_str().expect("nerve utf8")])
+            .args(method)
+            .args(["--principal", who, "--format", "json", "--plane-socket"])
+            .arg(&nerve_sock)
+            .env("FOS_SESSION_DIR", &sessions)
+            .output()
+            .expect("invoke nervec fos");
+        let shown = String::from_utf8_lossy(&out.stdout).into_owned();
+        let reply = parse_json(shown.trim())
+            .unwrap_or_else(|e| panic!("{method:?}: {e}: {shown}{:?}", out.stderr));
+        (out.status.code(), reply)
+    };
+    let code = |reply: &JsonValue| {
+        let error = reply.get("error").and_then(|e| e.get("code"));
+        error.and_then(JsonValue::as_str).map(str::to_owned)
+    };
+    let kept = || {
+        let of_socket = fs::read_dir(&sessions).expect("list the sockets");
+        let files: Vec<_> = of_socket
+            .map(|dir| dir.expect("a socket").path().join("eve"))
+            .filter(|file| file.is_file())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        fs::read_to_string(&files[0]).expect("read the session of eve")
+    };
+    let send = |key: &'static str| {
+        let to = ["mail", "send", "--recipient", "ann", "--subject", "no"];
+        [&to[..], &["--idempotency-key", key]].concat()
+    };
+    let refused = |key: &'static str| {
+        let (exit, reply) = run_fos("eve", &send(key));
+        assert_eq!(exit, Some(5), "{key}: {reply:?}");
+        assert_eq!(code(&reply).as_deref(), Some("PERMISSION_DENIED"), "{key}");
+        let (exit, reply) = run_fos("eve", &["mail", "inbox"]);
+        assert_eq!(exit, Some(0), "{key}: {reply:?}");
+    };
+
+    let (exit, reply) = run_fos("eve", &["session", "register", "--read-only"]);
+    assert_eq!(exit, Some(0), "{reply:?}");
+    let limit = reply.get("data").and_then(|data| data.get("read_only"));
+    assert_eq!(limit, Some(&JsonValue::Bool(true)), "{reply:?}");
+    let first = kept();
+    assert!(
+        first.trim_end().ends_with(" read-only"),
+        "the file forgot it"
+    );
+    refused("k-first");
+
+    // The same secret with all rights: that is another session, and the file keeps this one.
+    let (exit, reply) = run_fos("eve", &["session", "register"]);
+    assert_eq!(
+        code(&reply).as_deref(),
+        Some("SESSION_MISMATCH"),
+        "{reply:?}"
+    );
+    assert_ne!(exit, Some(0), "{reply:?}");
+    assert!(kept() == first, "a refused introduction changed the file");
+    refused("k-widened");
+
+    // Its end. The next command introduces the next session, as limited as this one.
+    let (exit, reply) = run_fos("eve", &["session", "end"]);
+    assert_eq!(exit, Some(0), "{reply:?}");
+    refused("k-next");
+    let next = kept();
+    assert!(next != first, "the ended session is still in the file");
+    assert!(
+        next.trim_end().ends_with(" read-only"),
+        "the next session forgot it"
+    );
+
+    // The control: the same command of somebody with all rights.
+    let (exit, reply) = run_fos("ann", &send("k-ann"));
+    assert_eq!(exit, Some(0), "{reply:?}");
+    drop(guard);
+    fs::remove_dir_all(root).expect("remove the test's own folder");
+}
+
 #[test]
 fn workspace_compare_with_removed_file_passes_real_hosted_plane() {
     use nervec::contract_kit::validate_agent_envelope;

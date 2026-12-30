@@ -8,11 +8,13 @@ interface fos.plane@1;
 // `lease.renew` also has `still_live`: whether the lease of that receipt is the one in force now.
 
 /// `alias` is what the principal calls itself. The secret of the session is never in a reply.
+/// `read_only` says whether the session can only read.
 record SessionReport {
   session_id: Name,
   principal: PrincipalRef,
   alias: Text,
   zone_id: Name,
+  read_only: bool,
   expires_ms: Option<u64>,
   replayed: bool,
   witness_seq: u64,
@@ -977,8 +979,8 @@ record AgentReport {
 }
 
 service Session {
-  /// Introduce a session. Its secret stands beside the arguments, and the log keeps only a digest.
-  method register(alias: Option<Text>) -> SessionReport {
+  /// Introduce a session. Its secret stands beside the arguments, and the log keeps only a digest. One with `read_only` can never change anything.
+  method register(alias: Option<Text>, read_only: bool = false) -> SessionReport {
     effect R1;
     errors PermissionDenied, InvalidArgument;
     tier extended;

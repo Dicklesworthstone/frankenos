@@ -2269,6 +2269,49 @@ def every_method(binary, root, seed, steps, form=Plane):
             check(f"{method} says yes", False, reply)
         return reply.get("data") or {}
 
+    def only_reads():
+        """The same calls from ron, whose session can only read, and from rita, whose session has all rights
+        (fos-j446s). The walk got a yes for each of them, so only the limit stops one. What it lets through is read
+        from the definitions, and rita shows how that ends without a limit."""
+        def ask(who, method, fields):
+            nonlocal asked
+            asked += 1
+            return json.loads(plane.send(plane.frame(who, f"walk-{asked}", method, fields)))
+
+        for who, limit in (("ron", {"read_only": True}), ("rita", {})):
+            reply = ask(who, "session.register", limit)
+            if not check(f"{who} comes", reply.get("ok") and reply["data"]["read_only"] is bool(limit), reply):
+                return
+        reads, own, others, wrong = [], [], [], []
+        for method, fields in {repr((of[2], sorted(of[3].items()))): of[2:4] for of in changes}.values():
+            if method in ("session.renew", "session.end"):
+                (others if "name" in fields else own).append((method, fields))
+            else:
+                may = served[method]["effect"] == "R0" and method != "service.token" and "approval_op_id" not in fields
+                (reads if may else others).append((method, fields))
+        before = kept_files(), traces()
+        for method, fields in others:
+            for more in ({}, {"dry_run": True}):
+                reply = ask("ron", method, {**fields, **more})
+                if method == "approval.vote":
+                    refused = code(reply) == "WRONG_CHANNEL"
+                elif method == "session.register":  # a repetition, which never changes the limit
+                    refused = code(reply) == "SESSION_MISMATCH" or more and code(reply) in plane.NO_DRY_RUN
+                else:
+                    refused = code(reply) == "PERMISSION_DENIED" and "read-only" in reply["error"]["message"]
+                after = kept_files(), traces()
+                if not refused or after != before:
+                    wrong.append((method, sorted(more), code(reply), "files changed" if after != before else ""))
+                before = after
+        check("a session that only reads changes nothing", len(others) > 50 and not wrong, (len(others), wrong[:9]))
+        wrong = []
+        for method, fields in reads + sorted(own, reverse=True):  # The end of the session comes last.
+            before = traces()
+            limited, usual = (code(ask(who, method, fields)) for who in ("ron", "rita"))
+            if limited != usual or method in dict(reads) and traces() != before:
+                wrong.append((method, limited, usual))
+        check("it reads what others read", len(reads) > 30 and len(own) == 2 and not wrong, (len(reads), len(own), wrong[:9]))
+
     def repeat(step):
         """A repetition gets the receipt. With any other argument it is refused and nothing runs (fos-zckc7.18)."""
         before, files, wrong, asked_again = len(plane.chain()[0]), kept_files(), [], set()
@@ -2512,6 +2555,7 @@ def every_method(binary, root, seed, steps, form=Plane):
         check("each refusal is one", "ok" not in no.values(), [m for m, why in no.items() if why == "ok"])
         check("each reply has the form", not forms, forms[:9])
         check("no dry run makes a change", not ignored, ignored)
+        only_reads()
         view, files, before = root / "mp" / "atlas.view", kept_files(), traces()
         saved = view.read_bytes()
         view.write_bytes(b"")
