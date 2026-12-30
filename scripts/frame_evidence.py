@@ -218,6 +218,11 @@ def observation(row, manifest, arch, step, *, interrupted=False):
                     machine=machine, cpu=cpu, attempt=attempt, embedding="Native", returncode=0)
     if interrupted and row.get("unreached") is True:
         expected.update(returncode=None, unreached=True)
+    elif interrupted and row.get("never_began") is True:
+        # fos-5fnm1: QEMU itself ended with an error before the firmware printed one byte.
+        if type(row.get("returncode")) is not int or row["returncode"] == 0:
+            raise ValueError("returncode")
+        expected.update(returncode=row["returncode"], never_began=True)
     elif interrupted and "held_ms" in row:
         # fos-viy14: the host held the case's disk for longer than the kernel waits. It has no verdict.
         if type(row["held_ms"]) is not int or row["held_ms"] <= DISK_WAIT_MS:
@@ -235,9 +240,9 @@ def observation(row, manifest, arch, step, *, interrupted=False):
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest == "0" * 64:
             raise ValueError(key)
     stream = row["marker_lines"]
-    if "unreached" in expected or "held_ms" in expected:
+    if gap := next((key for key in ("unreached", "never_began", "held_ms") if key in expected), None):
         if stream != []:
-            raise ValueError("unreached guest emitted markers" if "unreached" in expected else "held guest has markers")
+            raise ValueError(f"{gap} guest emitted markers")
         return
     if not isinstance(stream, list) or not all(isinstance(line, str) for line in stream):
         raise ValueError("marker stream")

@@ -454,9 +454,9 @@ def judge_boot_result(res, arch, attempt, machine, cpu_arg, missing_feature=None
                     return "fail", f"component_{case}_{issue}", serial
         return "fail", "invalid_component_failure", serial
     if res["unreached"]:
-        if trace or res["marker_lines"] or not res["timed_out"] or res["returncode"] is not None:
+        if trace or res["marker_lines"] or res["timed_out"] != (res["returncode"] is None) or res["returncode"] == 0:
             return "fail", "contradictory_handoff", ""
-        return "did_not_run", "firmware_handoff_unreached", ""
+        return "did_not_run", "firmware_handoff_unreached" if res["timed_out"] else f"qemu_exit_{res['returncode']}", ""
     if res["timed_out"]:
         return "fail", "guest_shutdown_timeout", ""
     if res["returncode"] != 0:
@@ -1033,6 +1033,11 @@ class Frm16Controls(unittest.TestCase):
 
         self.assertEqual(check(), ("did_not_run", "firmware_handoff_unreached"))
         self.assertEqual(check(unreached=False), ("fail", "guest_shutdown_timeout"))
+        # fos-5fnm1: QEMU itself ended with an error before the firmware printed a byte.
+        self.assertEqual(check(timed_out=False, returncode=1), ("did_not_run", "qemu_exit_1"))
+        self.assertEqual(check(timed_out=False, returncode=1, unreached=False), ("fail", "qemu_exit_1"))
+        for ended in (dict(timed_out=False), dict(returncode=1), dict(timed_out=False, returncode=0)):
+            self.assertEqual(check(**ended), ("fail", "contradictory_handoff"))
         self.assertEqual(check(component_trace=["FOS_BOOT:loader"]), ("fail", "contradictory_handoff"))
         fault = "FOS_COMPONENT:failure arch=aarch64 attempt=a step=0 case=clean issue=state fail"
         self.assertEqual(check(component_trace=[fault]), ("fail", "component_clean_state"))

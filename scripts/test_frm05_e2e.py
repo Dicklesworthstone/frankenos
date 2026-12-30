@@ -922,7 +922,7 @@ def main(argv: list[str] | None = None) -> int:
                         work_dir,
                         args.timeout,
                     )
-                    if frm02.unreached(rc is None, serial, None):
+                    if frm02.unreached(rc is None, serial, None) or frm02.never_began(rc, serial.encode(), None):
                         reason = "the firmware never started the image"
                         status = "unrun"
                     else:

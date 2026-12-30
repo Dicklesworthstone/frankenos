@@ -376,7 +376,7 @@ def main() -> int:
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
-                "unreached": res["unreached"],
+                "unreached": res["unreached"], "qemu_said": res["qemu_said"],
                 "held_ms": res["held_ms"],
                 "first_divergence": div,
             }

@@ -37,6 +37,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
@@ -515,9 +516,46 @@ def _valid_timeout(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
+# So much of what QEMU itself writes to stderr is kept (fos-5fnm1).
+QEMU_SAID_BYTES = 4096
+
+
+class FirstWords:
+    """The beginning of what a child writes to stderr (fos-5fnm1). A thread empties the pipe and drops
+    the rest, so a flood neither stops the child nor reaches a disk."""
+
+    def __init__(self) -> None:
+        self.kept = b""
+        source, self.sink = os.pipe()
+        self.reader = threading.Thread(target=self.empty, args=(source,), daemon=True)
+        self.reader.start()
+
+    def empty(self, source: int) -> None:
+        with open(source, "rb", buffering=0) as pipe:
+            while chunk := pipe.read(65536):
+                self.kept += chunk[:QEMU_SAID_BYTES - len(self.kept)]
+
+    def __enter__(self) -> "FirstWords":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.sink >= 0:
+            os.close(self.sink)
+            self.sink = -1
+
+    def text(self) -> str:
+        """Asked once the child is reaped. A helper of it that still holds the pipe is not waited for."""
+        self.close()
+        self.reader.join(2.0)
+        return self.kept.decode("utf-8", "replace").strip()
+
+
 def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
-                      still=None, *, observer=None,
-                      disk: DiskTrace | None = None) -> tuple[int | None, bytes, str | None]:
+                      still=None, *, observer=None, disk: DiskTrace | None = None,
+                      said: list[str] | None = None) -> tuple[int | None, bytes, str | None]:
     """Run QEMU to its exit, to cap_sec, or (fos-t9jbc) until its serial stream has not grown for
     quiet_sec. Return the child status (None on either limit), the exact serial stream and the limit
     that ended it: "quiet", "cap" or None.
@@ -528,7 +566,9 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
     `still` (fos-w6o81, fos-se9p4) receives the serial file descriptor before launch so it can
     inspect the serial stream synchronously when a guest disk request arrives.
     A REL.01 observer can copy the existing clock state to a nonblocking pipe.
-    The watchdog never reads the other console or waits for the reader."""
+    The watchdog never reads the other console or waits for the reader.
+    `said` (fos-5fnm1) receives the beginning of what QEMU wrote to stderr. If QEMU ends with an
+    error of its own, this process repeats it on its stderr."""
     if not _valid_timeout(cap_sec):
         raise ValueError(f"cap_sec must be finite and positive, got {cap_sec!r}")
     if quiet_sec is not None and not _valid_timeout(quiet_sec):
@@ -537,10 +577,11 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
     # reader is descheduled. Give it a private seekable stream instead. The
     # child shares its file offset, so watch the size and never seek until
     # the child is reaped. Its diagnostics are never judged.
-    with tempfile.TemporaryFile() as serial:
+    with tempfile.TemporaryFile() as serial, FirstWords() as errors:
         if still is not None:
             still.attach_serial(serial.fileno())
-        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=serial, stderr=subprocess.DEVNULL)
+        child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=serial, stderr=errors.sink)
+        errors.close()
         rc = stop = None
         try:
             start = last = waited = time.monotonic()
@@ -583,6 +624,11 @@ def watch_qemu_serial(argv: list[str], cap_sec: float, quiet_sec: float | None,
                     if still is not None:
                         still.stop()
         serial.seek(0)
+        words = errors.text()
+        if said is not None:
+            said.append(words)
+        if rc not in (0, None):
+            print(f"{Path(argv[0]).name} ended with {rc}: {words or 'no reason given'}", file=sys.stderr)
         return rc, serial.read(), stop
 
 

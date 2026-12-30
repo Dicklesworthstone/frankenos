@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import hashlib
+import io
 import json
 import math
 import os
@@ -1213,6 +1214,44 @@ class Lab06UnitTests(unittest.TestCase):
                                           "t", "x86_64", "frm02-clean-1-current", [], "trap")
                 self.assertEqual(x86.suite_status(counts), expect)
                 self.assertEqual(counts["cases_unrun"], unrun)
+
+    def test_a_case_whose_qemu_ended_before_the_firmware_did_not_run(self) -> None:
+        # fos-5fnm1: the host or the command line can stop QEMU at once. Its own words say why, and no guest ran.
+        from unittest import mock
+
+        import test_frm02_e2e as x86
+
+        why = "qemu-system-aarch64: unsupported machine type 'none'\nUse -machine help to list supported machines\n"
+        flood = "x" * 300_000 + "\n"  # more than a pipe holds: nobody reading it would stop QEMU
+        # fos-5fnm1: what is over the limit is dropped, and goes to no file.
+        with lab06.FirstWords() as words, mock.patch.object(tempfile, "TemporaryFile", side_effect=AssertionError):
+            with open(os.dup(words.sink), "wb", buffering=0) as sink:
+                for _ in range(64):
+                    sink.write(b"y" * 65536)
+            self.assertEqual(words.text(), "y" * lab06.QEMU_SAID_BYTES)
+        with mock.patch.object(lab06, "host_crowding", return_value=1.0), tempfile.TemporaryDirectory() as scratch:
+            for name, serial, console, errors, code, unrun in (
+                ("refused", "", "", why, 1, True), ("silent", "", "", "", 1, True), ("floods", "", "", flood, 1, True),
+                ("printed", "BdsDxe: starting\r\n", "", why, 1, False), ("console", "", "hello\n", why, 1, False),
+                ("fine", "", "", why, 0, False),
+            ):
+                fake, img = Path(scratch) / f"qemu-{name}", Path(scratch) / f"{name}.img"
+                fake.write_text("#!/usr/bin/env python3\nimport sys\n"
+                                f"sys.stderr.write({errors!r}); sys.stdout.write({serial!r})\n"
+                                f"if {console!r}: open({str(x86.console_path(img))!r}, 'w').write({console!r})\n"
+                                f"sys.stdout.flush(); sys.exit({code})\n")
+                fake.chmod(0o755)
+                heard = io.StringIO()
+                with self.subTest(name), mock.patch.object(sys, "stderr", heard):
+                    res = x86.run_qemu_case("aarch64", "virt", str(fake), "fw.fd", img, "max", [], "one", timeout_s=5.0)
+                    self.assertEqual((res["returncode"], res["timed_out"], res["unreached"]), (code, False, unrun))
+                    self.assertEqual(res["qemu_said"], errors[:lab06.QEMU_SAID_BYTES].strip())
+                    first = (errors.splitlines() or [""])[0]
+                    if code:
+                        self.assertEqual(x86.case_divergence(res, "aarch64", "one", "pass", ()),
+                                         "QEMU exit 1" + (f": {first[:300]}" if first else ""))
+                    self.assertEqual(heard.getvalue(), f"qemu-{name} ended with 1: {res['qemu_said'] or 'no reason given'}\n"
+                                     if code else "")
 
     def test_a_case_whose_disk_the_host_held_for_too_long_did_not_run(self) -> None:
         # fos-viy14: the times come from QEMU's trace. The stand-in writes its lines as QEMU 11.1 does.
@@ -2881,7 +2920,7 @@ class Lab06UnitTests(unittest.TestCase):
                                        open=lambda *_: console_fd, pread=pread, close=closed.append)
             with (
                 patch.object(console, "os", file_api),
-                patch.multiple(lab06, os=SimpleNamespace(fstat=serial_stat),
+                patch.multiple(lab06, os=SimpleNamespace(fstat=serial_stat, pipe=os.pipe, close=os.close),
                                time=SimpleNamespace(monotonic=lambda: tick / 10),
                                tempfile=SimpleNamespace(TemporaryFile=Serial), subprocess=proc,
                                host_crowding=lambda: crowding(tick)),

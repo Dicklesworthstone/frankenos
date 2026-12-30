@@ -1199,7 +1199,7 @@ def main() -> int:
                         "acpi_count": len(acpi_lines),
                         "stages_passed": res.get("judged", {}).get("stages_passed"),  # type: ignore[union-attr]
                     },
-                    state="passed" if div is None else "failed",
+                    state="unrun" if res.get("unreached") else "passed" if div is None else "failed",
                     reason="ok" if div is None else div,
                     elapsed_ms=round((time.monotonic() - t0) * 1000),
                     first_divergence=div,

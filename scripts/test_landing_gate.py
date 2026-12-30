@@ -4587,6 +4587,22 @@ class Landing(unittest.TestCase):
                     self.assertEqual([(row["case"], row["step"], row["attempt"]) for row in rows],
                                      [(row[0], at + 1, guest(at)["attempt"]) for at, row in enumerate(roster)])
                     self.assertEqual(tuple(at for at, row in enumerate(rows) if row.get("unreached")), gaps)
+            # fos-5fnm1: QEMU itself ended with an error before the firmware printed a byte. Its row says so.
+            for ended in (1, -9):
+                counts, code, output = close((middle,), **{f"_{middle}": dict(returncode=ended)})
+                verdict, rows = judged(code, output)
+                self.assertEqual((counts["unreached"], counts["cases_failed"], code, verdict),
+                                 ([roster[middle][0]], 0, 2, gate.MISSING))
+                self.assertEqual([at for at, row in enumerate(rows) if row.get("never_began")], [middle])
+                for rc in (0, 1):
+                    self.assertEqual(judged(rc, output)[0], gate.FAIL)
+                kept = output.splitlines()
+                body = gate.decode(kept[middle].removeprefix("row=frame "))
+                for wrong in (dict(returncode=0), dict(returncode=None), dict(returncode=True), dict(returncode="1"),
+                              dict(never_began=1), dict(never_began=False), dict(unreached=True), dict(held_ms=31_000),
+                              dict(marker_lines=["FOS_BOOT:loader x"])):
+                    kept[middle] = "row=frame " + json.dumps(body | wrong)
+                    self.assertEqual(judged(2, "\n".join(kept))[0], gate.FAIL, wrong)
             whole = close()[2].splitlines()
             _, _, output = close((0, middle))
             lines = output.splitlines()
@@ -5163,7 +5179,8 @@ class Landing(unittest.TestCase):
                     b"".join([f"t0 {name}\n".encode("ascii") for name in linux[arch]["rows"]]))
             console = b"firmware\n" + header + body + tier.DONE
             ready = f"FOS_BOOT:ready {stamp} granule=4096 status=brought_up ok"
-            good = dict(returncode=0, timed_out=False, held_ms=0, slot_lines=[verified, selected], proc_lines=[exited],
+            good = dict(returncode=0, timed_out=False, unreached=False, held_ms=0,
+                        slot_lines=[verified, selected], proc_lines=[exited],
                         marker_lines=[ready], console=console, argv=["PRIVATE"] + (["-icount", tier.CHILD_CLOCK] if child else []))
 
             def prepare(tool, image, sample, *args, elf=elf, digest=digest, **kwargs):
@@ -5189,12 +5206,17 @@ class Landing(unittest.TestCase):
                 data, event = observe({})
                 self.assertEqual(data, b"same file")
                 self.assertNotIn("PRIVATE", json.dumps(event))
+            with self.subTest(arch=arch, child=child, control="QEMU never began"):
+                data, event = observe(dict(returncode=1, unreached=True, qemu_said="no such machine", marker_lines=[],
+                                           slot_lines=[], proc_lines=[], console=b""))
+                self.assertIsNone(data)
+                self.assertEqual(event["detail"], "QEMU exit 1: no such machine")
             if child:
                 for argv in ([], ["-icount", "wrong"], [*good["argv"], "-icount"], good["argv"] * 2):
                     with self.subTest(arch=arch, argv=argv), self.assertRaisesRegex(ValueError, "child clock"):
                         observe(dict(argv=argv))
             for change in (
-                dict(returncode=1), dict(returncode=False), dict(timed_out=True, unreached=False),
+                dict(returncode=1), dict(returncode=False), dict(timed_out=True),
                 dict(proc_lines=[]), dict(proc_lines=[exited, exited]),
                 dict(proc_lines=[exited.replace("status=0", "status=1")]),
                 dict(proc_lines=[exited.replace("trial", "another")]),
@@ -6432,7 +6454,7 @@ class Landing(unittest.TestCase):
                 def stop(*args, **kwargs):
                     wire = Path(args[6][-1].split("file=")[-1])
                     wire.write_bytes(capture)
-                    return dict(argv=["PRIVATE ARGV"], returncode=0, timed_out=False, held_ms=0,
+                    return dict(argv=["PRIVATE ARGV"], returncode=0, timed_out=False, unreached=False, held_ms=0,
                                 marker_lines=["FOS_BOOT:ready reason=PRIVATE fail"],
                                 console=b"PRIVATE CONSOLE" + (tier.DONE if complete else b""))
 
@@ -7280,10 +7302,10 @@ class Landing(unittest.TestCase):
         self.assertEqual(test_rel01_e2e.stop_kind(dict(timed_out=False, returncode=-9)), "host")
         self.assertEqual(test_rel01_e2e.stop_kind(dict(timed_out=False, returncode=0)), "exit")
         # fos-zzfwd: a deadline before the firmware handed over, with the disk exactly as built, did not run.
-        self.assertTrue(test_rel01_e2e.deadline_unrun(dict(unreached=True), disk, disk))
+        self.assertTrue(test_rel01_e2e.no_guest_ran(dict(unreached=True), disk, disk))
         for result, after in ((dict(unreached=True), disk[:-1] + bytes([disk[-1] ^ 1])), (dict(unreached=False), disk),
                               (dict(unreached=1), disk)):
-            self.assertFalse(test_rel01_e2e.deadline_unrun(result, disk, after))
+            self.assertFalse(test_rel01_e2e.no_guest_ran(result, disk, after))
 
         manifest = dict(self.expected, run=str(uuid.uuid4()))
         stale = dict(manifest, run=str(uuid.uuid4()))

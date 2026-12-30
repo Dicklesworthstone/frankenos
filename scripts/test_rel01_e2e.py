@@ -1559,9 +1559,10 @@ def stop_kind(result: dict[str, Any]) -> str:
     return "host" if result["returncode"] < 0 else "exit"
 
 
-def deadline_unrun(result: dict[str, Any], before: bytes, after: bytes) -> bool:
+def no_guest_ran(result: dict[str, Any], before: bytes, after: bytes) -> bool:
     """fos-zzfwd: the deadline passed before the firmware handed any boot option control, nothing of
-    ours printed and the disk is exactly as built. No guest of ours ran, so the case did not run."""
+    ours printed and the disk is exactly as built. No guest of ours ran, so the case did not run.
+    fos-5fnm1: the same if QEMU ended with an error before the firmware printed one byte."""
     return result["unreached"] is True and after == before
 
 
@@ -1884,7 +1885,7 @@ def boot_again(event: dict[str, Any], made: PreparedGuest, required: tuple[str, 
     event["again"] = dict(stop=stop, held_ms=result["held_ms"], markers=result["marker_lines"],
                           after_sha256=hashlib.sha256(after).hexdigest(),
                           audit=audit_log(after), mode=event["mode"], replay_argv=result["argv"])
-    if stop == "host" or (stop == "deadline" and deadline_unrun(result, written, after)):
+    if stop == "host" or no_guest_ran(result, written, after):
         event["detail"] = "the host kept the machine from its second start"
         return False
     if result["returncode"] not in (0, None) and not wire.is_file():
@@ -1960,10 +1961,11 @@ def boot_generated(bin_path: Path, efi: bytes, event: dict[str, Any], canary: st
     if event["stop"] == "host":
         event["detail"] = f"host stopped QEMU with signal {-result['returncode']}"
         return
+    if no_guest_ran(result, before, after):
+        event["detail"] = ("deadline passed before the firmware handed over" if event["stop"] == "deadline" else
+                           f"QEMU exit {result['returncode']}" + frame.first_words(result))
+        return
     if event["stop"] == "deadline":
-        if deadline_unrun(result, before, after):
-            event["detail"] = "deadline passed before the firmware handed over"
-            return
         why = "serial fell silent" if result["stop"] == "quiet" else "no shutdown within the cap"
         raise ValueError(f"guest deadline: {why}, first stage {event['first_stage']}")
     if case in PROGRAM_RUNS:

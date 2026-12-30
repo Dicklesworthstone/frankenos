@@ -319,7 +319,8 @@ def judge_live_boot_result(
     res: dict[str, Any], arch: str, attempt: str
 ) -> tuple[bool, str, dict[str, str]]:
     if res.get("unreached") is True:
-        return False, "firmware_handoff_unreached", {}
+        ended = res.get("returncode")
+        return False, "firmware_handoff_unreached" if ended is None else f"qemu_exit_{ended}", {}
     if res.get("timed_out") is True:
         return False, "guest_shutdown_timeout", {}
     if res.get("returncode") != 0:

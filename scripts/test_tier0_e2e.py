@@ -2159,8 +2159,10 @@ def signed_guest(tool: Path, efi: Path, event: dict[str, Any], elf: bytes, timeo
     event.update(stop=rel.stop_kind(result), returncode=result["returncode"], replay_argv=result["argv"],
                  held_ms=result["held_ms"],
                  after_sha256=hashlib.sha256(after).hexdigest())
-    if event["stop"] == "host" or event["stop"] == "deadline" and rel.deadline_unrun(result, guest.before, after):
-        event["detail"] = "the host stopped QEMU" if event["stop"] == "host" else "the firmware never handed over"
+    if event["stop"] == "host" or rel.no_guest_ran(result, guest.before, after):
+        event["detail"] = ("the host stopped QEMU" if event["stop"] == "host" else
+                           "the firmware never handed over" if event["stop"] == "deadline" else
+                           f"QEMU exit {result['returncode']}" + frame.first_words(result))
         return None
     console = result.get("console") or b""
     if done not in console:

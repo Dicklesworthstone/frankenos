@@ -548,6 +548,12 @@ def argv_mac(argv: list[str]) -> str | None:
 FIRMWARE_HANDOFF = "BdsDxe: loading Boot"
 
 
+def never_began(returncode: int | None, serial: bytes, console: bytes | None) -> bool:
+    """fos-5fnm1: QEMU ended with an error before the firmware printed one byte. Then the host or the
+    command line stopped it, no guest of ours ran, and the case did not run."""
+    return returncode not in (0, None) and not serial and not console
+
+
 def unreached(timed_out: bool, serial: str, console: bytes | None) -> bool:
     """fos-zzfwd: the case's deadline passed before the firmware handed any boot option control,
     and nothing of ours printed, so no guest of ours ran. As LAB.06 has it, a deadline is a guest
@@ -980,9 +986,11 @@ def run_qemu_case(
             drive,
             *extra_args,
         ]
+        said: list[str] = []
         with (observer if observer is not None else contextlib.nullcontext()):
             t0 = time.monotonic()
-            rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s, still, observer=observer, disk=disk)
+            rc, raw_out, stop = lab06.watch_qemu_serial(argv, cap_s, timeout_s, still, observer=observer, disk=disk,
+                                                        said=said)
             elapsed_ms = int((time.monotonic() - t0) * 1000)
     clean_out = lab06.serial_text(raw_out)
     # Judge the original framing, before filtering firmware noise for the log.
@@ -1004,7 +1012,8 @@ def run_qemu_case(
         "argv": argv,
         "timed_out": rc is None,
         "stop": stop,
-        "unreached": unreached(rc is None, clean_out, printed),
+        "unreached": unreached(rc is None, clean_out, printed) or never_began(rc, raw_out, printed),
+        "qemu_said": said[0],
         "held_ms": disk.longest_ms,
         "returncode": rc,
         "elapsed_ms": elapsed_ms,
@@ -1938,13 +1947,19 @@ def judge_deadlines(lines: list[str], arch: str, attempt: str,
     return "ok", obs
 
 
+def first_words(res: dict) -> str:
+    """The first line that QEMU itself said about its end."""
+    lines = (res.get("qemu_said") or "").splitlines()
+    return ": " + lines[0][:300] if lines else ""
+
+
 def case_divergence(res: dict, arch: str, attempt: str, mode: str, required: tuple[str, ...],
                     inventory: tuple[str, ...] | None = None,
                     disk_read: tuple | None = None) -> str | None:
     if res["timed_out"]:
         return "guest fell silent before shutdown" if res["stop"] == "quiet" else "guest shutdown timed out"
     if res["returncode"] != 0:
-        return f"QEMU exit {res['returncode']}"
+        return f"QEMU exit {res['returncode']}" + first_words(res)
     if res.get("still"):
         return res["still"]
     judged = res["judged"]
@@ -2127,7 +2142,7 @@ def finish_suite(path: Path, events: list[dict], expected: tuple[str, ...], run:
             if event["embedding"] == "Native":
                 wire = {k: event[k] for k in keys}
                 if event["unreached"] and event["first_divergence"] is None:
-                    wire["unreached"] = True
+                    wire["unreached" if event["returncode"] is None else "never_began"] = True
                 elif event["first_divergence"] is not None and lab06.host_held(event.get("held_ms")):
                     wire["held_ms"] = event["held_ms"]
                 print("row=frame " + json.dumps(wire, sort_keys=True))
@@ -2432,7 +2447,7 @@ def main() -> int:
                 "console_sha256": (None if res["console"] is None
                                    else hashlib.sha256(res["console"]).hexdigest()),
                 "elapsed_ms": res["elapsed_ms"],
-                "unreached": res["unreached"],
+                "unreached": res["unreached"], "qemu_said": res["qemu_said"],
                 "held_ms": res["held_ms"],
                 "first_divergence": div,
             }
