@@ -152,7 +152,8 @@ Frame enter it. The contract is `LoadedImage`:
   away. What `mmap` gives out there later is a new frame at its first use, so
   it is all zero.
 * An open ext4 file of up to 32 KiB is in the heap, whole, and a sync writes
-  all of it to new blocks. A larger one stays on the volume (`fos-tm82l`). A
+  all of it: to its own blocks if it still needs as many as it has, in one
+  piece, and else to new ones. A larger one stays on the volume (`fos-tm82l`). A
   `read` copies it block by block, from where its blocks are by then. What a
   `write` gives waits in a buffer of 32 KiB and then goes to the file's own
   blocks, or to new ones that are written before the inode names them. A
@@ -165,12 +166,56 @@ Frame enter it. The contract is `LoadedImage`:
   has its own position and access. With `O_APPEND`, which `F_SETFL` also sets
   and clears, every write goes to the end the file has by then, `pwrite` too,
   as `pwrite(2)` says of Linux (`fos-0voak`).
-* An open file goes by a name, and follows it when the file or a directory
-  above it is renamed (`fos-m7k8q`). One that is removed, or that a rename
-  replaces, has no name from then on. Its descriptors keep the contents if it
-  is in the heap, up to 32 KiB, and nothing of it reaches the disk again. A
-  larger one has lost its blocks, so every access to it fails with `EIO`,
-  where Linux keeps it until the last descriptor closes.
+* An open file goes by one name, and follows it when the file or a directory
+  above it is renamed (`fos-m7k8q`). If that name goes and the file has others,
+  it goes by one of them from then on. For any other path the kernel asks the
+  disk which inode it leads to, and compares that with the open files. If the
+  disk does not say, the call fails. It does not go by how many names a file
+  counts: after a power cut a directory can have two names, and then each file
+  in it has two paths and counts one name (`fos-hs0yo.3`). An open file that
+  the disk does not have yet has no inode, so there the kernel compares the
+  last part of the path and the inode of the directory. A directory does not move
+  if the path of a file that is open below it would get longer than this kernel
+  takes, or more parts: `EINVAL`.
+* A file that loses its last name while somebody has it open stays until its
+  last descriptor closes, as on Linux. That is so if it is removed, and if a
+  rename puts another file in its place. (If a power cut has left a count that
+  is too high, the kernel finds no other name for the file, and neither works
+  while it is open: `EINVAL`.) Its inode then counts no name, and
+  keeps its number and its blocks, so no other file gets them. The descriptors
+  read, write, lengthen and cut it. What they change goes to the inode by its
+  number, and the policy decides about it by the last name that the file had.
+* Nobody could find such a file after a power cut. So one of up to 32 KiB stays
+  in the heap, and goes to the disk only when it outgrows that. It gives its
+  old blocks back first and then takes new ones for all its bytes. `fsync` writes
+  nothing for any such file. It returns 0, unless a change that has failed cannot
+  be taken back yet. The audit log gets no more `fsync` records about it, but what
+  the policy denies it does get.
+* A new file that the disk or the policy has refused until now has no inode.
+  `unlink` takes its name away in the kernel alone and leaves no record, because
+  nothing changes on the volume. Its bytes stay in the heap while it is open, and a
+  write past 32 KiB fails with `EFBIG`. So do those of one whose name another
+  file gets. To rename or link it is `ENOENT`, or `EACCES` if the policy refuses
+  it. The disk does not know of such a file, so `getdents64` does not list it. The
+  kernel does: `rmdir` of a directory that holds one is `ENOTEMPTY`, and so is a
+  rename over that directory.
+* The last `close` of a file without a name, or the end of the last process
+  that has it open, frees the inode and the blocks. That asks no policy and
+  leaves no record: a program whose label has risen since the name went must
+  still be able to close. The disk's code takes only a number for it, and
+  refuses that of a directory and of an inode that counts a name. If the disk
+  refuses to free it, `close` returns 0 all the same. Each later call that takes
+  a path tries again, and so do `sync`, `syncfs` and the end of the first
+  process, also if that is killed. Until then the file keeps its place among the
+  32 that can be open at once. If all are taken, an `open` of another file can take
+  the place of this one, and the kernel gives this one up. If that `open` fails at
+  once, this one is back. If it waits for the other end of a FIFO and is
+  interrupted, this one stays given up. A FIFO that is gone when its waiting `open`
+  is interrupted goes with the next of those calls.
+* If the power goes while such a file is open, or the kernel has given up to free
+  it, its inode and its blocks stay marked and nobody has them. ext4 keeps a list
+  of such files in its superblock, by which the next mount can free them. This
+  kernel does not keep that list yet.
 * A file has at most four extents, the ones its inode holds, and one that
   needs a fifth gets `ENOSPC`. A file that cannot go on next to its last
   block goes on in the middle of the longest free run, so files that grow by
@@ -282,10 +327,13 @@ Frame enter it. The contract is `LoadedImage`:
 * What the policy decides about is one operation, frozen: which bytes go to
   which place in which file, which name gets which mode, or what is sent how,
   from which port to which address and port. Its digest is in the intent. The
-  code that drives the disk and the network has no way in without a ticket, and
-  compares the digest with what it is about to do, before it does anything. For
-  a connection what is frozen is that it opens. What the program sends on it
-  later passes the same checks and counts, but is in no intent.
+  code that drives the disk and the network compares the digest with what it is
+  about to do, before it does anything. A program has no way in there without a
+  ticket. The kernel itself changes files without one in two cases, and both only
+  end what a ticket was for: it takes back a change that has failed, and it frees
+  a file whose last name went while it was open. For a connection what is frozen
+  is that it opens. What the program sends on it later passes the same checks and
+  counts, but is in no intent.
 * A native program asks the same policy through the kernel's services, and is one
   program for all of them. `BLK:WRITE`, `EXT4:WRITE`, `TCP`, `HTTP`, `UDP` and
   `DNS` answer `ERR:DENIED` where a Linux call returns `EACCES`, and

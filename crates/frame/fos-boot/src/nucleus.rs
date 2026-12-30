@@ -4419,7 +4419,9 @@ pub enum VolumeChange<'a> {
         mode: u16,
         data: &'a [u8],
     },
-    /// Make one change to the file `ino`, which must still be called `name`.
+    /// Make one change to the file with the inode `ino`. Whoever asks has it open, so the number is
+    /// still that of this file. `name` is one of its names, or the last one that it had: the policy
+    /// goes by that, and the disk does not look at it.
     File {
         name: &'a str,
         ino: u32,
@@ -4454,13 +4456,18 @@ pub enum VolumeChange<'a> {
         old: &'a str,
         new: &'a str,
     },
+    /// Take `name` away. If it was the last one of a file that somebody has `open`, that keeps its
+    /// inode and its blocks until [`LoadedIo::volume_free`].
     Remove {
         name: &'a str,
         dir: bool,
+        open: bool,
     },
+    /// What `new` named before loses that name, as with [`Self::Remove`].
     Rename {
         old: &'a str,
         new: &'a str,
+        open: bool,
     },
 }
 
@@ -4549,8 +4556,8 @@ impl<'a> VolumeChange<'a> {
             },
             Self::SetMode { mode, .. } => (4, [u64::from(mode), 0], "", none),
             Self::MakeDir { mode, .. } => (5, [u64::from(mode), 0], "", none),
-            Self::Remove { dir, .. } => (6, [u64::from(dir), 0], "", none),
-            Self::Rename { new, .. } => (7, [0, 0], new, none),
+            Self::Remove { dir, open, .. } => (6, [u64::from(dir), u64::from(open)], "", none),
+            Self::Rename { new, open, .. } => (7, [u64::from(open), 0], new, none),
             Self::SetTimes { .. } => (8, [0, 0], "", none),
             Self::MakeLink { text, .. } => (9, [0, 0], "", text),
             Self::AddName { new, .. } => (10, [0, 0], new, none),
@@ -5223,16 +5230,18 @@ fn ext4_count_name<B: BlockBackend<SECTOR>>(
 }
 
 /// The inode `ino` has lost a name in the directory `parent`. If it has
-/// another, that one stays good. If not, the inode and its blocks are free. An
-/// empty directory with one name counts two, and a power cut while it is
-/// renamed can leave it a second name like a file's.
+/// another, that one stays good. If not, the inode and its blocks are free,
+/// unless somebody has the file `open`: then it only counts no name any more,
+/// and [`ext4_free_backend`] does the rest. An empty directory with one name
+/// counts two, and a power cut while it is renamed can leave it a second name
+/// like a file's.
 #[inline(never)]
 fn ext4_drop_name<B: BlockBackend<SECTOR>>(
     backend: &mut B,
     vol: (u64, u64),
     (sb, sb_blk, gd_blk): (&mut Ext4Super, &mut [u8], &mut [u8]),
     (ino, is_dir, parent): (u32, bool, u32),
-    date: Moment,
+    (open, date): (bool, Moment),
     budget: &mut AllocBudget,
 ) -> Result<(), &'static str> {
     let (first, sectors) = vol;
@@ -5242,7 +5251,7 @@ fn ext4_drop_name<B: BlockBackend<SECTOR>>(
     let links = ext4_u16(&work, at + 26);
     drop(work);
     let last = if is_dir { 2 } else { 1 };
-    if links > last {
+    if links > last || open && !is_dir {
         let one_fewer = (ino, Ext4Named::Own { more: false });
         return ext4_count_name(backend, vol, *sb, one_fewer, date, budget);
     }
@@ -5252,6 +5261,51 @@ fn ext4_drop_name<B: BlockBackend<SECTOR>>(
     }
     ext4_free_inode_blocks_and_ino(
         backend, first, sectors, sb, sb_blk, gd_blk, ino, is_dir, budget,
+    )
+}
+
+/// Free the inode `ino` and its blocks, now that nobody has the file open that lost its last name
+/// before (`fos-hs0yo.3`). An inode that counts a name, a directory and one that is free already
+/// are refused, because then `ino` is not the number of such a file.
+#[inline(never)]
+fn ext4_free_backend<B: BlockBackend<SECTOR>>(
+    backend: &mut B,
+    data_first_lba: u64,
+    data_blocks: u64,
+    ino: u32,
+    budget: &mut AllocBudget,
+) -> Result<(), &'static str> {
+    let (first, sectors, vol_blocks) = ext4_slice_extent(data_first_lba, data_blocks)?;
+    let mut sb_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    let mut gd_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    ext4_read_block(backend, first, sectors, 0, &mut sb_blk, budget)?;
+    ext4_read_block(backend, first, sectors, 1, &mut gd_blk, budget)?;
+    let mut sb = Ext4Super::parse(&sb_blk, &gd_blk, vol_blocks)?;
+    sb.writable()?;
+    if ino < sb.first_ino {
+        return Err("bad_arg");
+    }
+    let mut work = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
+    let (block, at) = ext4_inode_loc(sb, ino)?;
+    ext4_read_block(backend, first, sectors, block, &mut work, budget)?;
+    let (kind, links) = (ext4_u16(&work, at) & 0xF000, ext4_u16(&work, at + 26));
+    drop(work);
+    if matches!(kind, 0 | 0x4000) {
+        return Err("ext4_type");
+    }
+    if links > 0 {
+        return Err("ext4_named");
+    }
+    ext4_free_inode_blocks_and_ino(
+        backend,
+        first,
+        sectors,
+        &mut sb,
+        &mut sb_blk,
+        &mut gd_blk,
+        ino,
+        false,
+        budget,
     )
 }
 
@@ -5414,25 +5468,32 @@ fn ext4_open_file_backend<B: BlockBackend<SECTOR>>(
         backend,
         data_first_lba,
         data_blocks,
-        rel_path,
+        Ext4Which::Name(rel_path),
         &mut inode_blk,
         budget,
     )
     .map(|(_, file)| file)
 }
 
-/// Read the regular file at `rel_path`: its map, the volume, and into
-/// `blk_buf` the block that holds its inode.
+/// How a file is found.
+enum Ext4Which<'a> {
+    /// By a path from the root of the volume.
+    Name(&'a str),
+    /// By its inode, for somebody who has it open. It need not have a name.
+    Number(u32),
+}
+
+/// Read the regular file `which`: its map, the volume, and into `blk_buf` the
+/// block that holds its inode.
 #[inline(never)]
 fn ext4_load_file<B: BlockBackend<SECTOR>>(
     backend: &mut B,
     data_first_lba: u64,
     data_blocks: u64,
-    rel_path: &str,
+    which: Ext4Which<'_>,
     blk_buf: &mut [u8],
     budget: &mut AllocBudget,
 ) -> Result<(Ext4Super, Ext4File), &'static str> {
-    let (parent_rel, leaf) = ext4_split_parent(rel_path).ok_or("bad_arg")?;
     let (first, sectors, vol_blocks) = ext4_slice_extent(data_first_lba, data_blocks)?;
     let mut sb_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
     let mut gd_blk = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
@@ -5443,9 +5504,16 @@ fn ext4_load_file<B: BlockBackend<SECTOR>>(
     drop(gd_blk);
 
     let vol = (first, sectors);
-    let dir = ext4_resolve_dir(backend, vol, sb, parent_rel, blk_buf, budget)?;
-    let found = ext4_find_in_dir(backend, vol, &dir, leaf.as_bytes(), blk_buf, budget)?;
-    let ino = found.ok_or("enoent")?.ino;
+    let ino = match which {
+        Ext4Which::Name(rel_path) => {
+            let (parent_rel, leaf) = ext4_split_parent(rel_path).ok_or("bad_arg")?;
+            let dir = ext4_resolve_dir(backend, vol, sb, parent_rel, blk_buf, budget)?;
+            let found = ext4_find_in_dir(backend, vol, &dir, leaf.as_bytes(), blk_buf, budget)?;
+            found.ok_or("enoent")?.ino
+        }
+        Ext4Which::Number(ino) if ino < sb.first_ino => return Err("bad_arg"),
+        Ext4Which::Number(ino) => ino,
+    };
 
     let (ino_blk, ino_off) = ext4_inode_loc(sb, ino)?;
     ext4_read_block(backend, first, sectors, ino_blk, blk_buf, budget)?;
@@ -5531,18 +5599,16 @@ fn ext4_count_blocks<B: BlockBackend<SECTOR>>(
     )
 }
 
-/// Change the bytes of the file `ino`, which must still be at `rel_path`, and
-/// return its new map (`fos-tm82l`). A block that the file has is written in
-/// place. New blocks are taken and written before the inode names them, and
+/// Change the bytes of the file with the inode `ino`, which somebody has open,
+/// and return its new map (`fos-tm82l`). A block that the file has is written
+/// in place. New blocks are taken and written before the inode names them, and
 /// given back only once it no longer does, so a crash between two writes can
 /// lose free space but never shows another file's bytes.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn ext4_change_file_backend<B: BlockBackend<SECTOR>>(
     backend: &mut B,
     data_first_lba: u64,
     data_blocks: u64,
-    rel_path: &str,
     ino: u32,
     (change, times): (Ext4Change<'_>, FileTimes),
     budget: &mut AllocBudget,
@@ -5554,13 +5620,10 @@ fn ext4_change_file_backend<B: BlockBackend<SECTOR>>(
         backend,
         data_first_lba,
         data_blocks,
-        rel_path,
+        Ext4Which::Number(ino),
         &mut inode_blk,
         budget,
     )?;
-    if old.ino != ino {
-        return Err("ext4_ino");
-    }
     sb.writable()?;
     let mut block = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
     let mut new = old;
@@ -6297,7 +6360,7 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
     data_first_lba: u64,
     data_blocks: u64,
     rel_path: &str,
-    (remove_dir, date): (bool, Moment),
+    (remove_dir, open, date): (bool, bool, Moment),
     budget: &mut AllocBudget,
 ) -> Result<(), &'static str> {
     let (parent_rel, leaf) = ext4_split_parent(rel_path).ok_or("bad_arg")?;
@@ -6348,10 +6411,10 @@ fn ext4_unlink_backend<B: BlockBackend<SECTOR>>(
     ext4_write_block_fua(backend, first, sectors, target.block, &pdir_blk, budget)?;
     drop(pdir_blk);
 
-    // 2. If that was its last name, free the inode and its data blocks.
+    // 2. If that was its last name and nobody has it open, free the inode and its data blocks.
     let tables = (&mut sb, &mut sb_blk[..], &mut gd_blk[..]);
     let lost = (target_ino, is_dir, parent_ino);
-    ext4_drop_name(backend, vol, tables, lost, date, budget)
+    ext4_drop_name(backend, vol, tables, lost, (open, date), budget)
 }
 
 #[inline(never)]
@@ -6360,7 +6423,7 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
     data_first_lba: u64,
     data_blocks: u64,
     (old_rel, new_rel): (&str, &str),
-    date: Moment,
+    (open, date): (bool, Moment),
     budget: &mut AllocBudget,
 ) -> Result<(), &'static str> {
     let (old_parent_rel, old_leaf) = ext4_split_parent(old_rel).ok_or("bad_arg")?;
@@ -6510,7 +6573,7 @@ fn ext4_rename_backend<B: BlockBackend<SECTOR>>(
     if let Some((dst_ino, dst_is_dir)) = replaced {
         let tables = (&mut sb, &mut sb_blk[..], &mut gd_blk[..]);
         let lost = (dst_ino, dst_is_dir, new_parent_ino);
-        ext4_drop_name(backend, vol, tables, lost, date, budget)?;
+        ext4_drop_name(backend, vol, tables, lost, (open, date), budget)?;
     }
     Ok(())
 }
@@ -7118,7 +7181,6 @@ impl DiskBackendOp for Ext4WriteSyncOp<'_> {
 struct Ext4ChangeOp<'a> {
     data_first_lba: u64,
     data_blocks: u64,
-    name: &'a str,
     ino: u32,
     change: Ext4Change<'a>,
     times: FileTimes,
@@ -7137,9 +7199,33 @@ impl DiskBackendOp for Ext4ChangeOp<'_> {
             backend,
             self.data_first_lba,
             self.data_blocks,
-            self.name,
             self.ino,
             (self.change, self.times),
+            budget,
+        )
+    }
+}
+
+struct Ext4FreeOp {
+    data_first_lba: u64,
+    data_blocks: u64,
+    ino: u32,
+}
+
+impl DiskBackendOp for Ext4FreeOp {
+    type Output = ();
+    const CHANGES: bool = true;
+    #[inline(never)]
+    fn run<B: BlockBackend<SECTOR>>(
+        self,
+        backend: &mut B,
+        budget: &mut AllocBudget,
+    ) -> Result<(), &'static str> {
+        ext4_free_backend(
+            backend,
+            self.data_first_lba,
+            self.data_blocks,
+            self.ino,
             budget,
         )
     }
@@ -7259,6 +7345,7 @@ struct Ext4UnlinkOp<'a> {
     data_blocks: u64,
     rel_path: &'a str,
     remove_dir: bool,
+    open: bool,
     date: Moment,
 }
 
@@ -7276,7 +7363,7 @@ impl DiskBackendOp for Ext4UnlinkOp<'_> {
             self.data_first_lba,
             self.data_blocks,
             self.rel_path,
-            (self.remove_dir, self.date),
+            (self.remove_dir, self.open, self.date),
             budget,
         )
     }
@@ -7287,6 +7374,7 @@ struct Ext4RenameOp<'a> {
     data_blocks: u64,
     old_rel: &'a str,
     new_rel: &'a str,
+    open: bool,
     date: Moment,
 }
 
@@ -7304,7 +7392,7 @@ impl DiskBackendOp for Ext4RenameOp<'_> {
             self.data_first_lba,
             self.data_blocks,
             (self.old_rel, self.new_rel),
-            self.date,
+            (self.open, self.date),
             budget,
         )
     }
@@ -7903,6 +7991,11 @@ pub trait LoadedIo {
     fn volume_go_back(&mut self) -> Result<(), &'static str> {
         Ok(())
     }
+    /// Free the file with the inode `ino`, which lost its last name while somebody had it open.
+    /// The policy and the audit log had to do with that change, and are not asked again: this only
+    /// ends it, now that nobody has the file open. The disk refuses a number that is not of such a
+    /// file. If it fails, all is as before, and the caller has to try again.
+    fn volume_free(&mut self, ino: u32) -> Result<(), &'static str>;
     fn witness_append(
         &mut self,
         kind: u16,
@@ -8107,6 +8200,10 @@ impl LoadedIo for NoLoadedIo {
         Err("no_dev")
     }
 
+    fn volume_free(&mut self, _ino: u32) -> Result<(), &'static str> {
+        Err("no_dev")
+    }
+
     fn witness_append(
         &mut self,
         _kind: u16,
@@ -8156,9 +8253,9 @@ impl<'n, 'd> NativeLoadedIo<'_, '_, 'n, 'd> {
             VolumeChange::Whole { name, mode, data } => {
                 self.ext4_write_file(name, mode, data, times)?;
             }
-            VolumeChange::File { name, ino, change } => {
+            VolumeChange::File { ino, change, .. } => {
                 return self
-                    .ext4_change_file(name, ino, change, times)
+                    .ext4_change_file(ino, change, times)
                     .map(VolumeResult::File);
             }
             VolumeChange::SetMode { name, mode } => self.ext4_set(name, Some(mode), times)?,
@@ -8175,8 +8272,8 @@ impl<'n, 'd> NativeLoadedIo<'_, '_, 'n, 'd> {
                     .map(VolumeResult::Node);
             }
             VolumeChange::AddName { old, new } => self.ext4_add_name(old, new, date)?,
-            VolumeChange::Remove { name, dir } => self.ext4_unlink(name, dir, date)?,
-            VolumeChange::Rename { old, new } => self.ext4_rename(old, new, date)?,
+            VolumeChange::Remove { name, dir, open } => self.ext4_unlink(name, dir, open, date)?,
+            VolumeChange::Rename { old, new, open } => self.ext4_rename(old, new, open, date)?,
         }
         Ok(VolumeResult::Done)
     }
@@ -8289,7 +8386,6 @@ impl<'n, 'd> NativeLoadedIo<'_, '_, 'n, 'd> {
     #[inline(never)]
     fn ext4_change_file(
         &mut self,
-        name: &str,
         ino: u32,
         change: Ext4Change<'_>,
         times: FileTimes,
@@ -8297,7 +8393,6 @@ impl<'n, 'd> NativeLoadedIo<'_, '_, 'n, 'd> {
         self.on_data(|data_first_lba, data_blocks| Ext4ChangeOp {
             data_first_lba,
             data_blocks,
-            name,
             ino,
             change,
             times,
@@ -8340,6 +8435,7 @@ impl<'n, 'd> NativeLoadedIo<'_, '_, 'n, 'd> {
         &mut self,
         rel_path: &str,
         remove_dir: bool,
+        open: bool,
         date: Moment,
     ) -> Result<(), &'static str> {
         self.on_data(|data_first_lba, data_blocks| Ext4UnlinkOp {
@@ -8347,6 +8443,7 @@ impl<'n, 'd> NativeLoadedIo<'_, '_, 'n, 'd> {
             data_blocks,
             rel_path,
             remove_dir,
+            open,
             date,
         })
     }
@@ -8356,6 +8453,7 @@ impl<'n, 'd> NativeLoadedIo<'_, '_, 'n, 'd> {
         &mut self,
         old_rel: &str,
         new_rel: &str,
+        open: bool,
         date: Moment,
     ) -> Result<(), &'static str> {
         self.on_data(|data_first_lba, data_blocks| Ext4RenameOp {
@@ -8363,6 +8461,7 @@ impl<'n, 'd> NativeLoadedIo<'_, '_, 'n, 'd> {
             data_blocks,
             old_rel,
             new_rel,
+            open,
             date,
         })
     }
@@ -8793,6 +8892,15 @@ impl LoadedIo for NativeLoadedIo<'_, '_, '_, '_> {
             return Ok(());
         }
         with_disk_backend(disk, DISK_POLLS, &mut area.cache, NoChangeOp)
+    }
+
+    #[inline(never)]
+    fn volume_free(&mut self, ino: u32) -> Result<(), &'static str> {
+        self.on_data(|data_first_lba, data_blocks| Ext4FreeOp {
+            data_first_lba,
+            data_blocks,
+            ino,
+        })
     }
 
     #[inline(never)]
@@ -12665,7 +12773,7 @@ impl KernelWarden {
     /// The name that says why `change` matters: of two names, the one that a label guards.
     fn guarded_name<'n>(&self, change: &VolumeChange<'n>) -> &'n str {
         match *change {
-            VolumeChange::Rename { old, new } | VolumeChange::AddName { old, new }
+            VolumeChange::Rename { old, new, .. } | VolumeChange::AddName { old, new }
                 if !self.secret.touches(old) && !self.protected.touches(old) =>
             {
                 new
@@ -12708,7 +12816,7 @@ impl KernelWarden {
     ) -> Result<(), WardenError> {
         self.forget_settled();
         let (tells, guarded) = match *change {
-            VolumeChange::Rename { old, new } | VolumeChange::AddName { old, new } => (
+            VolumeChange::Rename { old, new, .. } | VolumeChange::AddName { old, new } => (
                 self.secret.touches(old) && !self.secret.covers(new),
                 self.protected.touches(old) || self.protected.touches(new),
             ),
@@ -14909,13 +15017,20 @@ impl LinuxProcState {
 
     /// Open `new`, which is not open yet, for `opening` at `date`.
     fn open_new_file(&mut self, new: OpenFile, opening: Opening, date: Moment) -> i64 {
-        let Some(file) = self.files.iter().position(Option::is_none) else {
+        let free = self.files.iter().position(Option::is_none);
+        // The call has just tried once more to free what the disk refused to. Better that the
+        // volume loses the room of one such file than that no other one can be opened.
+        let refused = |&file: &usize| {
+            let known = self.files[file].as_ref();
+            known.is_some_and(OpenFile::is_kept) && !self.is_open(file)
+        };
+        let Some(file) = free.or_else(|| (0..self.files.len()).find(refused)) else {
             return -LINUX_ENFILE;
         };
-        self.files[file] = Some(new);
+        let old = self.files[file].replace(new);
         let opened = self.open_file(file, opening, date);
         if opened < 0 {
-            self.files[file] = None;
+            self.files[file] = old;
         }
         opened
     }
@@ -14930,11 +15045,12 @@ impl LinuxProcState {
     }
 
     /// Let go of `files[file]` once nobody has it open. One that still owes
-    /// the disk something stays: only [`linux_lose_file`] drops that.
+    /// the disk something stays, and so does one that the volume has to free:
+    /// only [`linux_lose_file`] drops those.
     fn forget_unused(&mut self, file: usize) {
         if !self.is_open(file)
             && let Some(slot) = self.files.get_mut(file)
-            && !matches!(slot, Some(file) if file.owes())
+            && !matches!(slot, Some(file) if file.owes() || file.is_kept())
         {
             *slot = None;
         }
@@ -16485,7 +16601,8 @@ fn linux_resolve_stat<I: LoadedIo>(
         Err(missing) => return Err(zone_files::missing(proc, services, missing, norm)),
     };
     let rel = norm.strip_prefix("data/").unwrap_or("");
-    let open = linux_file_at(proc, services.as_deref_mut(), rel);
+    let open = linux_file_at(proc, services.as_deref_mut(), rel)
+        .map_err(|e| linux_path_error(proc, services.as_deref_mut(), e, rel))?;
     if let Some(stat) = open.and_then(|at| proc.stat_of(at)) {
         return Ok(stat);
     }
@@ -16583,7 +16700,8 @@ fn linux_open_finds<I: LoadedIo>(
     };
     // One that is open may not be on the disk yet. A file that is gone has no
     // name.
-    let held = linux_file_at(proc, Some(&mut *svc), rel);
+    let held = linux_file_at(proc, Some(&mut *svc), rel)
+        .map_err(|e| linux_path_error(proc, Some(&mut *svc), e, rel))?;
     let held = held.and_then(|at| proc.files[at].as_ref());
     match held.map_or_else(|| svc.ext4_stat(rel), |file| Ok(file.stat)) {
         Ok(stat) => {
@@ -16678,7 +16796,9 @@ fn linux_open_data<I: LoadedIo>(
         };
         allowed.map_err(|reason| linux_refusal(Some(&mut *svc), reason, rel))?;
     }
-    if let Some(at) = linux_file_at(proc, Some(&mut *svc), rel) {
+    let open = linux_file_at(proc, Some(&mut *svc), rel)
+        .map_err(|e| linux_path_error(proc, Some(&mut *svc), e, rel))?;
+    if let Some(at) = open {
         if let Some(file) = proc.files[at].as_mut() {
             file.is_secret |= proc.warden.secret.covers(rel);
         }
@@ -16688,25 +16808,73 @@ fn linux_open_data<I: LoadedIo>(
     Ok(proc.open_new_file(file, opening, date))
 }
 
-/// Where in [`LinuxProcState::files`] the file is that `rel` names, if it is open. One with
-/// several names is known there by one of them, and the disk says which file another one is for.
+/// Where in [`LinuxProcState::files`] the file is that `rel` names, if it is open. It is known
+/// there by one name, and the disk says which file another one is for. How many names a file counts
+/// does not matter: after a power cut a directory can have two, and then so has all that is in it.
+/// A new file that the disk has not taken yet has no inode. It is the same if the directory is, and
+/// the last part of the path.
 #[inline(never)]
 fn linux_file_at<I: LoadedIo>(
     proc: &LinuxProcState,
     services: Option<&mut I>,
     rel: &str,
-) -> Option<usize> {
+) -> Result<Option<usize>, &'static str> {
     if rel.is_empty() {
-        return None;
+        return Ok(None);
     }
     let known = proc.file_named(rel);
-    if known.is_some() || !proc.files.iter().flatten().any(|file| file.stat.nlink > 1) {
-        return known;
+    let has_name = |file: &&OpenFile| !file.is_gone;
+    let asks = known.is_none() && proc.files.iter().flatten().any(|file| has_name(&file));
+    let Some(svc) = services.filter(|_| asks && valid_ext4_relpath(rel)) else {
+        return Ok(known);
+    };
+    // Whoever hears that the file is not open may free it, so that has to be sure.
+    let sought = linux_inode(svc, rel)?;
+    for (at, file) in proc.files.iter().enumerate() {
+        let Some(file) = file.as_ref().filter(has_name) else {
+            continue;
+        };
+        let ino = match file.stat.ino {
+            0 => linux_inode(svc, file.name())?,
+            ino => Some(ino),
+        };
+        if ino == sought && (ino.is_some() || linux_same_name(svc, file.name(), rel)?) {
+            return Ok(Some(at));
+        }
     }
-    let ino = services?.ext4_stat(rel).ok()?.ino;
-    let mut files = proc.files.iter().map(Option::as_ref);
-    // The number of a file without a name may be that of another one by now.
-    files.position(|file| file.is_some_and(|file| file.stat.nlink > 0 && file.stat.ino == ino))
+    Ok(None)
+}
+
+/// The inode that `name` leads to on the disk, if the disk has that name.
+fn linux_inode<I: LoadedIo>(svc: &mut I, name: &str) -> Result<Option<u32>, &'static str> {
+    match svc.ext4_stat(name) {
+        Ok(stat) => Ok(Some(stat.ino)),
+        Err("enoent" | "enotdir") => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `one` and `other` are the same name in the same directory.
+fn linux_same_name<I: LoadedIo>(svc: &mut I, one: &str, other: &str) -> Result<bool, &'static str> {
+    match (ext4_split_parent(one), ext4_split_parent(other)) {
+        _ if one == other => Ok(true),
+        (Some((_, name)), Some((dir, its))) if name == its => linux_is_in(svc, one, dir),
+        _ => Ok(false),
+    }
+}
+
+/// Whether `name` is one in the directory `dir` itself. That can have two names, see
+/// [`linux_file_at`].
+#[inline(never)]
+fn linux_is_in<I: LoadedIo>(svc: &mut I, name: &str, dir: &str) -> Result<bool, &'static str> {
+    let Some((above, _)) = ext4_split_parent(name) else {
+        return Ok(false);
+    };
+    if above == dir {
+        return Ok(true);
+    }
+    let ino = linux_inode(svc, above)?;
+    Ok(ino.is_some() && ino == linux_inode(svc, dir)?)
 }
 
 /// A name of the file with inode `ino` that is not `gone`, by which a program can find it here.
@@ -16730,6 +16898,8 @@ fn linux_other_name<I: LoadedIo>(
         block: 0,
         at: 0,
     };
+    let (above, gone) = ext4_split_parent(gone).ok_or("bad_arg")?;
+    let gone = (svc.ext4_stat(above)?.ino, gone.as_bytes());
     let mut block = alloc_zeroed_buf(EXT4_BLOCK_BYTES, budget).ok_or("ext4_mem")?;
     const LEVELS: usize = 4;
     let mut levels = [start(EXT4_ROOT_INO, GuestPath::ROOT); LEVELS];
@@ -16759,7 +16929,7 @@ fn linux_other_name<I: LoadedIo>(
             };
             if record.file_type == EXT4_FT_DIR {
                 below = Some(start(record.ino, path));
-            } else if record.ino == ino && path.as_slice() != gone.as_bytes() {
+            } else if record.ino == ino && (level.dir, record.name) != gone {
                 return Ok(Some(path));
             }
         }
@@ -17247,9 +17417,12 @@ fn linux_mcp_execute<I: LoadedIo>(
 /// A file of the volume that is open, once for all who opened it, so that
 /// each finds at once what another wrote (`fos-7ti9z`).
 struct OpenFile {
+    /// One of its names, or the last one that it had: the policy goes by that once it is gone.
     name: [u8; 64],
-    /// Zero once the file is gone, or another has taken its place.
     name_len: u8,
+    /// Whether its last name has been removed, or another file has taken its place there. Its
+    /// inode then stays until nobody has the file open (`fos-hs0yo.3`).
+    is_gone: bool,
     /// As it was when it was opened, or made: inode 0 until the disk has it. Its times are those
     /// that it has now, and go to the disk with what else changes.
     stat: Ext4Stat,
@@ -17285,6 +17458,7 @@ impl OpenFile {
         Self {
             name,
             name_len: rel.len() as u8,
+            is_gone: false,
             stat,
             is_secret,
             failed: 0,
@@ -17294,22 +17468,36 @@ impl OpenFile {
 
     /// One of its names, or none once all are gone.
     fn name(&self) -> &str {
+        if self.is_gone {
+            return "";
+        }
         core::str::from_utf8(&self.name[..usize::from(self.name_len)]).unwrap_or("")
     }
 
-    /// Its name `gone` went at `date`. If it was known by that, it goes by the `other` one now.
-    fn loses_name(&mut self, gone: &str, other: Option<&GuestPath>, date: Moment) {
+    /// One of its names went at `date`. If it was known by that, it goes by `next` now.
+    fn loses_name(&mut self, next: Option<&[u8]>, date: Moment) {
         self.stat.nlink = self.stat.nlink.saturating_sub(1);
         self.stat.times.changed = date;
-        if self.name() != gone {
-            return;
+        if let Some(next) = next {
+            self.goes_by(next);
         }
-        let other = other.map_or(&[][..], GuestPath::as_slice);
-        self.name_len = 0;
-        if let Some(name) = self.name.get_mut(..other.len()) {
-            name.copy_from_slice(other);
-            self.name_len = other.len() as u8;
+    }
+
+    /// Know it by `name` from now on. Without one it is gone.
+    fn goes_by(&mut self, name: &[u8]) {
+        let held = self.name.get_mut(..name.len());
+        let held = held.filter(|held| !held.is_empty());
+        self.is_gone = held.is_none();
+        if let Some(held) = held {
+            held.copy_from_slice(name);
+            self.name_len = name.len() as u8;
         }
+    }
+
+    /// Whether the volume still has its inode and its blocks only because somebody has it open,
+    /// or had it open and the disk refused to free them.
+    fn is_kept(&self) -> bool {
+        self.is_gone && self.stat.ino != 0
     }
 
     fn size(&self) -> usize {
@@ -17332,12 +17520,14 @@ impl OpenFile {
     }
 
     /// Whether the disk has yet to get some of what was written, or the audit
-    /// log the record of it.
+    /// log the record of it. Nobody can miss the bytes of a file that is gone,
+    /// and the record that it went is the last one about it.
     fn owes(&self) -> bool {
-        match &self.body {
-            FileBody::Whole { owed, .. } => *owed != Owed::Nothing,
-            FileBody::Large(large) => large.held > 0 || large.unrecorded,
-        }
+        !self.is_gone
+            && match &self.body {
+                FileBody::Whole { owed, .. } => *owed != Owed::Nothing,
+                FileBody::Large(large) => large.held > 0 || large.unrecorded,
+            }
     }
 
     /// Whether the disk has changes that the audit log does not say yet.
@@ -17358,7 +17548,8 @@ impl OpenFile {
         }
     }
 
-    /// Bring the disk up to date, and record that in the audit log.
+    /// Bring the disk up to date, and record that in the audit log. Nobody could find what the
+    /// disk has of a file that is gone, so that needs neither.
     #[inline(never)]
     fn sync<I: LoadedIo>(
         &mut self,
@@ -17367,6 +17558,9 @@ impl OpenFile {
         services: Option<&mut I>,
         budget: &mut AllocBudget,
     ) -> Result<(), i64> {
+        if self.is_gone {
+            return Ok(());
+        }
         let name = core::str::from_utf8(&self.name[..usize::from(self.name_len)])
             .map_err(|_| -LINUX_EINVAL)?;
         let record = |svc: &mut I| {
@@ -17375,33 +17569,25 @@ impl OpenFile {
         };
         match &mut self.body {
             FileBody::Whole { buf, owed } => {
-                // Nobody else can open a file without a name, so it is enough
-                // that those who have it open find its bytes.
-                if name.is_empty() {
-                    *owed = Owed::Nothing;
-                }
                 if *owed == Owed::Nothing {
                     return Ok(());
                 }
                 let svc = services.ok_or(-LINUX_EIO)?;
-                if *owed == Owed::Record {
-                    record(svc)?;
-                    *owed = Owed::Nothing;
-                    return Ok(());
+                if *owed == Owed::Bytes {
+                    let whole = VolumeChange::Whole {
+                        name,
+                        mode: self.stat.mode & 0o7777,
+                        data: buf,
+                    };
+                    let whole = whole.at(self.stat.times);
+                    change_volume(warden, svc, whole, audit_degraded, budget)?
+                        .map_err(linux_map_ext4_err)?;
+                    *owed = Owed::Record;
                 }
-                let whole = VolumeChange::Whole {
-                    name,
-                    mode: self.stat.mode & 0o7777,
-                    data: buf,
-                };
-                let whole = whole.at(self.stat.times);
-                change_volume(warden, svc, whole, audit_degraded, budget)?
-                    .map_err(linux_map_ext4_err)?;
-                *owed = Owed::Record;
-                if self.stat.ino == 0
-                    && let Ok(stat) = svc.ext4_stat(name)
-                {
-                    self.stat = stat;
+                // By its number the kernel finds out later that another path is for this file. If
+                // the disk does not say it, the next sync asks again.
+                if self.stat.ino == 0 {
+                    self.stat = svc.ext4_stat(name).map_err(linux_map_ext4_err)?;
                 }
                 record(svc)?;
                 *owed = Owed::Nothing;
@@ -17461,8 +17647,8 @@ impl LargeFile {
     }
 
     /// Make `change` on the disk, which gets the times of the file with it. The
-    /// name must still lead to this file: once another has taken its place, or
-    /// it is gone, its inode and its blocks may belong to someone else.
+    /// change goes to the inode of the file, which is the file's own as long as
+    /// anybody has it open. The policy goes by `name`.
     #[inline(never)]
     fn change<I: LoadedIo>(
         &mut self,
@@ -17473,16 +17659,10 @@ impl LargeFile {
         change: Ext4Change<'_>,
         budget: &mut AllocBudget,
     ) -> Result<(), i64> {
-        if name.is_empty() {
-            return Err(-LINUX_EIO);
-        }
         let ino = self.map.ino;
         let change = VolumeChange::File { name, ino, change }.at(times);
         let changed = change_volume(warden, svc, change, audit_degraded, budget)?;
-        let map = changed.map_err(|e| match e {
-            "enoent" => -LINUX_EIO,
-            _ => linux_map_ext4_err(e),
-        })?;
+        let map = changed.map_err(linux_map_ext4_err)?;
         self.unrecorded = true;
         let VolumeResult::File(map) = map else {
             return Err(-LINUX_EIO);
@@ -17518,6 +17698,41 @@ impl LargeFile {
     }
 }
 
+/// Bring the inode of `file`, which is gone, to just the bytes that are held of it. A sync writes a
+/// file by its name, and this one has none. It gives back its old blocks first, because they can be
+/// in too many pieces to go on from, or never written. If the disk then refuses the bytes, they are
+/// still held here, and nobody else finds the empty file.
+#[inline(never)]
+fn linux_refill<I: LoadedIo>(
+    file: &OpenFile,
+    warden: &mut KernelWarden,
+    audit_degraded: bool,
+    svc: &mut I,
+    budget: &mut AllocBudget,
+) -> Result<LargeFile, i64> {
+    let FileBody::Whole { buf, .. } = &file.body else {
+        return Err(-LINUX_EIO);
+    };
+    let name = core::str::from_utf8(&file.name[..usize::from(file.name_len)])
+        .map_err(|_| -LINUX_EINVAL)?;
+    let known = (name, file.stat.times);
+    // Each change gives the map as it is then.
+    let mut large = LargeFile::new(Ext4File {
+        ino: file.stat.ino,
+        size: 0,
+        extents: [Ext4Extent::default(); 4],
+        count: 0,
+    });
+    let all = Ext4Change::Write {
+        offset: 0,
+        data: buf,
+    };
+    for change in [Ext4Change::Resize(0), all] {
+        large.change(known, warden, audit_degraded, svc, change, budget)?;
+    }
+    Ok(large)
+}
+
 /// Stop holding `file` whole, because it is about to outgrow its buffer.
 #[inline(never)]
 fn linux_make_large<I: LoadedIo>(
@@ -17527,16 +17742,20 @@ fn linux_make_large<I: LoadedIo>(
     services: Option<&mut I>,
     budget: &mut AllocBudget,
 ) -> Result<(), i64> {
-    // One that has no name, and so no blocks, stays within its buffer.
-    if file.name_len == 0 {
+    // One that went before the disk had it has no blocks, so it stays within its buffer.
+    if file.is_gone && file.stat.ino == 0 {
         return Err(-LINUX_EFBIG);
     }
     let svc = services.ok_or(-LINUX_EIO)?;
-    file.sync(warden, audit_degraded, Some(&mut *svc), budget)?;
-    let map = svc
-        .ext4_open_file(file.name())
-        .map_err(linux_map_ext4_err)?;
-    let mut large = LargeFile::new(map);
+    let mut large = if file.is_gone {
+        linux_refill(file, warden, audit_degraded, svc, budget)?
+    } else {
+        file.sync(warden, audit_degraded, Some(&mut *svc), budget)?;
+        let map = svc.ext4_open_file(file.name());
+        LargeFile::new(map.map_err(linux_map_ext4_err)?)
+    };
+    // Once its last name is gone, this number is all that leads to it.
+    file.stat.ino = large.map.ino;
     // The bytes are on disk now. Keep the storage for the first
     // streaming write instead of asking the heap for the same run again.
     if let FileBody::Whole { buf, .. } = &mut file.body
@@ -17628,7 +17847,7 @@ fn linux_read_large<I: LoadedIo>(
     warden: &mut KernelWarden,
     audit_degraded: bool,
     services: Option<&mut I>,
-    ((name, times), is_secret, file): ((&str, FileTimes), bool, &mut LargeFile),
+    (known, is_secret, file): ((&str, FileTimes), bool, &mut LargeFile),
     start: usize,
     want: usize,
     buf_va: u64,
@@ -17637,12 +17856,8 @@ fn linux_read_large<I: LoadedIo>(
     let Some(svc) = services else {
         return Ok(-LINUX_EIO);
     };
-    if let Err(errno) = file.flush((name, times), warden, audit_degraded, svc, budget) {
+    if let Err(errno) = file.flush(known, warden, audit_degraded, svc, budget) {
         return Ok(errno);
-    }
-    // Once the file is replaced or gone, its blocks may hold another's bytes.
-    if name.is_empty() {
-        return Ok(-LINUX_EIO);
     }
     let take = want.min((file.map.size as usize).saturating_sub(start));
     if take == 0 {
@@ -18168,7 +18383,7 @@ fn linux_write_fd<I: LoadedIo>(
                     let put = linux_write_large(
                         enter, warden, degraded, io, to, start, want, buf_va, budget,
                     )?;
-                    if put == -LINUX_EFAULT && !name.is_empty() {
+                    if put == -LINUX_EFAULT && !file.is_gone {
                         // Nothing waits that could take the times along.
                         let change = VolumeChange::SetTimes { name }.at(times);
                         let svc = match services {
@@ -19988,7 +20203,8 @@ fn linux_sync_file<I: LoadedIo>(
 ///
 /// First of all it takes back what is left of a change that has failed. If the
 /// disk can no longer read a sector of that, no path leads through it, and a
-/// call that only looks would never write there.
+/// call that only looks would never write there. It also tries again to free
+/// a file that is gone, if the disk refused that when the last one closed it.
 #[inline(never)]
 fn linux_flush_files<I: LoadedIo>(
     proc: &mut LinuxProcState,
@@ -19998,10 +20214,17 @@ fn linux_flush_files<I: LoadedIo>(
     let settled = linux_settle_volume(services.as_deref_mut());
     let mut first = settled.err().unwrap_or(0);
     for file in 0..BOOT_MAX_FDS {
-        if !matches!(&proc.files[file], Some(file) if file.owes()) {
-            continue;
-        }
-        match linux_sync_file(proc, services.as_deref_mut(), file, budget) {
+        let done = match &proc.files[file] {
+            Some(known) if known.owes() => {
+                linux_sync_file(proc, services.as_deref_mut(), file, budget)
+            }
+            Some(known) if known.is_kept() && !proc.is_open(file) => {
+                let lost = linux_lose_file(proc, services.as_deref_mut(), file);
+                lost.err().unwrap_or(0)
+            }
+            _ => continue,
+        };
+        match done {
             0 => proc.forget_unused(file),
             errno if first == 0 => first = errno,
             _ => {}
@@ -20015,6 +20238,10 @@ fn linux_flush_files<I: LoadedIo>(
 /// the name of the file, 16 bytes in each record, then the range as
 /// `<first byte>+<count>`, all with the error of the last sync, or zero if
 /// there was none. If the log cannot say so, the file stays as it is.
+///
+/// The bytes of a file that is gone are not missing anywhere, but the volume
+/// has kept its inode and its blocks. They are free with this. If the disk
+/// refuses that, the file stays too, because its number leads there.
 #[inline(never)]
 fn linux_lose_file<I: LoadedIo>(
     proc: &mut LinuxProcState,
@@ -20025,8 +20252,10 @@ fn linux_lose_file<I: LoadedIo>(
         return Ok(());
     };
     let name = lost.name();
-    // The bytes of a file that was removed are not missing anywhere.
-    if !name.is_empty() {
+    if lost.is_kept() {
+        let svc = services.ok_or(-LINUX_EIO)?;
+        svc.volume_free(lost.stat.ino).map_err(linux_map_ext4_err)?;
+    } else if !name.is_empty() {
         if lost.unrecorded() {
             let (kind, allow) = (WITNESS_KIND_EXT4_FSYNC, WITNESS_DECISION_ALLOW);
             linux_witness_record(services.as_deref_mut(), kind, allow, 0, name)?;
@@ -20079,8 +20308,14 @@ fn linux_sync_dir<I: LoadedIo>(
         return errno;
     }
     for file in 0..BOOT_MAX_FDS {
-        let new = matches!(&proc.files[file], Some(file) if file.stat.ino == 0
-            && ext4_split_parent(file.name()).is_some_and(|(parent, _)| parent == dir));
+        let new = match (&proc.files[file], services.as_deref_mut()) {
+            (Some(file), Some(svc)) if file.stat.ino == 0 => linux_is_in(svc, file.name(), dir),
+            _ => Ok(false),
+        };
+        let new = match new {
+            Ok(new) => new,
+            Err(error) => return linux_map_ext4_err(error),
+        };
         if new {
             let synced = linux_sync_file(proc, services.as_deref_mut(), file, budget);
             if synced != 0 {
@@ -20464,6 +20699,53 @@ fn linux_change_names<I: LoadedIo>(
     budget: &mut AllocBudget,
 ) -> Result<(), i64> {
     let was = old.unwrap_or(rel);
+    let moves = matches!(change, Change::Rename { .. });
+    let goes = moves || matches!(change, Change::Remove { .. });
+    // The open file that the change is about, and the one that loses the name `rel`.
+    let about = old.map_or(Ok(None), |old| linux_file_at(proc, Some(&mut *svc), old));
+    let about = about.map_err(|e| linux_path_error(proc, Some(&mut *svc), e, was))?;
+    let loses = if goes {
+        linux_file_at(proc, Some(&mut *svc), rel)
+            .map_err(|e| linux_path_error(proc, Some(&mut *svc), e, rel))?
+    } else {
+        None
+    };
+    // The volume keeps that one if this was its last name. Then its number is all that leads to it.
+    let open = loses.is_some_and(|at| proc.is_open(at));
+    // The disk may have refused to make it until now. Then its name goes only here.
+    let mut is_new = false;
+    if let Some(Some(file)) = loses.map(|at| proc.files[at].as_mut())
+        && file.stat.ino == 0
+    {
+        match svc.ext4_stat(rel) {
+            Ok(stat) => file.stat.ino = stat.ino,
+            Err("enoent") => is_new = true,
+            Err(error) => return Err(linux_path_error(proc, Some(svc), error, rel)),
+        }
+    }
+    let is_here = is_new && !moves;
+    // The disk takes a directory for empty if all that is in it are files that it has refused.
+    if let Change::Remove { is_dir: true, .. }
+    | Change::Rename {
+        over: Some(true), ..
+    } = change
+    {
+        let mut new = proc.files.iter().flatten();
+        let holds: Result<bool, &'static str> = new.try_fold(false, |holds, file| {
+            Ok(holds || file.stat.ino == 0 && linux_is_in(svc, file.name(), rel)?)
+        });
+        match holds {
+            Ok(false) => {}
+            Ok(true) => return Err(-LINUX_ENOTEMPTY),
+            Err(error) => return Err(linux_path_error(proc, Some(svc), error, rel)),
+        }
+    }
+    // Whether the first one goes with its name `old`, which may not be how it is known.
+    let follows = match about.filter(|_| moves).map(|at| proc.files[at].as_ref()) {
+        Some(Some(file)) => linux_same_name(svc, file.name(), was),
+        _ => Ok(false),
+    };
+    let follows = follows.map_err(|e| linux_path_error(proc, Some(&mut *svc), e, was))?;
     let (asked, kind, outcome) = match *change {
         Change::MakeNode { kind, mode, .. } => {
             let asked = VolumeChange::MakeNode {
@@ -20486,34 +20768,40 @@ fn linux_change_names<I: LoadedIo>(
             (asked, WITNESS_KIND_EXT4_LINK, 0)
         }
         Change::Remove { is_dir: dir, .. } => {
-            let asked = VolumeChange::Remove { name: rel, dir };
+            let name = rel;
+            let asked = VolumeChange::Remove { name, dir, open };
             (asked, WITNESS_KIND_EXT4_UNLINK, u8::from(dir))
         }
         Change::Rename { .. } => {
-            let asked = VolumeChange::Rename { old: was, new: rel };
+            let (old, new) = (was, rel);
+            let asked = VolumeChange::Rename { old, new, open };
             (asked, WITNESS_KIND_EXT4_RENAME, 0)
         }
     };
     let asked = asked.at(FileTimes::new(date));
-    let moves = matches!(change, Change::Rename { .. });
-    let goes = moves || matches!(change, Change::Remove { .. });
-    // The open file that the change is about, and the one that loses the name `rel`.
-    let about = old.and_then(|old| linux_file_at(proc, Some(&mut *svc), old));
-    let loses = linux_file_at(proc, Some(&mut *svc), rel).filter(|_| goes);
-    // The bytes that a program still writes have to go to the disk by a name. That is another
-    // one of a file that loses `rel`, and a longer one for what is below a directory that moves.
+    // The bytes that a program still writes have to go to the disk by a name that this kernel
+    // takes. That is another one of a file that loses `rel`, and a new one for what is below a
+    // directory that moves, which can be too long or have too many parts.
     let mut named = !moves
         || !proc.files.iter().flatten().any(|file| {
             let rest = file.name().as_bytes().strip_prefix(was.as_bytes());
-            let below = rest.filter(|rest| rest.first() == Some(&b'/'));
-            below.is_some_and(|below| rel.len() + below.len() > file.name.len())
+            let Some([b'/', below @ ..]) = rest else {
+                return false;
+            };
+            let path = GuestPath::to_volume(rel).and_then(|dir| dir.join(below));
+            let name = path
+                .as_ref()
+                .and_then(|path| path.on_volume().ok().flatten());
+            !name.is_some_and(valid_ext4_relpath)
         });
-    let mut other = None;
+    let (mut leaves, mut other) = (true, None);
     if let Some(Some(file)) = loses.map(|at| proc.files[at].as_ref())
         && file.stat.nlink > 1
     {
-        other = match linux_other_name(svc, (file.stat.ino, rel), budget) {
-            Ok(name) => name,
+        let found = linux_same_name(svc, file.name(), rel)
+            .and_then(|same| Ok((same, linux_other_name(svc, (file.stat.ino, rel), budget)?)));
+        (leaves, other) = match found {
+            Ok(found) => found,
             Err(error) => return Err(linux_path_error(proc, Some(svc), error, rel)),
         };
         named &= other.is_some();
@@ -20534,9 +20822,18 @@ fn linux_change_names<I: LoadedIo>(
             }
         }
     }
-    let socket = proc.losing_local(svc, change, rel)?;
+    // A name that the disk never had is that of no socket.
+    let socket = if is_new {
+        None
+    } else {
+        proc.losing_local(svc, change, rel)?
+    };
     let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
-    let done = change_volume(warden, svc, asked, degraded, budget)?;
+    let done = if is_here {
+        Ok(VolumeResult::Done)
+    } else {
+        change_volume(warden, svc, asked, degraded, budget)?
+    };
     // A change that fails is taken back, so the name is still there then, and with it the binding.
     if let Some(inode) = socket.filter(|_| done.is_ok()) {
         proc.detach_local(inode);
@@ -20554,8 +20851,15 @@ fn linux_change_names<I: LoadedIo>(
         file.is_secret |= proc.warden.secret.covers(rel);
         file.stat.nlink += u16::from(matches!(change, Change::AddName { .. }));
     }
-    if let Some(Some(file)) = loses.map(|at| proc.files[at].as_mut()) {
-        file.loses_name(rel, other.as_ref(), date);
+    if let Some(slot) = loses.map(|at| &mut proc.files[at])
+        && let Some(file) = slot
+    {
+        let next = other.as_ref().map_or(&[][..], GuestPath::as_slice);
+        file.loses_name(leaves.then_some(next), date);
+        // Nobody has it open, so the volume has freed it. The next file may get its number.
+        if file.is_gone && !open {
+            *slot = None;
+        }
     }
     let lost = match *change {
         Change::MakeNode { .. }
@@ -20573,6 +20877,12 @@ fn linux_change_names<I: LoadedIo>(
             dir.follow(old, new, date);
         }
     }
+    if let Some(Some(file)) = about.filter(|_| follows).map(|at| proc.files[at].as_mut()) {
+        file.goes_by(rel.as_bytes());
+    }
+    if is_here {
+        return Ok(());
+    }
     linux_witness_record(Some(svc), kind, WITNESS_DECISION_ALLOW, outcome, rel)
 }
 
@@ -20580,7 +20890,7 @@ fn linux_change_names<I: LoadedIo>(
 #[inline(never)]
 fn linux_fchmod<I: LoadedIo>(
     proc: &mut LinuxProcState,
-    services: Option<&mut I>,
+    mut services: Option<&mut I>,
     fd: u64,
     (mode, date): (u16, Moment),
     budget: &mut AllocBudget,
@@ -20590,8 +20900,16 @@ fn linux_fchmod<I: LoadedIo>(
         &mut LinuxFd::Ext4 { file, .. } | &mut LinuxFd::Fifo { file, .. } => {
             let file = proc.files.get_mut(file).and_then(Option::as_mut);
             let file = file.ok_or(-LINUX_EBADF)?;
+            // Without a number it can be on the disk all the same, if that did not say it.
+            let is_new = match services.as_deref_mut() {
+                Some(svc) if file.stat.ino == 0 && !file.is_gone => {
+                    let ino = linux_inode(svc, file.name());
+                    ino.map_err(linux_map_ext4_err)?.is_none()
+                }
+                _ => file.stat.ino == 0,
+            };
             // Not on the disk yet, or no longer.
-            if file.stat.ino == 0 || file.name_len == 0 {
+            if is_new || file.is_gone {
                 file.stat.mode = file.stat.mode & LINUX_S_IFMT as u16 | mode;
                 file.stat.times.changed = date;
                 return Ok(());
@@ -20625,10 +20943,10 @@ fn linux_set_mode<I: LoadedIo>(
     // All the rest is root's, or no user may change it.
     let rel = path.on_volume()?.ok_or(-LINUX_EPERM)?;
     let svc = services.ok_or(-LINUX_EIO)?;
+    let open = linux_file_at(proc, Some(&mut *svc), rel).map_err(linux_map_ext4_err)?;
     let change = VolumeChange::SetMode { name: rel, mode }.at(FileTimes::new(date));
     let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
     change_volume(warden, svc, change, degraded, budget)?.map_err(linux_map_ext4_err)?;
-    let open = linux_file_at(proc, Some(&mut *svc), rel);
     if let Some(Some(file)) = open.map(|at| proc.files[at].as_mut()) {
         file.stat.mode = file.stat.mode & 0xF000 | mode;
         file.stat.times.changed = date;
@@ -20644,14 +20962,14 @@ fn linux_set_mode<I: LoadedIo>(
 
 /// Let the open files and the rules of Landlock follow what `old` named, which is now `new`,
 /// another name, or is gone. What `new` named before is gone too. For each file that had one of
-/// the two names itself, that is a change at `date`.
+/// the two names itself, that is a change at `date`. A file that has no name left stays as it is.
 fn linux_follow_name(
     files: &mut [Option<OpenFile>],
     (sandbox, warden): (&mut KernelSandbox, &KernelWarden),
     (old, new): (&str, Option<&str>),
     date: Moment,
 ) {
-    for file in files.iter_mut().flatten() {
+    for file in files.iter_mut().flatten().filter(|file| !file.is_gone) {
         let (name, name_len) = (&mut file.name, &mut file.name_len);
         let held = &name[..usize::from(*name_len)];
         let replaced = new.is_some_and(|new| new.as_bytes() == held);
@@ -20674,11 +20992,11 @@ fn linux_follow_name(
                         file.is_secret |= warden.secret.covers(updated);
                     }
                 } else {
-                    *name_len = 0;
+                    file.is_gone = true;
                 }
             }
-            (Some(_), None) => *name_len = 0,
-            (None, _) if replaced => *name_len = 0,
+            (Some(_), None) => file.is_gone = true,
+            (None, _) if replaced => file.is_gone = true,
             (None, _) => {}
         }
     }
@@ -20888,7 +21206,12 @@ fn linux_cut<I: LoadedIo>(
         Some(path) => path.on_volume()?,
         None => None,
     };
-    let open = open.or_else(|| linux_file_at(proc, services.as_deref_mut(), rel?));
+    let open = match (open, rel) {
+        (None, Some(rel)) => {
+            linux_file_at(proc, services.as_deref_mut(), rel).map_err(linux_map_ext4_err)?
+        }
+        (open, _) => open,
+    };
     let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
     if let Some(Some(file)) = open.and_then(|file| proc.files.get_mut(file)) {
         return linux_resize(file, (warden, degraded), services, to, budget);
@@ -20967,7 +21290,7 @@ fn linux_close<I: LoadedIo>(
     }
     let settled = linux_settle_file(proc, services.as_deref_mut(), file, budget);
     let on_disk = match proc.fds.get(file) {
-        Some(&Some(LinuxFd::Ext4 { file, .. })) => Some(file),
+        Some(&Some(LinuxFd::Ext4 { file, .. } | LinuxFd::Fifo { file, .. })) => Some(file),
         _ => None,
     };
     let socket = proc.datagram_socket(file as u64);
@@ -20981,7 +21304,7 @@ fn linux_close<I: LoadedIo>(
         // Nobody can sync it again.
         #[expect(
             clippy::let_underscore_must_use,
-            reason = "with no record it stays in `files`, and the end of the instance tries again"
+            reason = "if the log or the disk refuses, it stays in `files` and is tried again"
         )]
         let _ = linux_lose_file(proc, services, file);
     }
@@ -21749,7 +22072,7 @@ impl<I: LoadedIo> GuestFiles<'_, '_, I> {
             return false;
         };
         let known = self.proc.files.get(file).and_then(Option::as_ref);
-        let is_new = known.is_some_and(|known| known.stat.ino == 0 && known.name_len > 0);
+        let is_new = known.is_some_and(|known| known.stat.ino == 0 && !known.is_gone);
         if is_new {
             let io = self.services.as_deref_mut();
             linux_sync_file(self.proc, io, file, self.budget);
@@ -22533,10 +22856,10 @@ fn linux_set_times<I: LoadedIo>(
     times: FileTimes,
     budget: &mut AllocBudget,
 ) -> Result<(), i64> {
+    let open = linux_file_at(proc, Some(&mut *svc), rel).map_err(linux_map_ext4_err)?;
     let change = VolumeChange::SetTimes { name: rel }.at(times);
     let (warden, degraded) = (&mut proc.warden, proc.audit_degraded);
     change_volume(warden, svc, change, degraded, budget)?.map_err(linux_map_ext4_err)?;
-    let open = linux_file_at(proc, Some(&mut *svc), rel);
     if let Some(Some(file)) = open.map(|at| proc.files[at].as_mut()) {
         file.stat.times = svc.ext4_stat(rel).map_err(linux_map_ext4_err)?.times;
     }
@@ -25360,7 +25683,10 @@ fn run_linux_instance<I: LoadedIo>(
         if matches!(proc.fds[file], Some(LinuxFd::Shm { .. })) {
             proc.close_fd_index(file);
         }
-        unsaved |= linux_lose_file(proc, services.as_deref_mut(), file).is_err();
+        // Blocks of a file that is gone cost room if the disk does not free them, and no bytes.
+        let lost = linux_lose_file(proc, services.as_deref_mut(), file);
+        let owes = matches!(&proc.files[file], Some(file) if file.owes());
+        unsaved |= lost.is_err() && owes;
         // The peers of a killed program hear of it too.
         if let Some(LinuxFd::TcpSocket { .. }) = proc.fds[file] {
             // The peer may be gone by now, and nobody is left to hear it.
@@ -27317,7 +27643,8 @@ mod tests {
             assert_eq!(read(&mut io, name), want);
         }
 
-        // A file gone, or replaced under the same name, takes no change.
+        // A file gone, or replaced under the same name, takes no change, and
+        // neither does a directory.
         let write_one = |io: &mut SimLoadedIo, ino| {
             let change = Ext4Change::Write {
                 offset: 0,
@@ -27327,9 +27654,26 @@ mod tests {
         };
         let ino = io.ext4_open_file("a.bin").unwrap().ino;
         io.ext4_rename("b.bin", "a.bin").unwrap();
-        assert_eq!(write_one(&mut io, ino), Some("ext4_ino"));
+        assert_eq!(write_one(&mut io, ino), Some("ext4_type"));
+        let ino = io.ext4_open_file("a.bin").unwrap().ino;
         io.ext4_unlink("a.bin", false).unwrap();
-        assert_eq!(write_one(&mut io, ino), Some("enoent"));
+        assert_eq!(write_one(&mut io, ino), Some("ext4_type"));
+        io.ext4_mkdir("dir").unwrap();
+        let ino = io.ext4_stat("dir").unwrap().ino;
+        assert_eq!(write_one(&mut io, ino), Some("eisdir"));
+        assert_eq!(write_one(&mut io, EXT4_ROOT_INO), Some("bad_arg"));
+        check_ext4_blocks(&mut io, &[]);
+
+        // What is freed by its number has to be a file whose last name went
+        // while it was open (`fos-hs0yo.3`), and it goes only once.
+        assert_eq!(io.volume_free(EXT4_ROOT_INO), Err("bad_arg"));
+        assert_eq!(io.volume_free(ino), Err("ext4_type"));
+        io.ext4_write_sync_file("dir/file", b"file").unwrap();
+        let ino = io.ext4_stat("dir/file").unwrap().ino;
+        assert_eq!(io.volume_free(ino), Err("ext4_named"));
+        io.ext4_unlink_open("dir/file").unwrap();
+        assert_eq!(io.volume_free(ino), Ok(()));
+        assert_eq!(io.volume_free(ino), Err("ext4_type"));
         check_ext4_blocks(&mut io, &[]);
 
         // Any change leaves what the same change leaves of a plain array, or
@@ -28279,7 +28623,8 @@ mod tests {
     /// An inode, and a file's contents.
     type Held = (u32, Option<Vec<u8>>);
 
-    /// What a volume holds: each path with what it names.
+    /// What a volume holds: each path with what it names, and by its number, such as `<17>`, each
+    /// inode that is in use without counting a name.
     type Tree = std::collections::BTreeMap<std::string::String, Held>;
 
     /// All that the volume holds, and whether each inode counts exactly the
@@ -28290,7 +28635,7 @@ mod tests {
         use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
         let budget = &mut AllocBudget::unlimited();
-        let (first, sectors, _) = ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks)?;
+        let (first, sectors, volume) = ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks)?;
         let mut used = std::vec![0; EXT4_BLOCK_BYTES];
         ext4_read_block(&mut io.ext4_disk, first, sectors, 2, &mut used, budget)?;
         let mut tree = Tree::new();
@@ -28383,7 +28728,69 @@ mod tests {
             }
             exact &= links == names[&ino];
         }
+
+        // What somebody still had open when its last name went.
+        let mut read = |index| {
+            let mut block = std::vec![0u8; EXT4_BLOCK_BYTES];
+            let budget = &mut AllocBudget::unlimited();
+            ext4_read_block(&mut io.ext4_disk, first, sectors, index, &mut block, budget)?;
+            Ok::<_, &'static str>(block)
+        };
+        let sb = Ext4Super::parse(&read(0)?, &read(1)?, volume)?;
+        let inodes = read(sb.gd_inode_bitmap)?;
+        for ino in sb.first_ino..=sb.inodes_count {
+            if ext4_bit_is_free(&inodes, ino - 1) || names.contains_key(&ino) {
+                continue;
+            }
+            // A power cut leaves inodes that nobody has, with zeros or with too high a count.
+            let stat = stat_by_number(io, ino)?;
+            if stat.mode == 0 || stat.nlink > 0 {
+                continue;
+            }
+            let mut bytes = Vec::new();
+            if stat.mode & 0xF000 == 0x8000 {
+                let (which, area) = (Ext4Which::Number(ino), io.ext4_data_blocks);
+                let disk = &mut io.ext4_disk;
+                let lba = io.ext4_first_lba;
+                let file = ext4_load_file(disk, lba, area, which, &mut block, budget)?.1;
+                let mut blocks = file.mapped().iter().flat_map(|e| e.start..e.start + e.len);
+                if blocks.any(|block| ext4_bit_is_free(&used, block)) {
+                    return Err("a file without a name has a free block");
+                }
+                for index in 0..file.size.div_ceil(EXT4_BLOCK_BYTES as u32) {
+                    io.ext4_read_blocks(&file, index, &mut block)?;
+                    bytes.extend_from_slice(&block);
+                }
+                bytes.truncate(file.size as usize);
+            }
+            tree.insert(std::format!("<{ino}>"), (ino, Some(bytes)));
+        }
         Ok((tree, exact))
+    }
+
+    /// What `stat` says of the inode `ino`, whatever names it has.
+    fn stat_by_number(io: &mut SimLoadedIo, ino: u32) -> Result<Ext4Stat, &'static str> {
+        let budget = &mut AllocBudget::unlimited();
+        let (first, sectors, volume) = ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks)?;
+        let mut read = |index| {
+            let mut block = std::vec![0; EXT4_BLOCK_BYTES];
+            ext4_read_block(&mut io.ext4_disk, first, sectors, index, &mut block, budget)?;
+            Ok::<_, &'static str>(block)
+        };
+        let sb = Ext4Super::parse(&read(0)?, &read(1)?, volume)?;
+        let (block, at) = ext4_inode_loc(sb, ino)?;
+        let table = read(block)?;
+        let inode = &table[at..at + usize::from(sb.inode_size)];
+        Ok(Ext4Stat {
+            ino,
+            mode: ext4_u16(inode, 0),
+            nlink: ext4_u16(inode, 26),
+            size: ext4_u32(inode, 4),
+            blocks_512: ext4_u32(inode, 28),
+            times: ext4_times(inode),
+            born: ext4_born(inode),
+            special: ext4_device(inode),
+        })
     }
 
     /// The blocks that the text of a symbolic link takes.
@@ -30291,11 +30698,29 @@ mod tests {
         }
 
         fn ext4_unlink(&mut self, name: &str, dir: bool) -> Result<(), &'static str> {
-            self.change(VolumeChange::Remove { name, dir }).map(|_| ())
+            let open = false;
+            self.change(VolumeChange::Remove { name, dir, open })
+                .map(|_| ())
         }
 
         fn ext4_rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
-            self.change(VolumeChange::Rename { old, new }).map(|_| ())
+            let open = false;
+            self.change(VolumeChange::Rename { old, new, open })
+                .map(|_| ())
+        }
+
+        /// Remove `name` while somebody has the file open.
+        fn ext4_unlink_open(&mut self, name: &str) -> Result<(), &'static str> {
+            let (dir, open) = (false, true);
+            self.change(VolumeChange::Remove { name, dir, open })
+                .map(|_| ())
+        }
+
+        /// Give `old` the name `new` while somebody has the file open that had it.
+        fn ext4_rename_over_open(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+            let open = true;
+            self.change(VolumeChange::Rename { old, new, open })
+                .map(|_| ())
         }
     }
 
@@ -30983,11 +31408,10 @@ mod tests {
                     };
                     disk.run(write, alloc)?;
                 }
-                VolumeChange::File { name, ino, change } => {
+                VolumeChange::File { ino, change, .. } => {
                     let change = Ext4ChangeOp {
                         data_first_lba,
                         data_blocks,
-                        name,
                         ino,
                         change,
                         times,
@@ -31019,22 +31443,24 @@ mod tests {
                     };
                     disk.run(add, alloc)?;
                 }
-                VolumeChange::Remove { name, dir } => {
+                VolumeChange::Remove { name, dir, open } => {
                     let remove = Ext4UnlinkOp {
                         data_first_lba,
                         data_blocks,
                         rel_path: name,
                         remove_dir: dir,
+                        open,
                         date,
                     };
                     disk.run(remove, alloc)?;
                 }
-                VolumeChange::Rename { old, new } => {
+                VolumeChange::Rename { old, new, open } => {
                     let rename = Ext4RenameOp {
                         data_first_lba,
                         data_blocks,
                         old_rel: old,
                         new_rel: new,
+                        open,
                         date,
                     };
                     disk.run(rename, alloc)?;
@@ -31048,6 +31474,16 @@ mod tests {
                 return Ok(());
             }
             self.ext4_disk.run(NoChangeOp, &mut self.heap)
+        }
+
+        fn volume_free(&mut self, ino: u32) -> Result<(), &'static str> {
+            let (data_first_lba, data_blocks) = (self.ext4_first_lba, self.ext4_data_blocks);
+            let free = Ext4FreeOp {
+                data_first_lba,
+                data_blocks,
+                ino,
+            };
+            self.ext4_disk.run(free, &mut self.heap)
         }
 
         fn witness_append(
@@ -31423,6 +31859,8 @@ mod tests {
         };
         let whole = |name, mode, data| VolumeChange::Whole { name, mode, data };
         let node = |name, kind, mode| VolumeChange::MakeNode { name, kind, mode };
+        let remove = |name, dir, open| VolumeChange::Remove { name, dir, open };
+        let rename = |old, new, open| VolumeChange::Rename { old, new, open };
         let changes = [
             VolumeChange::Sector {
                 number: 1,
@@ -31463,25 +31901,16 @@ mod tests {
                 name: "a",
                 mode: 0o644,
             },
-            VolumeChange::Remove {
-                name: "a",
-                dir: false,
-            },
-            VolumeChange::Remove {
-                name: "a",
-                dir: true,
-            },
-            VolumeChange::Rename { old: "a", new: "b" },
-            VolumeChange::Rename { old: "b", new: "a" },
-            VolumeChange::Rename { old: "a", new: "c" },
-            VolumeChange::Rename {
-                old: "a",
-                new: "bc",
-            },
-            VolumeChange::Rename {
-                old: "ab",
-                new: "c",
-            },
+            remove("a", false, false),
+            remove("a", true, false),
+            // Whether the volume has to keep what an open file still needs.
+            remove("a", false, true),
+            rename("a", "b", false),
+            rename("b", "a", false),
+            rename("a", "c", false),
+            rename("a", "bc", false),
+            rename("ab", "c", false),
+            rename("a", "b", true),
             VolumeChange::AddName { old: "a", new: "b" },
             VolumeChange::AddName { old: "b", new: "a" },
             VolumeChange::AddName {
@@ -33535,6 +33964,12 @@ mod tests {
             assert_eq!(self.call(LinuxSyscall::Close, [fd, 0, 0, 0, 0, 0]), 0);
         }
 
+        /// [`Self::close`] on a machine that has a disk.
+        fn close_with(&mut self, io: &mut SimLoadedIo, fd: u64) {
+            let close = [fd, 0, 0, 0, 0, 0];
+            assert_eq!(self.returns(io, LinuxSyscall::Close, close), 0);
+        }
+
         fn open(&mut self, family: &str) -> (u64, u64) {
             let stream = LINUX_SOCK_STREAM | LINUX_O_NONBLOCK;
             let addr = WINDOW.base;
@@ -34146,7 +34581,7 @@ mod tests {
         let mut disk = Blank(claim, core::cell::Cell::new(0));
 
         type Call = fn(&mut NativeLoadedIo<'_, '_, '_, '_>, &mut [u8]) -> Option<&'static str>;
-        let reads: [Call; 13] = [
+        let reads: [Call; 14] = [
             // The way back of a change, but only if one is owed.
             |io, _| {
                 io.volume_go_back().unwrap();
@@ -34154,6 +34589,8 @@ mod tests {
                 back.noted.push((64, [0; SECTOR]));
                 io.volume_go_back().err()
             },
+            // Freeing a file that is gone, the other change that has no leave of its own.
+            |io, _| io.volume_free(12).err(),
             |io, block| {
                 let file = Ext4File {
                     ino: 12,
@@ -34215,8 +34652,13 @@ mod tests {
             VolumeChange::Remove {
                 name: "a",
                 dir: false,
+                open: false,
             },
-            VolumeChange::Rename { old: "a", new: "b" },
+            VolumeChange::Rename {
+                old: "a",
+                new: "b",
+                open: false,
+            },
         ];
         let mut warden = KernelWarden::init(None, 1, budget).unwrap();
         let mut block = std::vec![0; EXT4_BLOCK_BYTES];
@@ -34594,6 +35036,10 @@ mod tests {
     /// The size of the file `large` in the volume of [`before_changes`].
     const LARGE: usize = EXT4_MAX_FILE_BYTES + 232;
 
+    /// The inode of a file of one block that has lost its name in that volume and is still open.
+    /// The next one is that of a FIFO.
+    const KEPT: u32 = 17;
+
     fn change_large(io: &mut SimLoadedIo, change: Ext4Change<'_>) -> Result<(), &'static str> {
         // As each call with a path does: the disk may be unable to read a sector that is owed.
         io.volume_go_back()?;
@@ -34608,7 +35054,7 @@ mod tests {
 
     /// Changes of [`before_changes`]: one by each operation that writes to the volume's tables, and
     /// one for each way in which a file gets blocks or gives them up.
-    const CHANGES: [(&str, Change); 19] = [
+    const CHANGES: [(&str, Change); 24] = [
         ("new", |io| io.ext4_write_sync_file("new", b"new")),
         // It keeps its block, and is one byte shorter then.
         ("rewritten", |io| io.ext4_write_sync_file("small", b"mini")),
@@ -34648,6 +35094,19 @@ mod tests {
         // From one directory to another, over one that is there.
         ("directory moved", |io| io.ext4_rename("dir/below", "empty")),
         ("mode", |io| io.ext4_set_mode("small", 0o600)),
+        // Somebody has it open, so its inode and its blocks stay.
+        ("removed while open", |io| io.ext4_unlink_open("large")),
+        ("replaced while open", |io| {
+            io.ext4_rename_over_open("small", "large")
+        }),
+        // It gets blocks although it has no name.
+        ("longer without a name", |io| {
+            let (offset, data) = (EXT4_BLOCK_BYTES as u32, &[b'y'; EXT4_BLOCK_BYTES + 1]);
+            io.ext4_change_file("kept", KEPT, Ext4Change::Write { offset, data })
+                .map(|_| ())
+        }),
+        ("freed", |io| io.volume_free(KEPT)),
+        ("FIFO freed", |io| io.volume_free(KEPT + 1)),
     ];
 
     /// Whether one of the [`CHANGES`] writes over the old bytes of a file.
@@ -34688,6 +35147,18 @@ mod tests {
             io.ext4_mkdir(dir).unwrap();
         }
         io.ext4_write_sync_file("dir/below/in", b"in").unwrap();
+        let kept = ["dir/below/file", "dir/below/fifo"];
+        io.ext4_write_sync_file(kept[0], &[b'k'; EXT4_BLOCK_BYTES])
+            .unwrap();
+        let (name, kind, mode) = (kept[1], NewNode::Fifo, 0o644);
+        io.change(VolumeChange::MakeNode { name, kind, mode })
+            .unwrap();
+        let numbers = kept.map(|name| io.ext4_stat(name).unwrap().ino);
+        assert_eq!(numbers, [KEPT, KEPT + 1]);
+        for name in kept {
+            io.ext4_unlink_open(name).unwrap();
+        }
+        // Its inode shares a sector with that of the next file.
         io.ext4_write_sync_file("many", b"").unwrap();
         let next = |io: &mut SimLoadedIo| {
             let (name, _, place) = records(io, "").pop().unwrap();
@@ -34716,8 +35187,14 @@ mod tests {
         let (held, exact) = tree(io).unwrap();
         assert!(exact);
         check_ext4_marks(io, &held, true);
-        let names = core::iter::once("").chain(held.keys().map(|name| name.as_str()));
-        let stats = names.map(|name| io.ext4_stat(name).unwrap()).collect();
+        let mut stats = std::vec![io.ext4_stat("").unwrap()];
+        for (name, (ino, _)) in &held {
+            let stat = stat_by_number(io, *ino).unwrap();
+            if !name.starts_with('<') {
+                assert_eq!(io.ext4_stat(name), Ok(stat));
+            }
+            stats.push(stat);
+        }
         (held, stats, io.ext4_usage().unwrap())
     }
 
@@ -35482,12 +35959,13 @@ mod tests {
             }
             calls.memory[..8].copy_from_slice(b"/data/a\0");
 
-            // The name goes first, and then the disk refuses to mark the inode as free.
+            // The name goes first, and then the disk refuses that the inode counts one fewer.
             let (first, ..) = ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks).unwrap();
-            let bitmap = first + 3 * EXT4_SECTORS_PER_BLOCK;
+            let at = (io.ext4_stat("a").unwrap().ino as usize - 1) * 256;
+            let inode = first + 4 * EXT4_SECTORS_PER_BLOCK + (at / SECTOR) as u64;
             let raw = &mut io.ext4_disk.raw;
             raw.refused = Refused::Shown;
-            raw.bad = (bitmap..bitmap + EXT4_SECTORS_PER_BLOCK, u32::MAX);
+            raw.bad = (inode..inode + 1, u32::MAX);
             let unlink = [here, page, 0, 0, 0, 0];
             assert_eq!(calls.returns(io, Unlinkat, unlink), -LINUX_EIO);
             assert!(io.ext4_stat("a").is_ok());
@@ -35517,6 +35995,1045 @@ mod tests {
                 Some(held.to_vec()),
                 "{call:?} {fd}"
             );
+        }
+    }
+
+    /// A program that has the names `/data/a` and `/data/b` in its memory, at its beginning and 16
+    /// bytes further on.
+    fn with_two_names(proc: &mut LinuxProcState) -> PairCalls<'_, PAGE> {
+        let mut calls = PairCalls {
+            proc,
+            memory: [0; PAGE],
+        };
+        calls.memory[..8].copy_from_slice(b"/data/a\0");
+        calls.memory[16..24].copy_from_slice(b"/data/b\0");
+        calls
+    }
+
+    /// A program that has the paths of these names on the volume in its memory, 32 bytes apart.
+    fn with_paths<'a>(proc: &'a mut LinuxProcState, names: &[&str]) -> PairCalls<'a, PAGE> {
+        let mut memory = [0; PAGE];
+        for (place, name) in memory.chunks_mut(32).zip(names) {
+            let path = std::format!("/data/{name}\0");
+            place[..path.len()].copy_from_slice(path.as_bytes());
+        }
+        PairCalls { proc, memory }
+    }
+
+    /// Give the file `full` all blocks that are free.
+    fn fill(io: &mut SimLoadedIo) {
+        let free = io.ext4_usage().unwrap().free as usize;
+        put_file(io, "full", &std::vec![b'f'; free * EXT4_BLOCK_BYTES]);
+        assert_eq!(io.ext4_usage().unwrap().free, 0);
+    }
+
+    /// Give the volume a new file `name` with these bytes.
+    fn put_file(io: &mut SimLoadedIo, name: &str, bytes: &[u8]) {
+        let (head, rest) = bytes.split_at(bytes.len().min(EXT4_MAX_FILE_BYTES));
+        io.ext4_write_sync_file(name, head).unwrap();
+        let ino = io.ext4_open_file(name).unwrap().ino;
+        let (offset, data) = (head.len() as u32, rest);
+        io.ext4_change_file(name, ino, Ext4Change::Write { offset, data })
+            .unwrap();
+    }
+
+    /// Whether the volume has an inode in use that counts no name.
+    fn keeps_one(io: &mut SimLoadedIo) -> bool {
+        state(io).0.keys().any(|name| name.starts_with('<'))
+    }
+
+    /// Where in its memory a program has what [`read_all`] reads.
+    const READ_AT: usize = 1024;
+
+    /// All bytes that the program reads through the number `fd`.
+    fn read_all(io: &mut SimLoadedIo, calls: &mut PairCalls<'_, PAGE>, fd: u64) -> Vec<u8> {
+        let mut all = Vec::new();
+        loop {
+            let place = WINDOW.base + READ_AT as u64;
+            let args = [fd, place, 2000, all.len() as u64, 0, 0];
+            let got = calls.returns(io, LinuxSyscall::Pread64, args);
+            let got = usize::try_from(got).unwrap_or_else(|_| panic!("pread64 returns {got}"));
+            all.extend_from_slice(&calls.memory[READ_AT..][..got]);
+            if got == 0 {
+                return all;
+            }
+            assert!(all.len() < 3 * EXT4_MAX_FILE_BYTES);
+        }
+    }
+
+    /// The volume as a power cut leaves it while the directory `old` moves to `new`, at a moment
+    /// when it has both names.
+    fn cut_between_names(io: &mut SimLoadedIo, old: &str, new: &str) {
+        let mut held = volume(io);
+        io.ext4_disk.raw.log = Some(Vec::new());
+        io.ext4_rename(old, new).unwrap();
+        for (lba, sectors) in io.ext4_disk.raw.log.take().unwrap() {
+            let first = (lba - io.ext4_first_lba) as usize;
+            held[first..][..sectors.len()].copy_from_slice(&sectors);
+            start_with(io, &held);
+            if io.ext4_stat(new).is_ok() {
+                assert_eq!(io.ext4_stat(old), io.ext4_stat(new));
+                return;
+            }
+        }
+        panic!("{new} never came");
+    }
+
+    /// After a power cut a directory can have two names. Each file in it has two paths then, and
+    /// counts one name. A program that has it open by one of them can take it away by the other,
+    /// give that to another file, or move it: the kernel sees each time which file it is. Nobody
+    /// else gets what it has, and what the program writes goes to its own bytes.
+    #[test]
+    fn fos_hs0yo_3_a_file_is_found_by_each_of_its_paths() {
+        use LinuxSyscall::{Fsync, Openat, Pwrite64, Renameat, Unlinkat};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum How {
+            Removed,
+            Replaced,
+            Moved,
+        }
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let [known, gone, b, m] = [0, 32, 64, 96].map(|at| WINDOW.base + at);
+        let text = WINDOW.base + READ_AT as u64;
+        let later = [b'n'; 3 * EXT4_BLOCK_BYTES];
+        for case in 0..24 {
+            let size = [5, EXT4_MAX_FILE_BYTES + 1][case % 2];
+            let links = 1 + case / 2 % 2;
+            let paths = [["d/f", "x/e/f"], ["x/e/f", "d/f"]][case / 4 % 2];
+            let how = [How::Removed, How::Replaced, How::Moved][case / 8];
+            let about = &std::format!("{size} {links} {paths:?} {how:?}");
+            let start = || {
+                let mut io = SimLoadedIo::new(b"");
+                io.ext4_mkdir("d").unwrap();
+                io.ext4_mkdir("x").unwrap();
+                put_file(&mut io, "d/f", &std::vec![b'a'; size]);
+                put_file(&mut io, "b", b"b");
+                if links == 2 {
+                    io.ext4_add_name("d/f", "y").unwrap();
+                }
+                cut_between_names(&mut io, "d", "x/e");
+                io
+            };
+            let io = &mut start();
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut PairCalls {
+                proc,
+                memory: [0; PAGE],
+            };
+            for (at, name) in [(0, paths[0]), (32, paths[1]), (64, "b"), (96, "m")] {
+                let path = std::format!("/data/{name}");
+                calls.memory[at..][..path.len()].copy_from_slice(path.as_bytes());
+            }
+            for (path, fd) in [(known, 3), (gone, 4)] {
+                let open = [here, path, LINUX_O_RDWR, 0, 0, 0];
+                assert_eq!(calls.returns(io, Openat, open), fd, "{about}");
+            }
+            assert_eq!(calls.proc.files.iter().flatten().count(), 1, "{about}");
+            let (call, args) = match how {
+                How::Removed => (Unlinkat, [here, gone, 0, 0, 0, 0]),
+                How::Replaced => (Renameat, [here, b, here, gone, 0, 0]),
+                How::Moved => (Renameat, [here, gone, here, m, 0, 0]),
+            };
+            assert_eq!(calls.returns(io, call, args), 0, "{about}");
+            put_file(io, "later", &later);
+
+            calls.memory[READ_AT..][..3].copy_from_slice(b"xyz");
+            let write = [3, text, 3, size as u64 - 1, 0, 0];
+            assert_eq!(calls.returns(io, Pwrite64, write), 3, "{about}");
+            assert_eq!(calls.returns(io, Fsync, [3, 0, 0, 0, 0, 0]), 0, "{about}");
+            let want = [&std::vec![b'a'; size - 1][..], b"xyz"].concat();
+            assert!(read_all(io, calls, 4) == want, "{about}");
+            let left = links - usize::from(how != How::Moved);
+            let opening = calls.proc.file_of(3).unwrap() as u64;
+            let stat = linux_stat_of_fd(calls.proc, opening).unwrap();
+            assert_eq!(usize::from(stat.nlink), left, "{about}");
+            let kept = |io: &mut SimLoadedIo| {
+                let held = tree(io).unwrap().0;
+                held.keys().filter(|name| name.starts_with('<')).count()
+            };
+            assert_eq!(kept(io), usize::from(left == 0), "{about}");
+            calls.close_with(io, 3);
+            assert!(read_all(io, calls, 4) == want, "{about}");
+            calls.close_with(io, 4);
+            assert_eq!(kept(io), 0, "{about}");
+            assert!(calls.proc.files.iter().all(Option::is_none), "{about}");
+
+            let held = tree(io).unwrap().0;
+            let bytes = |name: &str| held.get(name).and_then(|held| held.1.as_deref());
+            for name in ["d/f", "x/e/f"] {
+                let other = (how == How::Replaced).then_some(&b"b"[..]);
+                assert_eq!(bytes(name), other, "{about}");
+            }
+            let b = (how != How::Replaced).then_some(&b"b"[..]);
+            let m = (how == How::Moved).then_some(&want[..]);
+            let y = (links == 2).then_some(&want[..]);
+            assert!([bytes("b"), bytes("m"), bytes("y")] == [b, m, y], "{about}");
+            assert!(bytes("later") == Some(&later[..]), "{about}");
+
+            // What is free is just as if nobody had had it open.
+            let without = &mut start();
+            let done = match how {
+                How::Removed => without.ext4_unlink(paths[1], false),
+                How::Replaced => without.ext4_rename("b", paths[1]),
+                How::Moved => without.ext4_rename(paths[1], "m"),
+            };
+            done.unwrap();
+            put_file(without, "later", &later);
+            assert_eq!(io.ext4_usage(), without.ext4_usage(), "{about}");
+        }
+    }
+
+    /// A file with three names goes by the one that opened it, whichever of the others goes. If that
+    /// one goes, it has another that is still there.
+    #[test]
+    fn fos_hs0yo_3_a_file_keeps_the_name_that_opened_it() {
+        use LinuxSyscall::{Openat, Readlinkat, Renameat, Unlinkat};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let names = ["a", "b", "c"];
+        let [other, link, text] = [96, 128, READ_AT].map(|at| WINDOW.base + at as u64);
+        for case in 0..18 {
+            let (known, gone, is_replaced) = (case % 3, case / 3 % 3, case >= 9);
+            let about = &std::format!("{known} {gone} {is_replaced}");
+            let io = &mut SimLoadedIo::new(b"");
+            put_file(io, "a", b"three");
+            put_file(io, "other", b"other");
+            for name in ["b", "c"] {
+                io.ext4_add_name("a", name).unwrap();
+            }
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut with_paths(proc, &["a", "b", "c", "other"]);
+            calls.memory[128..][..15].copy_from_slice(b"/proc/self/fd/3");
+            let [known_at, gone_at] = [known, gone].map(|name| WINDOW.base + 32 * name as u64);
+            let open = [here, known_at, LINUX_O_RDWR, 0, 0, 0];
+            assert_eq!(calls.returns(io, Openat, open), 3, "{about}");
+            let (call, args) = if is_replaced {
+                (Renameat, [here, other, here, gone_at, 0, 0])
+            } else {
+                (Unlinkat, [here, gone_at, 0, 0, 0, 0])
+            };
+            assert_eq!(calls.returns(io, call, args), 0, "{about}");
+
+            let shown = calls.returns(io, Readlinkat, [here, link, text, 64, 0, 0]);
+            assert_eq!(shown, "/data/a".len() as i64, "{about}");
+            let shown = core::str::from_utf8(&calls.memory[READ_AT..][..shown as usize]).unwrap();
+            let left = |name: &usize| shown.strip_prefix("/data/") == Some(names[*name]);
+            if known == gone {
+                assert!(
+                    (0..3).filter(|&name| name != gone).any(|name| left(&name)),
+                    "{about} {shown}"
+                );
+            } else {
+                assert!(left(&known), "{about} {shown}");
+            }
+            assert!(read_all(io, calls, 3) == b"three", "{about}");
+            calls.close_with(io, 3);
+        }
+    }
+
+    /// The bytes of a file stay in the heap if the volume has no room for them. Its name can go all
+    /// the same, also to another file, whether the disk has an older state of it or nothing, and
+    /// whether somebody still has it open or not. Nothing of it comes to the disk when there is room
+    /// again, and what it had on the disk is free then.
+    #[test]
+    fn fos_hs0yo_3_a_name_can_go_when_the_volume_is_full() {
+        use LinuxSyscall::{Close, Fsync, Linkat, Openat, Pwrite64, Renameat, Sync, Unlinkat};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let [a, b, c] = [0, 16, 32].map(|at| WINDOW.base + at);
+        for case in 0..8 {
+            let [is_new, closes, replaced] = [1, 2, 4].map(|bit| case & bit != 0);
+            let about = &std::format!("new {is_new}, closes {closes}, replaced {replaced}");
+            let io = &mut SimLoadedIo::new(b"");
+            put_file(io, "b", b"b");
+            if !is_new {
+                put_file(io, "a", b"old");
+            }
+            fill(io);
+
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut with_two_names(proc);
+            calls.memory[32..40].copy_from_slice(b"/data/c\0");
+            let open = [here, a, LINUX_O_RDWR | LINUX_O_CREAT, 0o644, 0, 0];
+            assert_eq!(calls.returns(io, Openat, open), 3, "{about}");
+            // With this open, the kernel asks of each name that goes whether it is a socket's.
+            calls.local();
+            // This takes one block more than an older state has.
+            let write = |at: usize| [3, a, 1, at as u64, 0, 0];
+            let wrote = calls.returns(io, Pwrite64, write(EXT4_BLOCK_BYTES));
+            assert_eq!(wrote, 1, "{about}");
+            let fd = [3, 0, 0, 0, 0, 0];
+            assert_eq!(calls.returns(io, Fsync, fd), -LINUX_ENOSPC, "{about}");
+            if closes {
+                // The audit log cannot say what is lost, so the kernel does not let go of it.
+                break_log(io);
+                assert!(calls.returns(io, Close, fd) < 0, "{about}");
+                io.ext4_disk.raw.bad.1 = 0;
+                assert_eq!(calls.proc.files.iter().flatten().count(), 1, "{about}");
+            }
+            if is_new {
+                for (call, new) in [(Renameat, b), (Linkat, c)] {
+                    let args = [here, a, here, new, 0, 0];
+                    assert_eq!(calls.returns(io, call, args), -LINUX_ENOENT, "{about}");
+                }
+            }
+            let records = said(io);
+            let (call, args) = if replaced {
+                (Renameat, [here, b, here, a, 0, 0])
+            } else {
+                (Unlinkat, [here, a, 0, 0, 0, 0])
+            };
+            assert_eq!(calls.returns(io, call, args), 0, "{about}");
+            // The volume knows nothing of a name that it never had.
+            assert_eq!(said(io) == records, is_new && !replaced, "{about}");
+
+            let mut want = std::vec![0; EXT4_BLOCK_BYTES + 1];
+            want[EXT4_BLOCK_BYTES] = b'/';
+            if !is_new {
+                want[..3].copy_from_slice(b"old");
+            }
+            if !closes && is_new {
+                // It has no inode, so it cannot outgrow what the kernel holds of it.
+                let wrote = calls.returns(io, Pwrite64, write(EXT4_MAX_FILE_BYTES));
+                assert_eq!(wrote, -LINUX_EFBIG, "{about}");
+            }
+            io.ext4_unlink("full", false).unwrap();
+            put_file(io, "later", b"later");
+            assert_eq!(calls.returns(io, Sync, [0; 6]), 0, "{about}");
+            if !closes {
+                assert!(read_all(io, calls, 3) == want, "{about}");
+                calls.close_with(io, 3);
+            }
+            assert!(calls.proc.files.iter().all(Option::is_none), "{about}");
+            let held = state(io).0;
+            let names: Vec<&str> = held.keys().map(|name| name.as_str()).collect();
+            let left = if replaced { "a" } else { "b" };
+            assert_eq!(names, [left, "later"], "{about}");
+            assert_eq!(held[left].1.as_deref(), Some(&b"b"[..]), "{about}");
+            assert_eq!(held["later"].1.as_deref(), Some(&b"later"[..]), "{about}");
+        }
+    }
+
+    /// A new file that the disk refuses has no inode. If its directory has two names, the kernel
+    /// still finds it by each of its paths, and takes neither for another file: not while it is
+    /// only in the heap, and not once the disk has it.
+    #[test]
+    fn fos_hs0yo_3_a_file_that_the_disk_refuses_is_found_by_each_path() {
+        use LinuxSyscall::{Fsync, Openat, Unlinkat, Write};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let [known, beside, g, other] = [0, 32, 64, 96].map(|at| WINDOW.base + at);
+        let open = |path, how| [here, path, how, 0o644, 0, 0];
+        let new = LINUX_O_RDWR | LINUX_O_CREAT;
+        let start = || {
+            let mut io = SimLoadedIo::new(b"");
+            io.ext4_mkdir("d").unwrap();
+            io.ext4_mkdir("x").unwrap();
+            put_file(&mut io, "g", b"g");
+            cut_between_names(&mut io, "d", "x/e");
+            io
+        };
+        let mut memory = [0; PAGE];
+        for (at, name) in [(0, "d/f"), (32, "x/e/f"), (64, "g"), (96, "x/f")] {
+            let path = std::format!("/data/{name}");
+            memory[at..][..path.len()].copy_from_slice(path.as_bytes());
+        }
+        for (gone, heals) in [
+            (known, false),
+            (beside, false),
+            (known, true),
+            (beside, true),
+        ] {
+            let about = &std::format!("{} {heals}", gone == beside);
+            let io = &mut start();
+            let free = io.ext4_usage().unwrap().free_inodes;
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut PairCalls { proc, memory };
+            let (first, sectors, _) =
+                ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks).unwrap();
+            io.ext4_disk.raw.bad = (first..first + sectors, u32::MAX);
+
+            assert_eq!(calls.returns(io, Openat, open(known, new)), 3, "{about}");
+            assert_eq!(calls.returns(io, Write, [3, known, 5, 0, 0, 0]), 5);
+            assert_eq!(calls.returns(io, Openat, open(beside, new)), 4, "{about}");
+            assert_eq!(calls.proc.files.iter().flatten().count(), 1, "{about}");
+            let opened = calls.returns(io, Openat, open(g, LINUX_O_RDONLY));
+            assert_eq!(opened, 5, "{about}");
+            // The same name in another directory.
+            assert_eq!(calls.returns(io, Openat, open(other, new)), 6, "{about}");
+            assert_eq!(calls.proc.files.iter().flatten().count(), 3, "{about}");
+            for (fd, bytes) in [(4, &b"/data"[..]), (5, b"g"), (6, b"")] {
+                assert_eq!(read_all(io, calls, fd), bytes, "{about}");
+            }
+
+            if heals {
+                io.ext4_disk.raw.bad.1 = 0;
+                assert_eq!(calls.returns(io, Fsync, [4, 0, 0, 0, 0, 0]), 0, "{about}");
+            }
+            let unlink = [here, gone, 0, 0, 0, 0];
+            assert_eq!(calls.returns(io, Unlinkat, unlink), 0, "{about}");
+            for path in [known, beside] {
+                let opened = calls.returns(io, Openat, open(path, LINUX_O_RDONLY));
+                assert_eq!(opened, -LINUX_ENOENT, "{about}");
+            }
+            assert_eq!(read_all(io, calls, 4), b"/data", "{about}");
+            io.ext4_disk.raw.bad.1 = 0;
+            for fd in 3..=6 {
+                calls.close_with(io, fd);
+            }
+            let held = tree(io).unwrap().0;
+            for name in ["d/f", "x/e/f"] {
+                assert!(!held.contains_key(name), "{about}");
+            }
+            assert!(held.contains_key("x/f"), "{about}");
+            assert_eq!(io.ext4_usage().unwrap().free_inodes, free - 1, "{about}");
+        }
+
+        // The call by the other path first stores the file. The disk can refuse any one read of
+        // that, so it can have the file and not say its number. Each read reaches it.
+        for nth in 0.. {
+            assert!(nth < 400);
+            let io = &mut start();
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut PairCalls { proc, memory };
+            assert_eq!(calls.returns(io, Openat, open(known, new)), 3, "{nth}");
+            assert_eq!(calls.returns(io, Write, [3, known, 5, 0, 0, 0]), 5);
+            io.ext4_disk.plain = true;
+            io.ext4_disk.raw.reads = std::vec![nth];
+            let opened = calls.returns(io, Openat, open(beside, new));
+            let was_refused = core::mem::take(&mut io.ext4_disk.raw.reads).is_empty();
+            assert!(opened == 4 || was_refused && opened < 0, "{nth} {opened}");
+            assert_eq!(calls.proc.files.iter().flatten().count(), 1, "{nth}");
+            if !was_refused {
+                assert!(nth > 5, "{nth}");
+                break;
+            }
+        }
+    }
+
+    /// The disk can take a new file and then not say which number it has. No `fsync` calls it good
+    /// then, because by the number the kernel finds out what another path is for. If it still does
+    /// not know the number when the name goes, it asks once more, and frees the file at the end.
+    #[test]
+    fn fos_hs0yo_3_a_file_on_the_disk_has_its_number() {
+        use LinuxSyscall::{Close, Fchmod, Fsync, Openat, Unlinkat, Write};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let a = WINDOW.base;
+        let open = [here, a, LINUX_O_RDWR | LINUX_O_CREAT, 0o644, 0, 0];
+        let fd = [3, 0, 0, 0, 0, 0];
+        let mut unnumbered = 0;
+        for nth in 0.. {
+            assert!(nth < 200);
+            let io = &mut SimLoadedIo::new(b"");
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut with_two_names(proc);
+            assert_eq!(calls.returns(io, Openat, open), 3);
+            assert_eq!(calls.returns(io, Write, [3, a, 5, 0, 0, 0]), 5);
+            // Each read reaches the disk.
+            io.ext4_disk.plain = true;
+            io.ext4_disk.raw.reads = std::vec![nth];
+            let synced = calls.returns(io, Fsync, fd);
+            let was_refused = core::mem::take(&mut io.ext4_disk.raw.reads).is_empty();
+            let known = calls.proc.files.iter().flatten().next().unwrap();
+            assert!(synced != 0 || known.stat.ino != 0, "{nth}");
+            if known.stat.ino == 0 && known.unrecorded() {
+                // The disk has the file, so it gets the mode too. The `close` still cannot ask for
+                // the number, and does not call the bytes lost.
+                unnumbered += 1;
+                // If it does not even say whether it has the file, the mode is set nowhere.
+                let chmod = [3, 0o600, 0, 0, 0, 0];
+                io.ext4_disk.raw.reads = std::vec![0];
+                assert_eq!(calls.returns(io, Fchmod, chmod), -LINUX_EIO, "{nth}");
+                assert!(io.ext4_disk.raw.reads.is_empty());
+                assert_eq!(io.ext4_stat("a").unwrap().mode & 0o7777, 0o644);
+                assert_eq!(calls.returns(io, Fchmod, chmod), 0);
+                let (first, sectors, _) =
+                    ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks).unwrap();
+                io.ext4_disk.raw.unreadable = first..first + sectors;
+                assert_eq!(calls.returns(io, Close, fd), -LINUX_EIO, "{nth}");
+                io.ext4_disk.raw.unreadable = 0..0;
+                assert!(!said(io).iter().any(|line| line.contains("write_lost")));
+                assert_eq!(io.ext4_stat("a").unwrap().mode & 0o7777, 0o600);
+                assert_eq!(state(io).0["a"].1.as_deref(), Some(&b"/data"[..]));
+            }
+            if !was_refused {
+                assert_eq!(synced, 0);
+                break;
+            }
+        }
+        assert!(unnumbered > 0);
+
+        // The last `close` calls bytes lost if the disk does not have them, and only then. The path
+        // takes seven blocks and the kernel holds six, so it cannot answer all by itself.
+        for nth in 0.. {
+            assert!(nth < 200);
+            let io = &mut SimLoadedIo::new(b"");
+            for dir in ["w", "w/x", "w/x/y"] {
+                io.ext4_mkdir(dir).unwrap();
+            }
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut with_two_names(proc);
+            calls.memory[..14].copy_from_slice(b"/data/w/x/y/a\0");
+            assert_eq!(calls.returns(io, Openat, open), 3);
+            assert_eq!(calls.returns(io, Write, [3, a, 5, 0, 0, 0]), 5);
+            io.ext4_disk.raw.reads = std::vec![nth];
+            let closed = calls.returns(io, Close, fd);
+            let was_refused = core::mem::take(&mut io.ext4_disk.raw.reads).is_empty();
+            assert!(closed == 0 || was_refused, "{nth}");
+            let held = state(io).0;
+            let mut files = held.values().filter_map(|(_, bytes)| bytes.as_deref());
+            let is_there = files.any(|bytes| bytes == b"/data");
+            let is_lost = said(io).iter().any(|line| line.contains("write_lost"));
+            assert_ne!(is_lost, is_there, "{nth}");
+            if !was_refused {
+                break;
+            }
+        }
+
+        let io = &mut SimLoadedIo::new(b"");
+        let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let calls = &mut with_two_names(proc);
+        assert_eq!(calls.returns(io, Openat, open), 3);
+        assert_eq!(calls.returns(io, Write, [3, a, 5, 0, 0, 0]), 5);
+        assert_eq!(calls.returns(io, Fsync, fd), 0);
+        // As if the disk had not said it, and now it takes no more bytes for the file.
+        let block = io.ext4_open_file("a").unwrap().volume_block(0).unwrap();
+        let (first, ..) = ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks).unwrap();
+        let bytes = first + u64::from(block) * EXT4_SECTORS_PER_BLOCK;
+        io.ext4_disk.raw.bad = (bytes..bytes + EXT4_SECTORS_PER_BLOCK, u32::MAX);
+        let file = calls.proc.files.iter_mut().flatten().next().unwrap();
+        file.stat.ino = 0;
+        let FileBody::Whole { owed, .. } = &mut file.body else {
+            panic!("a small file is held whole");
+        };
+        *owed = Owed::Bytes;
+        assert_eq!(calls.returns(io, Fsync, fd), -LINUX_EIO);
+        assert_eq!(calls.returns(io, Unlinkat, [here, a, 0, 0, 0, 0]), 0);
+        assert!(keeps_one(io));
+        assert_eq!(read_all(io, calls, 3), b"/data");
+        calls.close_with(io, 3);
+        assert!(state(io).0.is_empty());
+    }
+
+    /// The kernel keeps in its table what the disk refuses to free, and tries again. If that fills
+    /// the table, a call that opens another file takes one of these places.
+    #[test]
+    fn fos_hs0yo_3_what_stays_does_not_fill_the_table() {
+        use LinuxSyscall::{Mknodat, Openat, Sync, Unlinkat};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let io = &mut SimLoadedIo::new(b"");
+        for nth in 0..=BOOT_MAX_FDS {
+            put_file(io, &std::format!("f{nth:02}"), b"f");
+        }
+        let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+        let calls = &mut with_two_names(proc);
+        calls.memory[..8].copy_from_slice(b"/data/p\0");
+        let make = [here, WINDOW.base, LINUX_S_IFIFO | 0o600, 0, 0, 0];
+        assert_eq!(calls.returns(io, Mknodat, make), 0);
+        // The disk takes no write of the marks of the blocks.
+        let (first, ..) = ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks).unwrap();
+        let marks = first + 2 * EXT4_SECTORS_PER_BLOCK;
+        io.ext4_disk.raw.bad = (marks..marks + EXT4_SECTORS_PER_BLOCK, u32::MAX);
+        let open = |calls: &mut PairCalls<'_, PAGE>, io: &mut SimLoadedIo, nth: usize| {
+            let path = std::format!("/data/f{nth:02}\0");
+            calls.memory[..path.len()].copy_from_slice(path.as_bytes());
+            let open = [here, WINDOW.base, LINUX_O_RDWR, 0, 0, 0];
+            assert_eq!(calls.returns(io, Openat, open), 3, "{nth}");
+        };
+        for nth in 0..BOOT_MAX_FDS {
+            open(calls, io, nth);
+            let unlink = [here, WINDOW.base, 0, 0, 0, 0];
+            assert_eq!(calls.returns(io, Unlinkat, unlink), 0, "{nth}");
+            calls.close_with(io, 3);
+            assert_eq!(calls.proc.files.iter().flatten().count(), nth + 1);
+        }
+        // Nobody reads the FIFO, so this fails, and then nothing has been given up.
+        calls.memory[..8].copy_from_slice(b"/data/p\0");
+        let how = LINUX_O_WRONLY | LINUX_O_NONBLOCK;
+        let opened = calls.returns(io, Openat, [here, WINDOW.base, how, 0, 0, 0]);
+        assert_eq!(opened, -LINUX_ENXIO);
+        assert_eq!(calls.proc.files.iter().flatten().count(), BOOT_MAX_FDS);
+        open(calls, io, BOOT_MAX_FDS);
+        assert_eq!(read_all(io, calls, 3), b"f");
+        io.ext4_disk.raw.bad.1 = 0;
+        assert_eq!(calls.returns(io, Sync, [0; 6]), 0);
+        assert_eq!(calls.proc.files.iter().flatten().count(), 1);
+        calls.close_with(io, 3);
+        let held = state(io).0;
+        // Beside the FIFO and the last file: the volume has lost the room of just one of them.
+        assert_eq!(held.len(), 3);
+        assert!(held.contains_key(&std::format!("f{BOOT_MAX_FDS}")));
+    }
+
+    /// The policy goes on to know a file without a name by the last one that it had. What it does
+    /// not let the program write under that name it does not let it write now. The program can
+    /// still close the file, and then the file is free.
+    #[test]
+    fn fos_hs0yo_3_the_policy_knows_a_file_by_its_last_name() {
+        use LinuxSyscall::{Openat, Pread64, Pwrite64, Unlinkat};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let (a, text) = (WINDOW.base, WINDOW.base + READ_AT as u64);
+        for goes in [false, true] {
+            let io = &mut SimLoadedIo::new(b"FOS_LABEL_PROTECTED_PREFIX=/data/a\n");
+            let mut want = std::vec![b'a'; EXT4_MAX_FILE_BYTES + 1];
+            put_file(io, "a", &want);
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut with_two_names(proc);
+            let open = [here, a, LINUX_O_RDWR, 0, 0, 0];
+            assert_eq!(calls.returns(io, Openat, open), 3);
+            if goes {
+                assert_eq!(calls.returns(io, Unlinkat, [here, a, 0, 0, 0, 0]), 0);
+            }
+            let write = [3, text, 1, 0, 0, 0];
+            let read = [3, text, 1, 0, 0, 0];
+            calls.memory[READ_AT] = b'x';
+            want[0] = b'x';
+            assert_eq!(calls.returns(io, Pwrite64, write), 1, "{goes}");
+            assert!(read_all(io, calls, 3) == want, "{goes}");
+
+            // The program has heard from the network, so it may not change a protected file.
+            let budget = &mut AllocBudget::unlimited();
+            assert!(calls.proc.warden.raise_label(LabelSource::Net, budget));
+            calls.memory[READ_AT] = b'y';
+            assert_eq!(calls.returns(io, Pwrite64, write), 1, "{goes}");
+            // It goes to the disk before anything is read.
+            assert_eq!(calls.returns(io, Pread64, read), -LINUX_EACCES, "{goes}");
+            let held = state(io).0;
+            let mut files = held.values().filter_map(|(_, bytes)| bytes.as_deref());
+            assert!(files.any(|bytes| bytes == want), "{goes}");
+            let closed = calls.returns(io, LinuxSyscall::Close, [3, 0, 0, 0, 0, 0]);
+            assert_eq!(closed, if goes { 0 } else { -LINUX_EACCES }, "{goes}");
+            let held = state(io).0;
+            assert_eq!(held.contains_key("a"), !goes, "{goes}");
+            assert_eq!(held.len(), usize::from(!goes), "{goes}");
+        }
+    }
+
+    /// A small file without a name that outgrows what the kernel holds of it gets blocks for just
+    /// the bytes that it has now, whatever it had on the disk: bytes behind its new end, or blocks
+    /// that were never written.
+    #[test]
+    fn fos_hs0yo_3_a_file_without_a_name_outgrows_its_buffer() {
+        use LinuxSyscall::{Ftruncate, Openat, Pwrite64, Unlinkat};
+        const FAR: usize = 40_000;
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let (a, text) = (WINDOW.base, WINDOW.base + READ_AT as u64);
+        for is_written in [true, false] {
+            let io = &mut SimLoadedIo::new(b"");
+            let before = state(io).2;
+            put_file(io, "a", &[b'a'; 5000]);
+            if !is_written {
+                patch_inode(io, "a", |inode| {
+                    let blocks = ext4_u16(inode, 56);
+                    ext4_put_u16(inode, 56, blocks + EXT4_WRITTEN_MAX as u16);
+                });
+            }
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut with_two_names(proc);
+            let open = [here, a, LINUX_O_RDWR, 0, 0, 0];
+            assert_eq!(calls.returns(io, Openat, open), 3);
+            assert_eq!(calls.returns(io, Unlinkat, [here, a, 0, 0, 0, 0]), 0);
+            assert_eq!(calls.returns(io, Ftruncate, [3, 10, 0, 0, 0, 0]), 0);
+            calls.memory[READ_AT..][..3].copy_from_slice(b"end");
+            let write = [3, text, 3, FAR as u64, 0, 0];
+            assert_eq!(calls.returns(io, Pwrite64, write), 3, "{is_written}");
+            let mut want = std::vec![0; FAR];
+            want[..10].fill(if is_written { b'a' } else { 0 });
+            want.extend_from_slice(b"end");
+            assert!(read_all(io, calls, 3) == want, "{is_written}");
+            calls.close_with(io, 3);
+            assert_eq!(state(io).2, before, "{is_written}");
+        }
+    }
+
+    /// A file whose last name goes while somebody has it open keeps its contents until the last
+    /// number for it is closed, as on Linux, whether the name was removed or another file has it
+    /// now (`fos-hs0yo.3`). It can still be read, written, also past what the kernel holds of a
+    /// file, and cut. Until then no other file gets its inode or its blocks, and afterwards both
+    /// are free. The audit log says that the name went, and nothing more about the file.
+    #[test]
+    fn fos_hs0yo_3_an_open_file_outlives_its_name() {
+        use LinuxSyscall::{
+            Close, Fsync, Ftruncate, Mknodat, Openat, Pwrite64, Renameat, Unlinkat, Write,
+        };
+        const HELD: usize = EXT4_MAX_FILE_BYTES;
+        const AT: usize = READ_AT;
+
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let (a, b, text) = (WINDOW.base, WINDOW.base + 16, WINDOW.base + AT as u64);
+        for isa in [TargetIsa::X86_64, TargetIsa::Aarch64] {
+            for (is_new, size, replaced) in [
+                // The program has made it, and the disk has nothing of it yet.
+                (true, 5, false),
+                (true, 5, true),
+                (false, 5, false),
+                (false, 5, true),
+                (false, HELD, false),
+                // The kernel holds only a part of it.
+                (false, HELD + 232, false),
+                (false, HELD + 232, true),
+            ] {
+                let about = &std::format!("{isa:?} {is_new} {size} {replaced}");
+                let mut want: Vec<u8> = (0..size).map(|at| (at % 251) as u8).collect();
+                let io = &mut SimLoadedIo::new(b"");
+                put_file(io, "b", b"b");
+                if !is_new {
+                    put_file(io, "a", &want);
+                }
+                let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+                proc.isa = isa;
+                let calls = &mut with_two_names(proc);
+                let open = [here, a, LINUX_O_RDWR | LINUX_O_CREAT, 0o644, 0, 0];
+                assert_eq!(calls.returns(io, Openat, open), 3, "{about}");
+                if is_new {
+                    calls.memory[AT..][..size].copy_from_slice(&want);
+                    let write = [3, text, size as u64, 0, 0, 0];
+                    assert_eq!(calls.returns(io, Write, write), size as i64, "{about}");
+                }
+                assert_eq!(calls.returns(io, Openat, open), 4, "{about}");
+                let (call, args) = if replaced {
+                    (Renameat, [here, b, here, a, 0, 0])
+                } else {
+                    (Unlinkat, [here, a, 0, 0, 0, 0])
+                };
+                assert_eq!(calls.returns(io, call, args), 0, "{about}");
+                let records = said(io);
+
+                // Another file takes what is free.
+                let later = [b'n'; 3 * EXT4_BLOCK_BYTES];
+                put_file(io, "later", &later);
+                assert!(read_all(io, calls, 4) == want, "{about}");
+                // At its beginning, past what the kernel holds, and across two blocks after it has
+                // been made shorter.
+                for (cut, at, bytes) in [
+                    (None, 1, &b"xyz"[..]),
+                    (None, HELD + 10, b"more"),
+                    (Some(HELD + 2), 2 * EXT4_BLOCK_BYTES - 2, b"both"),
+                    (Some(3), EXT4_BLOCK_BYTES - 1, b"end"),
+                ] {
+                    if let Some(size) = cut {
+                        let cut = [4, size as u64, 0, 0, 0, 0];
+                        assert_eq!(calls.returns(io, Ftruncate, cut), 0, "{about} {size}");
+                        want.truncate(size);
+                        assert!(read_all(io, calls, 3) == want, "{about} {size}");
+                    }
+                    calls.memory[AT..][..bytes.len()].copy_from_slice(bytes);
+                    let write = [3, text, bytes.len() as u64, at as u64, 0, 0];
+                    let wrote = calls.returns(io, Pwrite64, write);
+                    assert_eq!(wrote, bytes.len() as i64, "{about} {at}");
+                    want.resize(want.len().max(at + bytes.len()), 0);
+                    want[at..][..bytes.len()].copy_from_slice(bytes);
+                    assert!(read_all(io, calls, 4) == want, "{about} {at}");
+                    let sync = [3, 0, 0, 0, 0, 0];
+                    assert_eq!(calls.returns(io, Fsync, sync), 0, "{about} {at}");
+                }
+                let opening = calls.proc.file_of(3).unwrap() as u64;
+                assert_eq!(linux_stat_of_fd(calls.proc, opening).unwrap().nlink, 0);
+
+                assert!(keeps_one(io), "{about}");
+                calls.close_with(io, 3);
+                assert!(read_all(io, calls, 4) == want, "{about}");
+                assert!(keeps_one(io), "{about}");
+                calls.close_with(io, 4);
+                assert!(calls.proc.files.iter().all(Option::is_none), "{about}");
+                assert_eq!(said(io), records, "{about}");
+                let held = state(io).0;
+                let names: Vec<&str> = held.keys().map(|name| name.as_str()).collect();
+                let left = if replaced { "a" } else { "b" };
+                assert_eq!(names, [left, "later"], "{about}");
+                assert_eq!(held[left].1.as_deref(), Some(&b"b"[..]), "{about}");
+                assert_eq!(held["later"].1.as_deref(), Some(&later[..]), "{about}");
+                let without = &mut SimLoadedIo::new(b"");
+                put_file(without, "b", b"b");
+                put_file(without, "later", &later);
+                assert_eq!(state(io).2, state(without).2, "{about}");
+            }
+
+            // A FIFO has an inode, and no blocks.
+            let io = &mut SimLoadedIo::new(b"");
+            let before = state(io).2;
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            proc.isa = isa;
+            let calls = &mut with_two_names(proc);
+            let make = [here, a, LINUX_S_IFIFO | 0o600, 0, 0, 0];
+            assert_eq!(calls.returns(io, Mknodat, make), 0);
+            let open = [here, a, LINUX_O_RDWR, 0, 0, 0];
+            assert_eq!(calls.returns(io, Openat, open), 3);
+            assert_eq!(calls.returns(io, Unlinkat, [here, a, 0, 0, 0, 0]), 0);
+            assert!(keeps_one(io));
+            assert_eq!(calls.returns(io, Write, [3, a, 4, 0, 0, 0]), 4);
+            assert_eq!(calls.returns(io, Close, [3, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(state(io).2, before);
+        }
+    }
+
+    /// The disk can refuse to free such a file. The last `close` says nothing of that, because no
+    /// byte is lost. The file stays whole on the disk, and the next call that takes a path frees it,
+    /// or `sync`. If the disk still refuses then, `syncfs` says so, and nobody else gets the inode.
+    #[test]
+    fn fos_hs0yo_3_what_the_disk_does_not_free_is_tried_again() {
+        use LinuxSyscall::{Openat, Sync, Syncfs, Unlinkat};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let (a, b) = (WINDOW.base, WINDOW.base + 16);
+        let bytes = [b'a'; EXT4_BLOCK_BYTES + 1];
+        let look = [here, b, LINUX_O_RDONLY, 0, 0, 0];
+        for (call, args, answer) in [
+            (Openat, look, -LINUX_ENOENT),
+            (Sync, [0; 6], 0),
+            (Syncfs, [4, 0, 0, 0, 0, 0], 0),
+        ] {
+            for how in [Refused::Unwritten, Refused::Shown] {
+                // One write at a time, and then each one until the disk is well again.
+                for nth in 0.. {
+                    let about = &std::format!("{call:?} {how:?} {nth}");
+                    assert!(nth < 100, "{about}");
+                    let io = &mut SimLoadedIo::new(b"");
+                    put_file(io, "a", &bytes);
+                    put_file(io, "other", b"other");
+                    let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+                    let calls = &mut with_two_names(proc);
+                    let open = [here, a, LINUX_O_RDWR, 0, 0, 0];
+                    assert_eq!(calls.returns(io, Openat, open), 3);
+                    calls.memory[..12].copy_from_slice(b"/data/other\0");
+                    assert_eq!(calls.returns(io, Openat, open), 4);
+                    let calls = &mut with_two_names(calls.proc);
+                    assert_eq!(calls.returns(io, Unlinkat, [here, a, 0, 0, 0, 0]), 0);
+                    let kept = state(io);
+
+                    let raw = &mut io.ext4_disk.raw;
+                    (raw.refused, raw.stores) = (how, std::vec![nth]);
+                    calls.close_with(io, 3);
+                    let stores = core::mem::take(&mut io.ext4_disk.raw.stores);
+                    let was_refused = stores.is_empty();
+                    assert_eq!(state(io) == kept, was_refused, "{about}");
+                    assert_eq!(keeps_one(io), was_refused, "{about}");
+                    let known = calls.proc.files.iter().flatten().count();
+                    assert_eq!(known, 1 + usize::from(was_refused), "{about}");
+                    if was_refused {
+                        let (first, sectors, _) =
+                            ext4_slice_extent(io.ext4_first_lba, io.ext4_data_blocks).unwrap();
+                        io.ext4_disk.raw.bad = (first..first + sectors, u32::MAX);
+                        // The other two cannot say that.
+                        let refused = match call {
+                            Syncfs => -LINUX_EIO,
+                            _ => answer,
+                        };
+                        assert_eq!(calls.returns(io, call, args), refused, "{about}");
+                        assert!(keeps_one(io), "{about}");
+                        io.ext4_disk.raw.bad.1 = 0;
+                    }
+                    assert_eq!(calls.returns(io, call, args), answer, "{about}");
+                    assert!(!keeps_one(io), "{about}");
+                    assert_eq!(calls.proc.files.iter().flatten().count(), 1, "{about}");
+                    let other = &mut SimLoadedIo::new(b"");
+                    start_with(other, &volume(io));
+                    let held = state(other).0;
+                    assert_eq!(held.keys().collect::<Vec<_>>(), ["other"], "{about}");
+                    if !was_refused {
+                        assert!(nth > 3, "{about}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A file that has two names loses one of them, and nothing of it is kept or free. When the
+    /// other one goes too, it is kept for whoever has it open. The kernel asks the disk which file
+    /// a name is for. If the disk does not say, the call fails, and the file is not taken for one
+    /// that nobody has open.
+    #[test]
+    fn fos_hs0yo_3_the_last_of_two_names_counts() {
+        use LinuxSyscall::{Openat, Pread64, Unlinkat};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let (a, b, text) = (WINDOW.base, WINDOW.base + 16, WINDOW.base + 1024);
+        // What the kernel holds of the disk hides many of the reads, so they are also refused as if
+        // it held nothing. Then nothing takes a change back either, so only the reads before the
+        // first write count.
+        for plain in [false, true] {
+            for nth in 0.. {
+                assert!(nth < 400);
+                let about = &std::format!("{plain} {nth}");
+                let io = &mut SimLoadedIo::new(b"");
+                put_file(io, "a", &[b'a'; EXT4_MAX_FILE_BYTES + 1]);
+                io.ext4_add_name("a", "b").unwrap();
+                let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+                let calls = &mut with_two_names(proc);
+                let open = [here, a, LINUX_O_RDWR, 0, 0, 0];
+                assert_eq!(calls.returns(io, Openat, open), 3);
+
+                // The question itself, with each read of the disk that it takes.
+                io.ext4_disk.plain = true;
+                let asked = (0..100).find(|&reads| {
+                    io.ext4_disk.raw.reads = std::vec![reads];
+                    let found = linux_file_at(calls.proc, Some(&mut *io), "b");
+                    let was_refused = core::mem::take(&mut io.ext4_disk.raw.reads).is_empty();
+                    assert_eq!(found.is_err(), was_refused, "{reads}");
+                    assert!(was_refused || found == Ok(Some(0)), "{reads}");
+                    !was_refused
+                });
+                assert!(asked.is_some_and(|reads| reads > 2));
+                io.ext4_disk.plain = plain;
+
+                io.ext4_disk.raw.reads = std::vec![nth];
+                let writes = io.ext4_disk.raw.requests[1];
+                let mut gone = calls.returns(io, Unlinkat, [here, b, 0, 0, 0, 0]);
+                let was_refused = core::mem::take(&mut io.ext4_disk.raw.reads).is_empty();
+                if gone < 0 {
+                    assert!(was_refused, "{about}");
+                    let wrote = io.ext4_disk.raw.requests[1] != writes;
+                    if plain && wrote {
+                        continue;
+                    }
+                    if io.ext4_stat("b").is_ok() {
+                        gone = calls.returns(io, Unlinkat, [here, b, 0, 0, 0, 0]);
+                    } else {
+                        // Only the record of it is missing then.
+                        assert!(wrote, "{about}");
+                        gone = 0;
+                    }
+                }
+                assert_eq!(gone, 0, "{about}");
+                assert_eq!(state(io).0.keys().collect::<Vec<_>>(), ["a"], "{about}");
+                assert_eq!(calls.returns(io, Unlinkat, [here, a, 0, 0, 0, 0]), 0);
+                assert!(keeps_one(io), "{about}");
+                let last = [3, text, 8, EXT4_MAX_FILE_BYTES as u64, 0, 0];
+                assert_eq!(calls.returns(io, Pread64, last), 1, "{about}");
+                assert_eq!(calls.memory[1024], b'a', "{about}");
+                calls.close_with(io, 3);
+                assert!(state(io).0.is_empty(), "{about}");
+                if !was_refused {
+                    assert!(nth > 2, "{about}");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// The disk calls a directory empty if all that is in it are new files that it has refused. The
+    /// kernel neither removes such a directory nor puts another one in its place, by none of its
+    /// names. The bytes of the file would be lost with it, or go to one in the other directory that
+    /// has the same name.
+    #[test]
+    fn fos_hs0yo_3_a_directory_with_a_refused_file_is_not_empty() {
+        use LinuxSyscall::{Openat, Renameat, Unlinkat, Write};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let [d, beside, f, q] = [0, 32, 64, 96].map(|at| WINDOW.base + at);
+        for case in 0..4 {
+            let [renames, has_two] = [1, 2].map(|bit| case & bit != 0);
+            let about = &std::format!("renames {renames}, has two {has_two}");
+            let io = &mut SimLoadedIo::new(b"");
+            for dir in ["d", "x", "q"] {
+                io.ext4_mkdir(dir).unwrap();
+            }
+            put_file(io, "q/f", b"q");
+            if has_two {
+                cut_between_names(io, "d", "x/e");
+            }
+            fill(io);
+
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut with_paths(proc, &["d", "x/e", "d/f", "q"]);
+            let open = [here, f, LINUX_O_RDWR | LINUX_O_CREAT, 0o644, 0, 0];
+            assert_eq!(calls.returns(io, Openat, open), 3, "{about}");
+            assert_eq!(calls.returns(io, Write, [3, f, 5, 0, 0, 0]), 5);
+            let goes = |calls: &mut PairCalls<'_, PAGE>, io: &mut SimLoadedIo, dir| {
+                if renames {
+                    calls.returns(io, Renameat, [here, q, here, dir, 0, 0])
+                } else {
+                    calls.returns(io, Unlinkat, [here, dir, LINUX_AT_REMOVEDIR, 0, 0, 0])
+                }
+            };
+            assert_eq!(goes(calls, io, d), -LINUX_ENOTEMPTY, "{about}");
+            if has_two {
+                assert_eq!(goes(calls, io, beside), -LINUX_ENOTEMPTY, "{about}");
+                continue;
+            }
+            assert_eq!(calls.returns(io, Unlinkat, [here, f, 0, 0, 0, 0]), 0);
+            assert_eq!(goes(calls, io, d), 0, "{about}");
+            io.ext4_unlink("full", false).unwrap();
+            assert_eq!(read_all(io, calls, 3), b"/data", "{about}");
+            calls.close_with(io, 3);
+            let held = state(io).0;
+            let (dir, other) = if renames { ("d", "q") } else { ("q", "d") };
+            assert!(!held.contains_key(other), "{about}");
+            let bytes = held[&std::format!("{dir}/f")].1.as_deref();
+            assert_eq!(bytes, Some(&b"q"[..]), "{about}");
+        }
+    }
+
+    /// A file that is open below a directory follows it when that moves. If its path got more parts
+    /// than this kernel takes, the kernel could not store the file by it any more, and for a new one
+    /// it could not even say what another path is for. So the directory stays where it is until the
+    /// file is closed.
+    #[test]
+    fn fos_hs0yo_3_an_open_file_keeps_a_path_that_the_kernel_takes() {
+        use LinuxSyscall::{Fsync, Openat, Renameat, Write};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let [f, d, near, deep, g] = [0, 32, 64, 96, 128].map(|at| WINDOW.base + at);
+        for is_new in [false, true] {
+            let io = &mut SimLoadedIo::new(b"");
+            for dir in ["d", "x", "x/y", "x/y/z"] {
+                io.ext4_mkdir(dir).unwrap();
+            }
+            put_file(io, "g", b"g");
+            if !is_new {
+                put_file(io, "d/f", b"old");
+            }
+            fill(io);
+
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut with_paths(proc, &["d/f", "d", "x/y/d", "x/y/z/d", "g"]);
+            let open = [here, f, LINUX_O_RDWR | LINUX_O_CREAT, 0o644, 0, 0];
+            assert_eq!(calls.returns(io, Openat, open), 3, "{is_new}");
+            assert_eq!(calls.returns(io, Write, [3, f, 5, 0, 0, 0]), 5);
+            let moved = calls.returns(io, Renameat, [here, d, here, deep, 0, 0]);
+            assert_eq!(moved, -LINUX_EINVAL, "{is_new}");
+            let opened = calls.returns(io, Openat, [here, g, LINUX_O_RDONLY, 0, 0, 0]);
+            assert_eq!(opened, 4, "{is_new}");
+            let moved = calls.returns(io, Renameat, [here, d, here, near, 0, 0]);
+            assert_eq!(moved, 0, "{is_new}");
+            io.ext4_unlink("full", false).unwrap();
+            assert_eq!(calls.returns(io, Fsync, [3, 0, 0, 0, 0, 0]), 0, "{is_new}");
+            let held = state(io).0;
+            assert_eq!(held["x/y/d/f"].1.as_deref(), Some(&b"/data"[..]));
+            calls.close_with(io, 3);
+            let moved = calls.returns(io, Renameat, [here, near, here, deep, 0, 0]);
+            assert_eq!(moved, 0, "{is_new}");
+            assert!(io.ext4_stat("x/y/z/d").is_ok());
+        }
+    }
+
+    /// `fsync` on a directory stores the new files in it, also if it has two names and the program
+    /// made them by the other one. If the disk does not say which directory that is, nobody hears
+    /// that all is stored.
+    #[test]
+    fn fos_hs0yo_3_a_directory_is_synced_by_either_name() {
+        use LinuxSyscall::{Fsync, Openat, Write};
+        let here = i64::from(LINUX_AT_FDCWD) as u64;
+        let [dir, f] = [0, 32].map(|at| WINDOW.base + at);
+        for (name, stores) in [("d", true), ("x/e", true), ("x", false)] {
+            let io = &mut SimLoadedIo::new(b"");
+            io.ext4_mkdir("d").unwrap();
+            io.ext4_mkdir("x").unwrap();
+            cut_between_names(io, "d", "x/e");
+            let proc = &mut lone_linux_proc(io, &mut AllocBudget::unlimited())[0];
+            let calls = &mut with_paths(proc, &[name, "d/f"]);
+            let opened = calls.returns(io, Openat, [here, dir, LINUX_O_RDONLY, 0, 0, 0]);
+            assert_eq!(opened, 3, "{name}");
+            let open = [here, f, LINUX_O_RDWR | LINUX_O_CREAT, 0o644, 0, 0];
+            assert_eq!(calls.returns(io, Openat, open), 4, "{name}");
+            assert_eq!(calls.returns(io, Write, [4, f, 5, 0, 0, 0]), 5);
+            assert_eq!(io.ext4_stat("d/f").err(), Some("enoent"), "{name}");
+            let sync = [3, 0, 0, 0, 0, 0];
+            if name != "d" {
+                io.ext4_disk.plain = true;
+                io.ext4_disk.raw.reads = std::vec![0];
+                assert_eq!(calls.returns(io, Fsync, sync), -LINUX_EIO, "{name}");
+                assert!(io.ext4_disk.raw.reads.is_empty(), "{name}");
+                io.ext4_disk.plain = false;
+            }
+            assert_eq!(calls.returns(io, Fsync, sync), 0, "{name}");
+            assert_eq!(io.ext4_stat("d/f").is_ok(), stores, "{name}");
+            calls.close_with(io, 4);
+            assert_eq!(io.ext4_stat("d/f").unwrap().size, 5, "{name}");
         }
     }
 
@@ -38817,8 +40334,9 @@ mod tests {
             ("FOS_LABEL_PROTECTED_PREFIX=a/b", "c", "a", true, false, "a"),
         ] {
             // A second name is a way to the same bytes, so it is held to the same.
+            let open = false;
             for change in [
-                VolumeChange::Rename { old, new },
+                VolumeChange::Rename { old, new, open },
                 VolumeChange::AddName { old, new },
             ] {
                 let mut warden = KernelWarden::init(Some(policy.as_bytes()), 1, budget).unwrap();
@@ -41065,7 +42583,7 @@ mod tests {
             ],
         );
         // A file too large to buffer opens to read: across a block edge, to
-        // its last byte and no further, and not once its name is gone.
+        // its last byte and no further, and still once its name is gone.
         let pread =
             |fd: u64, to: u64, len: u64, at: u64| lsys(17, [fd, to, len, at, 0, 0], None, false);
         let (ram, _) = run_exact(
@@ -41086,7 +42604,7 @@ mod tests {
                 (one(1, [3, gp_text, 4]), refused(LINUX_EBADF)),
                 (one(77, [3, 0, 0]), refused(LINUX_EINVAL)),
                 (one(87, [gp_big, 0, 0]), 0),
-                (pread(3, gb_wit, 16, 0), refused(LINUX_EIO)),
+                (pread(3, gb_wit, 16, 0), 16),
                 (one(3, [3, 0, 0]), 0),
                 (one(2, [gp_big, 0, 0]), refused(LINUX_ENOENT)),
             ],
@@ -41095,7 +42613,7 @@ mod tests {
         assert_eq!(got(gb_in, 16), b"aaaaaabbbbbbbbbb");
         assert_eq!(got(gb_cwd1, 16), b"hhhhhhhh\0\0\0\0\0\0\0\0");
         assert_eq!(got(gb_cwd2, 8), b"aaaaaaaa");
-        assert_eq!(got(gb_wit, 16), [0; 16]);
+        assert_eq!(got(gb_wit, 16), [b'a'; 16]);
 
         // A program copies a file larger than its descriptor holds, in pieces
         // that fit no block, and then changes the copy where it is.
@@ -41320,7 +42838,7 @@ mod tests {
                 (one(87, [gp_old, 0, 0]), 0),
                 (one(1, [3, gp_text, 3]), 3),
                 (pread(3, gb_in, 16, 0), 6),
-                (pwrite(3, gp_text, 1, 32 << 10), refused(LINUX_EFBIG)),
+                (pwrite(3, gp_text, 1, 32 << 10), 1),
                 (one(74, [3, 0, 0]), 0),
                 (one(3, [3, 0, 0]), 0),
                 (one(21, [gp_old, 0, 0]), refused(LINUX_ENOENT)),
@@ -42303,21 +43821,63 @@ mod tests {
             "{log}"
         );
 
-        // A large one that is gone has no blocks that could be read.
-        let mut io = large_io();
-        run_large(
-            &mut io,
-            &[
+        // A large one that is gone keeps its blocks while somebody has it open
+        // (`fos-hs0yo.3`), and the first process may end without closing it.
+        for closes in [true, false] {
+            let mut io = large_io();
+            let mut script = std::vec![
                 (one(2, [gp_big, LINUX_O_RDWR, 0]), 3),
                 (pwrite(3, gp_text, 3, 0), 3),
                 (one(87, [gp_big, 0, 0]), 0),
-                (pread(3, gb_in, 4, 0), refused(LINUX_EIO)),
-                (pwrite(3, gp_text, 3, 0), 3),
-                (one(74, [3, 0, 0]), refused(LINUX_EIO)),
-                (one(3, [3, 0, 0]), refused(LINUX_EIO)),
-                (one(2, [gp_big, 0, 0]), refused(LINUX_ENOENT)),
-            ],
-        );
+                (pread(3, gb_in, 4, 0), 4),
+                (pwrite(3, gp_text, 3, 39_999), 3),
+                (one(74, [3, 0, 0]), 0),
+                (pread(3, gb_in + 4, 8, 39_998), 4),
+            ];
+            if closes {
+                script.push((one(3, [3, 0, 0]), 0));
+            }
+            script.push((one(2, [gp_big, 0, 0]), refused(LINUX_ENOENT)));
+            let ram = run_large(&mut io, &script);
+            let got = &ram[(gb_in - WINDOW.base) as usize..][..8];
+            assert_eq!(
+                got,
+                [
+                    &b"REL"[..],
+                    &letters[3..4],
+                    &letters[39_998..39_999],
+                    b"REL"
+                ]
+                .concat()
+            );
+            let mut without = large_io();
+            without.ext4_unlink("big.bin", false).unwrap();
+            assert!(state(&mut io).0 == state(&mut without).0);
+            assert_eq!(state(&mut io).2, state(&mut without).2);
+        }
+        // If the disk refuses a write of that, the end of the first process
+        // tries it again. The last record in the log is that of the name.
+        let gone = [
+            (one(2, [gp_big, LINUX_O_RDWR, 0]), 3),
+            (one(87, [gp_big, 0, 0]), 0),
+            (one(3, [3, 0, 0]), 0),
+        ];
+        let mut io = large_io();
+        io.ext4_disk.raw.log = Some(Vec::new());
+        run_large(&mut io, &gone);
+        let writes = io.ext4_disk.raw.log.take().unwrap();
+        let area = io.audit_area();
+        let records = area.first_lba..area.first_lba + u64::from(area.blocks);
+        let named = writes.iter().rposition(|(lba, _)| records.contains(lba));
+        let freeing = named.unwrap() + 1..writes.len();
+        assert!(freeing.len() > 4);
+        for nth in freeing {
+            let mut io = large_io();
+            io.ext4_disk.raw.stores = std::vec![nth];
+            run_large(&mut io, &gone);
+            assert!(io.ext4_disk.raw.stores.is_empty(), "{nth}");
+            assert!(!keeps_one(&mut io), "{nth}");
+        }
 
         // The policy judges each piece on its way to the disk: a program that
         // has heard from the network since it opened a protected file does not
@@ -45533,6 +47093,87 @@ mod tests {
                 }
                 let lost = log.iter().any(|line| line.contains("write_lost"));
                 assert!(!lost, "{reason}: {log:?}");
+            }
+
+            // Who has a file without a name open last need not call `close` (`fos-hs0yo.3`). The
+            // volume has its inode back as soon as he lets go, and not only when a later call
+            // takes a path or the last program ends. The supervisor's kill gives it back too.
+            {
+                let with_files = || {
+                    let mut io = SimLoadedIo::new(os_rel);
+                    io.ext4_write_file("prog", 0o755, &p_elf).unwrap();
+                    io.ext4_write_sync_file("plain", b"plain").unwrap();
+                    let bytes = [b'a'; EXT4_BLOCK_BYTES + 1];
+                    io.ext4_write_sync_file("text", &bytes).unwrap();
+                    io.ext4_disk.raw.log = Some(Vec::new());
+                    io
+                };
+                let plain = sys(2, [p_plain, LINUX_O_RDWR, 0, 0, 0, 0]);
+                let open = |flags: u64| sys(2, [p_text, LINUX_O_RDWR | flags, 0, 0, 0, 0]);
+                let unlink = sys(87, [p_text, 0, 0, 0, 0, 0]);
+                let range = sys(436, [4, 4, 0, 0, 0, 0]);
+                let (vfork, ends) = (sys(58, [0; 6]), exit(60, 0));
+                // These two change another file, and they take no path.
+                let (writes, syncs) = (write(3), sys(74, [3, 0, 0, 0, 0, 0]));
+                let marked = LINUX_O_CLOEXEC;
+                for (who, script, answers) in [
+                    (
+                        "nobody before the end",
+                        &[plain, open(0), unlink, writes, syncs][..],
+                        &[3, 4, 0, 5, 0][..],
+                    ),
+                    (
+                        "close_range",
+                        &[plain, open(0), unlink, range, writes, syncs],
+                        &[3, 4, 0, 0, 5, 0],
+                    ),
+                    (
+                        "the end of a child",
+                        &[plain, vfork, open(0), unlink, ends, writes, syncs],
+                        &[3, 0, 4, 0, 5, 5, 0],
+                    ),
+                    (
+                        "execve",
+                        &[
+                            plain,
+                            vfork,
+                            open(marked),
+                            unlink,
+                            exec(p_prog),
+                            writes,
+                            syncs,
+                            ends,
+                        ],
+                        &[3, 0, 4, 0, 5, 0, 5],
+                    ),
+                ] {
+                    let mut io = with_files();
+                    let script = [script, &[exit(231, 0)]].concat();
+                    let (res, seen, _) =
+                        boot_linux(&p_elf, isa, &script, false, Some(&mut io), None);
+                    assert_eq!(res, Ok(()), "{who}: {seen:?}");
+                    let said = seen.iter().filter_map(|seen| match seen {
+                        Seen::Linux(answer) => Some(*answer),
+                        _ => None,
+                    });
+                    assert_eq!(said.collect::<Vec<_>>(), answers, "{who}");
+                    // The block before the table of inodes says which of them are in use.
+                    let marks = inode_sector(&io, 1) - EXT4_SECTORS_PER_BLOCK;
+                    let log = io.ext4_disk.raw.log.take().unwrap();
+                    let freed = log.iter().position(|&(lba, _)| lba == marks);
+                    let wrote = log
+                        .iter()
+                        .position(|(_, data)| data[0].starts_with(b"hello"));
+                    let before = freed.unwrap() < wrote.unwrap();
+                    assert_eq!(before, who != "nobody before the end", "{who}");
+                    assert!(!keeps_one(&mut io), "{who}");
+                }
+                let mut io = with_files();
+                let script = [open(0), unlink, gives_way, exit(231, 0)];
+                let (res, seen, _) = boot_linux(&p_elf, isa, &script, true, Some(&mut io), None);
+                assert_eq!(res, Ok(()), "{seen:?}");
+                assert!(seen.contains(&Seen::Kill), "{seen:?}");
+                assert!(!keeps_one(&mut io));
             }
 
             // So does a child whose page is missing when the kernel stores a TID there: for the

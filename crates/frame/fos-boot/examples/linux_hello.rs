@@ -385,6 +385,58 @@ fn links() -> std::io::Result<String> {
     ))
 }
 
+/// Go on with files whose name is gone (`fos-hs0yo.3`): one that is removed, one whose name another
+/// file gets, and a new one that has no bytes yet when it is removed. Each of them is read, written
+/// in its middle and past its end, and cut, and is longer than 32 KiB all the while.
+fn nameless() -> std::io::Result<String> {
+    use std::os::unix::fs::FileExt;
+    let dir = std::path::Path::new("/data/gone");
+    let at = |name: &str| dir.join(name);
+    let text: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::create_dir(dir)?;
+    std::fs::write(at("removed"), &text)?;
+    std::fs::write(at("replaced"), &text)?;
+    std::fs::write(at("other"), "other")?;
+    let mut how = std::fs::File::options();
+    how.read(true).write(true);
+    let removed = how.open(at("removed"))?;
+    let replaced = how.open(at("replaced"))?;
+    let new = how.create_new(true).open(at("new"))?;
+    std::fs::remove_file(at("removed"))?;
+    std::fs::rename(at("other"), at("replaced"))?;
+    std::fs::remove_file(at("new"))?;
+    new.write_all_at(&text, 0)?;
+
+    let holds = |file: &std::fs::File, want: &[u8]| -> std::io::Result<bool> {
+        let (mut held, mut len) = (vec![0; want.len() + 1], 0);
+        loop {
+            match file.read_at(&mut held[len..], len as u64)? {
+                0 => return Ok(&held[..len] == want),
+                more => len += more,
+            }
+        }
+    };
+    let mut right = Vec::new();
+    for file in [&removed, &replaced, &new] {
+        let mut want = text.clone();
+        let mut same = file.metadata()?.nlink() == 0 && holds(file, &want)?;
+        for (start, part) in [(32_765, &b"middle"[..]), (50_000, b"past the end")] {
+            file.write_all_at(part, start as u64)?;
+            want.resize(want.len().max(start + part.len()), 0);
+            want[start..][..part.len()].copy_from_slice(part);
+        }
+        same &= holds(file, &want)?;
+        want.truncate(33_000);
+        file.set_len(want.len() as u64)?;
+        right.push(same & holds(file, &want)?);
+    }
+    let other = std::fs::read_to_string(at("replaced"))?;
+    let names = std::fs::read_dir(dir)?.count();
+    drop((removed, replaced, new));
+    std::fs::remove_dir_all(dir)?;
+    Ok(format!("right={right:?} other={other} names={names}"))
+}
+
 /// Give a new file one time before 1970 and one after 2038 and read them back
 /// (`fos-k2d41`). It stays, so that the host can read the same ones from the
 /// disk. The clock that Linux takes times from moves only every few
@@ -1085,6 +1137,7 @@ fn main() -> ExitCode {
         }
         Some("tree") => {
             let tree = part("tree", tree()) & part("moved", moved()) & part("links", links());
+            let tree = part("nameless", nameless()) && tree;
             let locks = part("locks", locks());
             return ExitCode::from(u8::from(!(part("dates", dates()) && locks && tree)));
         }

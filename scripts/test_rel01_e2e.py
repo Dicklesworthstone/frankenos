@@ -754,6 +754,9 @@ TREE_OUTPUT = (b"tree: read=a/b/leaf gone=true\n"
                # fos-4l01l: `ran` is this program, started through a link to a link. What it leaves is in LINKS.
                b'links: read=[Some("one"), Some("one")] ran=Some(7) names=1 none=Some(NotFound) one=new '
                b"real=/data/links/two\n"
+               # fos-hs0yo.3: a file that was removed, one whose name `other` got, and one that got its bytes only
+               # after it was removed.
+               b"nameless: right=[true, true, true] other=other names=1\n"
                # A child exits with 7 if it got the lock and with 9 if it was refused. `true` says that it waited.
                b"locks: free=Some(7) refused=Some(9) unlocked=(true, Some(7)) closed=(true, Some(7)) "
                b"ended=(true, Some(7)) left=Some(7) kept=Some(9) wrote=lock\n"
@@ -770,6 +773,11 @@ TREE_AUDIT = ((2, 1, 0, b"tree"), (2, 1, 0, b"tree/a"), (2, 1, 0, b"tree/a/b"),
               (20, 1, 0, b"links/long"), (20, 1, 0, b"links/bin"), (20, 1, 0, b"links/hello"), (3, 1, 0, b"links/one"),
               (1, 1, 0, b"links/one"), (4, 1, 0, b"links/moved"), (3, 1, 0, b"links/bin"), (20, 1, 0, b"links/gone"),
               (3, 1, 0, b"links/gone"),
+              # A file longer than the kernel holds has one record as it outgrows that and one as it is closed. No
+              # file has any after its name has gone.
+              (2, 1, 0, b"gone"), *((1, 1, 0, b"gone/removed"),) * 2, *((1, 1, 0, b"gone/replaced"),) * 2,
+              (1, 1, 0, b"gone/other"), (1, 1, 0, b"gone/new"), (3, 1, 0, b"gone/removed"),
+              (4, 1, 0, b"gone/replaced"), (3, 1, 0, b"gone/new"), (3, 1, 0, b"gone/replaced"), (3, 1, 1, b"gone"),
               # Once when it is made, and once for what the child writes that outlives its parent.
               (1, 1, 0, b"locked"), (1, 1, 0, b"locked"), (3, 1, 0, b"locked"),
               (1, 1, 0, b"dated"), (19, 1, 0, b"dated"))
