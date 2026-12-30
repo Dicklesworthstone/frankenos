@@ -492,7 +492,7 @@ def run_rch_nucleus_command(chain: str, timeout_s: int = 3600) -> tuple[int | No
     """Run the Cargo commands of `chain` (`a && b`) one after the other, each as a build of its own.
 
     rch refuses a shell around several of them (RCH-E301). As in a shell, the first one that does not return 0 is the last.
-    `timeout_s` is for each command and includes its time in the queue."""
+    `timeout_s` is for each command on its worker. Its time in the queue does not count."""
     rc, outputs, workers, job_ids = None, [], [], []
     for command in chain.split(" && "):
         rc, output, worker, job_id = _run_rch_cargo(command, timeout_s)
@@ -516,12 +516,15 @@ def _run_rch_cargo(command: str, timeout_s: int) -> tuple[int | None, str, str, 
     env["RCH_PRIORITY"] = "high"
     env["RCH_REQUIRE_REMOTE"] = "1"
     env["RCH_BUILD_SLOTS"] = "1"
+    # As in the landing gate: by itself rch leaves the queue after 330 seconds.
+    queue = int(env.setdefault("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS", str(gate.OFFLOAD_QUEUE)))
+    env.update(RCH_BUILD_TIMEOUT_SEC=str(timeout_s), RCH_TEST_TIMEOUT_SEC=str(timeout_s))
+    limit = queue + 2 * timeout_s
     try:
         log, rc, ended = gate.run_rch(["rch", "exec", "--require-remote", "--", *command.split()],
-                                      timeout_s, env, ROOT)
+                                      limit, env, ROOT)
     except subprocess.TimeoutExpired:
-        # The limit includes the time in the queue, so a busy fleet ends here.
-        return None, f"no answer from rch in {timeout_s} s", "none", "none"
+        return None, f"no answer from rch in {limit} s", "none", "none"
     except OSError as exc:
         return None, f"failed to invoke rch: {exc}", "none", "none"
     combined = log.strip()
