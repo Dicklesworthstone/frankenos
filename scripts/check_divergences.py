@@ -151,6 +151,100 @@ def strip_rust_comments_and_strings(source: str) -> str:
     return "".join(out)
 
 
+def strip_rust_comments_preserving_strings(source: str) -> str:
+    """Replace Rust comments (including nested block comments) with spaces while keeping strings intact.
+
+    Keeping string and char literals intact prevents comment tokens like `//` or `/*` inside
+    strings from hiding subsequent `#[path = "..."]` or `include!("...")` directives.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif ch == "/" and nxt == "*":
+            depth = 1
+            out.extend("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    out.extend("  ")
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    out.extend("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+        elif ch == "r" and (nxt == '"' or nxt == "#") and (
+            i == 0
+            or not (source[i - 1].isalnum() or source[i - 1] == "_")
+            or (
+                source[i - 1] in ("b", "c")
+                and (i == 1 or not (source[i - 2].isalnum() or source[i - 2] == "_"))
+            )
+        ):
+            j = i + 1
+            hashes = 0
+            while j < n and source[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and source[j] == '"':
+                closer = '"' + "#" * hashes
+                end = source.find(closer, j + 1)
+                if end == -1:
+                    out.append(source[i:])
+                    i = n
+                else:
+                    out.append(source[i : end + len(closer)])
+                    i = end + len(closer)
+            else:
+                out.append(ch)
+                i += 1
+        elif ch == "'":
+            if i + 1 < n and source[i + 1] == "\\":
+                j = i + 2
+                if j < n:
+                    j += 1
+                while j < n and source[j] != "'" and source[j] != "\n":
+                    j += 1
+                if j < n and source[j] == "'":
+                    out.append(source[i : j + 1])
+                    i = j + 1
+                else:
+                    out.append(ch)
+                    i += 1
+            elif i + 2 < n and source[i + 1] != "'" and source[i + 1] != "\n" and source[i + 2] == "'":
+                out.append(source[i : i + 3])
+                i += 3
+            else:
+                out.append(ch)
+                i += 1
+        elif ch == '"':
+            start = i
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            out.append(source[start:i])
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
 def discover_rust_tests(source: str) -> dict[str, bool]:
     """Return `{fn_name: is_ignored}` for active top-level `#[test]` functions in a Rust test file.
 
@@ -250,7 +344,8 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
         r"""(?:#\s*\[\s*path\s*=\s*(?:r#*)?"([^"]+)"|include(?:_str|_bytes)?!\s*\(\s*(?:r#*)?"([^"]+)")"""
     )
     for rs_path in sorted(crate_dir.rglob("*.rs")):
-        if "target" in rs_path.parts:
+        rel_parts = rs_path.relative_to(crate_dir).parts
+        if rel_parts and rel_parts[0] == "target":
             continue
         if rs_path.is_symlink():
             findings.append(
@@ -273,9 +368,9 @@ def check_fos_reference_independence(crate_dir: Path = REF_CRATE) -> list[dict[s
                     detail=f"fos-reference file references Nucleus code: {rs_path}",
                 )
             )
-        # Strip only comments (preserving string literals) so #[path = "..."] / include!("...") cannot smuggle Nucleus!
-        no_line_comments = re.sub(r"//[^\n]*", "", raw_rs)
-        no_comments = re.sub(r"/\*.*?\*/", "", no_line_comments, flags=re.DOTALL)
+        # Strip only comments (preserving string literals and handling nested `/* /* */ */`)
+        # so `#[path = "..."]` / `include!("...")` cannot hide behind `//` or `/*` inside strings.
+        no_comments = strip_rust_comments_preserving_strings(raw_rs)
         for m in path_smuggle_re.finditer(no_comments):
             target_path = m.group(1) or m.group(2) or ""
             if ".." in Path(target_path).parts or "nucleus" in target_path.lower():
@@ -1254,6 +1349,34 @@ subject_gate = "G1 (FRM.06)"
             (fake_crate / "src" / "lib.rs").write_text('#[path = "../../nucleus/fos-nucleus-object/src/lib.rs"] mod stolen;\n', encoding="utf-8")
             smuggle_codes = {f["code"] for f in check_fos_reference_independence(fake_crate)}
             self.assertIn("ForbiddenNucleusImport", smuggle_codes)
+
+            # `src/target/*.rs` submodules MUST be scanned while crate-root `target/*.rs` is skipped.
+            target_mod_crate = Path(td) / "target-mod-ref"
+            (target_mod_crate / "src" / "target").mkdir(parents=True)
+            (target_mod_crate / "target").mkdir(parents=True)
+            (target_mod_crate / "Cargo.toml").write_text('[package]\nname = "fos-reference"\nversion = "0.1.0"\n', encoding="utf-8")
+            (target_mod_crate / "target" / "generated.rs").write_text("use fos_nucleus_object::ObjectId;\n", encoding="utf-8")
+            (target_mod_crate / "src" / "lib.rs").write_text("pub fn clean() {}\n", encoding="utf-8")
+            self.assertEqual(check_fos_reference_independence(target_mod_crate), [])
+            (target_mod_crate / "src" / "target" / "smuggle.rs").write_text("use fos_nucleus_object::ObjectId;\n", encoding="utf-8")
+            target_mod_codes = {f["code"] for f in check_fos_reference_independence(target_mod_crate)}
+            self.assertIn("ForbiddenNucleusImport", target_mod_codes)
+
+            # `//` or `/* ... */` inside string literals and nested block comments must NOT hide #[path]/include!.
+            tricky_crate = Path(td) / "tricky-comment-ref"
+            (tricky_crate / "src").mkdir(parents=True)
+            (tricky_crate / "Cargo.toml").write_text('[package]\nname = "fos-reference"\nversion = "0.1.0"\n', encoding="utf-8")
+            (tricky_crate / "src" / "lib.rs").write_text(
+                'const URL: &str = "https://example.invalid"; #[path = "../../nucleus/a.rs"] mod a;\n'
+                'const OPEN: &str = "/*"; include!("../../nucleus/b.rs"); const CLOSE: &str = "*/";\n'
+                '/* outer /* inner */ still commented include!("../../nucleus/commented.rs"); */\n',
+                encoding="utf-8",
+            )
+            tricky_findings = check_fos_reference_independence(tricky_crate)
+            tricky_details = [f["detail"] for f in tricky_findings if f["code"] == "ForbiddenNucleusImport"]
+            self.assertEqual(len(tricky_details), 2, tricky_findings)
+            self.assertTrue(any("nucleus/a.rs" in d for d in tricky_details), tricky_details)
+            self.assertTrue(any("nucleus/b.rs" in d for d in tricky_details), tricky_details)
 
             sym_crate = Path(td) / "sym-ref"
             (sym_crate / "src").mkdir(parents=True)
