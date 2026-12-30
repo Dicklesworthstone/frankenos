@@ -1827,6 +1827,14 @@ impl<S> IrqSpinLock<S> {
         Ok(CheckedIrqSpinGuard { guard: Some(guard) })
     }
 
+    /// The state without the lock (`fos-gmu0o.20`). It is made of atomics, so each read by itself is
+    /// sound, but nothing keeps two of them together. A field may be used like this only if its
+    /// declaration says what holds for it then.
+    #[inline]
+    pub fn unlocked(&self) -> &S {
+        &self.state
+    }
+
     /// Explicit unlocked access solely for negative-control fault injection
     /// (`fos-gmu0o.8` missing-lock mutant) so verifiers can prove races are caught.
     #[inline]
@@ -2275,7 +2283,12 @@ impl<T> OnceSlot<T> {
     pub fn set(&self, value: T) -> Result<(), T> {
         if self
             .state
-            .compare_exchange(PUB_EMPTY, PUB_CLAIMING, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(
+                PUB_EMPTY,
+                PUB_CLAIMING,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
             .is_err()
         {
             return Err(value);
@@ -2476,9 +2489,7 @@ mod irq_spinlock_tests {
         // Seeded fault: unmasked IRQ backend is caught immediately.
         let bad_mask = UnmaskedFaultIrq;
         assert_eq!(
-            lock_a
-                .lock_strict(0, &bad_mask, &NoopYield)
-                .err(),
+            lock_a.lock_strict(0, &bad_mask, &NoopYield).err(),
             Some(SyncError::IrqNotMaskedWhileHeld)
         );
         assert_eq!(

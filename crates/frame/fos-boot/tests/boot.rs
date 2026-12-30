@@ -85,7 +85,13 @@ fn fos_boot_links_both_frame_arch_crates_safely() {
 
 #[test]
 fn only_successful_exit_can_supply_frames() {
-    use fos_boot::memory_map::{BootRam, Exit, exit_with_map, free_frames};
+    use fos_boot::memory_map::{BootRam, Exit, exit_with_map, free_frames_into};
+    use fos_frame_mm::BootFrames;
+
+    let free_frames = |map: &[u8], live: &[core::ops::Range<u64>]| {
+        let pool = Box::new(BootFrames::empty());
+        free_frames_into(&pool, map, 48, BootRam::X86, live).map(|()| pool)
+    };
 
     let mut bytes = [0u8; 96];
     for (status, expected) in [(Exit::StaleKey, 8), (Exit::Failed, 1)] {
@@ -126,14 +132,14 @@ fn only_successful_exit_can_supply_frames() {
         row(0, 256, 8),
         row(0, 257, 8 | (1 << 63)),
     ] {
-        assert!(free_frames(&bad, 48, BootRam::X86, &[]).is_err());
+        assert!(free_frames(&bad, &[]).is_err());
     }
     let end = 257 * 4096;
     let map = row(0, 257, 8);
     for live in [end - 1..end + 1, end - 1..end, end..end] {
-        assert!(free_frames(&map, 48, BootRam::X86, &[live]).is_err());
+        assert!(free_frames(&map, &[live]).is_err());
     }
-    let pool = free_frames(&map, 48, BootRam::X86, &[end..end + 1, end + 2..end + 3]).unwrap();
+    let pool = free_frames(&map, &[end..end + 1, end + 2..end + 3]).unwrap();
     assert_eq!(pool.census_twice(), Ok(1));
     assert_eq!(pool.allocate().unwrap().address(), 1 << 20);
 
@@ -169,7 +175,7 @@ fn only_successful_exit_can_supply_frames() {
         }
         map.extend_from_slice(&typed(7, 9 * mib, 15 * 256, 8));
         let live: Vec<_> = live.into_iter().collect();
-        let pool = free_frames(&map, 48, BootRam::X86, &live).unwrap();
+        let pool = free_frames(&map, &live).unwrap();
         assert_eq!(pool.census_twice(), Ok(census), "{middle:?} {live:?}");
     }
 

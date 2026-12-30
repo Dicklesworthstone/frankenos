@@ -26,7 +26,6 @@ AT_ONCE = 3
 UNFORMATTED = frozenset("""
 crates/frame/fos-frame-aarch64/tests/two_roots.rs
 crates/frame/fos-frame-api/src/smp.rs
-crates/frame/fos-frame-sync/src/lib.rs
 crates/lab/fos-fuzz/src/nuc03_smp.rs
 crates/lab/fos-fuzz/tests/nuc21_lab.rs
 crates/lab/fos-mir-gate/src/analysis.rs

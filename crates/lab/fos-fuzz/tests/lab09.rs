@@ -1567,7 +1567,7 @@ fn boot_info_store_requires_a_permission_fault() {
 #[test]
 fn final_efi_map_owns_each_bootstrap_frame_once() {
     use fos_boot::memory_map::{BootRam, Exit, exit_with_map, free_frames_into};
-    use fos_frame_api::mm::{HeapBudget, KernelHeap};
+    use fos_frame_api::mm::{HeapBudget, HeapMarks, KernelHeap};
     use fos_frame_mm::BootFrames;
     use fos_frame_sync::NoopYield;
     use std::collections::BTreeSet;
@@ -1706,11 +1706,12 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
                 assert_eq!((addr, free, pool.available()), (start, 3, 3));
                 assert_eq!(pool.allocate().unwrap().address(), base + 69 * page);
                 let mut heap = Box::new(KernelHeap::disabled());
-                heap.start(addr as usize, HeapBudget::unlimited())?;
+                let marks = HeapMarks::new();
+                heap.start(&marks, addr as usize, HeapBudget::unlimited())?;
                 let word = core::alloc::Layout::new::<usize>();
-                assert_eq!(heap.allocate(word), Ok(addr as usize));
+                assert_eq!(heap.allocate(&marks, word), Ok(addr as usize));
                 if leak != "reason=heap_leak" {
-                    assert_eq!(heap.release(addr as usize, word), None);
+                    assert_eq!(heap.release(&marks, addr as usize, word), None);
                 }
                 let (cpu, mask, hook) = (0, &fos_frame_sync::AlreadyMaskedIrq, &NoopYield);
                 let (block, pages) = pool.take_block(3, cpu, mask, hook).unwrap();
@@ -1718,7 +1719,7 @@ fn final_efi_map_owns_each_bootstrap_frame_once() {
                 if leak != "reason=heap_frame_leak" {
                     pool.give_block(block, pages, cpu, mask, hook).unwrap();
                 }
-                assert!(heap.finish()?);
+                assert!(heap.finish(&marks)?);
                 Ok(())
             });
             if !leak.is_empty() {

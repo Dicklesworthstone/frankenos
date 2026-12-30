@@ -1450,30 +1450,77 @@ use fos_frame_aarch64::hw::threads;
 #[cfg(all(target_arch = "x86_64", target_os = "uefi"))]
 use fos_frame_x86_64::hw::threads;
 
-/// The innermost lock of all (`docs/spec/locking.md`).
+/// Beneath this lock only that of one heap cache is taken (`docs/spec/locking.md`).
 #[cfg(target_os = "uefi")]
 const BOOT_HEAP_LOCK_ID: u64 = 0x4652_4D30_3400_0002;
+/// The locks of all heap caches. No CPU ever holds two of them, nor another lock beneath one.
+#[cfg(target_os = "uefi")]
+const HEAP_CACHE_LOCK_ID: u64 = 0x4652_4D30_3400_0004;
 
 // Only the allocation metadata lives in the image. Frame lends the first
 // block of conventional RAM after the live census. The others come from the
-// frame pool (`fos-7pojb`).
+// frame pool (`fos-7pojb`). In front of them each processor has a cache of
+// small objects (`fos-gmu0o.20`).
 #[cfg(target_os = "uefi")]
 #[repr(C, align(4096))]
-struct BspHeap(fos_frame_sync::IrqSpinMutex<fos_frame_api::mm::KernelHeap>);
+struct BspHeap {
+    heap: fos_frame_sync::IrqSpinMutex<fos_frame_api::mm::KernelHeap>,
+    marks: fos_frame_api::mm::HeapMarks,
+    caches: [fos_frame_sync::IrqSpinMutex<fos_frame_api::mm::HeapCache>; fos_frame_mm::PAGE_CACHES],
+}
 
 #[cfg(target_os = "uefi")]
 #[global_allocator]
-static BSP_HEAP: BspHeap = BspHeap(fos_frame_sync::IrqSpinMutex::new(
-    BOOT_HEAP_LOCK_ID,
-    fos_frame_api::mm::KernelHeap::disabled(),
-));
+static BSP_HEAP: BspHeap = BspHeap {
+    heap: fos_frame_sync::IrqSpinMutex::new(
+        BOOT_HEAP_LOCK_ID,
+        fos_frame_api::mm::KernelHeap::disabled(),
+    ),
+    marks: fos_frame_api::mm::HeapMarks::new(),
+    caches: [const {
+        fos_frame_sync::IrqSpinMutex::new(
+            HEAP_CACHE_LOCK_ID,
+            fos_frame_api::mm::HeapCache::closed(),
+        )
+    }; fos_frame_mm::PAGE_CACHES],
+};
 
 #[cfg(target_os = "uefi")]
 impl fos_frame_api::mm::HeapHome for BspHeap {
     /// One CPU at a time, and no interrupt on it meanwhile.
     fn with<T>(&self, op: impl FnOnce(&mut fos_frame_api::mm::KernelHeap) -> T) -> T {
         let hook = &fos_frame_sync::NoopYield;
-        op(&mut self.0.lock(threads::cpu(), &threads::Interrupts, hook))
+        op(&mut (self.heap).lock(threads::cpu(), &threads::Interrupts, hook))
+    }
+
+    fn marks(&self) -> &fos_frame_api::mm::HeapMarks {
+        &self.marks
+    }
+
+    fn with_own<T>(
+        &self,
+        op: impl FnOnce(usize, &mut fos_frame_api::mm::HeapCache) -> T,
+    ) -> Option<T> {
+        use fos_frame_sync::IrqMask as _;
+        // With interrupts on, this thread could go to another processor after the question.
+        let was_masked = threads::Interrupts.save_and_mask();
+        let cpu = threads::cpu();
+        let done = self.with_cache(cpu, |cache| op(cpu, cache));
+        threads::Interrupts.restore(was_masked);
+        done
+    }
+
+    fn with_cache<T>(
+        &self,
+        at: usize,
+        op: impl FnOnce(&mut fos_frame_api::mm::HeapCache) -> T,
+    ) -> Option<T> {
+        let (cache, hook) = (self.caches.get(at)?, &fos_frame_sync::NoopYield);
+        Some(op(&mut cache.lock(
+            threads::cpu(),
+            &threads::Interrupts,
+            hook,
+        )))
     }
 
     fn take_block(&self, run: usize) -> Option<fos_frame_api::mm::HeapBlock> {
@@ -1522,7 +1569,8 @@ impl fos_frame_api::mm::HeapHome for BspHeap {
 
 #[cfg(target_os = "uefi")]
 // SAFETY: SITE-BOOT-016: The only activation is within Frame's exclusive RAM loan. Slab
-// slots and whole runs are disjoint and all must drain before its return.
+// slots and whole runs are disjoint and all must drain before its return. A slot in a
+// processor's cache stays claimed in its slab, and it leaves the cache for one caller.
 #[allow(unsafe_code)]
 unsafe impl core::alloc::GlobalAlloc for BspHeap {
     // SAFETY: SITE-BOOT-017: The claimed address is aligned for the layout in identity-mapped
@@ -3060,9 +3108,10 @@ fn enter_nucleus(
                 .ok_or("reason=heap_scrub")
         };
         BSP_HEAP.with(|heap| {
-            heap.start(base, HeapBudget::unlimited())?;
+            let marks = BSP_HEAP.marks();
+            heap.start(marks, base, HeapBudget::unlimited())?;
             if let Err(reason) = scrub() {
-                heap.finish()?;
+                heap.finish(marks)?;
                 return Err(reason);
             }
             Ok(())

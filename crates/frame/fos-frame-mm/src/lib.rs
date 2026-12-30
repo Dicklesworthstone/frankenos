@@ -2,14 +2,17 @@
 //!
 //! A frame identifies physical memory. It does not grant a pointer or a mapping.
 //! All mutable free-list, map, and quarantine state is serialized behind one
-//! leaf [`fos_frame_sync::IrqSpinLock`] (`LockClass::IrqShared`) with locked-cost
-//! telemetry (`IrqSpinStats`) and `#![forbid(unsafe_code)]`.
+//! [`fos_frame_sync::IrqSpinLock`] (`LockClass::IrqShared`) with locked-cost
+//! telemetry (`IrqSpinStats`) and `#![forbid(unsafe_code)]`. In front of it each
+//! processor keeps some free pages behind a lock of its own (`fos-gmu0o.20`,
+//! `docs/spec/memory.md`, "Caches for each processor").
 #![no_std]
 #![forbid(unsafe_code)]
 #![deny(clippy::let_underscore_must_use)]
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use fos_frame_sync::IrqSpinGuard;
 use fos_frame_sync::{AllocBudget, CpuLockState, SyncError, UnmaskedFaultIrq, YieldHook};
 pub use fos_frame_sync::{
     AlreadyMaskedIrq, IrqMask, IrqSpinLock, IrqSpinStats, NoopYield, Patience,
@@ -26,6 +29,15 @@ pub const WINDOW: u64 = 1 << 30;
 pub const HIGH_RAM_THRESHOLD: u64 = 512 << 20;
 /// Stable `LockClass::IrqShared` key for the physical frame allocator (`docs/spec/locking.md`).
 pub const FRAME_ALLOC_LOCK_ID: u64 = 0x4652_4D30_3400_0001;
+/// The key of every cache's lock. No processor ever holds two of them.
+pub const FRAME_CACHE_LOCK_ID: u64 = 0x4652_4D30_3400_0003;
+
+/// The processors with a number below this have a cache of free pages.
+pub const PAGE_CACHES: usize = 128;
+/// A cache has room for so many pages.
+pub const CACHE_PAGES: usize = 32;
+/// So many pages go from the pool to a caller and its cache at once, and so many come back.
+pub const CACHE_BATCH: usize = CACHE_PAGES / 2;
 
 const WORDS: usize = (WINDOW / PAGE / 64) as usize;
 /// The bytes behind one word of the bitmap, and behind one block of the kernel's heap.
@@ -268,6 +280,21 @@ pub enum AllocFault {
     ReuseQuarantined = 3,
     /// Hold the allocator lock with IRQs unmasked and trigger an IRQ probe.
     UnmaskedIrqWhileHeld = 4,
+    /// A refill leaves its pages in the pool as well (`fos-gmu0o.20`, as the others from here on).
+    RefillKeeps = 5,
+    /// One page of a full cache gets lost on its way back.
+    ReturnLoses = 6,
+    /// Refuse without a visit to the caches.
+    RefuseEarly = 7,
+    /// The visit takes the pages out of the caches but leaves them open.
+    LeaveOpen = 8,
+    /// Count only the pages in the pool.
+    CountPoolOnly = 9,
+    /// Take a page into a cache that is in one already.
+    CacheTwice = 10,
+    /// Read the marks of 64 pages, and write them back without that of a released one. Another
+    /// processor can change one of them in between.
+    TwoSteps = 11,
 }
 
 impl AllocFault {
@@ -277,8 +304,26 @@ impl AllocFault {
             2 => Self::SkipLock,
             3 => Self::ReuseQuarantined,
             4 => Self::UnmaskedIrqWhileHeld,
+            5 => Self::RefillKeeps,
+            6 => Self::ReturnLoses,
+            7 => Self::RefuseEarly,
+            8 => Self::LeaveOpen,
+            9 => Self::CountPoolOnly,
+            10 => Self::CacheTwice,
+            11 => Self::TwoSteps,
             _ => Self::None,
         }
+    }
+
+    /// The older defects are in the pool, where no request comes while a cache serves it.
+    const fn needs_closed_caches(self) -> bool {
+        matches!(
+            self,
+            Self::ReturnFrameTwice
+                | Self::SkipLock
+                | Self::ReuseQuarantined
+                | Self::UnmaskedIrqWhileHeld
+        )
     }
 }
 
@@ -287,7 +332,10 @@ impl AllocFault {
 pub struct FrameCensus {
     pub base: u64,
     pub total: usize,
+    /// The pages that nobody has.
     pub free: usize,
+    /// So many of them were in the caches. The count has moved them into the pool.
+    pub cached: usize,
     pub allocated_unmapped: usize,
     pub allocated_mapped: usize,
     pub quarantined: usize,
@@ -372,14 +420,119 @@ impl ExtraTrackedSlot {
     }
 }
 
+/// The free pages that one processor keeps, by their numbers. A closed cache is empty and takes
+/// nothing. It opens only while the pool's lock is held too. Everything here changes under the lock of
+/// this cache, and only [`BootFrames::count_free`] reads something without it, the number of the
+/// pages. Each has cache lines of its own.
+#[repr(align(64))]
+struct PageCache {
+    open: AtomicBool,
+    /// Whoever has the pool's lock can read this without that of the cache. The pages that are in the
+    /// cache all the time are in it then. Of the others some can be.
+    len: AtomicUsize,
+    pages: [AtomicU32; CACHE_PAGES],
+}
+
+impl PageCache {
+    const fn closed() -> Self {
+        Self {
+            open: AtomicBool::new(false),
+            len: AtomicUsize::new(0),
+            pages: [const { AtomicU32::new(0) }; CACHE_PAGES],
+        }
+    }
+
+    /// Close it and forget what is in it.
+    fn clear(&self) {
+        self.open.store(false, Ordering::Relaxed);
+        self.len.store(0, Ordering::Relaxed);
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    fn page(&self, place: usize) -> usize {
+        self.pages[place].load(Ordering::Relaxed) as usize
+    }
+
+    fn set_page(&self, place: usize, index: usize) {
+        self.pages[place].store(index as u32, Ordering::Relaxed);
+    }
+
+    /// The page that came in last.
+    fn pop(&self) -> Option<usize> {
+        let last = self.len().checked_sub(1)?;
+        self.len.store(last, Ordering::Relaxed);
+        Some(self.page(last))
+    }
+
+    fn has_room(&self) -> bool {
+        self.is_open() && self.len() < CACHE_PAGES
+    }
+
+    /// Only with [`Self::has_room`].
+    fn push(&self, index: usize) {
+        let len = self.len();
+        self.set_page(len, index);
+        self.len.store(len + 1, Ordering::Relaxed);
+    }
+
+    /// Take the older half out of a full cache.
+    fn pop_oldest(&self, mut to: impl FnMut(usize)) {
+        for place in 0..CACHE_BATCH {
+            to(self.page(place));
+            self.set_page(place, self.page(place + CACHE_BATCH));
+        }
+        self.len.store(CACHE_PAGES - CACHE_BATCH, Ordering::Relaxed);
+    }
+
+    /// Whichever came in first leaves first from now on.
+    fn reverse(&self) {
+        let len = self.len();
+        for low in 0..len / 2 {
+            let (high, page) = (len - 1 - low, self.page(low));
+            self.set_page(low, self.page(high));
+            self.set_page(high, page);
+        }
+    }
+}
+
+/// A lock of [`BootFrames`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum FrameLock {
+    Pool,
+    /// That of this processor's cache.
+    Cache(usize),
+}
+
+/// The word and the bit of a page in each of the bitmaps.
+const fn place(index: usize) -> (usize, u64) {
+    (index / 64, 1 << (index % 64))
+}
+
 struct BootFramesState {
     base: AtomicU64,
+    /// Pages in the pool. These words, `mapped` and `quarantined` change only under the lock.
     free: [AtomicU64; WORDS],
     managed: [AtomicU64; WORDS],
     mapped: [AtomicU64; WORDS],
     quarantined: [AtomicU64; WORDS],
+    /// Pages that somebody has and has not mapped. A bit changes in one atomic step, under the
+    /// pool's lock or that of a cache. Clearing it is the release, so of two releases of one page
+    /// only the first finds it set. A page of `managed` that is in none of the four is in a cache.
+    lent: [AtomicU64; WORDS],
+    /// All caches are closed, so every free page is in the pool.
+    caches_closed: AtomicBool,
+    /// Every cache that has ever been open has a lower number.
+    caches_used: AtomicUsize,
     active_words: AtomicUsize,
     first: AtomicUsize,
+    /// The free pages of the pool, without those in the caches.
     available: AtomicUsize,
     total: AtomicUsize,
     bitmap_total: AtomicUsize,
@@ -395,6 +548,8 @@ struct BootFramesState {
     extra_count: AtomicUsize,
     extra_tracked: [ExtraTrackedSlot; MAX_EXTRA_TRACKED],
     extra_total: AtomicUsize,
+    /// So many of the pages in `available` lie above the window.
+    extra_free: AtomicUsize,
     fault_mode: AtomicU8,
     last_allocated_index: AtomicUsize,
 }
@@ -407,6 +562,9 @@ impl BootFramesState {
             managed: [const { AtomicU64::new(0) }; WORDS],
             mapped: [const { AtomicU64::new(0) }; WORDS],
             quarantined: [const { AtomicU64::new(0) }; WORDS],
+            lent: [const { AtomicU64::new(0) }; WORDS],
+            caches_closed: AtomicBool::new(true),
+            caches_used: AtomicUsize::new(0),
             active_words: AtomicUsize::new(0),
             first: AtomicUsize::new(0),
             available: AtomicUsize::new(0),
@@ -423,6 +581,7 @@ impl BootFramesState {
             extra_count: AtomicUsize::new(0),
             extra_tracked: [const { ExtraTrackedSlot::empty() }; MAX_EXTRA_TRACKED],
             extra_total: AtomicUsize::new(0),
+            extra_free: AtomicUsize::new(0),
             fault_mode: AtomicU8::new(AllocFault::None as u8),
             last_allocated_index: AtomicUsize::new(NO_LAST_ALLOC),
         }
@@ -458,7 +617,10 @@ impl BootFramesState {
             self.managed[i].store(0, Ordering::Relaxed);
             self.mapped[i].store(0, Ordering::Relaxed);
             self.quarantined[i].store(0, Ordering::Relaxed);
+            self.lent[i].store(0, Ordering::Relaxed);
         }
+        self.caches_closed.store(true, Ordering::Relaxed);
+        self.caches_used.store(0, Ordering::Relaxed);
         self.base.store(0, Ordering::Relaxed);
         self.active_words.store(0, Ordering::Relaxed);
         self.first.store(0, Ordering::Relaxed);
@@ -488,6 +650,7 @@ impl BootFramesState {
             slot.state.store(EXTRA_EMPTY, Ordering::Relaxed);
         }
         self.extra_total.store(0, Ordering::Relaxed);
+        self.extra_free.store(0, Ordering::Relaxed);
         self.fault_mode
             .store(AllocFault::None as u8, Ordering::Relaxed);
         self.last_allocated_index
@@ -539,7 +702,72 @@ impl BootFramesState {
         address(words.start)
     }
 
+    /// Somebody has this page now. It came out of the pool or a cache.
+    fn lend(&self, index: usize) {
+        let (word, bit) = place(index);
+        self.lent[word].fetch_or(bit, Ordering::AcqRel);
+    }
+
+    /// Nobody has this page any more. `false`, and nothing has changed, if nobody had it or if it is
+    /// mapped. Whoever gets `true` puts it into the pool or a cache before the lock goes that
+    /// keeps the others from looking there.
+    fn take_back(&self, index: usize) -> bool {
+        let (word, bit) = place(index);
+        self.lent[word].fetch_and(!bit, Ordering::AcqRel) & bit != 0
+    }
+
+    /// [`Self::take_back`] with the mistake [`AllocFault::TwoSteps`].
+    fn take_back_in_two_steps(&self, index: usize, hook: &dyn YieldHook) -> bool {
+        let (word, bit) = place(index);
+        let lent = self.lent[word].load(Ordering::Acquire);
+        hook.yield_at("mm_between_two_steps");
+        self.lent[word].store(lent & !bit, Ordering::Release);
+        lent & bit != 0
+    }
+
+    fn fault(&self) -> AllocFault {
+        AllocFault::from_u8(self.fault_mode.load(Ordering::Acquire))
+    }
+
+    /// So many pages with a number are in the pool.
+    fn pooled(&self) -> usize {
+        let extra = self.extra_free.load(Ordering::Relaxed);
+        self.available.load(Ordering::Relaxed).saturating_sub(extra)
+    }
+
+    /// Whether the pool has enough pages for the cache of this processor to open or to be filled: a
+    /// batch for each cache up to the highest one that has been open. So the pool is not emptied into
+    /// the caches right after somebody had to take everything out of them.
+    fn may_fill(&self, cpu: usize) -> bool {
+        let caches = self.caches_used.load(Ordering::Relaxed).max(cpu + 1);
+        self.pooled() >= caches * CACHE_BATCH && !self.fault().needs_closed_caches()
+    }
+
+    /// The word from which [`BootFrames::take_block`] takes its pages, and those pages.
+    fn best_word(&self, run: usize) -> Option<(usize, u64)> {
+        let limit = self.active_words.load(Ordering::Relaxed).min(WORDS);
+        // No block begins at address 0.
+        let first = usize::from(self.base.load(Ordering::Relaxed) == 0);
+        let mut best = (0, 0u64);
+        for word in (first..limit).rev() {
+            let pages = self.free[word].load(Ordering::Relaxed);
+            if pages.count_ones() > best.1.count_ones() && has_run(pages, run) {
+                best = (word, pages);
+            }
+            if pages == u64::MAX {
+                break;
+            }
+        }
+        (best.1 != 0).then_some(best)
+    }
+
+    /// The lowest page of the pool, for the caller.
     fn take_bitmap_locked(&self) -> Option<usize> {
+        self.pull_locked().inspect(|&index| self.lend(index))
+    }
+
+    /// The lowest page of the pool. It belongs to nobody then, and the caller puts it into a cache.
+    fn pull_locked(&self) -> Option<usize> {
         let limit = self.active_words.load(Ordering::Relaxed).min(WORDS);
         let mut i = self.first.load(Ordering::Relaxed);
         while i < limit {
@@ -601,6 +829,7 @@ impl BootFramesState {
                         .store(hf.saturating_sub(1), Ordering::Relaxed);
                 }
                 self.last_allocated_index.store(idx, Ordering::Relaxed);
+                self.lend(idx);
                 return Some(idx);
             }
         }
@@ -615,6 +844,7 @@ impl BootFramesState {
                 if addr >= min_addr {
                     slot.state.store(EXTRA_ALLOCATED, Ordering::Relaxed);
                     self.available.fetch_sub(1, Ordering::Relaxed);
+                    self.extra_free.fetch_sub(1, Ordering::Relaxed);
                     if self.is_above_512m(addr) {
                         let hf = self.above_512m_free.load(Ordering::Relaxed);
                         self.above_512m_free
@@ -642,6 +872,7 @@ impl BootFramesState {
                 free_slot.addr.store(next, Ordering::Relaxed);
                 free_slot.state.store(EXTRA_ALLOCATED, Ordering::Relaxed);
                 self.available.fetch_sub(1, Ordering::Relaxed);
+                self.extra_free.fetch_sub(1, Ordering::Relaxed);
                 if self.is_above_512m(next) {
                     let hf = self.above_512m_free.load(Ordering::Relaxed);
                     self.above_512m_free
@@ -656,7 +887,9 @@ impl BootFramesState {
         None
     }
 
+    /// Put a page into the pool. Nobody has it any more.
     fn release_bitmap_locked(&self, index: usize) {
+        self.take_back(index);
         let i = index / 64;
         let bit = 1u64 << (index % 64);
         let cur = self.free[i].load(Ordering::Relaxed);
@@ -672,6 +905,8 @@ impl BootFramesState {
         }
     }
 
+    /// The number of a page of the pool. This needs no lock: `base`, `active_words` and `managed` do
+    /// not change any more once a page has been lent.
     fn bitmap_index_for(&self, id: FrameId) -> Option<usize> {
         let base = self.base.load(Ordering::Relaxed);
         if id.index == EXTRA_FRAME_INDEX {
@@ -716,11 +951,17 @@ impl BootFramesState {
         })
     }
 
-    fn verify_locked(&self, lock_stats: IrqSpinStats) -> Result<FrameCensus, &'static str> {
+    /// All caches are closed, and `cached` pages came out of them.
+    fn verify_locked(
+        &self,
+        cached: usize,
+        lock_stats: IrqSpinStats,
+    ) -> Result<FrameCensus, &'static str> {
         let limit = self.active_words.load(Ordering::Relaxed).min(WORDS);
         let base = self.base.load(Ordering::Relaxed);
         let mut bm_managed = 0usize;
         let mut bm_free = 0usize;
+        let mut bm_lent = 0usize;
         let mut bm_mapped = 0usize;
         let mut bm_quarantined = 0usize;
         let mut high_total = 0usize;
@@ -731,16 +972,23 @@ impl BootFramesState {
             let f = self.free[w].load(Ordering::Relaxed);
             let mp = self.mapped[w].load(Ordering::Relaxed);
             let q = self.quarantined[w].load(Ordering::Relaxed);
+            // No processor clears a bit of this any more, because its cache is closed, and none sets
+            // one, because its cache is empty.
+            let lent = self.lent[w].load(Ordering::Acquire);
             // Every active bit must belong to managed.
-            if (f | mp | q) & !m != 0 {
+            if (f | lent | mp | q) & !m != 0 {
                 return Err("unmanaged_frame_bit_set");
             }
-            // Free, mapped, and quarantined sets must be pairwise disjoint.
-            if (f & mp) != 0 || (f & q) != 0 || (mp & q) != 0 {
+            // Free, lent, mapped, and quarantined sets must be pairwise disjoint.
+            if (f & lent) | ((f | lent) & mp) | ((f | lent | mp) & q) != 0 {
                 return Err("overlapping_frame_state_bits");
+            }
+            if f | lent | mp | q != m {
+                return Err("frame_lost");
             }
             bm_managed += m.count_ones() as usize;
             bm_free += f.count_ones() as usize;
+            bm_lent += lent.count_ones() as usize;
             bm_mapped += mp.count_ones() as usize;
             bm_quarantined += q.count_ones() as usize;
 
@@ -830,14 +1078,12 @@ impl BootFramesState {
         let free = bm_free + ext_virgin + ext_freed;
         let mapped = bm_mapped + ext_mapped;
         let quarantined = bm_quarantined + ext_quarantined;
-        let allocated_unmapped = bm_managed
-            .checked_sub(bm_free + bm_mapped + bm_quarantined)
-            .ok_or("bitmap_count_underflow")?
-            + ext_alloc_unmapped;
+        let allocated_unmapped = bm_lent + ext_alloc_unmapped;
 
         if total != self.total.load(Ordering::Relaxed)
             || bm_managed != self.bitmap_total.load(Ordering::Relaxed)
             || ext_total != self.extra_total.load(Ordering::Relaxed)
+            || ext_virgin + ext_freed != self.extra_free.load(Ordering::Relaxed)
             || free != self.available.load(Ordering::Relaxed)
             || mapped != self.mapped_count.load(Ordering::Relaxed)
             || quarantined != self.quarantined_count.load(Ordering::Relaxed)
@@ -854,6 +1100,7 @@ impl BootFramesState {
             base,
             total,
             free,
+            cached,
             allocated_unmapped,
             allocated_mapped: mapped,
             quarantined,
@@ -865,13 +1112,17 @@ impl BootFramesState {
     }
 }
 
-/// SMP-safe conventional RAM physical frame allocator behind one leaf
-/// [`IrqSpinLock`] (`LockClass::IrqShared`, `docs/spec/locking.md`).
+/// SMP-safe conventional RAM physical frame allocator: a pool behind one
+/// [`IrqSpinLock`] (`LockClass::IrqShared`, `docs/spec/locking.md`), and in
+/// front of it a cache of single pages for each processor.
 ///
 /// Covers all conventional RAM inside `[base, base + WINDOW)` (2 GiB dense
 /// bitmap) plus overflow conventional extents above `base + WINDOW`.
 pub struct BootFrames {
     lock: IrqSpinLock<BootFramesState>,
+    /// The cache of each processor. Whoever holds the pool's lock may take one of these locks beneath
+    /// it. Nobody takes any lock beneath one of these.
+    caches: [IrqSpinLock<PageCache>; PAGE_CACHES],
     smp_phase: AtomicU32,
     smp_stage: [AtomicU8; SMP_CHECK_CPUS],
     smp_ops: AtomicU64,
@@ -912,6 +1163,8 @@ impl BootFrames {
     pub const fn empty() -> Self {
         Self {
             lock: IrqSpinLock::new(FRAME_ALLOC_LOCK_ID, BootFramesState::empty()),
+            caches: [const { IrqSpinLock::new(FRAME_CACHE_LOCK_ID, PageCache::closed()) };
+                PAGE_CACHES],
             smp_phase: AtomicU32::new(0),
             smp_stage: [const { AtomicU8::new(0) }; SMP_CHECK_CPUS],
             smp_ops: AtomicU64::new(0),
@@ -950,8 +1203,15 @@ impl BootFrames {
         self.smp_high_ops.store(0, Ordering::Relaxed);
         self.smp_errors.store(0, Ordering::Relaxed);
         self.lock.reset_stats();
+        for cache in &self.caches {
+            cache.reset_stats();
+        }
 
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let used = state.caches_used.load(Ordering::Relaxed);
+        for cache in self.caches.iter().take(used) {
+            cache.lock(0, &AlreadyMaskedIrq, &NoopYield).clear();
+        }
         state.clear_all();
         state.base.store(base, Ordering::Relaxed);
 
@@ -1037,6 +1297,7 @@ impl BootFrames {
         state.active_words.store(max_word, Ordering::Relaxed);
         state.extra_count.store(ext_count, Ordering::Relaxed);
         state.extra_total.store(ext_total, Ordering::Relaxed);
+        state.extra_free.store(ext_total, Ordering::Relaxed);
         state.bitmap_total.store(bm_total, Ordering::Relaxed);
         state.total.store(total, Ordering::Relaxed);
         state.available.store(total, Ordering::Relaxed);
@@ -1050,19 +1311,50 @@ impl BootFrames {
         state.base.load(Ordering::Relaxed)
     }
 
+    /// The pages with a number that nobody has. The caller has the pool's lock, so nothing moves
+    /// between the pool and a cache meanwhile. A page that is free from the beginning to the end of
+    /// this is in the pool or in one and the same cache, and is counted. One that somebody takes and
+    /// gives back meanwhile can be missing, or be seen in two caches one after the other.
+    fn count_free(&self, state: &BootFramesState, hook: &dyn YieldHook) -> usize {
+        let used = state.caches_used.load(Ordering::Relaxed);
+        let cached = self.caches.iter().take(used).map(|cache| {
+            hook.yield_at("mm_count_cache");
+            cache.unlocked().len()
+        });
+        state.pooled() + cached.sum::<usize>()
+    }
+
+    /// So many pages nobody has now. Those in the caches are among them.
     pub fn available(&self) -> usize {
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        state.available.load(Ordering::Relaxed)
+        self.count_free(&state, &NoopYield) + state.extra_free.load(Ordering::Relaxed)
     }
 
     /// So many pages [`Self::alloc_numbered`] can give now. A machine with memory above the window has
     /// more free pages than these.
     pub fn available_numbered(&self) -> usize {
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        let words = state.active_words.load(Ordering::Relaxed).min(WORDS);
-        let free = state.free[..words].iter();
-        free.map(|word| word.load(Ordering::Relaxed).count_ones() as usize)
-            .sum()
+        // Its interrupts are masked, so it is not refused.
+        self.count_numbered(0, &AlreadyMaskedIrq, &NoopYield)
+            .unwrap_or(0)
+    }
+
+    /// As [`Self::available_numbered`], while the others go on. A page that nobody has from the
+    /// beginning to the end of this is in the number. One that somebody takes or gives back meanwhile
+    /// can be, once for each time that it came back.
+    pub fn count_numbered<M: IrqMask>(
+        &self,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<usize, FrameError> {
+        let state = self
+            .lock
+            .lock_strict(cpu_id, mask, hook)
+            .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
+        if state.fault() == AllocFault::CountPoolOnly {
+            return Ok(state.pooled());
+        }
+        Ok(self.count_free(&state, hook))
     }
 
     pub fn total(&self) -> usize {
@@ -1075,21 +1367,98 @@ impl BootFrames {
         state.above_512m_total.load(Ordering::Relaxed)
     }
 
+    /// The cost of the pool's lock.
     pub fn lock_stats(&self) -> IrqSpinStats {
         self.lock.stats()
+    }
+
+    /// One of the locks without its data.
+    fn raw_lock(&self, lock: FrameLock) -> (IrqSpinStats, Option<usize>) {
+        match lock {
+            FrameLock::Pool => (self.lock.stats(), self.lock.holder_cpu()),
+            FrameLock::Cache(cpu) => (self.caches.get(cpu))
+                .map_or_else(Default::default, |cache| {
+                    (cache.stats(), cache.holder_cpu())
+                }),
+        }
+    }
+
+    /// The cost of one of the locks.
+    pub fn stats(&self, lock: FrameLock) -> IrqSpinStats {
+        self.raw_lock(lock).0
+    }
+
+    /// The processor that has this lock now. While others run, the answer can be old.
+    pub fn holder(&self, lock: FrameLock) -> Option<usize> {
+        self.raw_lock(lock).1
+    }
+
+    /// Close every cache and move its pages into the pool, whose lock the caller has. So every page
+    /// that nobody has is in the pool then, until a cache opens again, and none does without that
+    /// lock. The answer is the number of pages that were in the caches.
+    fn gather<M: IrqMask>(
+        &self,
+        state: &BootFramesState,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> usize {
+        if state.caches_closed.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let before = state.pooled();
+        let used = state.caches_used.load(Ordering::Relaxed);
+        for cache in self.caches.iter().take(used) {
+            let cache = cache.lock(cpu_id, mask, hook);
+            hook.yield_at("mm_gather_under_both");
+            while let Some(index) = cache.pop() {
+                state.release_bitmap_locked(index);
+            }
+            if state.fault() != AllocFault::LeaveOpen {
+                cache.clear();
+            }
+        }
+        state.caches_closed.store(true, Ordering::Relaxed);
+        state.pooled() - before
+    }
+
+    /// Whoever finds nothing in the pool does this and looks again before it is refused.
+    fn gather_for_refusal<M: IrqMask>(
+        &self,
+        state: &BootFramesState,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) {
+        if state.fault() != AllocFault::RefuseEarly {
+            self.gather(state, cpu_id, mask, hook);
+        }
+    }
+
+    /// The pool in one piece, for the steps of the boot processor that need it so.
+    fn whole(&self) -> IrqSpinGuard<'_, BootFramesState, AlreadyMaskedIrq> {
+        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        self.gather(&state, 0, &AlreadyMaskedIrq, &NoopYield);
+        state
     }
 
     /// Arm or clear a seeded allocator fault for negative-control testing (`fos-gmu0o.8`).
     pub fn set_fault_mode(&self, fault: AllocFault) {
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
-        state.fault_mode.store(fault as u8, Ordering::Relaxed);
+        // The old defect may have left caches open. Everything begins in the pool.
+        (state.fault_mode).store(AllocFault::None as u8, Ordering::Release);
+        state.caches_closed.store(false, Ordering::Relaxed);
+        self.gather(&state, 0, &AlreadyMaskedIrq, &NoopYield);
+        state.fault_mode.store(fault as u8, Ordering::Release);
     }
 
     /// Read full frame conservation census and verify all bitmap/extent invariants.
+    /// This moves the pages of all caches into the pool.
     pub fn verify_invariants(&self) -> Result<FrameCensus, &'static str> {
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let cached = self.gather(&state, 0, &AlreadyMaskedIrq, &NoopYield);
         let stats = self.lock.stats();
-        state.verify_locked(stats)
+        state.verify_locked(cached, stats)
     }
 
     /// Set memory aside for the rest of the boot: for each page of the window a record of eight bytes, and
@@ -1097,7 +1466,7 @@ impl BootFrames {
     /// `docs/spec/page-tables-and-seam.md`, item 6). It is the highest place that has room, so the low
     /// run the kernel heap takes does not move.
     pub fn carve_records(&self) -> Result<(), &'static str> {
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let state = self.whole();
         if state.records.load(Ordering::Relaxed) != 0 || !state.is_idle() {
             return Err("page_records_order");
         }
@@ -1180,7 +1549,7 @@ impl BootFrames {
         if addr == 0 || bytes == 0 || !addr.is_multiple_of(PAGE) || !bytes.is_multiple_of(PAGE) {
             return false;
         }
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let state = self.whole();
         if !state.is_idle() {
             return false;
         }
@@ -1221,7 +1590,7 @@ impl BootFrames {
         if !self.storage_mapped(&mapped) || !self.numbered_mapped(&mapped) {
             return false;
         }
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let state = self.whole();
         state.heap_start.store(NO_HEAP_START, Ordering::Relaxed);
         if !state.is_idle() || state.audited.load(Ordering::Relaxed) {
             return false;
@@ -1264,7 +1633,7 @@ impl BootFrames {
         }
 
         let loan = {
-            let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+            let state = self.whole();
             if !state.audited.load(Ordering::Relaxed) || !state.is_idle() {
                 return Err("reason=heap_busy");
             }
@@ -1289,6 +1658,7 @@ impl BootFrames {
                 let w = i / 64;
                 let cur = state.free[w].load(Ordering::Relaxed);
                 state.free[w].store(cur & !(1u64 << (i % 64)), Ordering::Relaxed);
+                state.lend(i);
                 if state.is_above_512m(base + i as u64 * PAGE) {
                     let hf = state.above_512m_free.load(Ordering::Relaxed);
                     state
@@ -1314,6 +1684,7 @@ impl BootFrames {
         let result = use_heap(loan.addr, loan.remaining)?;
 
         let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let cached = self.gather(&state, 0, &AlreadyMaskedIrq, &NoopYield);
         if state.available.load(Ordering::Relaxed) != loan.expected_total - HEAP_PAGES
             || state.mapped_count.load(Ordering::Relaxed) != 0
             || state.quarantined_count.load(Ordering::Relaxed) != 0
@@ -1344,7 +1715,7 @@ impl BootFrames {
                 state.free[loan.first].load(Ordering::Relaxed),
                 state.free[loan.last].load(Ordering::Relaxed),
             ] != loan.before
-            || state.verify_locked(self.lock.stats()).is_err()
+            || state.verify_locked(cached, self.lock.stats()).is_err()
         {
             return Err("reason=heap_frame_restore");
         }
@@ -1366,7 +1737,7 @@ impl BootFrames {
     }
 
     /// Allocate one untyped RAII frame using the default already-masked boot
-    /// backend (acquiring the leaf `IrqSpinLock`).
+    /// backend.
     pub fn allocate(&self) -> Option<Frame<'_>> {
         self.alloc_id(0, &AlreadyMaskedIrq, &NoopYield)
             .ok()
@@ -1413,7 +1784,7 @@ impl BootFrames {
     ///
     /// The highest word of 64 free pages is the best, because single pages come from the lowest
     /// one. If no word is entirely free, it is the one with the most free pages among those with
-    /// such a run.
+    /// such a run. Pages in the caches count as free only if there is no other way.
     pub fn take_block<M: IrqMask>(
         &self,
         run: usize,
@@ -1427,26 +1798,14 @@ impl BootFrames {
         let state = self.lock.lock_strict(cpu_id, mask, hook).ok()?;
         hook.yield_at("mm_take_block_under_lock");
         let base = state.base.load(Ordering::Relaxed);
-        let limit = state.active_words.load(Ordering::Relaxed).min(WORDS);
-        // No block begins at address 0.
-        let first = usize::from(base == 0);
-        let mut best = (0, 0u64);
-        for word in (first..limit).rev() {
-            let pages = state.free[word].load(Ordering::Relaxed);
-            if pages.count_ones() > best.1.count_ones() && has_run(pages, run) {
-                best = (word, pages);
-            }
-            if pages == u64::MAX {
-                break;
-            }
-        }
-        let (word, pages) = best;
-        if pages == 0 {
-            return None;
-        }
+        let (word, pages) = state.best_word(run).or_else(|| {
+            self.gather_for_refusal(&state, cpu_id, mask, hook);
+            state.best_word(run)
+        })?;
         let address = base + word as u64 * BLOCK;
         let count = pages.count_ones() as usize;
         state.free[word].store(0, Ordering::Relaxed);
+        state.lent[word].fetch_or(pages, Ordering::AcqRel);
         state.available.fetch_sub(count, Ordering::Relaxed);
         if state.is_above_512m(address) {
             state.above_512m_free.fetch_sub(count, Ordering::Relaxed);
@@ -1481,11 +1840,17 @@ impl BootFrames {
         if pages == 0 || among(&state.managed) != pages {
             return Err(FrameError::InvalidFrame);
         }
-        if among(&state.free) | among(&state.quarantined) != 0 {
-            return Err(FrameError::DoubleFree);
-        }
-        if among(&state.mapped) != 0 {
-            return Err(FrameError::FrameStillMapped);
+        // All of them come back in one step or none does. Another processor can release one of them
+        // by mistake just now, and needs only the lock of its own cache for that.
+        let back = |lent: u64| (lent & pages == pages).then_some(lent & !pages);
+        if (state.lent[word].try_update(Ordering::AcqRel, Ordering::Acquire, back)).is_err() {
+            let mapped = among(&state.mapped);
+            let nobody_has_one = among(&state.lent) | mapped != pages;
+            return Err(if mapped == 0 || nobody_has_one {
+                FrameError::DoubleFree
+            } else {
+                FrameError::FrameStillMapped
+            });
         }
         let count = pages.count_ones() as usize;
         state.free[word].fetch_or(pages, Ordering::Relaxed);
@@ -1517,16 +1882,17 @@ impl BootFrames {
             })?;
         let state = guard.state();
         let base = state.base.load(Ordering::Relaxed);
-        let res = if let Some(idx) = state.take_bitmap_locked() {
-            Ok(FrameId {
-                index: idx,
-                address: base + idx as u64 * PAGE,
-            })
-        } else if let Some(extra) = state.take_extra_locked(0) {
-            Ok(extra)
-        } else {
-            Err(FrameError::OutOfMemory)
+        let numbered = |index| FrameId {
+            index,
+            address: base + index as u64 * PAGE,
         };
+        let taken = state.take_bitmap_locked().map(numbered);
+        let taken = taken.or_else(|| state.take_extra_locked(0));
+        let res = taken.or_else(|| {
+            self.gather_for_refusal(state, cpu_id, mask, hook);
+            state.take_bitmap_locked().map(numbered)
+        });
+        let res = res.ok_or(FrameError::OutOfMemory);
         if let Err(err) = guard.unlock(cpu, hook) {
             if let Ok(id) = res {
                 #[expect(
@@ -1552,13 +1918,15 @@ impl BootFrames {
         mask: &M,
         hook: &dyn YieldHook,
     ) -> Result<FrameId, FrameError> {
+        if !matches!(reach, Reach::Above(_))
+            && let Some(index) = self.take_cached(cpu_id, mask, hook)?
+        {
+            let base = self.lock.unlocked().base.load(Ordering::Relaxed);
+            let address = base + index as u64 * PAGE;
+            return Ok(FrameId { index, address });
+        }
         // Check fault mode before locking so the `SkipLock` mutant truly skips IrqSpinLock!
-        let fault = AllocFault::from_u8(
-            self.lock
-                .state_bypass_lock_for_fault_control()
-                .fault_mode
-                .load(Ordering::Acquire),
-        );
+        let fault = self.lock.unlocked().fault();
         if fault == AllocFault::SkipLock {
             let state = self.lock.state_bypass_lock_for_fault_control();
             let base = state.base.load(Ordering::Relaxed);
@@ -1572,6 +1940,7 @@ impl BootFrames {
                     // observe the exact same set bit before we clear it.
                     hook.yield_at("mm_alloc_unlocked_before_clear");
                     let prev = state.free[w].fetch_and(!(1u64 << bit), Ordering::Relaxed);
+                    state.lend(idx);
                     if prev & (1u64 << bit) != 0 {
                         let cur = state.available.load(Ordering::Relaxed);
                         state
@@ -1635,6 +2004,7 @@ impl BootFrames {
                     state
                         .quarantined_count
                         .store(qc.saturating_sub(1), Ordering::Relaxed);
+                    state.lend(idx);
                     return Ok(FrameId {
                         index: idx,
                         address: base + idx as u64 * PAGE,
@@ -1643,20 +2013,171 @@ impl BootFrames {
             }
         }
 
-        let numbered = match reach {
-            Reach::Above(min) => state.take_bitmap_above_locked(min),
-            Reach::Any | Reach::Numbered => state.take_bitmap_locked(),
+        let numbered = |index| FrameId {
+            index,
+            address: base + index as u64 * PAGE,
         };
-        if let Some(index) = numbered {
-            let address = base + index as u64 * PAGE;
-            return Ok(FrameId { index, address });
-        }
-        let extra = match reach {
+        let taken = match reach {
+            Reach::Above(min) => state.take_bitmap_above_locked(min),
+            Reach::Any | Reach::Numbered => self.take_and_fill(&state, cpu_id, mask, hook),
+        };
+        let extra = || match reach {
             Reach::Above(min) => state.take_extra_locked(min),
             Reach::Any => state.take_extra_locked(0),
             Reach::Numbered => None,
         };
-        extra.ok_or(FrameError::OutOfMemory)
+        if let Some(id) = taken.map(numbered).or_else(extra) {
+            return Ok(id);
+        }
+        self.gather_for_refusal(&state, cpu_id, mask, hook);
+        let taken = match reach {
+            Reach::Above(min) => state.take_bitmap_above_locked(min),
+            Reach::Any | Reach::Numbered => state.take_bitmap_locked(),
+        };
+        taken.map(numbered).ok_or(FrameError::OutOfMemory)
+    }
+
+    /// The own cache, if this processor has one. The masked interrupts are checked first.
+    fn own_cache<'a, M: IrqMask>(
+        &'a self,
+        cpu_id: usize,
+        mask: &'a M,
+        hook: &dyn YieldHook,
+    ) -> Result<Option<IrqSpinGuard<'a, PageCache, M>>, FrameError> {
+        let Some(cache) = self.caches.get(cpu_id) else {
+            return Ok(None);
+        };
+        let cache = cache.lock(cpu_id, mask, hook);
+        if !mask.is_masked() {
+            return Err(FrameError::IrqNotMaskedWhileHeld);
+        }
+        Ok(Some(cache))
+    }
+
+    /// A page from the own cache, without the pool's lock. `None` if the cache has none.
+    fn take_cached<M: IrqMask>(
+        &self,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<Option<usize>, FrameError> {
+        let Some(cache) = self.own_cache(cpu_id, mask, hook)? else {
+            return Ok(None);
+        };
+        hook.yield_at("mm_alloc_under_cache");
+        let index = cache.pop();
+        if let Some(index) = index {
+            self.lock.unlocked().lend(index);
+        }
+        Ok(index)
+    }
+
+    /// Give a page to the own cache, without the pool's lock. `false`, and nothing has changed, if
+    /// the cache does not take it. The pool knows then what is to be done.
+    fn give_cached<M: IrqMask>(
+        &self,
+        id: FrameId,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Result<bool, FrameError> {
+        let Some(cache) = self.own_cache(cpu_id, mask, hook)? else {
+            return Ok(false);
+        };
+        hook.yield_at("mm_free_under_cache");
+        let state = self.lock.unlocked();
+        let Some(index) = state.bitmap_index_for(id).filter(|_| cache.has_room()) else {
+            return Ok(false);
+        };
+        let taken = match state.fault() {
+            AllocFault::CacheTwice => {
+                state.take_back(index);
+                true
+            }
+            AllocFault::TwoSteps => state.take_back_in_two_steps(index, hook),
+            _ => state.take_back(index),
+        };
+        if taken {
+            cache.push(index);
+        }
+        Ok(taken)
+    }
+
+    /// The lowest page of the pool, whose lock the caller has. The next ones go into the own cache.
+    fn take_and_fill<M: IrqMask>(
+        &self,
+        state: &BootFramesState,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) -> Option<usize> {
+        let Some(cache) = self.caches.get(cpu_id) else {
+            return state.take_bitmap_locked();
+        };
+        let cache = cache.lock(cpu_id, mask, hook);
+        hook.yield_at("mm_fill_under_both");
+        // Another caller may have filled it since this one looked.
+        if let Some(index) = cache.pop() {
+            state.lend(index);
+            return Some(index);
+        }
+        let index = state.take_bitmap_locked()?;
+        if self.open(state, &cache, cpu_id) {
+            while cache.len() < CACHE_BATCH - 1
+                && let Some(index) = state.pull_locked()
+            {
+                cache.push(index);
+            }
+            // The last one leaves first, and that is to be the lowest.
+            cache.reverse();
+            if state.fault() == AllocFault::RefillKeeps {
+                for place in 0..cache.len() {
+                    state.release_bitmap_locked(cache.page(place));
+                }
+            }
+        }
+        Some(index)
+    }
+
+    /// Put a page that nobody has any more into the own cache, or into the pool, whose lock the
+    /// caller has.
+    fn put<M: IrqMask>(
+        &self,
+        state: &BootFramesState,
+        index: usize,
+        cpu_id: usize,
+        mask: &M,
+        hook: &dyn YieldHook,
+    ) {
+        let Some(cache) = self.caches.get(cpu_id) else {
+            return state.release_bitmap_locked(index);
+        };
+        let cache = cache.lock(cpu_id, mask, hook);
+        hook.yield_at("mm_put_under_both");
+        if cache.len() == CACHE_PAGES {
+            let mut loses = state.fault() == AllocFault::ReturnLoses;
+            cache.pop_oldest(|index| {
+                if !core::mem::take(&mut loses) {
+                    state.release_bitmap_locked(index);
+                }
+            });
+        }
+        if cache.is_open() || self.open(state, &cache, cpu_id) {
+            cache.push(index);
+        } else {
+            state.release_bitmap_locked(index);
+        }
+    }
+
+    /// Whether this cache may be filled now. It is open then.
+    fn open(&self, state: &BootFramesState, cache: &PageCache, cpu_id: usize) -> bool {
+        let may = state.may_fill(cpu_id);
+        if may && !cache.is_open() {
+            cache.open.store(true, Ordering::Relaxed);
+            state.caches_closed.store(false, Ordering::Relaxed);
+            state.caches_used.fetch_max(cpu_id + 1, Ordering::Relaxed);
+        }
+        may
     }
 
     /// Mark an allocated unmapped frame as CPU-mapped or DMA-pinned (`FOS-INV-27`).
@@ -1672,18 +2193,16 @@ impl BootFrames {
             .lock_strict(cpu_id, mask, hook)
             .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
         if let Some(idx) = state.bitmap_index_for(id) {
-            let w = idx / 64;
-            let bit = 1u64 << (idx % 64);
-            if state.free[w].load(Ordering::Relaxed) & bit != 0
-                || state.quarantined[w].load(Ordering::Relaxed) & bit != 0
-            {
-                return Err(FrameError::InvalidFrame);
+            let (w, bit) = place(idx);
+            if !state.take_back(idx) {
+                let is_mapped = state.mapped[w].load(Ordering::Relaxed) & bit != 0;
+                return Err(if is_mapped {
+                    FrameError::AlreadyMapped
+                } else {
+                    FrameError::InvalidFrame
+                });
             }
-            let mp = state.mapped[w].load(Ordering::Relaxed);
-            if mp & bit != 0 {
-                return Err(FrameError::AlreadyMapped);
-            }
-            state.mapped[w].store(mp | bit, Ordering::Relaxed);
+            state.mapped[w].fetch_or(bit, Ordering::Relaxed);
             state.mapped_count.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
@@ -1727,6 +2246,7 @@ impl BootFrames {
             }
             state.mapped[w].store(mp & !bit, Ordering::Relaxed);
             state.mapped_count.fetch_sub(1, Ordering::Relaxed);
+            state.lend(idx);
             return Ok(());
         }
         if id.index == EXTRA_FRAME_INDEX
@@ -1765,11 +2285,11 @@ impl BootFrames {
             if state.quarantined[w].load(Ordering::Relaxed) & bit != 0 {
                 return Err(FrameError::AlreadyQuarantined);
             }
-            if state.free[w].load(Ordering::Relaxed) & bit != 0 {
-                return Err(FrameError::InvalidFrame);
-            }
-            let mp = state.mapped[w].load(Ordering::Relaxed);
-            if mp & bit != 0 {
+            if !state.take_back(idx) {
+                let mp = state.mapped[w].load(Ordering::Relaxed);
+                if mp & bit == 0 {
+                    return Err(FrameError::InvalidFrame);
+                }
                 state.mapped[w].store(mp & !bit, Ordering::Relaxed);
                 state.mapped_count.fetch_sub(1, Ordering::Relaxed);
             }
@@ -1815,29 +2335,29 @@ impl BootFrames {
         mask: &M,
         hook: &dyn YieldHook,
     ) -> Result<FreeOutcome, FrameError> {
+        if self.give_cached(id, cpu_id, mask, hook)? {
+            return Ok(FreeOutcome::Freed);
+        }
         let state = self
             .lock
             .lock_strict(cpu_id, mask, hook)
             .map_err(|_| FrameError::IrqNotMaskedWhileHeld)?;
         if let Some(idx) = state.bitmap_index_for(id) {
-            let w = idx / 64;
-            let bit = 1u64 << (idx % 64);
-            if state.free[w].load(Ordering::Relaxed) & bit != 0
-                || state.quarantined[w].load(Ordering::Relaxed) & bit != 0
-            {
+            if state.take_back(idx) {
+                self.put(&state, idx, cpu_id, mask, hook);
+                return Ok(FreeOutcome::Freed);
+            }
+            let (w, bit) = place(idx);
+            let mp = state.mapped[w].load(Ordering::Relaxed);
+            if mp & bit == 0 {
                 return Err(FrameError::DoubleFree);
             }
-            let mp = state.mapped[w].load(Ordering::Relaxed);
-            if mp & bit != 0 {
-                state.mapped[w].store(mp & !bit, Ordering::Relaxed);
-                state.mapped_count.fetch_sub(1, Ordering::Relaxed);
-                let q = state.quarantined[w].load(Ordering::Relaxed);
-                state.quarantined[w].store(q | bit, Ordering::Relaxed);
-                state.quarantined_count.fetch_add(1, Ordering::Relaxed);
-                return Ok(FreeOutcome::Quarantined);
-            }
-            state.release_bitmap_locked(idx);
-            return Ok(FreeOutcome::Freed);
+            state.mapped[w].store(mp & !bit, Ordering::Relaxed);
+            state.mapped_count.fetch_sub(1, Ordering::Relaxed);
+            let q = state.quarantined[w].load(Ordering::Relaxed);
+            state.quarantined[w].store(q | bit, Ordering::Relaxed);
+            state.quarantined_count.fetch_add(1, Ordering::Relaxed);
+            return Ok(FreeOutcome::Quarantined);
         }
         if id.index == EXTRA_FRAME_INDEX
             && let Some(slot_idx) = state.find_extra_slot(id.address)
@@ -1849,6 +2369,7 @@ impl BootFrames {
                         .state
                         .store(EXTRA_FREED, Ordering::Relaxed);
                     state.available.fetch_add(1, Ordering::Relaxed);
+                    state.extra_free.fetch_add(1, Ordering::Relaxed);
                     if state.is_above_512m(id.address) {
                         state.above_512m_free.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1904,6 +2425,7 @@ impl BootFrames {
                     .store(EXTRA_FREED, Ordering::Relaxed);
                 state.quarantined_count.fetch_sub(1, Ordering::Relaxed);
                 state.available.fetch_add(1, Ordering::Relaxed);
+                state.extra_free.fetch_add(1, Ordering::Relaxed);
                 if state.is_above_512m(id.address) {
                     state.above_512m_free.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1918,7 +2440,7 @@ impl BootFrames {
     /// Exhaust and restore every managed bitmap frame twice under the pool's
     /// `IrqSpinLock` with zero stack buffers (safe on 16 KiB kernel stacks).
     pub fn census_twice(&self) -> Result<usize, &'static str> {
-        let state = self.lock.lock(0, &AlreadyMaskedIrq, &NoopYield);
+        let state = self.whole();
         state.audited.store(false, Ordering::Relaxed);
         let total = state.total.load(Ordering::Relaxed);
         if total == 0 {
@@ -2536,7 +3058,8 @@ mod tests {
             assert_eq!(give(&pool, block), Err(FrameError::DoubleFree));
             free += block.1.count_ones() as usize;
             assert_eq!(pool.available(), free - 63);
-            // The next single page comes from the lowest word again.
+            // The pool gives the next single page from its lowest word again. The cache is empty.
+            pool.verify_invariants().unwrap();
             let id = pool.alloc_id(0, &AlreadyMaskedIrq, &NoopYield).unwrap();
             assert!(id.address <= block.0);
             pool.free_id(id, 0, &AlreadyMaskedIrq, &NoopYield).unwrap();

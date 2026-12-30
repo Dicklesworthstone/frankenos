@@ -46,14 +46,22 @@ Use stable object keys for identity, never host pointer order.
   everybody waits, so keep the work under the lock short. The lock records
   acquisition, contention and spin counts so locked cost can be audited
   directly. No handler takes VM, queue or sleeping locks. NMI takes no locks and
-  never waits. Except for the address spaces and the records of regions and
-  objects below, never nest a second `IrqSpinLock`. Never take one beneath
+  never waits. Except for the caches of the allocators, the address spaces and
+  the records of regions and objects below, never nest a second `IrqSpinLock`.
+  Never take one beneath
   `RunQueue`, and never deliver an unmasked interrupt while an `IrqSpinLock` is
   held.
   The physical frame allocator (`fos-frame-mm::BootFrames`) places its shared
-  free-frame bitmap and frame-state tables behind one dedicated leaf
-  `IrqSpinLock` (`FRAME_ALLOC_LOCK_ID`) until per-CPU caches pass the census
-  and publishes the locked cost via `IrqSpinLock::stats()`.
+  free-frame bitmap and frame-state tables behind one dedicated
+  `IrqSpinLock` (`FRAME_ALLOC_LOCK_ID`) and publishes the locked cost via
+  `IrqSpinLock::stats()`. In front of it, and of the kernel's heap, lies a cache
+  for each CPU with a lock of its own (`fos-gmu0o.20`, [memory.md](memory.md)).
+  All page caches share the key `FRAME_CACHE_LOCK_ID` and all heap caches
+  `HEAP_CACHE_LOCK_ID`, because no CPU ever holds two of them. A CPU may take one
+  lock of a page cache beneath the allocator's lock, or one of a heap cache
+  beneath the heap's lock. It takes no lock at all beneath a cache. A request
+  that the own cache serves takes only that lock. Whoever counts the free pages
+  holds the allocator's lock and reads the lengths of the caches without theirs.
   `IrqSpinLock` lends its state shared, so the state consists of atomics.
   `IrqSpinMutex` is the same lock around plain data and lends it exclusively
   (`fos-8jmrg`). Its guard stays on the CPU that took it. An `IrqSpinMutexSet`
@@ -80,8 +88,8 @@ Use stable object keys for identity, never host pointer order.
   of threads and one for the balance pass. No CPU ever holds two of them. The
   race campaign of [sched.md](sched.md) checks that on every path that it takes.
   The address spaces that several CPUs change (`fos-nucleus-vm::shared::VmCore`,
-  `fos-i2be`, [vm.md](vm.md)) are one of two places where a CPU holds several of
-  these locks. There is one for each root slot of a space
+  `fos-i2be`, [vm.md](vm.md)) are the second place where a CPU holds several of
+  these locks, after the caches above. There is one for each root slot of a space
   (`ROOT_LOCK_BASE + 256 * place + slot`) and one for each object
   (`OBJECT_LOCK_BASE + place`). A CPU takes the root slots of one space in
   ascending order, at most eight, and then at most one object. It gives them
@@ -90,7 +98,7 @@ Use stable object keys for identity, never host pointer order.
   below them, the frame allocator's lock included, and no other lock is taken.
 
   Regions and objects that several CPUs use (`fos-twuo4`,
-  [nucleus-objects.md](nucleus-objects.md)) are the other place. Each record of
+  [nucleus-objects.md](nucleus-objects.md)) are the third place. Each record of
   these two kinds has an `IrqSpinMutex` of its own, and a handle table lies in the
   record of its region. A CPU takes at most two objects (`RECORD_LOCK_BASE + place`)
   by ascending place, then regions (`REGION_LOCK_BASE + place`) by ascending place,
@@ -111,15 +119,18 @@ Use stable object keys for identity, never host pointer order.
   fault: the CPU has come in twice. It is free again before the CPU switches
   stacks, sends an interrupt or goes to sleep. The boot heap has an
   `IrqSpinMutex` (`BOOT_HEAP_LOCK_ID`), so a CPU waits for another one's
-  allocation instead of failing its own. Its holder takes no other lock, so it
-  may be taken beneath another. An allocation that needs further pages
+  allocation instead of failing its own. Its holder takes no other lock but that
+  of one heap cache, so it may be taken beneath another. An allocation that needs further pages
   ([memory.md](memory.md), `fos-7pojb`) gives the heap's lock back before it
   takes the frame allocator's, and gives that one back before it takes the
   heap's again. So the frame allocator's lock may also be taken beneath any
   lock beneath which memory is allocated, and its holder allocates nothing.
-  Apart from these two, the address spaces and the records of regions and
+  The locks of the caches come after these two and are the innermost of all.
+  Apart from all these, the address spaces and the records of regions and
   objects, no `IrqSpinLock` may be taken beneath another. The scheduler
-  allocates only while it holds no lock but its port. The objects that the
+  allocates only while it holds no lock but its port. So a dispatch that
+  allocates can hold a chain of three: its port, the heap's lock or the frame
+  allocator's, and one cache. The objects that the
   boot's threads share (`docs/spec/smp.md`) lie behind one `IrqSpinMutex` each
   and allocate while it is held. No two of them are ever held together. Their
   tree of regions has a lock for each record, as above.

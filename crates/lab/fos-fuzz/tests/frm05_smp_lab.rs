@@ -116,8 +116,8 @@ fn fos_gmu0o_3_3_lab_a_refused_call_on_the_tables_changes_nothing() {
     );
 }
 
-/// Pages that were code wait in a list for a flush. A CPU that has flushed takes the whole list, and puts back
-/// what came too late. The CPU that has brought such a page can find the list empty meanwhile.
+/// Pages that were code wait in a list for a flush. A CPU takes the whole list, flushes, and then gives these
+/// pages to the pool. So a CPU that has brought one can find the list empty, and need not ask again.
 #[test]
 fn fos_gmu0o_3_12_lab_a_page_that_was_code_needs_no_second_question() {
     let (campaign, total) = (Campaign::Returns, Mutex::default());

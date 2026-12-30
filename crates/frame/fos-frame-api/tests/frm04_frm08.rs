@@ -9,8 +9,9 @@ use std::cell::{Cell, RefCell};
 use fos_frame_api::Provenance;
 use fos_frame_api::mm::{
     FrameCensusOracle, FrameKind, FrameSource, GRANULE_4K, GRANULE_16K, HEAP_BLOCK_PAGES,
-    HEAP_BLOCKS, HeapBlock, HeapBudget, HeapHome, HeapRefusal, KernelHeap, KernelSlabHeap,
-    MemoryRangeKind, MmError, MmOracleFault, PhysicalRange, SLAB_CLASSES, TypedFramePool,
+    HEAP_BLOCKS, HeapBlock, HeapBudget, HeapCache, HeapHome, HeapMarks, HeapRefusal, KernelHeap,
+    KernelSlabHeap, MemoryRangeKind, MmError, MmOracleFault, PhysicalRange, SLAB_CLASSES,
+    TypedFramePool, cache_room,
 };
 use fos_frame_api::time::{
     BOOT_DELAYS_NS, BROADCAST_VECTOR, CalibrationSample, ClockSource, CpuTimerCaps, DeadlineRun,
@@ -297,12 +298,51 @@ fn block(at: usize) -> HeapBlock {
     }
 }
 
+fn pages(count: usize) -> Layout {
+    layout(count * PAGE, PAGE)
+}
+
+/// The heap and its marks, with no lock, cache or pool around them.
+struct Alone {
+    heap: Box<KernelHeap>,
+    marks: HeapMarks,
+}
+
+impl Alone {
+    fn new() -> Self {
+        Self {
+            heap: Box::new(KernelHeap::disabled()),
+            marks: HeapMarks::new(),
+        }
+    }
+
+    fn start(&mut self, base: usize, budget: HeapBudget) -> Result<(), &'static str> {
+        self.heap.start(&self.marks, base, budget)
+    }
+
+    fn allocate(&mut self, layout: Layout) -> Result<usize, HeapRefusal> {
+        self.heap.allocate(&self.marks, layout)
+    }
+
+    fn release(&mut self, address: usize, layout: Layout) -> Option<HeapBlock> {
+        self.heap.release(&self.marks, address, layout)
+    }
+
+    fn free_pages(&self) -> usize {
+        self.heap.free_pages()
+    }
+
+    fn finish(&mut self) -> Result<bool, &'static str> {
+        self.heap.finish(&self.marks)
+    }
+}
+
 /// `fos-7pojb`: The first block alone, and what the heap never serves.
 #[test]
 fn fos_7pojb_one_block_serves_slots_and_whole_pages() {
     let base = HEAP_AT;
     let (small, full) = (layout(7, 32), layout(BLOCK, PAGE));
-    let mut heap = Box::new(KernelHeap::disabled());
+    let mut heap = Alone::new();
     assert_eq!(heap.allocate(small), Err(HeapRefusal::Denied));
     for bad in [0, base + 1, usize::MAX - 4095] {
         assert_eq!(
@@ -360,7 +400,7 @@ fn fos_7pojb_one_block_serves_slots_and_whole_pages() {
     assert_eq!(heap.finish(), Err("reason=heap_leak"));
 
     let new = |budget| {
-        let mut heap = Box::new(KernelHeap::disabled());
+        let mut heap = Alone::new();
         heap.start(base, budget).unwrap();
         heap
     };
@@ -380,14 +420,14 @@ fn fos_7pojb_one_block_serves_slots_and_whole_pages() {
     let mut heap = new(HeapBudget::with_refill_limit(0));
     assert_eq!(heap.allocate(full), Ok(base));
     assert_eq!(
-        heap.allocate_with(block(1), small),
+        heap.heap.allocate_with(&heap.marks, block(1), small),
         (Err(page), Some(block(1)))
     );
-    assert_eq!(heap.blocks().collect::<Vec<_>>(), [block(0)]);
+    assert_eq!(heap.heap.blocks().collect::<Vec<_>>(), [block(0)]);
 
     // With no spare page or refill credit the matching cached slot is
     // still usable. An eager drain here would destroy usable capacity.
-    let mut cached = Box::new(KernelHeap::disabled());
+    let mut cached = Alone::new();
     cached
         .start(base, HeapBudget::with_refill_limit(1))
         .unwrap();
@@ -400,7 +440,7 @@ fn fos_7pojb_one_block_serves_slots_and_whole_pages() {
     assert_eq!(cached.release(others, large), None);
     assert_eq!(cached.finish(), Ok(true));
 
-    let mut unused = Box::new(KernelHeap::disabled());
+    let mut unused = Alone::new();
     unused.start(base, HeapBudget::unlimited()).unwrap();
     assert_eq!(unused.finish(), Ok(false));
     assert_eq!(
@@ -409,7 +449,7 @@ fn fos_7pojb_one_block_serves_slots_and_whole_pages() {
     );
 
     for fail_at in 1..=SLAB_CLASSES.len() {
-        let mut heap = Box::new(KernelHeap::disabled());
+        let mut heap = Alone::new();
         heap.start(base, HeapBudget::fail_on_refill(fail_at))
             .unwrap();
         let mut live = Vec::new();
@@ -431,9 +471,17 @@ fn fos_7pojb_one_block_serves_slots_and_whole_pages() {
     }
 }
 
-/// The heap with a pool of whole blocks around it, on one thread. The memory is not there.
+/// The heap with two caches and a pool of whole blocks around it, on one thread. The memory is not
+/// there.
 struct Home {
     heap: RefCell<Box<KernelHeap>>,
+    marks: HeapMarks,
+    /// Those of the first two processors. The others have none.
+    caches: [RefCell<HeapCache>; 2],
+    /// The processor that makes the calls.
+    cpu: Cell<usize>,
+    /// How often one has taken the lock of the heap.
+    locked: Cell<usize>,
     /// The last of them that is good enough is the next one.
     pool: RefCell<Vec<HeapBlock>>,
     /// How often the heap has asked for one.
@@ -442,18 +490,25 @@ struct Home {
     clean: Cell<bool>,
     /// What another processor does while this one is at the pool.
     meanwhile: Cell<Option<fn(&Home)>>,
+    /// What another one does once this one has its answer from there.
+    afterwards: Cell<Option<fn(&Home)>>,
 }
 
 impl Home {
     fn new(pool: Vec<HeapBlock>) -> Self {
-        let mut heap = Box::new(KernelHeap::disabled());
-        heap.start(HEAP_AT, HeapBudget::unlimited()).unwrap();
+        let Alone { mut heap, marks } = Alone::new();
+        (heap.start(&marks, HEAP_AT, HeapBudget::unlimited())).unwrap();
         Self {
             heap: RefCell::new(heap),
+            marks,
+            caches: [const { RefCell::new(HeapCache::closed()) }; 2],
+            cpu: Cell::new(0),
+            locked: Cell::new(0),
             pool: RefCell::new(pool),
             asked: Cell::new(0),
             clean: Cell::new(true),
             meanwhile: Cell::new(None),
+            afterwards: Cell::new(None),
         }
     }
 
@@ -471,16 +526,57 @@ impl Home {
     fn least(&self) -> usize {
         self.with(|heap| heap.least_room())
     }
+
+    /// How often `op` takes the lock of the heap.
+    fn locks(&self, op: impl FnOnce()) -> usize {
+        let before = self.locked.get();
+        op();
+        self.locked.get() - before
+    }
+
+    /// How many objects of a class this processor has in its cache.
+    fn cached(&self, class: usize) -> usize {
+        self.caches[self.cpu.get()].borrow().count(class)
+    }
+
+    fn is_open(&self, at: usize) -> bool {
+        self.caches[at].borrow().is_open()
+    }
+
+    fn has_no_cache_lock(&self) -> bool {
+        (self.caches.iter()).all(|cache| cache.try_borrow_mut().is_ok())
+    }
+
+    fn has_no_lock(&self) -> bool {
+        self.heap.try_borrow_mut().is_ok() && self.has_no_cache_lock()
+    }
 }
 
-/// The cell of the heap is its lock: a step that asks the pool while it has it panics.
+/// The cells are the locks. A step that asks the pool while it has one of them panics, and so does
+/// one that takes the heap's beneath that of a cache.
 impl HeapHome for Home {
     fn with<T>(&self, op: impl FnOnce(&mut KernelHeap) -> T) -> T {
+        assert!(self.has_no_cache_lock());
+        self.locked.set(self.locked.get() + 1);
         op(&mut self.heap.borrow_mut())
     }
 
+    fn marks(&self) -> &HeapMarks {
+        &self.marks
+    }
+
+    fn with_own<T>(&self, op: impl FnOnce(usize, &mut HeapCache) -> T) -> Option<T> {
+        let at = self.cpu.get();
+        Some(op(at, &mut self.caches.get(at)?.borrow_mut()))
+    }
+
+    fn with_cache<T>(&self, at: usize, op: impl FnOnce(&mut HeapCache) -> T) -> Option<T> {
+        assert!(self.heap.try_borrow_mut().is_err());
+        Some(op(&mut self.caches.get(at)?.borrow_mut()))
+    }
+
     fn take_block(&self, run: usize) -> Option<HeapBlock> {
-        assert!(self.heap.try_borrow_mut().is_ok());
+        assert!(self.has_no_lock());
         self.asked.set(self.asked.get() + 1);
         if let Some(other) = self.meanwhile.take() {
             other(self);
@@ -490,17 +586,21 @@ impl HeapHome for Home {
         let good = |block: &HeapBlock| {
             (0..=HEAP_BLOCK_PAGES - run).any(|at| block.pages >> at & mask == mask)
         };
-        let at = pool.iter().rposition(good)?;
-        Some(pool.remove(at))
+        let taken = pool.iter().rposition(good).map(|at| pool.remove(at));
+        drop(pool);
+        if let Some(other) = self.afterwards.take() {
+            other(self);
+        }
+        taken
     }
 
     fn give_block(&self, block: HeapBlock) {
-        assert!(self.heap.try_borrow_mut().is_ok());
+        assert!(self.has_no_lock());
         self.pool.borrow_mut().push(block);
     }
 
     fn zero(&self, _: HeapBlock) -> bool {
-        assert!(self.heap.try_borrow_mut().is_ok());
+        assert!(self.has_no_lock());
         self.clean.get()
     }
 }
@@ -553,7 +653,8 @@ fn fos_7pojb_objects_lie_only_in_pages_that_the_heap_has() {
     let half = layout(2048, 2048);
     let mut slots: Vec<usize> = (0..4 * 128).map(|_| home.allocate(half).unwrap()).collect();
     assert_eq!(home.allocate(half), None);
-    assert_eq!(home.asked.get(), 4);
+    // Three times for the blocks, and twice before the refusal.
+    assert_eq!(home.asked.get(), 5);
     let mut sorted = slots.clone();
     sorted.sort_unstable();
     let all: Vec<usize> = (0..4 * 128).map(|at| HEAP_AT + at * 2048).collect();
@@ -673,14 +774,15 @@ fn fos_7pojb_what_others_do_meanwhile_decides_who_needs_the_block() {
 #[test]
 fn fos_7pojb_dirty_pages_and_wrong_books_stay_out_of_circulation() {
     let (small, full) = (layout(24, 8), layout(BLOCK, PAGE));
-    let home = Home::with_blocks(2);
+    let home = Home::with_blocks(3);
     let first = home.allocate(full).unwrap();
     home.clean.set(false);
+    // It asks the pool twice, and neither of the two blocks comes back.
     assert_eq!((home.allocate(small), home.least()), (None, 0));
-    assert_eq!(home.pool(), [block(2)]);
+    assert_eq!(home.pool(), [block(3)]);
     home.clean.set(true);
     let second = home.allocate(full).unwrap();
-    assert_eq!(second, block(2).base);
+    assert_eq!(second, block(3).base);
     home.release(second, full);
     home.clean.set(false);
     home.trim();
@@ -690,9 +792,10 @@ fn fos_7pojb_dirty_pages_and_wrong_books_stay_out_of_circulation() {
 
     // Another layout, another address, a second time, or a page that the heap does not have.
     type Wrong = fn(usize, usize) -> (usize, Layout);
-    let wrong: [(&str, Wrong); 9] = [
+    let wrong: [(&str, Wrong); 10] = [
         ("inside a slot", |slot, _| (slot + 8, layout(24, 8))),
-        ("other class", |slot, _| (slot, layout(4000, 8))),
+        ("other class", |slot, _| (slot, layout(16, 8))),
+        ("slot as a run", |slot, _| (slot, layout(4000, 8))),
         ("free slot", |slot, _| (slot + 32, layout(24, 8))),
         ("empty", |slot, _| (slot, layout(0, 32))),
         ("shorter run", |_, run| (run, layout(PAGE, PAGE))),
@@ -727,7 +830,7 @@ fn fos_7pojb_dirty_pages_and_wrong_books_stay_out_of_circulation() {
         let home = Home::with_blocks(0);
         assert!(home.allocate(full).is_some());
         let block = HeapBlock { base, pages };
-        let taken = home.with(|heap| heap.allocate_with(block, small));
+        let taken = home.with(|heap| heap.allocate_with(&home.marks, block, small));
         assert_eq!(taken, (Err(HeapRefusal::Denied), None));
         assert_eq!(home.allocate(small), None);
     }
@@ -739,9 +842,242 @@ fn fos_7pojb_dirty_pages_and_wrong_books_stay_out_of_circulation() {
     assert_eq!(home.finish(), Err("reason=heap_leak"));
     assert_eq!(home.pool(), []);
     assert_eq!(
-        home.with(|heap| heap.allocate(full)),
+        home.with(|heap| heap.allocate(&home.marks, full)),
         Err(HeapRefusal::Denied)
     );
+}
+
+/// `fos-gmu0o.20`: For every size a processor serves itself from its own cache. It takes the
+/// heap's lock only when that is empty or full, and then once.
+#[test]
+fn fos_gmu0o_20_the_heaps_lock_is_taken_only_to_fill_a_cache_or_to_make_room() {
+    for (class, size) in SLAB_CLASSES.into_iter().enumerate() {
+        let (home, object) = (Home::with_blocks(0), layout(size, size));
+        let room = cache_room(class);
+        assert_eq!(room, if size <= 512 { 16 } else { 2 * PAGE / size });
+        let mut live = Vec::new();
+        // The free slots of the slabs that are there, and the objects in the cache.
+        let (mut free, mut cached) = (0, 0);
+        while live.len() <= 2 * room {
+            let locks = home.locks(|| live.push(home.allocate(object).unwrap()));
+            assert_eq!(locks, usize::from(cached == 0), "{size}");
+            if cached == 0 {
+                free = if free == 0 { PAGE / size } else { free } - 1;
+                cached = free.min(room / 2);
+                free -= cached;
+            } else {
+                cached -= 1;
+            }
+            assert_eq!(home.cached(class), cached, "{size}");
+        }
+        assert_eq!(home.marks.count(), live.len());
+        let mut different = live.clone();
+        different.sort_unstable();
+        different.dedup();
+        assert_eq!(different.len(), live.len());
+        for at in live {
+            let is_full = cached == room;
+            let locks = home.locks(|| home.release(at, object));
+            assert_eq!(locks, usize::from(is_full), "{size}");
+            cached = if is_full { room / 2 } else { cached } + 1;
+            assert_eq!(home.cached(class), cached, "{size}");
+        }
+        assert_eq!((home.marks.count(), home.finish()), (0, Ok(true)));
+        assert_eq!((home.is_open(0), home.cached(class)), (false, 0));
+    }
+
+    // What another processor releases stays with that one. A processor without a cache can do all
+    // of this, too, but only with the lock.
+    let (home, object) = (Home::with_blocks(0), layout(100, 4));
+    let at = home.allocate(object).unwrap();
+    home.cpu.set(1);
+    assert_eq!(home.locks(|| home.release(at, object)), 1);
+    assert_eq!((home.is_open(1), home.cached(3)), (true, 1));
+    assert_eq!(
+        home.locks(|| assert_eq!(home.allocate(object), Some(at))),
+        0
+    );
+    home.cpu.set(2);
+    for _ in 0..2 {
+        assert_eq!(home.locks(|| home.release(at, object)), 1);
+        assert_eq!(
+            home.locks(|| assert_eq!(home.allocate(object), Some(at))),
+            1
+        );
+    }
+    home.release(at, object);
+    assert_eq!(home.finish(), Ok(true));
+}
+
+/// `fos-gmu0o.20`: Before the heap refuses anything it takes back what lies in the caches of all
+/// processors, and gives its empty blocks back to the pool.
+#[test]
+fn fos_gmu0o_20_nothing_is_refused_that_the_caches_and_empty_blocks_can_serve() {
+    let (half, full) = (layout(2048, 2048), pages(HEAP_BLOCK_PAGES));
+    // The last free object lies in the cache of the other processor.
+    let home = Home::with_blocks(0);
+    home.cpu.set(1);
+    assert!(home.allocate(half).is_some());
+    assert_eq!(home.cached(7), 1);
+    home.cpu.set(0);
+    for _ in 0..126 {
+        assert!(home.allocate(half).is_some());
+    }
+    assert_eq!((home.asked.get(), home.cached(7)), (0, 0));
+    assert_eq!(home.allocate(half), Some(HEAP_AT + 2048));
+    assert_eq!((home.is_open(0), home.is_open(1)), (false, false));
+    assert_eq!((home.asked.get(), home.marks.count()), (1, 128));
+    assert_eq!(home.allocate(half), None);
+    assert_eq!((home.asked.get(), home.least()), (3, 0));
+
+    // Only an object in the cache of the other processor lies in the way of a whole block.
+    let home = Home::with_blocks(1);
+    assert_eq!(home.allocate(full), Some(HEAP_AT));
+    home.cpu.set(1);
+    let at = home.allocate(half).unwrap();
+    home.release(at, half);
+    assert_eq!((at, home.cached(7)), (block(1).base, 1));
+    home.cpu.set(0);
+    assert_eq!(home.allocate(full), Some(block(1).base));
+    assert_eq!(home.asked.get(), 2);
+
+    // An empty block of the heap and the rest of its addresses in the pool are enough together.
+    let halves = [0xffff_ffff, 0xffff_ffff << 32].map(|pages| HeapBlock {
+        base: block(1).base,
+        pages,
+    });
+    let home = Home::new(halves.to_vec());
+    assert_eq!(home.allocate(full), Some(HEAP_AT));
+    let upper = block(1).base + BLOCK / 2;
+    assert_eq!(home.allocate(pages(32)), Some(upper));
+    home.release(upper, pages(32));
+    assert_eq!(home.pool(), halves[..1]);
+    // Only the second question finds both of them there. A real pool joins them by itself.
+    home.meanwhile.set(Some(|home| {
+        home.meanwhile.set(Some(|home| {
+            let mut pool = home.pool.borrow_mut();
+            assert_eq!(pool.len(), 2);
+            *pool = vec![block(1)];
+        }))
+    }));
+    assert_eq!(home.allocate(full), Some(block(1).base));
+    assert_eq!(home.asked.get(), 3);
+
+    // Another processor gives a block back when this one has just asked for one in vain.
+    let home = Home::with_blocks(0);
+    assert_eq!(home.allocate(full), Some(HEAP_AT));
+    (home.afterwards).set(Some(|home| home.give_block(block(1))));
+    assert_eq!(home.allocate(half), Some(block(1).base));
+    assert_eq!(home.asked.get(), 2);
+}
+
+/// `fos-gmu0o.20`: A heap that runs short opens no cache, and nobody opens one while somebody
+/// wants all of them closed.
+#[test]
+fn fos_gmu0o_20_a_cache_opens_only_while_there_is_enough() {
+    let small = layout(16, 8);
+    let home = Home::with_blocks(0);
+    let most = home.allocate(pages(62)).unwrap();
+    let mine = home.allocate(small).unwrap();
+    assert_eq!((home.is_open(0), home.cached(0)), (true, 8));
+    // One page is free. That is not enough for a second cache.
+    home.cpu.set(1);
+    let once = || home.release(home.allocate(small).unwrap(), small);
+    for _ in 0..3 {
+        assert_eq!((home.locks(once), home.is_open(1)), (2, false));
+    }
+    home.release(most, pages(62));
+    let other = home.allocate(small).unwrap();
+    assert_eq!((home.is_open(1), home.cached(0)), (true, 8));
+
+    // Two callers want all caches closed. The second one has nothing to visit any more.
+    assert_eq!(home.with(KernelHeap::gather), 2);
+    for at in 0..2 {
+        while home.with(|heap| home.with_cache(at, |cache| heap.empty_cache(&home.marks, cache)))
+            == Some(true)
+        {}
+    }
+    home.with(KernelHeap::all_empty);
+    assert_eq!(home.with(KernelHeap::gather), 0);
+    for _ in 0..2 {
+        assert_eq!((home.locks(once), home.is_open(1)), (2, false));
+        home.with(KernelHeap::gathered);
+    }
+    assert_eq!((home.locks(once), home.is_open(1)), (1, true));
+    home.release(mine, small);
+    home.release(other, small);
+    assert_eq!(home.finish(), Ok(true));
+
+    // Half a block of free pages is enough for any number of caches.
+    for (taken, opens) in [(31, true), (32, false)] {
+        let mut heap = Alone::new();
+        heap.start(HEAP_AT, HeapBudget::unlimited()).unwrap();
+        heap.allocate(pages(taken)).unwrap();
+        let mut cache = HeapCache::closed();
+        let served = (heap.heap).allocate_and_fill(&heap.marks, small, 0, (100, &mut cache));
+        assert_eq!(served, Ok(HEAP_AT + taken * PAGE));
+        assert_eq!((heap.free_pages(), cache.is_open()), (63 - taken, opens));
+    }
+}
+
+/// `fos-gmu0o.20`: Of two releases of one object only the first counts, on whichever processors
+/// they are. After the second the heap gives nothing any more, and neither do the caches.
+#[test]
+fn fos_gmu0o_20_an_object_comes_back_once() {
+    let small = layout(16, 8);
+    for (first, second) in [(0, 0), (0, 1), (1, 0), (1, 2), (2, 1)] {
+        let home = Home::with_blocks(1);
+        let at = home.allocate(small).unwrap();
+        home.cpu.set(first);
+        home.release(at, small);
+        assert!(!home.marks.is_closed());
+        home.cpu.set(second);
+        home.release(at, small);
+        assert!(home.marks.is_closed(), "{first} {second}");
+        for cpu in 0..3 {
+            home.cpu.set(cpu);
+            assert_eq!(home.allocate(small), None, "{first} {second}");
+        }
+        assert_eq!(home.finish(), Err("reason=heap_leak"));
+        assert_eq!(home.pool(), [block(1)]);
+    }
+}
+
+/// `fos-gmu0o.20`: When a cache makes room, a block can leave the heap. A caller zeroes one block
+/// at most, so the other objects stay in the cache then.
+#[test]
+fn fos_gmu0o_20_making_room_ends_with_the_first_block_that_leaves() {
+    let (half, full) = (layout(2048, 2048), pages(HEAP_BLOCK_PAGES));
+    let home = Home::with_blocks(3);
+    let get = |layout| home.allocate(layout).unwrap();
+    let all = get(full);
+    let [a, b] = [half; 2].map(get);
+    let rest = get(pages(63));
+    let [c, d, e, f] = [half; 4].map(get);
+    let place = |at: usize| (at - HEAP_AT) / BLOCK;
+    assert_eq!([a, b, rest, c, d, e, f].map(place), [1, 1, 1, 2, 2, 2, 2]);
+    let last = get(full);
+    home.release(last, full);
+    // In block 1 only `b` stays.
+    home.cpu.set(2);
+    home.release(a, half);
+    home.release(rest, pages(63));
+    home.cpu.set(0);
+    let fill = || {
+        for at in [b, c, d, e] {
+            home.release(at, half);
+        }
+    };
+    assert_eq!(home.locks(fill), 0);
+    assert_eq!((home.cached(7), home.pool()), (4, vec![]));
+    // `b` leaves first. Then two blocks are empty, and one too many.
+    home.release(f, half);
+    assert_eq!((home.cached(7), home.pool()), (4, vec![block(3)]));
+    home.trim();
+    assert_eq!(home.pool(), [1, 2, 3].map(block));
+    home.release(all, full);
+    // The first block has never had a small object.
+    assert_eq!(home.finish(), Ok(false));
 }
 
 /// `fos-10ij`: Reject noncanonical return state, kernel addresses, privileged selectors/flags,

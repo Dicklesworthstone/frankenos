@@ -142,19 +142,6 @@ pub fn free_frames_into(
     pool.init(base, usable)
 }
 
-/// Validate *all* owners, including reserved and out-of-window spans, returning
-/// a newly initialized `BootFrames`.
-pub fn free_frames(
-    map: &[u8],
-    stride: usize,
-    ram: BootRam,
-    live: &[core::ops::Range<u64>],
-) -> Result<BootFrames, &'static str> {
-    let pool = BootFrames::empty();
-    free_frames_into(&pool, map, stride, ram, live)?;
-    Ok(pool)
-}
-
 /// Pre-`ExitBootServices` UEFI memory-map summary for OQ-60 bare-metal readiness probes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemMapSummary {

@@ -338,6 +338,17 @@ ISOLATED = {
                 "fos_ay93u_nobody_waits_long_for_a_free_lock_on_a_crowded_host",
                 "fos_7pojb_the_heap_takes_and_returns_blocks_while_others_use_it",
                 "fos_7pojb_mistakes_around_the_heap_are_noticed",
+                "fos_gmu0o_20_a_call_takes_its_own_lock_or_the_common_one_once",
+                "fos_gmu0o_20_a_cache_moves_half_its_room_at_a_time",
+                "fos_gmu0o_20_nobody_is_refused_while_a_cache_has_a_page",
+                "fos_gmu0o_20_a_mask_that_does_not_hold_is_refused",
+                "fos_gmu0o_20_processors_share_no_lock_for_their_own_pages",
+                "fos_gmu0o_20_lab_the_caches_keep_every_page",
+                "fos_gmu0o_20_lab_a_page_comes_back_once",
+                "fos_gmu0o_20_lab_mistakes_in_the_caches_are_noticed",
+                "fos_gmu0o_20_lab_the_heaps_caches_keep_every_object",
+                "fos_gmu0o_20_lab_two_calls_of_the_heap_meet_in_every_gap",
+                "fos_gmu0o_20_lab_mistakes_in_the_heaps_caches_are_noticed",
             ],
             "frm05_smp_lab": [
                 "fos_gmu0o_3_3_lab_no_caller_of_the_tables_gets_a_used_page_into_the_pool",
@@ -1686,6 +1697,11 @@ ISOLATED = {
                 "fos_7pojb_objects_lie_only_in_pages_that_the_heap_has",
                 "fos_7pojb_what_others_do_meanwhile_decides_who_needs_the_block",
                 "fos_7pojb_dirty_pages_and_wrong_books_stay_out_of_circulation",
+                "fos_gmu0o_20_the_heaps_lock_is_taken_only_to_fill_a_cache_or_to_make_room",
+                "fos_gmu0o_20_nothing_is_refused_that_the_caches_and_empty_blocks_can_serve",
+                "fos_gmu0o_20_a_cache_opens_only_while_there_is_enough",
+                "fos_gmu0o_20_an_object_comes_back_once",
+                "fos_gmu0o_20_making_room_ends_with_the_first_block_that_leaves",
                 "fos_10ij_reject_noncanonical_return_state_and_off_gateway_traps",
                 "fos_10ij_one_wrong_value_is_enough_to_refuse_a_return",
                 "fos_10ij_return_line_names_the_first_miss",
@@ -3206,7 +3222,7 @@ ISOLATED = {
     ),
 }
 # How many files scripts/check_format.py excuses. Whoever formats some lowers it, and nobody raises it.
-STILL_UNFORMATTED = 61
+STILL_UNFORMATTED = 60
 PYTHON_SUITES = {
     "runner-controls": ("scripts/test_landing_gate.py", "Landing", 123),
     "format-controls": ("scripts/check_format.py", "FormatControls", 5),

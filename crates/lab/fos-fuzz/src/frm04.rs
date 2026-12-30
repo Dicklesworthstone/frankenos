@@ -13,7 +13,10 @@
 //! 4. The lock on a crowded host, which leaves virtual processors standing in
 //!    the middle of their wait or while they hold it (`fos-ay93u`).
 //! 5. The kernel's heap, which takes blocks of pages from the pool and gives
-//!    them back while several processors use it (`fos-7pojb`).
+//!    them back while several processors use it (`fos-7pojb`), and their caches
+//!    of small objects in front of it (`fos-gmu0o.20`).
+//! 6. The processors' caches in front of the pool. A model follows every page
+//!    through them (`fos-gmu0o.20`).
 #![forbid(unsafe_code)]
 
 use std::alloc::Layout;
@@ -21,9 +24,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
-use fos_frame_api::mm::{HEAP_BLOCK_PAGES, HeapBlock, HeapBudget, HeapHome, KernelHeap};
+use fos_frame_api::mm::{
+    HEAP_BLOCK_PAGES, HeapBlock, HeapBudget, HeapCache, HeapHome, HeapMarks, KernelHeap,
+    SLAB_CLASS_COUNT, SLAB_CLASSES, cache_room,
+};
 use fos_frame_mm::{
-    AllocFault, BootFrames, FrameError, FrameId, FreeOutcome, HIGH_RAM_THRESHOLD, PAGE,
+    AllocFault, BootFrames, FrameError, FrameId, FrameLock, FreeOutcome, HIGH_RAM_THRESHOLD, PAGE,
+    PAGE_CACHES,
 };
 use fos_frame_sync::{
     AllocBudget, AtomicIrqMask, CpuLockState, IrqMask, IrqSpinLock, IrqSpinMutex, IrqSpinStats,
@@ -1080,13 +1087,14 @@ pub fn run_seeded_fault_controls() -> FaultControlsReport {
     pool.set_fault_mode(AllocFault::SkipLock);
     let got: Mutex<[Option<FrameId>; 2]> = Mutex::new([None, None]);
     let masks = [AtomicIrqMask::new(false), AtomicIrqMask::new(false)];
-    // Schedule [0, 1, 0, 1]: CPU 0 yields inside the unlocked read-modify-write,
-    // CPU 1 reads the identical free bit and receives the identical frame!
+    // Each CPU first looks into its own cache, which is closed. Then CPU 0 yields inside
+    // the unlocked read-modify-write, and CPU 1 reads the identical free bit and receives
+    // the identical frame!
     #[expect(
         clippy::let_underscore_must_use,
         reason = "negative-control schedule expects race outcomes captured directly into shared outputs"
     )]
-    let _ = cpu::run(2, &[0, 1, 0, 1], |vcpu| {
+    let _ = cpu::run(2, &[0, 1, 0, 1, 0, 1], |vcpu| {
         let hook = LabYield::new(vcpu);
         let id = hook.id();
         if let Ok(frame) = pool.alloc_id(id, &masks[id], &hook) {
@@ -1384,7 +1392,8 @@ pub fn run_crowded_host_campaign(seeds: u64, host: CrowdedHost) -> CrowdedHostRe
 }
 
 // ---------------------------------------------------------------------------
-// 5. The Kernel's Heap and the Pool Below It (`fos-7pojb`)
+// 5. The Kernel's Heap, the Pool Below It (`fos-7pojb`), and the Processors' Caches in Front of It
+//    (`fos-gmu0o.20`)
 // ---------------------------------------------------------------------------
 
 /// A planted mistake around the heap.
@@ -1399,14 +1408,57 @@ pub enum HeapSlip {
     Twice,
     /// A block that nobody needs any more when it arrives is forgotten.
     Lost,
+    /// An object in a cache moves to those of the next smaller class.
+    OtherClass,
+    /// An object lies in a cache twice.
+    TwoPlaces,
+    /// When half a stack goes back, one object of the rest is forgotten.
+    LosesOne,
+    /// Before a refusal only the own cache is emptied.
+    OwnOnly,
+    /// Before a refusal the caches may open again too early.
+    OpensEarly,
+    /// The own cache is changed without its lock.
+    Unlocked,
 }
+
+/// What memory the machine has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeapMemory {
+    /// Enough for everything that they ask for.
+    Plenty,
+    /// Little, and full of holes.
+    Holes,
+    /// The first block of the heap, and most of that is in use. They ask for small objects there.
+    OneBlock,
+    /// Two later blocks of the heap have one address and different pages. The pool has a whole
+    /// block. Each of two callers does one thing, and the first one stops once for the second.
+    OneAddress,
+    /// The first block alone. Two pages in a row are free but for an object in the cache of the
+    /// second caller. They do as with [`Self::OneAddress`].
+    OneRow,
+}
+
+impl HeapMemory {
+    /// How many things a caller can do where the first one stops for the second.
+    const fn parts(self) -> Option<u64> {
+        match self {
+            Self::OneAddress => Some(6),
+            Self::OneRow => Some(2),
+            Self::Plenty | Self::Holes | Self::OneBlock => None,
+        }
+    }
+}
+
+/// The number of the cache of a processor that has none.
+pub const NO_CACHE: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HeapCampaign {
-    pub cpus: usize,
-    /// There is memory for everything that they ask for. Otherwise the pool is small and full of
-    /// holes.
-    pub plenty: bool,
+    /// For each caller the number of the cache of the processor on which it is. Two callers with
+    /// one number are threads of the same processor. Each can go on between two steps of the other.
+    pub homes: &'static [usize],
+    pub memory: HeapMemory,
     pub slip: HeapSlip,
 }
 
@@ -1415,15 +1467,58 @@ pub struct HeapReport {
     pub seeds: u64,
     pub allocations: usize,
     pub refusals: usize,
+    /// Those of them that the model could judge: of small objects, and of whole pages.
+    pub judged: [usize; 2],
     /// Blocks that the pool gave.
     pub taken: usize,
     /// Those of them that were not needed any more when they arrived.
     pub unused: usize,
     /// The most blocks that the heap had at once.
     pub most_blocks: usize,
+    /// For each class the calls that took the lock of the own cache and no other.
+    pub alone: [usize; SLAB_CLASS_COUNT],
+    /// Those of them that gave back what another caller had got.
+    pub foreign: usize,
+    /// How often objects went from the heap into a cache, back because that was full, and back
+    /// because somebody wanted all caches empty.
+    pub moves: [usize; 3],
+    /// How often a cache had something again when its caller came back with the heap's lock.
+    pub second_looks: usize,
     /// How often somebody had to wait for the heap's lock, and for the pool's.
     pub contended: [u64; 2],
+    /// How often the first caller stopped for the second.
+    pub stopped: usize,
+    /// How often a block with another address came into the place at which a release was looking.
+    pub swapped: usize,
+    /// The refusals while the pool had pages all the time, but too few of them in a row.
+    pub scattered: usize,
     pub first_divergence: Option<String>,
+}
+
+impl HeapReport {
+    fn add(&mut self, one: Self) {
+        fn sum<T: core::ops::AddAssign + Copy, const N: usize>(total: &mut [T; N], one: [T; N]) {
+            for (total, one) in total.iter_mut().zip(one) {
+                *total += one;
+            }
+        }
+        self.seeds += 1;
+        self.allocations += one.allocations;
+        self.refusals += one.refusals;
+        sum(&mut self.judged, one.judged);
+        self.taken += one.taken;
+        self.unused += one.unused;
+        self.most_blocks = self.most_blocks.max(one.most_blocks);
+        sum(&mut self.alone, one.alone);
+        self.foreign += one.foreign;
+        sum(&mut self.moves, one.moves);
+        self.second_looks += one.second_looks;
+        sum(&mut self.contended, one.contended);
+        self.stopped += one.stopped;
+        self.swapped += one.swapped;
+        self.scattered += one.scattered;
+        self.first_divergence = one.first_divergence;
+    }
 }
 
 /// Who has a page.
@@ -1441,14 +1536,58 @@ enum Holder {
     Single(usize),
 }
 
+/// What lies at an address that the heap has given to somebody.
+#[derive(Clone, Copy, Debug)]
+struct Living {
+    size: usize,
+    /// The caller that got it.
+    by: usize,
+    /// This caller gives it back just now. Others can have its place before that call returns.
+    leaves: Option<usize>,
+}
+
+/// A request that is under way.
+#[derive(Clone, Copy, Debug)]
+struct HeapCall {
+    /// So many pages or objects at most can be its own already.
+    most: usize,
+    began: u64,
+}
+
+/// The class of the object that a request gets, or `None` for whole pages.
+fn class_of(layout: Layout) -> Option<usize> {
+    let size = layout.size().max(layout.align());
+    SLAB_CLASSES.iter().position(|&class| size <= class)
+}
+
 /// What has to be true of the pages and of the heap's memory, whoever does what.
 #[derive(Default)]
 struct HeapWorld {
     pages: BTreeMap<usize, Holder>,
+    /// The pages that the pool can give, and since which event it can.
+    pooled: BTreeMap<usize, u64>,
     blocks: Vec<HeapBlock>,
-    /// The size of what lives at an address.
-    live: BTreeMap<usize, usize>,
+    live: BTreeMap<usize, Living>,
+    /// The number of the last event.
+    now: u64,
+    /// The pages of the heap in which nothing lies, and since which event that is so.
+    quiet: BTreeMap<usize, u64>,
+    /// The class of a page in which somebody has an object, and since which event somebody always
+    /// had one.
+    slabs: BTreeMap<usize, (usize, u64)>,
+    /// The event at which the last object at an address was back.
+    back: BTreeMap<usize, u64>,
+    /// The requests under way, by their callers.
+    calls: BTreeMap<usize, HeapCall>,
+    /// What somebody has offered, for whoever wants to give it back.
+    basket: Vec<(usize, Layout)>,
     report: HeapReport,
+}
+
+/// The pages in which something of this size lies.
+fn pages_of(at: usize, size: usize) -> impl Iterator<Item = usize> {
+    let page = PAGE as usize;
+    (at / page * page..at + size).step_by(page)
 }
 
 impl HeapWorld {
@@ -1460,14 +1599,30 @@ impl HeapWorld {
 
     fn turn(&mut self, page: usize, right: impl FnOnce(Holder) -> bool, to: Holder, what: &str) {
         let was = self.pages.insert(page, to);
+        self.pooled.remove(&page);
         self.insist(was.is_some_and(right), || {
             format!("{what} {page:#x}: {was:?}, now {to:?}")
         });
     }
 
+    /// The call that gave these pages to the pool has just returned.
+    fn see_pooled(&mut self, pages: impl IntoIterator<Item = usize>) {
+        self.now += 1;
+        let now = self.now;
+        self.pooled
+            .extend(pages.into_iter().map(|page| (page, now)));
+    }
+
+    /// What lies in a page or reaches into it.
+    fn inside(&self, page: usize) -> impl Iterator<Item = Living> {
+        let before = self.live.range(..page).next_back();
+        let before = before.filter(|&(&at, living)| at + living.size > page);
+        let within = self.live.range(page..page + PAGE as usize);
+        before.into_iter().chain(within).map(|(_, &living)| living)
+    }
+
     fn is_in_use(&self, page: usize) -> bool {
-        let last = self.live.range(..page + PAGE as usize).next_back();
-        last.is_some_and(|(&at, &size)| at + size > page)
+        self.inside(page).any(|living| living.leaves.is_none())
     }
 
     /// `cpu` has the heap's lock and leaves it with these blocks.
@@ -1475,6 +1630,7 @@ impl HeapWorld {
         if blocks == self.blocks {
             return;
         }
+        self.now += 1;
         let pages = |blocks: &[HeapBlock]| -> BTreeSet<usize> {
             blocks.iter().flat_map(|block| block.addresses()).collect()
         };
@@ -1483,10 +1639,13 @@ impl HeapWorld {
             let right =
                 |was| matches!(was, Holder::Moving { cpu: who, clean: true, .. } if who == cpu);
             self.turn(page, right, Holder::Heap, "joins the heap");
+            self.quiet.insert(page, self.now);
         }
         for &page in before.difference(&after) {
             let in_use = self.is_in_use(page);
             self.insist(!in_use, || format!("{page:#x} leaves the heap in use"));
+            self.quiet.remove(&page);
+            self.slabs.remove(&page);
             let moving = Holder::Moving {
                 cpu,
                 clean: false,
@@ -1498,55 +1657,525 @@ impl HeapWorld {
         self.blocks = blocks;
     }
 
-    /// The heap has given this memory to somebody.
-    fn see_allocation(&mut self, at: usize, layout: Layout) {
-        let page = PAGE as usize;
-        let end = at + layout.size();
-        let mut pages = (at / page * page..end).step_by(page);
-        let inside = pages.all(|page| self.pages.get(&page) == Some(&Holder::Heap));
-        let alone =
-            (self.live.range(..end).next_back()).is_none_or(|(&at_, &size)| at_ + size <= at);
+    fn begin(&mut self, cpu: usize, most: usize) {
+        self.now += 1;
+        let began = self.now;
+        self.calls.insert(cpu, HeapCall { most, began });
+    }
+
+    /// The heap has given this memory to `cpu`, which had asked for it.
+    fn see_allocation(&mut self, cpu: usize, at: usize, layout: Layout) {
+        self.now += 1;
+        self.calls.remove(&cpu);
+        let (size, end) = (layout.size(), at + layout.size());
+        let inside = pages_of(at, size).all(|page| self.pages.get(&page) == Some(&Holder::Heap));
+        let over = |&(&other, living): &(&usize, &Living)| other + living.size > at;
+        let over: Vec<(usize, Living)> = (self.live.range(..end).rev())
+            .take_while(over)
+            .map(|(&other, &living)| (other, living))
+            .collect();
+        let alone = over.iter().all(|(_, living)| living.leaves.is_some());
         self.insist(inside && alone && at.is_multiple_of(layout.align()), || {
             format!("{at:#x} {layout:?}: inside the heap {inside}, alone {alone}")
         });
-        self.live.insert(at, layout.size());
+        for (other, _) in over {
+            self.live.remove(&other);
+        }
+        let living = Living {
+            size,
+            by: cpu,
+            leaves: None,
+        };
+        self.live.insert(at, living);
+        for page in pages_of(at, size) {
+            self.quiet.remove(&page);
+            match class_of(layout) {
+                Some(class) => {
+                    let since = (class, self.now);
+                    let slab = self.slabs.entry(page).or_insert(since);
+                    if slab.0 != class {
+                        *slab = since;
+                    }
+                }
+                None => drop(self.slabs.remove(&page)),
+            }
+        }
         self.report.allocations += 1;
+    }
+
+    /// `cpu` begins to give this back. The result is the caller that got it.
+    fn see_leaving(&mut self, cpu: usize, at: usize) -> Option<usize> {
+        self.now += 1;
+        let living = self.live.get_mut(&at).filter(|it| it.leaves.is_none());
+        let Some(living) = living else {
+            self.insist(false, || format!("{at:#x} was not alive"));
+            return None;
+        };
+        living.leaves = Some(cpu);
+        let Living { size, by, .. } = *living;
+        // Without this one, the heap may do with the page what it likes.
+        for page in pages_of(at, size) {
+            if !self.is_in_use(page) {
+                self.slabs.remove(&page);
+            }
+        }
+        Some(by)
+    }
+
+    /// The call in which `cpu` gave this back has returned.
+    fn see_return(&mut self, cpu: usize, at: usize) {
+        self.now += 1;
+        // Otherwise somebody has its place already.
+        let gone = self
+            .live
+            .get(&at)
+            .filter(|living| living.leaves == Some(cpu));
+        let Some(&Living { size, .. }) = gone else {
+            return;
+        };
+        self.live.remove(&at);
+        self.back.insert(at, self.now);
+        for page in pages_of(at, size) {
+            if self.pages.get(&page) == Some(&Holder::Heap) && self.inside(page).next().is_none() {
+                self.quiet.insert(page, self.now);
+            }
+        }
+    }
+
+    /// The heap has refused what `cpu` had asked for.
+    fn see_refusal(&mut self, cpu: usize, layout: Layout) {
+        self.now += 1;
+        self.report.refusals += 1;
+        let Some(HeapCall { began, .. }) = self.calls.remove(&cpu) else {
+            return;
+        };
+        let (pages, pooled) = (
+            layout.size().div_ceil(PAGE as usize),
+            self.longest_pooled_run(began),
+        );
+        self.report.scattered += usize::from(pooled > 0);
+        self.insist(pooled < pages, || {
+            format!("{layout:?} is refused: the pool had {pooled} pages in a row all the time")
+        });
+        // The others that ask for something may have it already.
+        let others: usize = self.calls.values().map(|call| call.most).sum();
+        let (free, enough) = match class_of(layout) {
+            Some(class) => (self.free_objects(class, began), others + 1),
+            // A single page in the middle can be what is missing in a row.
+            None if others != 0 => return,
+            None => (self.longest_free_run(began), pages),
+        };
+        self.report.judged[usize::from(class_of(layout).is_none())] += 1;
+        self.insist(free < enough, || {
+            format!(
+                "{layout:?} is refused: {free} were free all the time, others may have {others}"
+            )
+        });
+    }
+
+    /// Whether nothing has been in this page of the heap since before `began`.
+    fn is_free_since(&self, page: usize, began: u64) -> bool {
+        self.quiet.get(&page).is_some_and(|&since| since < began)
+    }
+
+    /// How many objects of a class the heap could have given at any time since before `began`: one
+    /// in each page in which nothing was, and the free ones between others of the class.
+    fn free_objects(&self, class: usize, began: u64) -> usize {
+        let quiet = self.quiet.values().filter(|&&since| since < began).count();
+        let slabs = (self.slabs.iter()).filter(|(_, slab)| slab.0 == class && slab.1 < began);
+        let slots =
+            slabs.flat_map(|(&page, _)| (page..page + PAGE as usize).step_by(SLAB_CLASSES[class]));
+        let is_free = |at: &usize| {
+            !self.live.contains_key(at) && self.back.get(at).is_none_or(|&back| back < began)
+        };
+        quiet + slots.filter(is_free).count()
+    }
+
+    /// The most pages in a row that the pool could have given at any time since before `began`. It
+    /// gives only those with one word in its bitmap at once.
+    fn longest_pooled_run(&self, began: u64) -> usize {
+        let block = HEAP_BLOCK_PAGES * PAGE as usize;
+        let (mut longest, mut run, mut next) = (0, 0, 0);
+        for (&page, _) in self.pooled.iter().filter(|&(_, &since)| since < began) {
+            let goes_on = page == next && !page.is_multiple_of(block);
+            run = if goes_on { run + 1 } else { 1 };
+            next = page + PAGE as usize;
+            longest = longest.max(run);
+        }
+        longest
+    }
+
+    /// The same for the blocks of the heap.
+    fn longest_free_run(&self, began: u64) -> usize {
+        let mut longest = 0;
+        for block in &self.blocks {
+            let (mut run, mut next) = (0, 0);
+            for page in block.addresses() {
+                if !self.is_free_since(page, began) {
+                    run = 0;
+                } else if page == next {
+                    run += 1;
+                } else {
+                    run = 1;
+                }
+                next = page + PAGE as usize;
+                longest = longest.max(run);
+            }
+        }
+        longest
     }
 }
 
-/// The real heap and the real pool, each behind its real lock.
+/// The real heap, the real caches and the real pool, each behind its real lock.
 struct HeapPlace<'a> {
     heap: IrqSpinMutex<Box<KernelHeap>>,
+    marks: HeapMarks,
+    caches: Vec<IrqSpinMutex<HeapCache>>,
     pool: &'a BootFrames,
     world: Mutex<HeapWorld>,
-    slip: HeapSlip,
 }
 
-/// One processor there.
+/// A lock that a call takes. All of those of the pool count as one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeapLock {
+    Heap,
+    Cache(usize),
+    Pool,
+}
+
+/// What the call under way is about: a class, and whether an object of it comes back.
+#[derive(Clone, Copy, Debug)]
+struct About {
+    class: usize,
+    comes_back: bool,
+}
+
+/// One caller there.
 struct LabHeap<'a> {
     place: &'a HeapPlace<'a>,
     cpu: usize,
+    /// The number of its cache.
+    own: usize,
     mask: &'a AtomicIrqMask,
     hook: &'a dyn YieldHook,
+    slip: HeapSlip,
     /// It has the heap's lock.
     holds: Cell<bool>,
+    /// The cache of which it has the lock.
+    at_cache: Cell<Option<usize>>,
+    about: Cell<Option<About>>,
+    /// The locks that the call under way has taken so far.
+    locks: RefCell<Vec<HeapLock>>,
+    /// How often it has asked the pool for a block.
+    asked: Cell<usize>,
+    /// The first look at the own cache was enough.
+    served: Cell<bool>,
 }
 
-impl LabHeap<'_> {
+impl<'a> LabHeap<'a> {
+    fn new(
+        place: &'a HeapPlace<'a>,
+        (cpu, own): (usize, usize),
+        mask: &'a AtomicIrqMask,
+        hook: &'a dyn YieldHook,
+        slip: HeapSlip,
+    ) -> Self {
+        Self {
+            place,
+            cpu,
+            own,
+            mask,
+            hook,
+            slip,
+            holds: Cell::new(false),
+            at_cache: Cell::new(None),
+            about: Cell::new(None),
+            locks: RefCell::new(Vec::new()),
+            asked: Cell::new(0),
+            served: Cell::new(false),
+        }
+    }
+
     fn world<T>(&self, op: impl FnOnce(&mut HeapWorld) -> T) -> T {
         op(&mut self.place.world.lock().expect("world"))
     }
 
-    fn away_from_the_heap(&self, what: &str) {
-        let holds = self.holds.get();
-        self.world(|world| world.insist(!holds, || format!("{what} beneath the heap's lock")));
+    fn away_from_every_lock(&self, what: &str) {
+        let (holds, cache) = (self.holds.get(), self.at_cache.get());
+        self.world(|world| {
+            world.insist(!holds && cache.is_none(), || {
+                format!("{what} beneath a lock: the heap's {holds}, that of a cache {cache:?}")
+            });
+        });
+    }
+
+    /// Run `op` with a cache and its lock. The results after that of `op` are the numbers of its
+    /// objects before and after that.
+    fn step_at_cache<T>(
+        &self,
+        at: usize,
+        op: impl FnOnce(&mut HeapCache) -> T,
+    ) -> Option<(T, [[usize; SLAB_CLASS_COUNT]; 2])> {
+        let lock = self.place.caches.get(at)?;
+        self.hook.yield_at("heap_before_cache");
+        let other = self.at_cache.replace(Some(at));
+        self.world(|world| {
+            world.insist(other.is_none(), || {
+                format!("cache {at} beneath cache {other:?}")
+            });
+        });
+        let is_first = self.locks.borrow().is_empty();
+        self.locks.borrow_mut().push(HeapLock::Cache(at));
+        let mut cache = lock.lock(self.cpu, self.mask, self.hook);
+        self.hook.yield_at("heap_under_cache");
+        let counts = |cache: &HeapCache| -> [usize; SLAB_CLASS_COUNT] {
+            core::array::from_fn(|class| cache.count(class))
+        };
+        let before = counts(&cache);
+        if is_first && let Some(About { class, comes_back }) = self.about.get() {
+            let has_room = cache.is_open() && before[class] < cache_room(class);
+            self.served.set(if comes_back {
+                has_room
+            } else {
+                before[class] != 0
+            });
+        }
+        let done = if self.slip == HeapSlip::Unlocked && !self.holds.get() {
+            let mut own = std::mem::replace(&mut *cache, HeapCache::closed());
+            drop(cache);
+            self.hook.yield_at("heap_unlocked");
+            let done = op(&mut own);
+            self.hook.yield_at("heap_unlocked");
+            cache = lock.lock(self.cpu, self.mask, self.hook);
+            *cache = own;
+            done
+        } else {
+            op(&mut cache)
+        };
+        let after = counts(&cache);
+        if let Some(About { class, .. }) = self.about.get() {
+            self.slip_in_a_cache(&mut cache, class, before[class]);
+        }
+        drop(cache);
+        self.at_cache.set(None);
+        self.hook.yield_at("heap_after_cache");
+        Some((done, [before, after]))
+    }
+
+    /// The planted mistakes in a cache that had so many objects of the class before.
+    fn slip_in_a_cache(&self, cache: &mut HeapCache, class: usize, before: usize) {
+        let has_room = |class: usize| cache.count(class) < cache_room(class);
+        let (has_twin, has_smaller) = (has_room(class), class != 0 && has_room(class - 1));
+        match self.slip {
+            HeapSlip::OtherClass if has_smaller => {
+                if let Some(spot) = cache.pop(class) {
+                    cache.push(class - 1, spot);
+                }
+            }
+            HeapSlip::TwoPlaces if has_twin => {
+                if let Some(spot) = cache.pop(class) {
+                    cache.push(class, spot);
+                    cache.push(class, spot);
+                }
+            }
+            HeapSlip::LosesOne if cache.count(class) + 1 < before => drop(cache.pop(class)),
+            _ => {}
+        }
+    }
+
+    /// Make one call of the heap, and look at its locks. The caller's own cache comes first. If it
+    /// can serve the call, that is the only lock. Otherwise the caller takes the heap's once and
+    /// its own again beneath it, and goes on only if a block comes from the pool or goes there.
+    fn call<T>(&self, about: Option<About>, call: impl FnOnce() -> T) -> T {
+        self.about.set(about);
+        self.locks.borrow_mut().clear();
+        self.asked.set(0);
+        self.served.set(false);
+        let done = call();
+        self.about.set(None);
+        let locks = self.locks.take();
+        let own = HeapLock::Cache(self.own);
+        let is_cached = about.is_some() && self.own < self.place.caches.len();
+        let closed = self.place.marks.is_closed();
+        self.world(|world| {
+            world.insist(!closed, || format!("the books are wrong after {about:?}"));
+            let first: &[HeapLock] = match (is_cached, self.served.get()) {
+                (true, true) => &[own],
+                (true, false) => &[own, HeapLock::Heap, own],
+                (false, _) => &[HeapLock::Heap],
+            };
+            // Only with a full table would nobody ask the pool, and it never gets full here.
+            let rest = locks.strip_prefix(first);
+            let right = rest.is_some_and(|rest| match rest {
+                [] => true,
+                [next, ..] => !self.served.get() && *next == HeapLock::Pool,
+            });
+            world.insist(right, || {
+                format!("{about:?} takes the locks {locks:?}, not {first:?}")
+            });
+            if let Some(About { class, .. }) = about.filter(|_| locks == [own]) {
+                world.report.alone[class] += 1;
+            }
+        });
+        done
+    }
+
+    /// Ask the heap for memory.
+    fn get(&self, layout: Layout) -> Option<usize> {
+        let class = class_of(layout);
+        let pages = layout.size().div_ceil(PAGE as usize);
+        let most = if class.is_some() { 1 } else { pages };
+        self.world(|world| world.begin(self.cpu, most));
+        let about = class.map(|class| About {
+            class,
+            comes_back: false,
+        });
+        let got = self.call(about, || {
+            if self.slip == HeapSlip::OpensEarly {
+                Early(self).allocate(layout)
+            } else {
+                self.allocate(layout)
+            }
+        });
+        self.world(|world| match got {
+            Some(at) => world.see_allocation(self.cpu, at, layout),
+            None => {
+                world.see_refusal(self.cpu, layout);
+                // Others can give a block back after the first time.
+                let asked = self.asked.get();
+                world.insist(asked == 2, || {
+                    format!("{layout:?} is refused: the pool was asked {asked} times")
+                });
+            }
+        });
+        got
+    }
+
+    /// Give memory back to the heap.
+    fn put(&self, (at, layout): (usize, Layout)) {
+        let by = self.world(|world| world.see_leaving(self.cpu, at));
+        let about = class_of(layout).map(|class| About {
+            class,
+            comes_back: true,
+        });
+        self.call(about, || self.release(at, layout));
+        self.world(|world| {
+            world.see_return(self.cpu, at);
+            let is_foreign = self.served.get() && by != Some(self.cpu);
+            world.report.foreign += usize::from(is_foreign);
+        });
+        if self.slip == HeapSlip::InUse {
+            let busy = self.world(|world| {
+                let mut later = world.blocks.iter().skip(1).copied();
+                later.find(|block| block.addresses().any(|page| world.is_in_use(page)))
+            });
+            if let Some(block) = busy {
+                self.give_back(block);
+            }
+        }
+    }
+
+    /// Give back what somebody has offered, or offer something.
+    fn exchange(&self, own: &mut Vec<(usize, Layout)>, pick: usize, most: usize) {
+        let offered = self.world(|world| {
+            if world.basket.len() < most && !own.is_empty() {
+                world.basket.push(own.swap_remove(pick % own.len()));
+                return None;
+            }
+            world.basket.pop()
+        });
+        if let Some(offered) = offered {
+            self.put(offered);
+        }
+    }
+
+    /// Give back what lies in the basket. Whoever offers something does this at its end.
+    fn empty_basket(&self) {
+        while let Some(offered) = self.world(|world| world.basket.pop()) {
+            self.put(offered);
+        }
+    }
+}
+
+/// A caller that lets the caches open again before it looks for the last time.
+struct Early<'a, 'b>(&'a LabHeap<'b>);
+
+impl HeapHome for Early<'_, '_> {
+    fn with<T>(&self, op: impl FnOnce(&mut KernelHeap) -> T) -> T {
+        self.0.with(op)
+    }
+
+    fn marks(&self) -> &HeapMarks {
+        self.0.marks()
+    }
+
+    fn with_own<T>(&self, op: impl FnOnce(usize, &mut HeapCache) -> T) -> Option<T> {
+        self.0.with_own(op)
+    }
+
+    fn with_cache<T>(&self, at: usize, op: impl FnOnce(&mut HeapCache) -> T) -> Option<T> {
+        self.0.with_cache(at, op)
+    }
+
+    fn with_empty_caches<T>(&self, op: impl FnOnce() -> T) -> T {
+        self.0.with_empty_caches(|| ());
+        op()
+    }
+
+    fn take_block(&self, run: usize) -> Option<HeapBlock> {
+        self.0.take_block(run)
+    }
+
+    fn give_block(&self, block: HeapBlock) {
+        self.0.give_block(block);
+    }
+
+    fn zero(&self, block: HeapBlock) -> bool {
+        self.0.zero(block)
     }
 }
 
 impl HeapHome for LabHeap<'_> {
+    fn marks(&self) -> &HeapMarks {
+        &self.place.marks
+    }
+
+    fn with_own<T>(&self, op: impl FnOnce(usize, &mut HeapCache) -> T) -> Option<T> {
+        let (done, [before, after]) = self.step_at_cache(self.own, |cache| op(self.own, cache))?;
+        if self.holds.get()
+            && let Some(About { class, comes_back }) = self.about.get()
+        {
+            let (before, after) = (before[class], after[class]);
+            self.world(|world| {
+                let report = &mut world.report;
+                if comes_back {
+                    report.moves[1] += usize::from(after < before);
+                } else {
+                    report.moves[0] += usize::from(after > before);
+                    report.second_looks += usize::from(after < before);
+                }
+            });
+        }
+        Some(done)
+    }
+
+    fn with_cache<T>(&self, at: usize, op: impl FnOnce(&mut HeapCache) -> T) -> Option<T> {
+        let holds = self.holds.get();
+        self.world(|world| {
+            world.insist(holds, || format!("cache {at} without the heap's lock"));
+        });
+        if self.slip == HeapSlip::OwnOnly && at != self.own {
+            return None;
+        }
+        let (done, [before, after]) = self.step_at_cache(at, op)?;
+        self.world(|world| world.report.moves[2] += usize::from(before != after));
+        Some(done)
+    }
+
     fn with<T>(&self, op: impl FnOnce(&mut KernelHeap) -> T) -> T {
         self.hook.yield_at("heap_before_lock");
-        self.away_from_the_heap("the heap's lock");
+        self.away_from_every_lock("the heap's lock");
+        self.locks.borrow_mut().push(HeapLock::Heap);
         let mut heap = self.place.heap.lock(self.cpu, self.mask, self.hook);
         self.holds.set(true);
         self.hook.yield_at("heap_under_lock");
@@ -1559,7 +2188,9 @@ impl HeapHome for LabHeap<'_> {
 
     fn take_block(&self, run: usize) -> Option<HeapBlock> {
         self.hook.yield_at("heap_before_pool");
-        self.away_from_the_heap("a block");
+        self.away_from_every_lock("a block");
+        self.locks.borrow_mut().push(HeapLock::Pool);
+        self.asked.set(self.asked.get() + 1);
         let pool = self.place.pool;
         let (base, pages) = pool.take_block(run, self.cpu, self.mask, self.hook)?;
         let block = HeapBlock {
@@ -1577,7 +2208,7 @@ impl HeapHome for LabHeap<'_> {
             }
             world.report.taken += 1;
         });
-        if self.place.slip == HeapSlip::Twice {
+        if self.slip == HeapSlip::Twice {
             let kept = pool.give_block(base, pages, self.cpu, self.mask, self.hook);
             self.world(|world| world.insist(kept.is_ok(), || format!("{kept:?}")));
         }
@@ -1586,7 +2217,8 @@ impl HeapHome for LabHeap<'_> {
 
     fn give_block(&self, block: HeapBlock) {
         self.hook.yield_at("heap_before_pool");
-        self.away_from_the_heap("the way back");
+        self.away_from_every_lock("the way back");
+        self.locks.borrow_mut().push(HeapLock::Pool);
         let unused = self.world(|world| {
             let first = block.addresses().next();
             let holder = first.and_then(|page| world.pages.get(&page));
@@ -1594,7 +2226,7 @@ impl HeapHome for LabHeap<'_> {
             world.report.unused += usize::from(unused);
             unused
         });
-        if unused && self.place.slip == HeapSlip::Lost {
+        if unused && self.slip == HeapSlip::Lost {
             return;
         }
         self.world(|world| {
@@ -1606,11 +2238,14 @@ impl HeapHome for LabHeap<'_> {
         });
         let (pool, base) = (self.place.pool, block.base as u64);
         let given = pool.give_block(base, block.pages, self.cpu, self.mask, self.hook);
-        self.world(|world| world.insist(given.is_ok(), || format!("{block:x?}: {given:?}")));
+        self.world(|world| {
+            world.insist(given.is_ok(), || format!("{block:x?}: {given:?}"));
+            world.see_pooled(block.addresses());
+        });
     }
 
     fn zero(&self, block: HeapBlock) -> bool {
-        self.away_from_the_heap("zeroing");
+        self.away_from_every_lock("zeroing");
         self.hook.yield_at("heap_zero");
         self.world(|world| {
             for page in block.addresses() {
@@ -1620,7 +2255,7 @@ impl HeapHome for LabHeap<'_> {
                     continue;
                 };
                 world.insist(cpu == self.cpu, || format!("zeroes {page:#x}: {was:?}"));
-                let clean = !(used && self.place.slip == HeapSlip::Dirty);
+                let clean = !(used && self.slip == HeapSlip::Dirty);
                 world
                     .pages
                     .insert(page, Holder::Moving { cpu, clean, used });
@@ -1630,29 +2265,27 @@ impl HeapHome for LabHeap<'_> {
         true
     }
 
-    fn release(&self, address: usize, layout: Layout) {
-        let left = self.with(|heap| heap.release(address, layout));
-        if let Some(block) = left {
-            self.give_back(block);
-        }
-        if self.place.slip == HeapSlip::InUse {
-            let busy = self.world(|world| {
-                let mut later = world.blocks.iter().skip(1).copied();
-                later.find(|block| block.addresses().any(|page| world.is_in_use(page)))
-            });
-            if let Some(block) = busy {
-                self.give_back(block);
-            }
+    fn between_looks(&self, place: usize) {
+        // As long as no place up to it is empty, this is the block there. If it has only left, the next
+        // one of the list is not taken for a new one: with [`HeapMemory::OneAddress`] it has the same
+        // address.
+        let there = || self.world(|world| world.blocks.get(place).copied());
+        let before = there();
+        self.hook.yield_at("heap_between_looks");
+        if let (Some(before), Some(now)) = (before, there()) {
+            let is_swapped = now.base != before.base;
+            self.world(|world| world.report.swapped += usize::from(is_swapped));
         }
     }
 }
 
 /// What one processor does: it allocates, releases, takes single pages and gives blocks back.
-fn use_heap(home: &LabHeap<'_>, how: HeapCampaign, outer: &IrqSpinMutex<u64>, mut rng: u64) {
+fn use_heap(home: &LabHeap<'_>, plenty: bool, outer: &IrqSpinMutex<u64>, mut rng: u64) {
     let page = PAGE as usize;
     // With plenty of memory nobody can be refused: each of the few objects can keep one block from
-    // serving a request, and there are more places in the table.
-    let (most_runs, most_slots) = if how.plenty { (2, 1) } else { (3, 6) };
+    // serving a request, and there are more places in the table. Two more objects can lie in the
+    // basket.
+    let (most_runs, most_slots) = if plenty { (2, 1) } else { (3, 6) };
     let (mut runs, mut slots, mut single) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..HEAP_STEPS {
         let word = splitmix64(&mut rng);
@@ -1667,7 +2300,7 @@ fn use_heap(home: &LabHeap<'_>, how: HeapCampaign, outer: &IrqSpinMutex<u64>, mu
             3 | 4 if runs.len() < most_runs => {
                 // Two runs of more than half a block never share one. A small pool has no such
                 // block most of the time, so shorter ones have to do there.
-                let least = if how.plenty { HEAP_BLOCK_PAGES / 2 } else { 0 };
+                let least = if plenty { HEAP_BLOCK_PAGES / 2 } else { 0 };
                 let (less, most) = if what == 3 {
                     (0, 8)
                 } else {
@@ -1679,27 +2312,16 @@ fn use_heap(home: &LabHeap<'_>, how: HeapCampaign, outer: &IrqSpinMutex<u64>, mu
             _ => None,
         };
         if let Some(layout) = layout.and_then(Result::ok) {
-            let Some(at) = home.allocate(layout) else {
-                home.world(|world| {
-                    world.report.refusals += 1;
-                    world.insist(!how.plenty, || format!("{layout:?} is refused"));
-                });
+            let Some(at) = home.get(layout) else {
+                home.world(|world| world.insist(!plenty, || format!("{layout:?} is refused")));
                 continue;
             };
-            home.world(|world| world.see_allocation(at, layout));
             let own = if what < 3 { &mut slots } else { &mut runs };
             own.push((at, layout));
         } else if what == 7 {
             home.trim();
         } else if what == 6 && single.is_empty() {
-            if let Ok(id) = home.place.pool.alloc_id(home.cpu, home.mask, home.hook) {
-                let holder = Holder::Single(home.cpu);
-                home.world(|world| {
-                    let at = id.address as usize;
-                    world.turn(at, |was| was == Holder::Pool, holder, "single");
-                });
-                single.push(id);
-            }
+            single.extend(take_page(home));
         } else {
             let own = if size.is_multiple_of(2) {
                 &mut slots
@@ -1708,23 +2330,256 @@ fn use_heap(home: &LabHeap<'_>, how: HeapCampaign, outer: &IrqSpinMutex<u64>, mu
             };
             if own.is_empty() {
                 give_page(home, single.pop());
+            } else if (size >> 12).is_multiple_of(4) {
+                home.exchange(own, size >> 1, 2);
             } else {
-                give_memory(home, own.swap_remove((size >> 1) % own.len()));
+                home.put(own.swap_remove((size >> 1) % own.len()));
             }
         }
         drop(held);
     }
     for own in runs.into_iter().chain(slots) {
-        give_memory(home, own);
+        home.put(own);
     }
+    home.empty_basket();
     give_page(home, single.pop());
 }
 
-fn give_memory(home: &LabHeap<'_>, (at, layout): (usize, Layout)) {
-    // Somebody else can have it as soon as the heap has it again.
-    let was = home.world(|world| world.live.remove(&at));
-    home.world(|world| world.insist(was.is_some(), || format!("{at:#x} was not alive")));
-    home.release(at, layout);
+/// A caller does so many steps with small objects, and after so many it changes its mind about how
+/// many it wants and of which class most of them are.
+const OBJECT_STEPS: usize = 5 * OBJECT_PHASE;
+const OBJECT_PHASE: usize = 40;
+
+/// What one caller does where there is only one block: for a while it wants many small objects, and
+/// then only a few. At times it wants some whole pages.
+fn use_objects(home: &LabHeap<'_>, mut rng: u64) {
+    let (mut own, mut goal, mut favourite) = (Vec::new(), 0, 0);
+    let start = splitmix64(&mut rng) as usize % (2 * OBJECT_PHASE);
+    for step in start..start + OBJECT_STEPS {
+        let word = splitmix64(&mut rng);
+        let (what, pick) = (word % 16, (word >> 8) as usize);
+        if step == start || step.is_multiple_of(OBJECT_PHASE) {
+            goal = if (step / OBJECT_PHASE).is_multiple_of(2) {
+                24 + pick % 40
+            } else {
+                pick % 6
+            };
+            favourite = (pick >> 8) % SLAB_CLASS_COUNT;
+        }
+        match what {
+            0 if pick.is_multiple_of(8) => home.trim(),
+            1 => home.exchange(&mut own, pick, 8),
+            _ if own.len() < goal => {
+                let layout = if what == 2 {
+                    Layout::from_size_align((1 + pick % 3) * PAGE as usize, PAGE as usize)
+                } else {
+                    let class = if what < 6 {
+                        (pick >> 16) % SLAB_CLASS_COUNT
+                    } else {
+                        favourite
+                    };
+                    // More than half of the class, so that it is this one and no other.
+                    let most = SLAB_CLASSES[class];
+                    let align = 1 << ((pick >> 32) % (most.ilog2() as usize + 1));
+                    Layout::from_size_align(most - (pick >> 20) % (most / 2), align)
+                };
+                let layout = layout.expect("a layout");
+                own.extend(home.get(layout).map(|at| (at, layout)));
+            }
+            _ if !own.is_empty() => home.put(own.swap_remove(pick % own.len())),
+            _ => {}
+        }
+        home.hook.yield_at("heap_between_calls");
+        if home.world(|world| world.report.first_divergence.is_some()) {
+            break;
+        }
+    }
+    for own in own {
+        home.put(own);
+    }
+    home.empty_basket();
+}
+
+/// What callers of the heap have.
+type Things = Vec<(usize, Layout)>;
+
+/// What a pair of callers begins with, and what is left of it.
+#[derive(Default)]
+struct PairThings {
+    /// What each of them has.
+    own: [Things; 2],
+    /// All that lives in the second block of the heap, for whoever comes first.
+    block: Things,
+    rest: Things,
+}
+
+/// So many whole pages.
+fn pages_in_a_row(count: usize) -> Layout {
+    Layout::from_size_align(count * PAGE as usize, PAGE as usize).expect("a layout")
+}
+
+/// An object of this class.
+fn object_of(class: usize) -> Layout {
+    Layout::from_size_align(SLAB_CLASSES[class], 8).expect("a layout")
+}
+
+const LAST_CLASS: usize = SLAB_CLASS_COUNT - 1;
+
+impl LabHeap<'_> {
+    fn get_thing(&self, layout: Layout) -> Option<(usize, Layout)> {
+        self.get(layout).map(|at| (at, layout))
+    }
+
+    /// Bring [`HeapMemory::OneAddress`] about, with a full first block. `None` if the heap or the
+    /// pool did something else than this needs.
+    fn prepare_one_address(&self) -> Option<PairThings> {
+        let whole = self.take_block(HEAP_BLOCK_PAGES)?;
+        let singles = [(); HEAP_BLOCK_PAGES / 2].map(|()| take_page(self));
+        // The second block has the other pages with the address of these.
+        let object = self.get_thing(object_of(LAST_CLASS))?;
+        let pages = self.world(|world| Some(world.blocks.get(1)?.pages.count_ones()))? as usize;
+        let block = vec![object, self.get_thing(pages_in_a_row(pages - 1))?];
+        for single in singles {
+            give_page(self, single);
+        }
+        let own = [(); 2].map(|()| Vec::from_iter(self.get_thing(object_of(0))));
+        self.zero(whole);
+        self.give_block(whole);
+        let is_there = self.world(|world| match world.blocks[..] {
+            [_, one, two] => one.base == two.base,
+            _ => false,
+        });
+        is_there.then_some(PairThings {
+            own,
+            block,
+            rest: Vec::new(),
+        })
+    }
+
+    /// Bring [`HeapMemory::OneRow`] about. `second` is on the processor of the second caller.
+    fn prepare_one_row(&self, second: &Self) -> Option<PairThings> {
+        let get = |layout| self.get_thing(layout);
+        let far = get(pages_in_a_row(HEAP_BLOCK_PAGES - 7))?;
+        let [alone, wall] = [get(pages_in_a_row(1))?, get(pages_in_a_row(1))?];
+        // Two of these fill a page.
+        let half = object_of(LAST_CLASS);
+        let [a, b, c, d] = [get(half)?, get(half)?, get(half)?, get(half)?];
+        let [next, end] = [get(pages_in_a_row(1))?, get(pages_in_a_row(2))?];
+        // The two pages in a row are that of `c` and `d`, and `next`. Another one is free, too, so a
+        // second cache may open. `b` lies in it beneath `c`. The next object that the heap gives is
+        // `b` once the cache is empty, and `c` comes after it.
+        self.put(alone);
+        self.put(next);
+        second.put(b);
+        second.put(c);
+        self.put(d);
+        let at = [alone, wall, a, b, c, d, next, end].map(|(at, _)| (at - far.0) * 2);
+        let wanted = [114, 116, 118, 119, 120, 121, 122, 124].map(|half| half * PAGE as usize);
+        let is_cached = second.place.caches[second.own]
+            .lock(self.cpu, self.mask, self.hook)
+            .count(LAST_CLASS)
+            == 2;
+        (at == wanted && is_cached).then(|| PairThings {
+            rest: vec![far, wall, a, end],
+            ..PairThings::default()
+        })
+    }
+
+    /// What this caller of a pair does. It keeps the rest until both have ended.
+    fn do_part(&self, memory: HeapMemory, part: u64, things: &Mutex<PairThings>) {
+        let things = || things.lock().expect("things");
+        let mut own = std::mem::take(&mut things().own[self.cpu]);
+        // What it asks for, and whether it gives all that it has back after that.
+        let (wants, gives) = match (memory, part) {
+            (HeapMemory::OneRow, 0) => (Some(pages_in_a_row(2)), false),
+            (HeapMemory::OneRow, _) => (Some(object_of(LAST_CLASS)), false),
+            (_, 0) => (None, true),
+            (_, 1) => {
+                // The second block goes, and a whole one takes its place.
+                let block = std::mem::take(&mut things().block);
+                block.into_iter().for_each(|thing| self.put(thing));
+                self.trim();
+                (Some(pages_in_a_row(HEAP_BLOCK_PAGES)), false)
+            }
+            (_, 2) => (Some(object_of(0)), true),
+            (_, 3) => {
+                self.trim();
+                (None, false)
+            }
+            (_, 4) => (Some(pages_in_a_row(3)), true),
+            _ => (Some(pages_in_a_row(HEAP_BLOCK_PAGES)), false),
+        };
+        own.extend(wants.and_then(|layout| self.get_thing(layout)));
+        if gives {
+            own.drain(..).for_each(|thing| self.put(thing));
+        }
+        things().rest.append(&mut own);
+    }
+}
+
+/// Who goes on where the first of two callers stops once for the second.
+struct HeapTurns {
+    /// Nobody waits for the other one any more if it is `None`.
+    now: Option<usize>,
+    /// The first one stops after so many steps.
+    left: u64,
+    stopped: bool,
+}
+
+/// A caller that goes on only while it is its turn.
+struct TurnYield<'a> {
+    lab: LabYield<'a>,
+    turns: &'a Mutex<HeapTurns>,
+}
+
+impl TurnYield<'_> {
+    fn turns(&self) -> std::sync::MutexGuard<'_, HeapTurns> {
+        self.turns.lock().expect("turns")
+    }
+
+    fn finish(&self) -> Result<(), Stop> {
+        self.turns().now = None;
+        self.lab.finish()
+    }
+}
+
+impl YieldHook for TurnYield<'_> {
+    /// The other one goes on when this one stops, and when it waits for a lock.
+    fn yield_at(&self, point: &'static str) {
+        let me = self.lab.id();
+        let mut turns = self.turns();
+        if turns.now == Some(me) {
+            let may_stop = me == 0 && !turns.stopped;
+            let stops = may_stop && turns.left == 0;
+            turns.left -= u64::from(may_stop && !stops);
+            turns.stopped |= stops;
+            if stops || point == "irq_spin_wait" {
+                turns.now = Some(1 - me);
+            }
+        }
+        drop(turns);
+        let mut point = point;
+        loop {
+            self.lab.yield_at(point);
+            if self.lab.finish().is_err() || self.turns().now.is_none_or(|now| now == me) {
+                return;
+            }
+            point = "irq_spin_wait";
+        }
+    }
+}
+
+/// Take a single page out of the pool.
+fn take_page(home: &LabHeap<'_>) -> Option<FrameId> {
+    let id = (home.place.pool)
+        .alloc_id(home.cpu, home.mask, home.hook)
+        .ok()?;
+    let own = Holder::Single(home.cpu);
+    home.world(|world| {
+        let at = id.address as usize;
+        world.turn(at, |was| was == Holder::Pool, own, "single");
+    });
+    Some(id)
 }
 
 fn give_page(home: &LabHeap<'_>, id: Option<FrameId>) {
@@ -1739,18 +2594,26 @@ fn give_page(home: &LabHeap<'_>, id: Option<FrameId>) {
         world.insist(freed == Ok(FreeOutcome::Freed), || {
             format!("{id:?}: {freed:?}")
         });
+        world.see_pooled([id.address as usize]);
     });
 }
 
 const HEAP_STEPS: usize = 40;
 
-/// The memory of a machine: enough for every request, or little with holes in it.
-fn heap_ranges(plenty: bool, seed: u64) -> Vec<core::ops::Range<u64>> {
+/// The memory of a machine.
+fn heap_ranges(memory: HeapMemory, seed: u64) -> Vec<core::ops::Range<u64>> {
     const BLOCK: u64 = HEAP_BLOCK_PAGES as u64 * PAGE;
-    if plenty {
+    match memory {
         // On both sides of 512 MiB.
-        let high = HIGH_RAM_THRESHOLD - 8 * BLOCK;
-        return vec![BLOCK..13 * BLOCK, high..high + 16 * BLOCK];
+        HeapMemory::Plenty => {
+            let high = HIGH_RAM_THRESHOLD - 8 * BLOCK;
+            return vec![BLOCK..13 * BLOCK, high..high + 16 * BLOCK];
+        }
+        HeapMemory::OneBlock | HeapMemory::OneRow => {
+            return core::iter::once(BLOCK..2 * BLOCK).collect();
+        }
+        HeapMemory::OneAddress => return vec![BLOCK..2 * BLOCK, 3 * BLOCK..5 * BLOCK],
+        HeapMemory::Holes => {}
     }
     let mut rng = seed ^ 0x7E47;
     // The first block does not have to begin where a word of the bitmap does.
@@ -1770,7 +2633,7 @@ fn heap_ranges(plenty: bool, seed: u64) -> Vec<core::ops::Range<u64>> {
 
 fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
     let pool = Box::new(BootFrames::empty());
-    let ranges = heap_ranges(how.plenty, seed);
+    let ranges = heap_ranges(how.memory, seed);
     let mut world = HeapWorld::default();
     for page in ranges
         .iter()
@@ -1778,20 +2641,24 @@ fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
         .flat_map(|range| range.step_by(PAGE as usize))
     {
         world.pages.insert(page as usize, Holder::Pool);
+        world.pooled.insert(page as usize, 0);
     }
     let mut report = HeapReport::default();
     let all = world.pages.len();
     let ready = pool.init(0, ranges).is_ok()
         && pool.prepare_heap(|_, _| true)
         && pool.census_twice() == Ok(all);
-    let masks: Vec<_> = (0..how.cpus).map(|_| AtomicIrqMask::new(false)).collect();
+    let cpus = how.homes.len();
+    let masks: Vec<_> = (0..cpus).map(|_| AtomicIrqMask::new(false)).collect();
+    let with_cache = how.homes.iter().filter(|&&home| home != NO_CACHE);
+    let caches = with_cache.max().map_or(0, |last| last + 1);
     let ended = pool.with_heap(|base, _| {
         let first = HeapBlock {
             base: base as usize,
             pages: u64::MAX,
         };
-        let mut heap = Box::new(KernelHeap::disabled());
-        heap.start(first.base, HeapBudget::unlimited())?;
+        let (mut heap, marks) = (Box::new(KernelHeap::disabled()), HeapMarks::new());
+        heap.start(&marks, first.base, HeapBudget::unlimited())?;
         for page in first.addresses() {
             world.turn(
                 page,
@@ -1799,46 +2666,95 @@ fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
                 Holder::Heap,
                 "the first block",
             );
+            world.quiet.insert(page, 0);
         }
         world.blocks = vec![first];
         let place = HeapPlace {
             heap: IrqSpinMutex::new(0x7E47, heap),
+            marks,
+            caches: (0..caches)
+                .map(|_| IrqSpinMutex::new(0x7E49, HeapCache::closed()))
+                .collect(),
             pool: &pool,
             world: Mutex::new(world),
-            slip: how.slip,
         };
+        // What is left at the end lies in the caches of the others, too.
+        let last_slip = match how.slip {
+            HeapSlip::OwnOnly => HeapSlip::None,
+            slip => slip,
+        };
+        let last = LabHeap::new(&place, (0, NO_CACHE), &masks[0], &NoopYield, last_slip);
+        // So many pages of the first block are for the callers.
+        let left = match how.memory {
+            HeapMemory::OneBlock => {
+                let mut word = seed ^ 0x7E4A;
+                Some(8 + splitmix64(&mut word) as usize % 17)
+            }
+            HeapMemory::OneAddress => Some(0),
+            HeapMemory::Plenty | HeapMemory::Holes | HeapMemory::OneRow => None,
+        };
+        let full = left.and_then(|left| last.get_thing(pages_in_a_row(HEAP_BLOCK_PAGES - left)));
+        let things = match how.memory {
+            HeapMemory::OneAddress => last.prepare_one_address(),
+            HeapMemory::OneRow => {
+                let who = (1, how.homes[1]);
+                let none = HeapSlip::None;
+                last.prepare_one_row(&LabHeap::new(&place, who, &masks[1], &NoopYield, none))
+            }
+            _ => Some(PairThings::default()),
+        };
+        let is_ready = things.is_some();
+        let things = Mutex::new(things.unwrap_or_default());
         let outer = IrqSpinMutex::new(0x7E48, 0);
-        let mode = if seed.is_multiple_of(2) {
+        let parts = how.memory.parts();
+        let mode = if parts.is_none() && seed.is_multiple_of(2) {
             ScheduleMode::Uniform
         } else {
-            ScheduleMode::pct(2, 1 << 11).expect("valid PCT mode")
+            // In a pair only the turns say who runs.
+            ScheduleMode::pct(1 + usize::from(parts.is_none()), 1 << 11).expect("valid PCT mode")
         };
-        let run = cpu::explore_with_mode(how.cpus, mode, seed ^ 0x7E47_0000, 1 << 19, |vcpu| {
-            let hook = LabYield::new(vcpu);
-            let cpu = hook.id();
-            let home = LabHeap {
-                place: &place,
-                cpu,
-                mask: &masks[cpu],
-                hook: &hook,
-                holds: Cell::new(false),
+        let turns = Mutex::new(HeapTurns {
+            now: parts.map(|_| 0),
+            left: parts.map_or(0, |parts| seed / (parts * parts)),
+            stopped: false,
+        });
+        let run = cpu::explore_with_mode(cpus, mode, seed ^ 0x7E47_0000, 1 << 19, |vcpu| {
+            let hook = TurnYield {
+                lab: LabYield::new(vcpu),
+                turns: &turns,
             };
-            use_heap(&home, how, &outer, seed ^ ((cpu as u64 + 1) << 40));
+            let cpu = hook.lab.id();
+            let who = (cpu, how.homes[cpu]);
+            let home = LabHeap::new(&place, who, &masks[cpu], &hook, how.slip);
+            let rng = seed ^ ((cpu as u64 + 1) << 40);
+            match (how.memory, parts) {
+                (memory, Some(parts)) => {
+                    hook.yield_at("heap_before_part");
+                    home.do_part(memory, seed / parts.pow(cpu as u32) % parts, &things);
+                }
+                (HeapMemory::OneBlock, None) => use_objects(&home, rng),
+                (memory, None) => use_heap(&home, memory == HeapMemory::Plenty, &outer, rng),
+            }
             hook.finish()
         });
-        let last = LabHeap {
-            place: &place,
-            cpu: 0,
-            mask: &masks[0],
-            hook: &NoopYield,
-            holds: Cell::new(false),
-        };
+        let PairThings { own, block, rest } = things.into_inner().expect("things");
+        (own.into_iter()
+            .flatten()
+            .chain(block)
+            .chain(rest)
+            .chain(full))
+        .for_each(|thing| last.put(thing));
+        let marked = place.marks.count();
         let finished = last.finish();
+        let stopped = turns.into_inner().expect("turns").stopped;
         report = last.world(|world| {
+            world.report.stopped = usize::from(stopped);
+            world.insist(is_ready, || "it does not begin as it should".to_owned());
             if let Err(stop) = &run {
                 world.insist(false, || format!("the lab stopped: {stop:?}"));
             }
             world.insist(finished.is_ok(), || format!("{finished:?}"));
+            world.insist(marked == 0, || format!("{marked} objects are still marked"));
             let away = (world.pages.iter())
                 .find(|&(page, &holder)| {
                     holder != Holder::Pool && !first.addresses().any(|own| own == *page)
@@ -1870,20 +2786,810 @@ fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
 pub fn run_heap_campaign(seeds: core::ops::Range<u64>, how: HeapCampaign) -> HeapReport {
     let mut total = HeapReport::default();
     for seed in seeds {
-        let one = heap_seed(seed, how);
+        total.add(heap_seed(seed, how));
+        if let Some(what) = &mut total.first_divergence {
+            *what = format!("seed={seed} {how:?}: {what}");
+            break;
+        }
+    }
+    total
+}
+
+/// Run all that two callers can do there, once for each step before which the first one can stop.
+/// The result is that of all runs without a divergence, and the first divergence of each pair.
+pub fn run_heap_pairs(how: HeapCampaign) -> (HeapReport, Vec<String>) {
+    let parts = how.memory.parts().unwrap_or(0);
+    let pairs = crate::each(0..parts * parts, |pair| {
+        let mut total = HeapReport::default();
+        for seed in (pair..).step_by((parts * parts) as usize) {
+            let one = run_heap_campaign(seed..seed + 1, how);
+            if one.first_divergence.is_some() {
+                return (total, one.first_divergence);
+            }
+            let stopped = one.stopped != 0;
+            total.add(one);
+            if !stopped {
+                break;
+            }
+        }
+        (total, None)
+    });
+    let (mut total, mut found) = (HeapReport::default(), Vec::new());
+    for (one, divergence) in pairs {
+        let seeds = total.seeds + one.seeds;
+        total.add(one);
+        total.seeds = seeds;
+        found.extend(divergence);
+    }
+    (total, found)
+}
+
+// ---------------------------------------------------------------------------
+// 6. The Processors' Caches in Front of the Pool (`fos-gmu0o.20`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub struct CacheCampaign {
+    pub cpus: usize,
+    /// There is a page for everybody at any time. Otherwise the processors want more pages than the
+    /// pool has.
+    pub plenty: bool,
+    pub fault: AllocFault,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CacheReport {
+    pub seeds: u64,
+    pub calls: usize,
+    /// Requests for one page that got none.
+    pub refused_pages: usize,
+    /// Requests for a block that got none, and those of them at whose end nobody else was
+    /// allocating. Only then does the model know who has each page.
+    pub refused_blocks: [usize; 2],
+    pub counts: usize,
+    /// How often a processor came to each place where another one can go on.
+    pub points: BTreeMap<&'static str, usize>,
+    /// How often somebody had to wait for the pool's lock, and for that of a cache.
+    pub contended: [u64; 2],
+    /// Pages that were in the caches when everything had been given back.
+    pub cached: usize,
+    pub first_divergence: Option<String>,
+}
+
+const MIB: u64 = 1 << 20;
+/// The pages from here on lie above the window and have no number.
+const BEYOND: u64 = 4 << 30;
+/// A processor does so many steps, and after so many it changes its mind about how many pages it
+/// wants. That is enough to empty a cache and to fill it beyond its room.
+const CACHE_STEPS: usize = 5 * CACHE_PHASE;
+const CACHE_PHASE: usize = 48;
+
+/// Below 512 MiB, above it, or above the window.
+fn zone(address: u64) -> usize {
+    match address {
+        BEYOND.. => 2,
+        HIGH_RAM_THRESHOLD.. => 1,
+        _ => 0,
+    }
+}
+const NUMBERED: [bool; 3] = [true, true, false];
+
+/// What a request for one page accepts.
+#[derive(Clone, Copy, Debug)]
+enum Want {
+    Any,
+    Numbered,
+    High,
+}
+
+impl Want {
+    const fn zones(self) -> [bool; 3] {
+        match self {
+            Self::Any => [true; 3],
+            Self::Numbered => NUMBERED,
+            Self::High => [false, true, true],
+        }
+    }
+}
+
+/// Who has a page, for the model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PageUse {
+    Free,
+    /// This processor gives it back just now. Others can have it before that call returns.
+    Leaving(usize),
+    Lent(usize),
+    Mapped(usize),
+    Quarantined(usize),
+    /// It lies in the basket, for whoever wants it.
+    Offered,
+}
+
+impl PageUse {
+    fn is_held(self) -> bool {
+        !matches!(self, Self::Free | Self::Leaving(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ModelPage {
+    by: PageUse,
+    /// Since this event it is free, held or on its way back.
+    since: u64,
+}
+
+/// A call that is under way.
+#[derive(Clone, Copy, Debug)]
+struct PageCall {
+    /// It takes so many pages at most. It may have them already.
+    most: usize,
+    zones: [bool; 3],
+    began: u64,
+    /// At each moment so far at least so many pages of these zones were free.
+    least: isize,
+}
+
+struct PageWorld {
+    pages: BTreeMap<u64, ModelPage>,
+    /// The free pages of each zone.
+    free: [usize; 3],
+    /// So many times somebody has begun to give back a page with a number.
+    returns: usize,
+    calls: Vec<Option<PageCall>>,
+    now: u64,
+    basket: Vec<FrameId>,
+    report: CacheReport,
+}
+
+impl PageWorld {
+    fn new(ranges: &[core::ops::Range<u64>], cpus: usize) -> Self {
+        let addresses = ranges.iter().cloned();
+        let free = ModelPage {
+            by: PageUse::Free,
+            since: 0,
+        };
+        let pages: BTreeMap<_, _> = addresses
+            .flat_map(|range| range.step_by(PAGE as usize))
+            .map(|address| (address, free))
+            .collect();
+        let of = |wanted| pages.keys().filter(|&&at| zone(at) == wanted).count();
+        Self {
+            free: core::array::from_fn(of),
+            pages,
+            returns: 0,
+            calls: vec![None; cpus],
+            now: 0,
+            basket: Vec::new(),
+            report: CacheReport::default(),
+        }
+    }
+
+    fn insist(&mut self, right: bool, what: impl FnOnce() -> String) {
+        if !right {
+            self.report.first_divergence.get_or_insert_with(what);
+        }
+    }
+
+    fn turn(&mut self, address: u64, right: impl FnOnce(PageUse) -> bool, to: PageUse) {
+        self.now += 1;
+        let Some(page) = self.pages.get_mut(&address) else {
+            return self.insist(false, || format!("{address:#x} is no page, now {to:?}"));
+        };
+        let was = page.by;
+        page.by = to;
+        if !(was.is_held() && to.is_held()) {
+            page.since = self.now;
+        }
+        let comes_back = was.is_held() && !to.is_held() && NUMBERED[zone(address)];
+        self.returns += usize::from(comes_back);
+        let free = &mut self.free[zone(address)];
+        *free = *free + usize::from(to == PageUse::Free) - usize::from(was == PageUse::Free);
+        self.insist(right(was), || format!("{address:#x}: {was:?}, now {to:?}"));
+    }
+
+    /// A processor has got this page from the pool.
+    fn comes(&mut self, cpu: usize, address: u64) {
+        let right = |was: PageUse| !was.is_held();
+        self.turn(address, right, PageUse::Lent(cpu));
+    }
+
+    /// A processor's call that gave this page back has returned.
+    fn is_back(&mut self, cpu: usize, address: u64) {
+        let by = self.pages.get(&address).map(|page| page.by);
+        // Otherwise somebody has it already.
+        if by == Some(PageUse::Leaving(cpu)) {
+            self.turn(address, |_| true, PageUse::Free);
+        }
+    }
+
+    /// The calls under way may have taken so many pages that still look free here.
+    fn under_way(&self) -> usize {
+        self.calls.iter().flatten().map(|call| call.most).sum()
+    }
+
+    /// Nothing but this can make fewer pages certain to be free: a page that a call returns was
+    /// among its `most` before, and one that somebody gives back has not been free since then.
+    fn begin(&mut self, cpu: usize, most: usize, zones: [bool; 3]) {
+        self.now += 1;
+        self.calls[cpu] = Some(PageCall {
+            most,
+            zones,
+            began: self.now,
+            least: isize::MAX,
+        });
+        let under_way = self.under_way();
+        for call in self.calls.iter_mut().flatten() {
+            let zones = self.free.iter().zip(call.zones);
+            let free: usize = zones.filter_map(|(&free, of)| of.then_some(free)).sum();
+            let certain = free as isize - (under_way - call.most) as isize;
+            call.least = call.least.min(certain);
+        }
+    }
+
+    fn end(&mut self, cpu: usize) -> PageCall {
+        self.report.calls += 1;
+        self.calls[cpu].take().expect("a call")
+    }
+
+    /// The pages with a number, and what each has been since before `began`.
+    fn numbered_since(&self, began: u64) -> impl Iterator<Item = (u64, Option<PageUse>)> {
+        let numbered = self.pages.iter().filter(|&(&at, _)| NUMBERED[zone(at)]);
+        numbered.map(move |(&at, page)| (at, (page.since < began).then_some(page.by)))
+    }
+
+    /// The most pages in a row that lie in one word of the bitmap and were free since before `began`.
+    fn longest_free_run(&self, began: u64) -> usize {
+        const WORD: u64 = HEAP_BLOCK_PAGES as u64 * PAGE;
+        let (mut longest, mut run, mut last) = (0, 0, 0);
+        for (at, by) in self.numbered_since(began) {
+            if by != Some(PageUse::Free) {
+                run = 0;
+                continue;
+            }
+            run = if at == last + PAGE && at / WORD == last / WORD {
+                run + 1
+            } else {
+                1
+            };
+            last = at;
+            longest = longest.max(run);
+        }
+        longest
+    }
+}
+
+/// The addresses of a block's pages.
+fn block_pages((base, pages): (u64, u64)) -> impl Iterator<Item = u64> {
+    (0..64u64)
+        .filter(move |bit| (pages >> bit) & 1 != 0)
+        .map(move |bit| base + bit * PAGE)
+}
+
+/// One processor that uses the pool.
+struct CacheUser<'a> {
+    pool: &'a BootFrames,
+    world: &'a Mutex<PageWorld>,
+    cpu: usize,
+    mask: &'a AtomicIrqMask,
+    hook: &'a dyn YieldHook,
+}
+
+impl CacheUser<'_> {
+    fn world<T>(&self, op: impl FnOnce(&mut PageWorld) -> T) -> T {
+        op(&mut self.world.lock().expect("world"))
+    }
+
+    fn take(&self, want: Want) -> Option<FrameId> {
+        let (pool, cpu, mask, hook) = (self.pool, self.cpu, self.mask, self.hook);
+        self.world(|world| world.begin(cpu, 1, want.zones()));
+        let got = match want {
+            Want::Any => pool.alloc_id(cpu, mask, hook),
+            Want::Numbered => pool.alloc_numbered(cpu, mask, hook),
+            Want::High => pool.alloc_above(HIGH_RAM_THRESHOLD, cpu, mask, hook),
+        };
+        self.world(|world| {
+            let least = world.end(cpu).least;
+            match got {
+                Ok(id) => {
+                    let fits = want.zones()[zone(id.address)];
+                    world.insist(fits, || format!("{want:?} gets {id:?}"));
+                    world.comes(cpu, id.address);
+                }
+                Err(FrameError::OutOfMemory) => {
+                    world.report.refused_pages += 1;
+                    world.insist(least <= 0, || {
+                        format!("{want:?} is refused, {least} pages were free all the time")
+                    });
+                }
+                Err(error) => world.insist(false, || format!("{want:?}: {error:?}")),
+            }
+        });
+        got.ok()
+    }
+
+    /// Give one page back. If it was mapped, the processor still has it and has to retire it.
+    fn give(&self, id: FrameId, was: PageUse) -> Option<PageUse> {
+        let (cpu, at) = (self.cpu, id.address);
+        let is_mapped = matches!(was, PageUse::Mapped(_));
+        if !is_mapped {
+            self.world(|world| world.turn(at, |by| by == was, PageUse::Leaving(cpu)));
+        }
+        let done = if matches!(was, PageUse::Quarantined(_)) {
+            let retired = (self.pool).retire_quarantined_id(id, cpu, self.mask, self.hook);
+            retired.map(|()| FreeOutcome::Freed)
+        } else {
+            self.pool.free_id(id, cpu, self.mask, self.hook)
+        };
+        self.world(|world| {
+            let right = if is_mapped {
+                FreeOutcome::Quarantined
+            } else {
+                FreeOutcome::Freed
+            };
+            world.insist(done == Ok(right), || {
+                format!("gives back {id:?}, {was:?}: {done:?}")
+            });
+            if is_mapped {
+                world.turn(at, |by| by == was, PageUse::Quarantined(cpu));
+            } else {
+                world.is_back(cpu, at);
+            }
+        });
+        is_mapped.then_some(PageUse::Quarantined(cpu))
+    }
+
+    /// Map a page, take its mapping away, or put it into quarantine.
+    fn change(&self, id: FrameId, was: PageUse, pick: usize) -> PageUse {
+        let (pool, cpu, mask, hook) = (self.pool, self.cpu, self.mask, self.hook);
+        let is_mapped = matches!(was, PageUse::Mapped(_));
+        let (done, to) = if pick.is_multiple_of(4) {
+            let done = pool.quarantine_id(id, cpu, mask, hook);
+            (done, PageUse::Quarantined(cpu))
+        } else if is_mapped {
+            (pool.unmap_id(id, cpu, mask, hook), PageUse::Lent(cpu))
+        } else {
+            (pool.map_id(id, cpu, mask, hook), PageUse::Mapped(cpu))
+        };
+        self.world(|world| {
+            world.insist(done.is_ok(), || format!("{id:?}, {was:?}: {done:?}"));
+            world.turn(id.address, |by| by == was, to);
+        });
+        to
+    }
+
+    fn take_block(&self, run: usize) -> Option<(u64, u64)> {
+        let cpu = self.cpu;
+        self.world(|world| world.begin(cpu, HEAP_BLOCK_PAGES, NUMBERED));
+        let got = self.pool.take_block(run, cpu, self.mask, self.hook);
+        self.world(|world| {
+            let began = world.end(cpu).began;
+            if let Some((base, pages)) = got {
+                let wanted = u64::MAX >> (64 - run);
+                let has_run = (0..=64 - run).any(|first| (pages >> first) & wanted == wanted);
+                world.insist(has_run, || format!("no {run} in {base:#x} {pages:#x}"));
+                block_pages((base, pages)).for_each(|at| world.comes(cpu, at));
+                return;
+            }
+            world.report.refused_blocks[0] += 1;
+            if world.under_way() == 0 {
+                world.report.refused_blocks[1] += 1;
+                let longest = world.longest_free_run(began);
+                world.insist(longest < run, || {
+                    format!(
+                        "a block of {run} is refused, {longest} in a row were free all the time"
+                    )
+                });
+            }
+        });
+        got
+    }
+
+    fn give_block(&self, block: (u64, u64)) {
+        let cpu = self.cpu;
+        let own = |by| by == PageUse::Lent(cpu);
+        self.world(|world| {
+            block_pages(block).for_each(|at| world.turn(at, own, PageUse::Leaving(cpu)));
+        });
+        let (base, pages) = block;
+        let done = (self.pool).give_block(base, pages, cpu, self.mask, self.hook);
+        self.world(|world| {
+            world.insist(done.is_ok(), || {
+                format!("gives back {base:#x} {pages:#x}: {done:?}")
+            });
+            block_pages(block).for_each(|at| world.is_back(cpu, at));
+        });
+    }
+
+    /// Whatever was free all the time is in the number, and nothing that somebody had all the time. A
+    /// page that comes back meanwhile can be in it once more each time.
+    fn count(&self) {
+        let (loose, before) = self.world(|world| {
+            world.begin(self.cpu, 0, NUMBERED);
+            let now = world.numbered_since(u64::MAX);
+            let loose = now.filter(|(_, by)| !by.is_some_and(PageUse::is_held));
+            (loose.count(), world.returns)
+        });
+        let counted = (self.pool).count_numbered(self.cpu, self.mask, self.hook);
+        self.world(|world| {
+            let began = world.end(self.cpu).began;
+            let since = world.numbered_since(began);
+            let free = since.filter(|&(_, by)| by == Some(PageUse::Free)).count();
+            let possible = loose + (world.returns - before);
+            let least = free.saturating_sub(world.under_way());
+            let right = matches!(counted, Ok(count) if (least..=possible).contains(&count));
+            world.report.counts += 1;
+            world.insist(right, || {
+                format!("counts {counted:?}, between {least} and {possible} are free")
+            });
+        });
+    }
+
+    /// Take a page that somebody has offered, or offer one.
+    fn exchange(&self, own: &mut Vec<(FrameId, PageUse)>) {
+        let lent = PageUse::Lent(self.cpu);
+        self.world(|world| {
+            if let Some(id) = world.basket.pop() {
+                world.turn(id.address, |by| by == PageUse::Offered, lent);
+                own.push((id, lent));
+            } else if let Some(at) = own.iter().position(|&(_, was)| was == lent) {
+                let (id, _) = own.swap_remove(at);
+                world.turn(id.address, |by| by == lent, PageUse::Offered);
+                world.basket.push(id);
+            }
+        });
+    }
+}
+
+/// What one processor does: for a while it wants many pages, and then only a few.
+fn use_pool(user: &CacheUser<'_>, mut rng: u64) {
+    let (mut own, mut block, mut goal) = (Vec::new(), None, 0);
+    let start = splitmix64(&mut rng) as usize % (2 * CACHE_PHASE);
+    for step in start..start + CACHE_STEPS {
+        let word = splitmix64(&mut rng);
+        let (what, pick) = (word % 16, (word >> 8) as usize);
+        if step == start || step.is_multiple_of(CACHE_PHASE) {
+            goal = if (step / CACHE_PHASE).is_multiple_of(2) {
+                24 + pick % 25
+            } else {
+                pick % 8
+            };
+        }
+        match what {
+            0 => user.count(),
+            1 => match block.take() {
+                Some(block) => user.give_block(block),
+                None => block = user.take_block(1 + pick % 8),
+            },
+            2 if !own.is_empty() => {
+                let (id, was) = own.swap_remove(pick % own.len());
+                if matches!(was, PageUse::Quarantined(_)) {
+                    user.give(id, was);
+                } else {
+                    own.push((id, user.change(id, was, pick >> 16)));
+                }
+            }
+            3 => user.exchange(&mut own),
+            _ if own.len() < goal => {
+                let want = match what {
+                    4 => Want::High,
+                    5 | 6 => Want::Numbered,
+                    _ => Want::Any,
+                };
+                own.extend(user.take(want).map(|id| (id, PageUse::Lent(user.cpu))));
+            }
+            _ if !own.is_empty() => {
+                let (id, was) = own.swap_remove(pick % own.len());
+                own.extend(user.give(id, was).map(|now| (id, now)));
+            }
+            _ => {}
+        }
+        user.hook.yield_at("mm_between_calls");
+        if user.world(|world| world.report.first_divergence.is_some()) {
+            break;
+        }
+    }
+    if let Some(block) = block {
+        user.give_block(block);
+    }
+    while let Some((id, was)) = own.pop() {
+        own.extend(user.give(id, was).map(|now| (id, now)));
+    }
+}
+
+/// Reads at each switch which locks this processor has.
+struct CacheYield<'a> {
+    lab: LabYield<'a>,
+    pool: &'a BootFrames,
+    world: &'a Mutex<PageWorld>,
+    cpus: usize,
+}
+
+impl YieldHook for CacheYield<'_> {
+    fn yield_at(&self, point: &'static str) {
+        let me = self.lab.id();
+        let has = |lock| self.pool.holder(lock) == Some(me);
+        let pool = has(FrameLock::Pool);
+        let caches: Vec<usize> = (0..self.cpus)
+            .filter(|&cpu| has(FrameLock::Cache(cpu)))
+            .collect();
+        let right = match caches[..] {
+            [] => true,
+            // Nobody who has a cache waits for a lock.
+            [cache] => (pool || cache == me) && point != "irq_spin_wait",
+            _ => false,
+        };
+        {
+            let mut world = self.world.lock().expect("world");
+            *world.report.points.entry(point).or_default() += 1;
+            world.insist(right, || {
+                format!("cpu {me} at {point}: the pool's lock {pool}, those of caches {caches:?}")
+            });
+        }
+        self.lab.yield_at(point);
+    }
+}
+
+/// The memory of a machine: on both sides of 512 MiB and above the window, with a hole if it is
+/// little.
+fn cache_ranges(how: CacheCampaign, seed: u64) -> Vec<core::ops::Range<u64>> {
+    let some = |start: u64, pages: u64| start..start + pages * PAGE;
+    if how.plenty {
+        // A block is a whole word from the top, and each processor can have one. The rest is still
+        // enough if all of them want nothing but high pages.
+        return vec![
+            some(MIB, 8 * 64),
+            some(HIGH_RAM_THRESHOLD, 8 * 64),
+            some(BEYOND, 8),
+        ];
+    }
+    let mut rng = seed ^ 0xCAC4E;
+    let pages = 28 * how.cpus as u64 + splitmix64(&mut rng) % 24;
+    let first = 1 + splitmix64(&mut rng) % (pages - 1);
+    let hole = 1 + splitmix64(&mut rng) % 40;
+    vec![
+        some(MIB, first),
+        some(MIB + (first + hole) * PAGE, pages - first),
+        some(HIGH_RAM_THRESHOLD, 4),
+        some(BEYOND, 4),
+    ]
+}
+
+fn cache_seed(seed: u64, how: CacheCampaign) -> CacheReport {
+    let pool = Box::new(BootFrames::empty());
+    let ranges = cache_ranges(how, seed);
+    let world = PageWorld::new(&ranges, how.cpus);
+    let all = world.pages.len();
+    let ready = pool.init(0, ranges);
+    pool.set_fault_mode(how.fault);
+    let world = Mutex::new(world);
+    let masks: Vec<_> = (0..how.cpus).map(|_| AtomicIrqMask::new(false)).collect();
+    let mode = if seed.is_multiple_of(2) {
+        ScheduleMode::Uniform
+    } else {
+        ScheduleMode::pct(2, 1 << 12).expect("valid PCT mode")
+    };
+    let run = cpu::explore_with_mode(how.cpus, mode, seed ^ 0xCAC4_E000, 1 << 19, |vcpu| {
+        let hook = CacheYield {
+            lab: LabYield::new(vcpu),
+            pool: &pool,
+            world: &world,
+            cpus: how.cpus,
+        };
+        let cpu = hook.lab.id();
+        let user = CacheUser {
+            pool: &pool,
+            world: &world,
+            cpu,
+            mask: &masks[cpu],
+            hook: &hook,
+        };
+        use_pool(&user, seed ^ ((cpu as u64 + 1) << 40));
+        hook.lab.finish()
+    });
+    let mut world = world.into_inner().expect("world");
+    world.insist(ready.is_ok(), || format!("{ready:?}"));
+    if let Err(stop) = &run {
+        world.insist(false, || format!("the lab stopped: {stop:?}"));
+    }
+    for id in core::mem::take(&mut world.basket) {
+        let freed = pool.free_id(id, 0, &masks[0], &NoopYield);
+        world.insist(freed == Ok(FreeOutcome::Freed), || {
+            format!("gives back {id:?}: {freed:?}")
+        });
+    }
+    let waits = |lock| pool.stats(lock).contended;
+    let caches = (0..how.cpus).map(|cpu| waits(FrameLock::Cache(cpu))).sum();
+    world.report.contended = [waits(FrameLock::Pool), caches];
+    // Counted while the caches still have some.
+    let free = pool.available();
+    let census = pool.verify_invariants();
+    world.report.cached = census.map_or(0, |census| census.cached);
+    let whole = free == all && census.is_ok_and(|census| census.free == all);
+    world.insist(whole, || {
+        format!("at the end {free} of {all} are free: {census:?}")
+    });
+    let masked = masks.iter().any(IrqMask::is_masked);
+    world.insist(!masked, || "interrupts stay masked".to_owned());
+    world.report
+}
+
+/// Processors take pages and give them back through their caches, and a model follows every page. It
+/// ends at the first divergence.
+pub fn run_cache_campaign(seeds: core::ops::Range<u64>, how: CacheCampaign) -> CacheReport {
+    let mut total = CacheReport::default();
+    for seed in seeds {
+        let one = cache_seed(seed, how);
         total.seeds += 1;
-        total.allocations += one.allocations;
-        total.refusals += one.refusals;
-        total.taken += one.taken;
-        total.unused += one.unused;
-        total.most_blocks = total.most_blocks.max(one.most_blocks);
+        total.calls += one.calls;
+        total.refused_pages += one.refused_pages;
+        for (sum, more) in total.refused_blocks.iter_mut().zip(one.refused_blocks) {
+            *sum += more;
+        }
+        total.counts += one.counts;
+        for (point, more) in one.points {
+            *total.points.entry(point).or_default() += more;
+        }
         for (sum, more) in total.contended.iter_mut().zip(one.contended) {
             *sum += more;
         }
+        total.cached += one.cached;
         if let Some(what) = one.first_divergence {
             total.first_divergence = Some(format!("seed={seed} {how:?}: {what}"));
             break;
         }
     }
     total
+}
+
+/// So many calls each processor makes in [`run_with_warm_caches`].
+pub const WARM_CALLS: usize = 64;
+
+/// Processors take pages and give them back while their caches have some, and have room. The answer
+/// names each lock that they took meanwhile, how often, and how often somebody waited for it.
+pub fn run_with_warm_caches(cpus: usize, seed: u64) -> Result<Vec<(FrameLock, u64, u64)>, String> {
+    let pool = Box::new(BootFrames::empty());
+    pool.init(0, core::iter::once(MIB..MIB + 512 * PAGE))?;
+    let masks: Vec<_> = (0..cpus).map(|_| AtomicIrqMask::new(false)).collect();
+    // Each cache has 15 pages after this.
+    let first: Result<Vec<FrameId>, _> = (0..cpus)
+        .map(|cpu| pool.alloc_id(cpu, &masks[cpu], &NoopYield))
+        .collect();
+    let first = first.map_err(|error| format!("{error:?}"))?;
+    let locks = || {
+        let caches = (0..PAGE_CACHES).map(FrameLock::Cache);
+        core::iter::once(FrameLock::Pool).chain(caches)
+    };
+    let before: Vec<_> = locks().map(|lock| pool.stats(lock)).collect();
+    let wrong = Mutex::new(None);
+    let run = cpu::explore(cpus, seed, 1 << 16, |vcpu| {
+        let hook = LabYield::new(vcpu);
+        let cpu = hook.id();
+        let mask = &masks[cpu];
+        let mut rng = seed ^ ((cpu as u64 + 1) << 40);
+        let mut own = vec![first[cpu]];
+        for _ in 0..WARM_CALLS {
+            let takes = splitmix64(&mut rng).is_multiple_of(2);
+            let done = if own.is_empty() || takes && own.len() < 15 {
+                let got = pool.alloc_id(cpu, mask, &hook);
+                got.map(|id| own.push(id))
+            } else {
+                let id = own.swap_remove(0);
+                pool.free_id(id, cpu, mask, &hook).map(|_| ())
+            };
+            if let Err(error) = done {
+                *wrong.lock().expect("wrong") = Some(error);
+            }
+        }
+        hook.finish()
+    });
+    run.map_err(|stop| format!("the lab stopped: {stop:?}"))?;
+    if let Some(error) = wrong.into_inner().expect("wrong") {
+        return Err(format!("{error:?}"));
+    }
+    let taken = locks().zip(before).map(|(lock, before)| {
+        let after = pool.stats(lock);
+        let waits = after.contended - before.contended;
+        (lock, after.acquires - before.acquires, waits)
+    });
+    Ok(taken.filter(|&(_, times, _)| times != 0).collect())
+}
+
+/// What one processor does with a page that another one gives back at the same moment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rival {
+    /// It gives the page back too. Both caches have room.
+    Release,
+    /// The same, but its cache is closed, so the page has to go through the pool.
+    ReleaseToPool,
+    /// It gives back a whole block, to which the page belongs.
+    GiveBlock,
+    /// It puts the page into quarantine.
+    Quarantine,
+}
+
+/// Two processors do away with the same page at the same moment. The second one gives it back into
+/// its cache. Only one of them may succeed. The answer says how often that was the first, and how
+/// often the second.
+pub fn run_double_release(
+    seeds: core::ops::Range<u64>,
+    rival: Rival,
+    fault: AllocFault,
+) -> Result<[usize; 2], String> {
+    let block = rival == Rival::GiveBlock;
+    let pool = Box::new(BootFrames::empty());
+    let mut won = [0; 2];
+    for seed in seeds {
+        pool.init(0, core::iter::once(MIB..MIB + 128 * PAGE))?;
+        pool.set_fault_mode(fault);
+        let masks = [AtomicIrqMask::new(false), AtomicIrqMask::new(false)];
+        // The cache of whoever takes a page is open after this and has room.
+        let take = |cpu: usize| {
+            let id = pool.alloc_id(cpu, &masks[cpu], &NoopYield);
+            id.map_err(|error| format!("{error:?}"))
+        };
+        let first = take(0)?;
+        if rival == Rival::ReleaseToPool {
+            // This closes all caches.
+            pool.verify_invariants()?;
+        }
+        let second = take(1)?;
+        let taken = pool.take_block(1, 0, &masks[0], &NoopYield);
+        let (base, pages) = taken.ok_or("no block")?;
+        let of_block = base + u64::from(pages.trailing_zeros()) * PAGE;
+        let page = if block {
+            FrameId {
+                index: (of_block / PAGE) as usize,
+                address: of_block,
+            }
+        } else {
+            first
+        };
+        let answers = Mutex::new([None; 2]);
+        let run = cpu::explore(2, seed, 1 << 12, |vcpu| {
+            let hook = LabYield::new(vcpu);
+            let cpu = hook.id();
+            let mask = &masks[cpu];
+            let answer = match (cpu, rival) {
+                (0, Rival::GiveBlock) => pool.give_block(base, pages, cpu, mask, &hook),
+                (0, Rival::Quarantine) => pool.quarantine_id(page, cpu, mask, &hook),
+                _ => pool.free_id(page, cpu, mask, &hook).map(|_| ()),
+            };
+            answers.lock().expect("answers")[cpu] = Some(answer);
+            hook.finish()
+        });
+        run.map_err(|stop| format!("seed={seed}: the lab stopped: {stop:?}"))?;
+        let answers = answers.into_inner().expect("answers");
+        let too_late = if rival == Rival::Quarantine {
+            FrameError::InvalidFrame
+        } else {
+            FrameError::DoubleFree
+        };
+        let winner = match &answers {
+            [Some(Ok(())), Some(Err(FrameError::DoubleFree))] => 0,
+            [Some(Err(error)), Some(Ok(()))] if *error == too_late => 1,
+            _ => return Err(format!("seed={seed}: {answers:?}")),
+        };
+        won[winner] += 1;
+        let retired = rival != Rival::Quarantine
+            || winner == 1
+            || (pool.retire_quarantined_id(page, 0, &masks[0], &NoopYield)).is_ok();
+        // Everything else is still lent and comes back once.
+        let rest = match (block, winner) {
+            (true, 0) => 0,
+            (true, _) => pages & (pages - 1),
+            (false, _) => pages,
+        };
+        let give = |id| pool.free_id(id, 0, &masks[0], &NoopYield);
+        let others = [Some(second), block.then_some(first)];
+        let singles = others.into_iter().flatten().all(|id| give(id).is_ok());
+        let gives_rest = || pool.give_block(base, rest, 0, &masks[0], &NoopYield);
+        let whole = rest == 0 || gives_rest().is_ok();
+        let census = pool.verify_invariants();
+        if !(retired && singles && whole && census.is_ok_and(|census| census.free == 128)) {
+            return Err(format!(
+                "seed={seed}: {retired} {singles} {whole} {census:?}"
+            ));
+        }
+    }
+    Ok(won)
 }

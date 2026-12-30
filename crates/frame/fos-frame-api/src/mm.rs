@@ -4,6 +4,8 @@
 //! `FrameCensusOracle`.
 #![forbid(unsafe_code)]
 
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
 pub const GRANULE_4K: u64 = 4096;
 pub const GRANULE_16K: u64 = 16384;
 /// Backend-selected architectural page size (Plan §6.9, DEC-28).
@@ -763,37 +765,8 @@ impl<const CPUS: usize> KernelSlabHeap<CPUS> {
             return Err(MmError::AllocationForbidden);
         }
         let class_idx = Self::size_class_for(bytes)?;
-
-        // Fast path: per-CPU magazine pop (zero frame refill, zero cross-CPU lock).
-        let mag_len = self.magazine_lens[cpu][class_idx];
-        if mag_len > 0 {
-            let mut handle = self.magazines[cpu][class_idx][mag_len - 1]
-                .take()
-                .ok_or(MmError::InvalidHandle)?;
-            self.magazine_lens[cpu][class_idx] = mag_len - 1;
-            handle.byte_len = bytes as u16;
-            self.live_objects += 1;
-            self.probe.total_allocs = self.probe.total_allocs.saturating_add(1);
+        if let Some(handle) = self.reuse(cpu, class_idx, bytes)? {
             return Ok(handle);
-        }
-
-        // Medium path: claim a free slot from an existing published slab of `class_idx`.
-        for (slab_idx, maybe_slab) in self.slabs.iter_mut().enumerate() {
-            if let Some(slab) = maybe_slab
-                && slab.published
-                && slab.class_idx as usize == class_idx
-                && let Some(slot_idx) = slab.claim_free_slot()
-            {
-                self.live_objects += 1;
-                self.probe.total_allocs = self.probe.total_allocs.saturating_add(1);
-                return Ok(SlabHandle {
-                    class_idx: class_idx as u8,
-                    slab_idx: slab_idx as u16,
-                    slot_idx,
-                    generation: slab.generation,
-                    byte_len: bytes as u16,
-                });
-            }
         }
 
         // Slow path: slab refill (`fos-8yod` fail-closed atomicity — no partial publication or lost budget!).
@@ -844,6 +817,47 @@ impl<const CPUS: usize> KernelSlabHeap<CPUS> {
             generation,
             byte_len: bytes as u16,
         })
+    }
+
+    /// An object that needs no new slab, if there is one.
+    fn reuse(
+        &mut self,
+        cpu: usize,
+        class_idx: usize,
+        bytes: usize,
+    ) -> Result<Option<SlabHandle>, MmError> {
+        // Fast path: per-CPU magazine pop (zero frame refill, zero cross-CPU lock).
+        let mag_len = self.magazine_lens[cpu][class_idx];
+        if mag_len > 0 {
+            let mut handle = self.magazines[cpu][class_idx][mag_len - 1]
+                .take()
+                .ok_or(MmError::InvalidHandle)?;
+            self.magazine_lens[cpu][class_idx] = mag_len - 1;
+            handle.byte_len = bytes as u16;
+            self.live_objects += 1;
+            self.probe.total_allocs = self.probe.total_allocs.saturating_add(1);
+            return Ok(Some(handle));
+        }
+
+        // Medium path: claim a free slot from an existing published slab of `class_idx`.
+        for (slab_idx, maybe_slab) in self.slabs.iter_mut().enumerate() {
+            if let Some(slab) = maybe_slab
+                && slab.published
+                && slab.class_idx as usize == class_idx
+                && let Some(slot_idx) = slab.claim_free_slot()
+            {
+                self.live_objects += 1;
+                self.probe.total_allocs = self.probe.total_allocs.saturating_add(1);
+                return Ok(Some(SlabHandle {
+                    class_idx: class_idx as u8,
+                    slab_idx: slab_idx as u16,
+                    slot_idx,
+                    generation: slab.generation,
+                    byte_len: bytes as u16,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Free a previously allocated handle. Rejects double-frees and stale generations.
@@ -1000,9 +1014,259 @@ impl HeapBlock {
 pub enum HeapRefusal {
     /// Its blocks are too full. One more with `run` free pages in a row can help.
     Full { run: usize },
-    /// One more cannot help: the table is full, or the heap has ended, or it never serves such a
-    /// request.
+    /// Its blocks are too full, and so is its table. Only what comes back can help.
+    Crowded,
+    /// Nothing can help: the heap has ended, or it never serves such a request.
     Denied,
+}
+
+/// The class of an object that has this layout. `None` if it gets whole pages, or nothing.
+fn small_class(layout: core::alloc::Layout) -> Option<usize> {
+    let size = layout.size().max(layout.align());
+    let class = KernelSlabHeap::<1>::size_class_for(size).ok()?;
+    (layout.size() != 0).then_some(class)
+}
+
+/// Where an object lies in the kernel's heap: in which block, and at which 16 bytes of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapSpot(u32);
+
+impl HeapSpot {
+    const UNIT: usize = SLAB_CLASSES[0];
+    const UNITS: usize = HEAP_BLOCK_BYTES / Self::UNIT;
+
+    const fn new(place: usize, offset: usize) -> Self {
+        Self((place * Self::UNITS + offset / Self::UNIT) as u32)
+    }
+
+    /// The place of its block in the heap's table.
+    const fn place(self) -> usize {
+        self.0 as usize / Self::UNITS
+    }
+
+    const fn offset(self) -> usize {
+        self.0 as usize % Self::UNITS * Self::UNIT
+    }
+}
+
+const UNITS_IN_A_PAGE: usize = HEAP_PAGE / HeapSpot::UNIT;
+const MARK_BITS: usize = u64::BITS as usize;
+
+/// What [`HeapMarks`] knows of one block.
+struct BlockMarks {
+    /// As in its [`HeapBlock`], and 0 if there is none.
+    base: AtomicUsize,
+    /// For each of its pages the address, plus the class of the objects there and one more once
+    /// there are any. 0 for a page that does not belong to it. The class is right as long as
+    /// somebody has one of the objects or one is in a cache.
+    pages: [AtomicUsize; HEAP_BLOCK_PAGES],
+    /// For each 16 bytes, whether an object begins there that somebody has.
+    out: [[AtomicU64; UNITS_IN_A_PAGE / MARK_BITS]; HEAP_BLOCK_PAGES],
+}
+
+/// What everybody may read and change of the kernel's heap without its lock (`fos-gmu0o.20`): which
+/// small objects somebody has, and whether the heap still gives anything.
+///
+/// So a release into a cache is checked, too. A wrong one is not noticed if somebody has got an
+/// object of that class at that address anew by then: it takes that away. The check has two steps,
+/// the page and then the object. If the page or the block changes between them, a wrong release can
+/// take any object at that place of the table. An object goes from one processor to another under
+/// the locks of the heap and of the caches, and by whatever its owners do. The steps here order
+/// nothing.
+///
+/// Which block lies where changes only under the heap's lock, and never for a block in which
+/// something is in use. But a release looks for its block without that lock, and others can come and
+/// go meanwhile. So a single word has to say that a page belongs to a block. That word fits for one
+/// block at most, because no page is in two of them.
+pub struct HeapMarks {
+    /// The heap has ended, or its books are wrong. It never changes back.
+    closed: AtomicBool,
+    blocks: [BlockMarks; HEAP_BLOCKS],
+}
+
+impl HeapMarks {
+    pub const fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            blocks: [const {
+                BlockMarks {
+                    base: AtomicUsize::new(0),
+                    pages: [const { AtomicUsize::new(0) }; HEAP_BLOCK_PAGES],
+                    out: [const { [const { AtomicU64::new(0) }; UNITS_IN_A_PAGE / MARK_BITS] };
+                        HEAP_BLOCK_PAGES],
+                }
+            }; HEAP_BLOCKS],
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    /// From now on the heap gives nothing. A processor that has just looked can still get one
+    /// object out of its cache.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+    }
+
+    /// The word and the bit in it for the 16 bytes at `spot`.
+    fn mark(&self, spot: HeapSpot) -> (&AtomicU64, u64) {
+        let (page, inside) = (spot.offset() / HEAP_PAGE, spot.offset() % HEAP_PAGE);
+        let unit = inside / HeapSpot::UNIT;
+        let word = &self.blocks[spot.place()].out[page][unit / MARK_BITS];
+        (word, 1 << (unit % MARK_BITS))
+    }
+
+    /// Which block lies at a place of the heap's table from now on.
+    fn set_block(&self, place: usize, block: HeapBlock) {
+        let marks = &self.blocks[place];
+        marks.base.store(block.base, Ordering::Relaxed);
+        for (page, known) in marks.pages.iter().enumerate() {
+            let is_there = block.pages >> page & 1 != 0;
+            let address = if is_there {
+                block.base + page * HEAP_PAGE
+            } else {
+                0
+            };
+            known.store(address, Ordering::Relaxed);
+        }
+    }
+
+    /// What is known of a page at this address with objects of this class.
+    const fn page_of(address: usize, class: usize) -> usize {
+        address - address % HEAP_PAGE + class + 1
+    }
+
+    /// Objects of this class lie in the page of `spot`.
+    fn set_class(&self, spot: HeapSpot, class: usize) {
+        let block = &self.blocks[spot.place()];
+        let address = block.base.load(Ordering::Relaxed) + spot.offset();
+        block.pages[spot.offset() / HEAP_PAGE]
+            .store(Self::page_of(address, class), Ordering::Relaxed);
+    }
+
+    /// Somebody gets the object. The result is its address.
+    pub fn lend(&self, spot: HeapSpot) -> usize {
+        let (word, bit) = self.mark(spot);
+        word.fetch_or(bit, Ordering::Relaxed);
+        self.blocks[spot.place()].base.load(Ordering::Relaxed) + spot.offset()
+    }
+
+    /// Whoever has the object at `address` gives it back. `None` if nobody has one there, or one of
+    /// another class. Of two callers with the same object only the first gets it, unless somebody
+    /// has it anew by then.
+    ///
+    /// `between` runs between the two looks at a block and gets its place in the table. The first
+    /// look only says at which page to look. If the block changes there, the second one does not
+    /// fit.
+    pub fn take_back(
+        &self,
+        address: usize,
+        class: usize,
+        mut between: impl FnMut(usize),
+    ) -> Option<HeapSpot> {
+        let wanted = Self::page_of(address, class);
+        let (place, offset) = self.blocks.iter().enumerate().find_map(|(place, block)| {
+            let offset = address.checked_sub(block.base.load(Ordering::Relaxed))?;
+            between(place);
+            let known = block.pages.get(offset / HEAP_PAGE)?;
+            (known.load(Ordering::Relaxed) == wanted).then_some((place, offset))
+        })?;
+        if !offset.is_multiple_of(HeapSpot::UNIT) {
+            return None;
+        }
+        let spot = HeapSpot::new(place, offset);
+        let (word, bit) = self.mark(spot);
+        (word.fetch_and(!bit, Ordering::Relaxed) & bit != 0).then_some(spot)
+    }
+
+    /// How many small objects somebody has.
+    pub fn count(&self) -> usize {
+        let words = (self.blocks.iter()).flat_map(|block| block.out.as_flattened());
+        words
+            .map(|word| word.load(Ordering::Relaxed).count_ones() as usize)
+            .sum()
+    }
+}
+
+impl Default for HeapMarks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// How many objects of a class one cache has room for: 16, but no more than 8 KiB of them.
+pub const fn cache_room(class: usize) -> usize {
+    let room = 2 * HEAP_PAGE / SLAB_CLASSES[class];
+    if room < 16 { room } else { 16 }
+}
+
+/// Where the stack of each class begins in a cache, and where the last one ends.
+const STACKS: [usize; SLAB_CLASS_COUNT + 1] = {
+    let mut starts = [0; SLAB_CLASS_COUNT + 1];
+    let mut class = 0;
+    while class < SLAB_CLASS_COUNT {
+        starts[class + 1] = starts[class] + cache_room(class);
+        class += 1;
+    }
+    starts
+};
+
+/// The free small objects that one processor keeps in front of the kernel's heap (`fos-gmu0o.20`).
+/// It has a lock of its own, beneath which no other is taken.
+pub struct HeapCache {
+    /// Only an open one takes something in, and only [`KernelHeap`] opens one.
+    open: bool,
+    lens: [u8; SLAB_CLASS_COUNT],
+    /// A stack for each class. The one that came in last leaves first.
+    spots: [HeapSpot; STACKS[SLAB_CLASS_COUNT]],
+}
+
+impl HeapCache {
+    pub const fn closed() -> Self {
+        Self {
+            open: false,
+            lens: [0; SLAB_CLASS_COUNT],
+            spots: [HeapSpot(0); STACKS[SLAB_CLASS_COUNT]],
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// How many objects of this class it has.
+    pub fn count(&self, class: usize) -> usize {
+        self.lens[class].into()
+    }
+
+    pub fn pop(&mut self, class: usize) -> Option<HeapSpot> {
+        let last = self.count(class).checked_sub(1)?;
+        self.lens[class] = last as u8;
+        Some(self.spots[STACKS[class] + last])
+    }
+
+    /// False, and nothing has changed, if it is closed or has no room.
+    pub fn push(&mut self, class: usize, spot: HeapSpot) -> bool {
+        let count = self.count(class);
+        let fits = self.open && count < cache_room(class);
+        if fits {
+            self.spots[STACKS[class] + count] = spot;
+            self.lens[class] += 1;
+        }
+        fits
+    }
+
+    /// The older half of a full stack leaves, or less if `take` says that it was the last one.
+    fn pop_older(&mut self, class: usize, mut take: impl FnMut(HeapSpot) -> bool) {
+        let count = self.count(class);
+        let stack = &mut self.spots[STACKS[class]..][..count];
+        let half = cache_room(class).div_ceil(2).min(count);
+        let last = stack[..half].iter().position(|&spot| take(spot));
+        let gone = last.map_or(half, |last| last + 1);
+        stack.copy_within(gone.., 0);
+        self.lens[class] = (count - gone) as u8;
+    }
 }
 
 /// The pages of one block. Slabs and whole runs both come from here.
@@ -1121,6 +1385,22 @@ impl HeapPart {
         (page < HEAP_BLOCK_PAGES && self.pages.block.pages >> page & 1 != 0).then_some(page)
     }
 
+    /// How far into the block an object lies.
+    fn offset(&self, object: SlabHandle) -> Result<usize, MmError> {
+        let slab = (self.slabs.slabs().get(usize::from(object.slab_idx)))
+            .and_then(Option::as_ref)
+            .ok_or(MmError::InvalidHandle)?;
+        let slot = usize::from(object.slot_idx) * SLAB_CLASSES[usize::from(object.class_idx)];
+        Ok(slab.backing.index * HEAP_PAGE + slot)
+    }
+
+    /// One more object of this class out of a slab that is there already, as an offset.
+    fn spare(&mut self, class: usize) -> Option<usize> {
+        let object = self.slabs.reuse(0, class, SLAB_CLASSES[class]).ok()??;
+        self.offset(object).ok()
+    }
+
+    /// The result is how far into the block it lies.
     fn allocate(
         &mut self,
         layout: core::alloc::Layout,
@@ -1138,7 +1418,7 @@ impl HeapPart {
                 }
             };
             self.whole[first] = run as u8;
-            return Ok(self.pages.address(first));
+            return Ok(first * HEAP_PAGE);
         }
         // Keep a matching cached slot even under pressure. Reclaiming its
         // backing could require a refill after the last funded refill.
@@ -1148,32 +1428,25 @@ impl HeapPart {
         {
             self.slabs.drain_magazines(&mut self.pages)?;
         }
-        let handle = self.slabs.alloc(0, size, &mut self.pages, budget)?;
-        let slab = self.slabs.slabs()[handle.slab_idx as usize]
-            .as_ref()
-            .ok_or(MmError::InvalidHandle)?;
-        let slot = handle.slot_idx as usize * SLAB_CLASSES[handle.class_idx as usize];
-        Ok(slab.backing.phys_addr as usize + slot)
+        let object = self.slabs.alloc(0, size, &mut self.pages, budget)?;
+        self.offset(object)
     }
 
-    fn release(&mut self, address: usize, layout: core::alloc::Layout) -> Result<(), MmError> {
+    /// `run` whole pages come back.
+    fn release_run(&mut self, address: usize, run: usize) -> Result<(), MmError> {
         let page = self.page_at(address).ok_or(MmError::InvalidHandle)?;
-        if layout.size() == 0 {
+        if self.pages.address(page) != address || usize::from(self.whole[page]) != run {
             return Err(MmError::InvalidHandle);
         }
-        let inside = (address - self.pages.block.base) % HEAP_PAGE;
-        let size = layout.size().max(layout.align());
-        if size > SLAB_CLASSES[SLAB_CLASS_COUNT - 1] {
-            let run = layout.size().div_ceil(HEAP_PAGE);
-            if inside != 0 || usize::from(self.whole[page]) != run {
-                return Err(MmError::InvalidHandle);
-            }
-            let mask = HeapPages::mask(run).ok_or(MmError::InvalidHandle)?;
-            self.whole[page] = 0;
-            self.pages.busy &= !(mask << page);
-            return Ok(());
-        }
-        let class = KernelSlabHeap::<1>::size_class_for(size)?;
+        let mask = HeapPages::mask(run).ok_or(MmError::InvalidHandle)?;
+        self.whole[page] = 0;
+        self.pages.busy &= !(mask << page);
+        Ok(())
+    }
+
+    /// An object of this class comes back.
+    fn release_object(&mut self, class: usize, offset: usize) -> Result<(), MmError> {
+        let (page, inside) = (offset / HEAP_PAGE, offset % HEAP_PAGE);
         let stride = SLAB_CLASSES[class];
         if !inside.is_multiple_of(stride) {
             return Err(MmError::InvalidHandle);
@@ -1193,7 +1466,7 @@ impl HeapPart {
             slab_idx: index as u16,
             slot_idx: (inside / stride) as u16,
             generation: slab.generation,
-            byte_len: size as u16,
+            byte_len: stride as u16,
         };
         self.slabs.free(0, handle, &mut self.pages)
     }
@@ -1216,29 +1489,44 @@ impl HeapPart {
 /// The kernel's heap: up to [`HEAP_BLOCKS`] blocks of pages (`fos-7pojb`, `docs/spec/memory.md`).
 ///
 /// It keeps the books and never touches the memory that it gives out. [`HeapHome`] adds what
-/// lies around it: the lock, the pool and the memory.
+/// lies around it: the lock, the marks, the caches, the pool and the memory. The marks and the
+/// caches that it gets with a call are always those of its own home.
 pub struct KernelHeap {
     parts: [HeapPart; HEAP_BLOCKS],
     budget: HeapBudget,
     /// The smallest [`Self::room`] so far.
     least: usize,
-    /// It gives nothing any more: it has ended, or its books are wrong.
-    closed: bool,
+    /// Only caches with a lower number have ever been open.
+    caches_used: usize,
+    /// All caches are closed and empty.
+    caches_closed: bool,
+    /// How many callers want all caches closed. None opens before the last of them is done.
+    gathers: usize,
 }
 
 impl KernelHeap {
+    /// With so many free pages a cache may open, even if more caches than that have been open.
+    const ENOUGH: usize = HEAP_BLOCK_PAGES / 2;
+
     pub const fn disabled() -> Self {
         Self {
             parts: [const { HeapPart::empty() }; HEAP_BLOCKS],
             budget: HeapBudget::unlimited(),
             least: HEAP_BLOCKS * HEAP_BLOCK_PAGES,
-            closed: false,
+            caches_used: 0,
+            caches_closed: true,
+            gathers: 0,
         }
     }
 
     /// Begin with the block at `base`, all pages of which belong to the heap until the end.
-    pub fn start(&mut self, base: usize, budget: HeapBudget) -> Result<(), &'static str> {
-        if self.parts[0].has_block() || self.closed {
+    pub fn start(
+        &mut self,
+        marks: &HeapMarks,
+        base: usize,
+        budget: HeapBudget,
+    ) -> Result<(), &'static str> {
+        if self.parts[0].has_block() || marks.is_closed() {
             return Err("reason=heap_reentry");
         }
         let block = HeapBlock {
@@ -1248,9 +1536,14 @@ impl KernelHeap {
         if !self.is_new(block) {
             return Err("reason=heap_range");
         }
-        self.parts[0].pages.block = block;
+        self.set_block(marks, 0, block);
         self.budget = budget;
         Ok(())
+    }
+
+    fn set_block(&mut self, marks: &HeapMarks, place: usize, block: HeapBlock) {
+        self.parts[place].pages.block = block;
+        marks.set_block(place, block);
     }
 
     /// Whether these are pages, and none of them is in the table already.
@@ -1264,25 +1557,44 @@ impl KernelHeap {
     }
 
     /// Serve a request from the blocks that are there.
-    pub fn allocate(&mut self, layout: core::alloc::Layout) -> Result<usize, HeapRefusal> {
+    pub fn allocate(
+        &mut self,
+        marks: &HeapMarks,
+        layout: core::alloc::Layout,
+    ) -> Result<usize, HeapRefusal> {
+        self.serve(marks, layout).map(|(address, _)| address)
+    }
+
+    /// As [`Self::allocate`]. The second result is the place of the block.
+    fn serve(
+        &mut self,
+        marks: &HeapMarks,
+        layout: core::alloc::Layout,
+    ) -> Result<(usize, usize), HeapRefusal> {
         let run = layout.size().div_ceil(HEAP_PAGE);
-        if self.closed
+        if marks.is_closed()
             || !self.parts[0].has_block()
             || !(1..=HEAP_BLOCK_PAGES).contains(&run)
             || layout.align() > HEAP_PAGE
         {
             return Err(HeapRefusal::Denied);
         }
-        let mut refusal = HeapRefusal::Denied;
-        for part in &mut self.parts {
+        let mut refusal = HeapRefusal::Crowded;
+        for (place, part) in self.parts.iter_mut().enumerate() {
             if !part.has_block() {
                 refusal = HeapRefusal::Full { run };
                 continue;
             }
             match part.allocate(layout, &mut self.budget) {
-                Ok(address) => {
+                Ok(offset) => {
+                    let address = part.pages.block.base + offset;
+                    if let Some(class) = small_class(layout) {
+                        let spot = HeapSpot::new(place, offset);
+                        marks.set_class(spot, class);
+                        marks.lend(spot);
+                    }
                     self.least = self.least.min(self.room());
-                    return Ok(address);
+                    return Ok((address, place));
                 }
                 Err(MmError::OutOfMemory | MmError::SlabTableFull) => {}
                 Err(_) => return Err(HeapRefusal::Denied),
@@ -1291,14 +1603,60 @@ impl KernelHeap {
         Err(refusal)
     }
 
+    /// Serve a request for a small object that cache number `at` could not serve. The caller has
+    /// the lock of that cache too. If it is open, or may open, some further objects of the class
+    /// move into it. They come from the same block and need no new slab.
+    pub fn allocate_and_fill(
+        &mut self,
+        marks: &HeapMarks,
+        layout: core::alloc::Layout,
+        class: usize,
+        (at, cache): (usize, &mut HeapCache),
+    ) -> Result<usize, HeapRefusal> {
+        // Another caller may have filled it since this one looked.
+        if !marks.is_closed()
+            && let Some(spot) = cache.pop(class)
+        {
+            return Ok(marks.lend(spot));
+        }
+        let (address, place) = self.serve(marks, layout)?;
+        if self.opens(marks, at, cache) {
+            while cache.count(class) < cache_room(class) / 2
+                && let Some(offset) = self.parts[place].spare(class)
+            {
+                let spot = HeapSpot::new(place, offset);
+                marks.set_class(spot, class);
+                cache.push(class, spot);
+            }
+        }
+        Ok(address)
+    }
+
+    /// Whether cache number `at` is open, or opens now. A closed one stays so while somebody wants
+    /// all of them closed. After that the heap needs a free page for each number up to the highest
+    /// that has ever been open, or up to `at`. Otherwise a heap that runs short would empty them
+    /// again and again.
+    fn opens(&mut self, marks: &HeapMarks, at: usize, cache: &mut HeapCache) -> bool {
+        if !cache.open && self.gathers == 0 && !marks.is_closed() {
+            let used = self.caches_used.max(at + 1);
+            if self.free_pages() >= used.min(Self::ENOUGH) {
+                cache.open = true;
+                self.caches_used = used;
+                self.caches_closed = false;
+            }
+        }
+        cache.open
+    }
+
     /// As [`Self::allocate`]. If the blocks that are there are still too full, `block` joins them
     /// first. The second result is `block` if it did not.
     pub fn allocate_with(
         &mut self,
+        marks: &HeapMarks,
         block: HeapBlock,
         layout: core::alloc::Layout,
     ) -> (Result<usize, HeapRefusal>, Option<HeapBlock>) {
-        let served = self.allocate(layout);
+        let served = self.allocate(marks, layout);
         let Err(HeapRefusal::Full { .. }) = served else {
             return (served, Some(block));
         };
@@ -1307,46 +1665,151 @@ impl KernelHeap {
         };
         if !self.is_new(block) {
             // Somebody else has pages of the heap. Nothing here can be trusted any more.
-            self.closed = true;
+            marks.close();
             return (Err(HeapRefusal::Denied), None);
         }
-        self.parts[place].pages.block = block;
-        let served = self.allocate(layout);
-        let left = served.is_err().then(|| self.leave(place)).flatten();
+        self.set_block(marks, place, block);
+        let served = self.allocate(marks, layout);
+        let left = served.is_err().then(|| self.leave(marks, place)).flatten();
         (served, left)
     }
 
     /// Take back what [`Self::allocate`] has given for this layout. A block that the heap can do
     /// without after that is the result. It belongs to the pool, once it is zeroed.
-    pub fn release(&mut self, address: usize, layout: core::alloc::Layout) -> Option<HeapBlock> {
+    pub fn release(
+        &mut self,
+        marks: &HeapMarks,
+        address: usize,
+        layout: core::alloc::Layout,
+    ) -> Option<HeapBlock> {
+        if let Some(class) = small_class(layout) {
+            let Some(spot) = marks.take_back(address, class, |_| ()) else {
+                marks.close();
+                return None;
+            };
+            return self.take_object(marks, class, spot);
+        }
+        let run = layout.size().div_ceil(HEAP_PAGE);
         let place = (self.parts.iter()).position(|part| part.page_at(address).is_some());
-        let Some(place) = place.filter(|&at| self.parts[at].release(address, layout).is_ok())
+        let Some(place) = place.filter(|&at| self.parts[at].release_run(address, run).is_ok())
         else {
-            self.closed = true;
+            marks.close();
             return None;
         };
-        if place == 0 || !self.parts[place].is_idle() {
-            return None;
-        }
-        // One empty block stays. Otherwise a caller at the border would move one at every call.
-        let other = (1..HEAP_BLOCKS).find(|&at| at != place && self.parts[at].is_idle())?;
-        self.leave(place.max(other))
+        self.is_empty(place)
+            .then(|| self.leave_empty(marks, 1))
+            .flatten()
     }
 
-    /// The block after the first in which nothing lives, if there is one. There is never a second.
-    pub fn leave_empty(&mut self) -> Option<HeapBlock> {
-        let place = (1..HEAP_BLOCKS).find(|&at| self.parts[at].is_idle())?;
-        self.leave(place)
+    /// Take an object back that nobody has any more. The result is as for [`Self::release`].
+    pub fn take_object(
+        &mut self,
+        marks: &HeapMarks,
+        class: usize,
+        spot: HeapSpot,
+    ) -> Option<HeapBlock> {
+        self.put_back(marks, class, spot);
+        self.is_empty(spot.place())
+            .then(|| self.leave_empty(marks, 1))
+            .flatten()
+    }
+
+    fn put_back(&mut self, marks: &HeapMarks, class: usize, spot: HeapSpot) {
+        let part = &mut self.parts[spot.place()];
+        if part.release_object(class, spot.offset()).is_err() {
+            marks.close();
+        }
+    }
+
+    /// As [`Self::take_object`], for an object that cache number `at` did not take. The caller has
+    /// the lock of that cache too. The older half of a full stack goes back into the slabs, and the
+    /// object into the cache.
+    pub fn take_and_make_room(
+        &mut self,
+        marks: &HeapMarks,
+        class: usize,
+        spot: HeapSpot,
+        (at, cache): (usize, &mut HeapCache),
+    ) -> Option<HeapBlock> {
+        if !self.opens(marks, at, cache) {
+            return self.take_object(marks, class, spot);
+        }
+        let mut left = None;
+        if cache.count(class) == cache_room(class) {
+            // The caller can only zero one block. So this ends once one has left.
+            cache.pop_older(class, |older| {
+                left = self.take_object(marks, class, older);
+                left.is_some()
+            });
+        }
+        cache.push(class, spot);
+        left
+    }
+
+    /// Whether nothing lives in this block, and it is not the first one.
+    fn is_empty(&self, place: usize) -> bool {
+        place != 0 && self.parts[place].is_idle()
+    }
+
+    /// A block that [`Self::is_empty`], if there are more than `most` of them. The one that is last
+    /// in the table goes. One of them stays after a release. Otherwise a caller at the border would
+    /// move a block at every call.
+    pub fn leave_empty(&mut self, marks: &HeapMarks, most: usize) -> Option<HeapBlock> {
+        let mut empty = (0..HEAP_BLOCKS).rev().filter(|&at| self.is_empty(at));
+        let last = empty.next()?;
+        if empty.count() < most {
+            return None;
+        }
+        self.leave(marks, last)
     }
 
     /// A heap with wrong books keeps its pages.
-    fn leave(&mut self, place: usize) -> Option<HeapBlock> {
-        if self.closed {
+    fn leave(&mut self, marks: &HeapMarks, place: usize) -> Option<HeapBlock> {
+        if marks.is_closed() {
             return None;
         }
         let block = self.parts[place].leave().ok();
-        self.closed = block.is_none();
+        if block.is_some() {
+            marks.set_block(place, HeapBlock { base: 0, pages: 0 });
+        } else {
+            marks.close();
+        }
         block
+    }
+
+    /// The caller wants all caches closed and empty, until it says [`Self::gathered`]. It has to
+    /// call [`Self::empty_cache`] for each number below the result until that says false, and then
+    /// [`Self::all_empty`].
+    pub fn gather(&mut self) -> usize {
+        self.gathers += 1;
+        if self.caches_closed {
+            0
+        } else {
+            self.caches_used
+        }
+    }
+
+    /// Close a cache, the lock of which the caller has too, and take one of its stacks back. False
+    /// if it was empty. Blocks that are empty after that stay for now.
+    pub fn empty_cache(&mut self, marks: &HeapMarks, cache: &mut HeapCache) -> bool {
+        cache.open = false;
+        let Some(class) = (0..SLAB_CLASS_COUNT).find(|&class| cache.count(class) != 0) else {
+            return false;
+        };
+        while let Some(spot) = cache.pop(class) {
+            self.put_back(marks, class, spot);
+        }
+        true
+    }
+
+    /// See [`Self::gather`]. No cache has opened since.
+    pub fn all_empty(&mut self) {
+        self.caches_closed = true;
+    }
+
+    /// See [`Self::gather`].
+    pub fn gathered(&mut self) {
+        self.gathers -= 1;
     }
 
     pub fn blocks(&self) -> impl Iterator<Item = HeapBlock> {
@@ -1377,23 +1840,33 @@ impl KernelHeap {
 
     /// Nothing is given any more, whatever the result is. It says whether the first block has
     /// served small objects. Memory that somebody still has is an error, and so is a second block.
-    pub fn finish(&mut self) -> Result<bool, &'static str> {
+    pub fn finish(&mut self, marks: &HeapMarks) -> Result<bool, &'static str> {
         let probe = &self.parts[0].slabs.probe;
         let used = probe.total_allocs() > 0 && probe.total_refills() > 0;
         let alone = !self.parts.iter().skip(1).any(HeapPart::has_block);
-        let done = alone && self.leave(0).is_some();
-        self.closed = true;
+        let done = alone && self.leave(marks, 0).is_some();
+        marks.close();
         done.then_some(used).ok_or("reason=heap_leak")
     }
 }
 
-/// What lies around the kernel's heap, and the steps that involve it (`fos-7pojb`).
+/// What lies around the kernel's heap, and the steps that involve it (`fos-7pojb`,
+/// `fos-gmu0o.20`).
 ///
-/// No step holds the heap's lock while it asks the pool. So both locks stay leaves, and memory
-/// can be allocated beneath any other lock.
+/// No step holds the heap's lock while it asks the pool, and beneath it only the lock of one cache
+/// is taken. So memory can be allocated beneath any other lock.
 pub trait HeapHome {
-    /// Run `op` while nobody else is at the heap. `op` takes no other lock.
+    /// Run `op` while nobody else is at the heap. `op` takes at most the lock of one cache.
     fn with<T>(&self, op: impl FnOnce(&mut KernelHeap) -> T) -> T;
+
+    fn marks(&self) -> &HeapMarks;
+
+    /// Run `op` with the number and the cache of the processor on which the caller is, while nobody
+    /// else is at that cache. `None` if the processor has no cache. `op` takes no lock.
+    fn with_own<T>(&self, op: impl FnOnce(usize, &mut HeapCache) -> T) -> Option<T>;
+
+    /// The same with the cache of any processor. The caller has the heap's lock.
+    fn with_cache<T>(&self, at: usize, op: impl FnOnce(&mut HeapCache) -> T) -> Option<T>;
 
     /// Take a block with `run` free pages in a row out of the pool.
     fn take_block(&self, run: usize) -> Option<HeapBlock>;
@@ -1405,15 +1878,86 @@ pub trait HeapHome {
     /// may use them again.
     fn zero(&self, block: HeapBlock) -> bool;
 
+    /// A release has looked at the block at this place of the table and is about to look again
+    /// ([`HeapMarks::take_back`]). The simulator lets others go on there.
+    fn between_looks(&self, _place: usize) {}
+
     fn allocate(&self, layout: core::alloc::Layout) -> Option<usize> {
-        let served = match self.with(|heap| heap.allocate(layout)) {
-            Err(HeapRefusal::Full { run }) => self.allocate_further(run, layout),
-            served => served,
-        };
+        let (class, marks) = (small_class(layout), self.marks());
+        // The own cache alone.
+        let cached = class
+            .filter(|_| !marks.is_closed())
+            .and_then(|class| self.with_own(|_, cache| cache.pop(class)).flatten());
+        if let Some(spot) = cached {
+            return Some(marks.lend(spot));
+        }
+        // The heap, once.
+        let mut served = self.with(|heap| {
+            let filled = class.and_then(|class| {
+                self.with_own(|at, cache| heap.allocate_and_fill(marks, layout, class, (at, cache)))
+            });
+            filled.unwrap_or_else(|| heap.allocate(marks, layout))
+        });
+        // The pool, and at last the caches of all processors.
+        if let Err(HeapRefusal::Full { run }) = served {
+            served = self.allocate_further(run, layout);
+        }
+        if let Err(HeapRefusal::Full { .. } | HeapRefusal::Crowded) = served {
+            served = self.with_empty_caches(|| self.allocate_last(layout));
+        }
         if served.is_err() {
             self.with(KernelHeap::refused);
         }
         served.ok()
+    }
+
+    /// As [`Self::allocate`], after everything was too full, and while all caches are empty.
+    fn allocate_last(&self, layout: core::alloc::Layout) -> Result<usize, HeapRefusal> {
+        let look = || self.with(|heap| heap.allocate(self.marks(), layout));
+        let served = look();
+        if served.is_ok() {
+            // Several blocks can be empty now. One less is enough work for this caller.
+            if let Some(block) = self.with(|heap| heap.leave_empty(self.marks(), 1)) {
+                self.give_back(block);
+            }
+            return served;
+        }
+        // Together with pages that are free in the pool an empty block can be enough. And others
+        // can have given something back since this caller has asked there.
+        self.give_empty();
+        match look() {
+            Err(HeapRefusal::Full { run }) => self.allocate_further(run, layout),
+            served => served,
+        }
+    }
+
+    /// Everything that lies in a cache goes back into the heap. No cache opens before `op` is done.
+    fn with_empty_caches<T>(&self, op: impl FnOnce() -> T) -> T {
+        let caches = self.with(KernelHeap::gather);
+        let marks = self.marks();
+        for at in 0..caches {
+            // Only one stack beneath the heap's lock, because a cache can have many objects.
+            while self.with(|heap| {
+                let took = self.with_cache(at, |cache| heap.empty_cache(marks, cache));
+                took == Some(true)
+            }) {}
+        }
+        self.with(KernelHeap::all_empty);
+        let done = op();
+        self.with(KernelHeap::gathered);
+        done
+    }
+
+    /// Give all blocks in which nothing lives back to the pool, one after the other. The first one
+    /// always stays.
+    fn give_empty(&self) {
+        // Others can empty further ones meanwhile, but this need not go on for ever.
+        for _ in 1..HEAP_BLOCKS {
+            let Some(block) = self.with(|heap| heap.leave_empty(self.marks(), 0)) else {
+                break;
+            };
+            self.give_back(block);
+        }
     }
 
     /// As [`Self::allocate`], after the blocks of the heap were too full.
@@ -1425,9 +1969,9 @@ pub trait HeapHome {
         let block = self.take_block(run).filter(|&block| self.zero(block));
         let Some(block) = block else {
             // Another processor may have brought one or released something meanwhile.
-            return self.with(|heap| heap.allocate(layout));
+            return self.with(|heap| heap.allocate(self.marks(), layout));
         };
-        let (served, left) = self.with(|heap| heap.allocate_with(block, layout));
+        let (served, left) = self.with(|heap| heap.allocate_with(self.marks(), block, layout));
         if let Some(left) = left {
             self.give_block(left);
         }
@@ -1435,9 +1979,40 @@ pub trait HeapHome {
     }
 
     fn release(&self, address: usize, layout: core::alloc::Layout) {
-        if let Some(block) = self.with(|heap| heap.release(address, layout)) {
+        let marks = self.marks();
+        let left = match small_class(layout) {
+            Some(class) => match marks.take_back(address, class, |place| self.between_looks(place))
+            {
+                Some(spot) => self.release_object(class, spot),
+                None => {
+                    marks.close();
+                    None
+                }
+            },
+            None => self.with(|heap| heap.release(marks, address, layout)),
+        };
+        if let Some(block) = left {
             self.give_back(block);
         }
+    }
+
+    /// An object that nobody has any more goes into the own cache, or else into the heap. The
+    /// result is as for [`KernelHeap::release`].
+    fn release_object(&self, class: usize, spot: HeapSpot) -> Option<HeapBlock> {
+        if self.with_own(|_, cache| cache.push(class, spot)) == Some(true) {
+            return None;
+        }
+        let marks = self.marks();
+        self.with(|heap| {
+            let left = self.with_own(|at, cache| {
+                // Somebody may have made room since this caller looked.
+                if cache.push(class, spot) {
+                    return None;
+                }
+                heap.take_and_make_room(marks, class, spot, (at, cache))
+            });
+            left.unwrap_or_else(|| heap.take_object(marks, class, spot))
+        })
     }
 
     fn give_back(&self, block: HeapBlock) {
@@ -1446,17 +2021,17 @@ pub trait HeapHome {
         }
     }
 
-    /// Give the empty block back that the heap keeps, if there is one after the first.
+    /// Give all blocks back in which nothing lives, except for the first one.
     fn trim(&self) {
-        if let Some(block) = self.with(KernelHeap::leave_empty) {
-            self.give_back(block);
-        }
+        self.with_empty_caches(|| self.give_empty());
     }
 
     /// See [`KernelHeap::finish`].
     fn finish(&self) -> Result<bool, &'static str> {
-        self.trim();
-        self.with(KernelHeap::finish)
+        self.with_empty_caches(|| {
+            self.give_empty();
+            self.with(|heap| heap.finish(self.marks()))
+        })
     }
 }
 
