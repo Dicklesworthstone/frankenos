@@ -41,6 +41,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -487,8 +488,24 @@ def verify_receipt_file(
     return "pass", f"verified RCH receipt worker={worker} job_id={job_id} rc={rc}", ""
 
 
-def run_rch_nucleus_command(shell_cmd: str, timeout_s: int = 900) -> tuple[int | None, str, str, str]:
-    """Run a Cargo test command remotely via single-slot RCH `--job` (never local cargo).
+def run_rch_nucleus_command(chain: str, timeout_s: int = 3600) -> tuple[int | None, str, str, str]:
+    """Run the Cargo commands of `chain` (`a && b`) one after the other, each as a build of its own.
+
+    rch refuses a shell around several of them (RCH-E301). As in a shell, the first one that does not return 0 is the last.
+    `timeout_s` is for each command and includes its time in the queue."""
+    rc, outputs, workers, job_ids = None, [], [], []
+    for command in chain.split(" && "):
+        rc, output, worker, job_id = _run_rch_cargo(command, timeout_s)
+        outputs.append(output)
+        workers.append(worker)
+        job_ids.append(job_id)
+        if rc != 0:
+            break
+    return rc, "\n".join(outputs), ",".join(workers), ",".join(job_ids)
+
+
+def _run_rch_cargo(command: str, timeout_s: int) -> tuple[int | None, str, str, str]:
+    """Run a Cargo test command remotely in a single build slot (never local cargo).
 
     Without rch's word that the command ended there is no exit status (fos-p0qo6)."""
     scripts_dir = str(Path(__file__).resolve().parent)
@@ -500,7 +517,7 @@ def run_rch_nucleus_command(shell_cmd: str, timeout_s: int = 900) -> tuple[int |
     env["RCH_REQUIRE_REMOTE"] = "1"
     env["RCH_BUILD_SLOTS"] = "1"
     try:
-        log, rc, ended = gate.run_rch(["rch", "exec", "--require-remote", "--job", "--", "sh", "-c", shell_cmd],
+        log, rc, ended = gate.run_rch(["rch", "exec", "--require-remote", "--", *command.split()],
                                       timeout_s, env, ROOT)
     except subprocess.TimeoutExpired:
         # The limit includes the time in the queue, so a busy fleet ends here.
@@ -1103,6 +1120,29 @@ class SelfTests(unittest.TestCase):
                     p, "deadbeef", expect_rc=0, required_substrings=("ok",)
                 )
                 self.assertEqual(st_j, "fail", f"raw={raw!r}")
+
+    def test_each_cargo_command_of_a_chain_is_a_build_of_its_own(self) -> None:
+        rows = (
+            # What each build returns, and what the chain returns after so many of them.
+            ((0, 0), 0, 2),
+            ((0, 101), 101, 2),
+            ((101, 0), 101, 1),
+            ((0, None), None, 2),
+            ((None, 0), None, 1),
+        )
+        for answers, want_rc, want_builds in rows:
+            asked: list[str] = []
+
+            def build(command: str, _timeout: int) -> tuple[int | None, str, str, str]:
+                asked.append(command)
+                n = len(asked)
+                return answers[n - 1], f"out{n}", f"w{n}", f"j-{n}"
+
+            with self.subTest(answers=answers), mock.patch(f"{__name__}._run_rch_cargo", side_effect=build):
+                got = run_rch_nucleus_command("cargo test --test a && cargo test --test b")
+                self.assertEqual(asked, ["cargo test --test a", "cargo test --test b"][:want_builds])
+                self.assertEqual(got, (want_rc, "\n".join(["out1", "out2"][:want_builds]),
+                                       ",".join(["w1", "w2"][:want_builds]), ",".join(["j-1", "j-2"][:want_builds])))
 
     def test_lint_token_matcher_rejects_prefix_collisions_and_wrong_stream(self) -> None:
         self.assertTrue(
