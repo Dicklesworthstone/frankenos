@@ -322,6 +322,10 @@ pub struct FaultHooks {
     /// Test-only hook: override the session liveness clock without moving `lease_clock_ms`.
     #[cfg(test)]
     pub session_clock_ms: Option<u64>,
+    /// Test-only hook: the next rebuild waits here twice, with its new view before the file
+    /// changes and once that is saved (`fos-j446s`).
+    #[cfg(test)]
+    rebuild_gates: [Option<Arc<turn::Gate>>; 2],
 }
 
 /// Live supervised OS service process tracked by `HostedState` (`RTM.07` hosted slice,
@@ -789,6 +793,10 @@ impl HostedState {
             .flatten();
         let dry_run = args.get("dry_run") == Some(&JsonValue::Bool(true));
         if !dry_run {
+            #[cfg(test)]
+            if let Some(gate) = self.faults.rebuild_gates[0].take() {
+                gate.pause();
+            }
             self.atlas = rebuilt;
             if let Err(e) = self.save_view() {
                 let (code, what) = match e {
@@ -804,6 +812,10 @@ impl HostedState {
                     ),
                     JsonValue::obj(vec![("applied_seq", JsonValue::from(reported_seq))]),
                 ));
+            }
+            #[cfg(test)]
+            if let Some(gate) = self.faults.rebuild_gates[1].take() {
+                gate.pause();
             }
         }
         let mut report = vec![
@@ -28501,8 +28513,8 @@ while True:
     }
 
     /// One request at a socket, as a client sends it: `who` holds the principal and its
-    /// secrets. Nobody can say which process this is. A request whose work goes on outside
-    /// of the turn has no reply yet.
+    /// secrets. At the socket for people a person asks. At the other one nobody can say which
+    /// process this is. A request whose work goes on outside of the turn has no reply yet.
     fn at_socket(
         plane: &mut Plane,
         operator: bool,
@@ -28519,9 +28531,15 @@ while True:
             ("method", text(method)),
             ("args", JsonValue::obj(args)),
         ]);
-        let nobody = crate::session::Peer::default();
+        let peer = crate::session::Peer {
+            pid: operator.then_some(7),
+            uid: None,
+        };
+        plane.state.ready = peer.pid.map(turn::Ready::of_a_person);
         let request = JsonValue::obj(request);
-        match plane.state.answer("fos", &request, operator, nobody) {
+        let outcome = plane.state.answer("fos", &request, operator, peer);
+        plane.state.ready = None;
+        match outcome {
             DispatchOutcome::Reply(reply) => reply,
             DispatchOutcome::Later(_) => JsonValue::Null,
             DispatchOutcome::DropConnection => panic!("no reply to {method}"),
@@ -28576,7 +28594,7 @@ while True:
                     method != Method::ApprovalVote
                 };
                 let flag = |name| vec![(name, JsonValue::Bool(true))];
-                for (nth, args) in [vec![], flag("dry_run"), flag("reset")]
+                for (nth, args) in [vec![], flag("dry_run"), flag("reset_view")]
                     .into_iter()
                     .enumerate()
                 {
@@ -28591,6 +28609,12 @@ while True:
                     } else {
                         assert_eq!(only_reads(&reply), !contract.for_readers(), "{shown}");
                         refused[usize::from(operator)] += usize::from(only_reads(&reply));
+                        // Once a query took the last one and emptied the saved view.
+                        let is_unknown = nth == 2 && contract.for_readers();
+                        assert!(!is_unknown || code(&reply) == "INVALID_ARGUMENT", "{shown}");
+                        // A person asks there, so nothing else keeps a read from its work.
+                        let is_let_in = operator && contract.for_readers();
+                        assert!(!is_let_in || code(&reply) != "PERMISSION_DENIED", "{shown}");
                     }
                 }
             }

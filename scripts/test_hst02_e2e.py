@@ -746,7 +746,7 @@ def view_across_kills(binary, root, seed, steps):
     rng = random.Random(f"{seed}-view")
     (root / "vw").mkdir()
     plane = Plane(binary, root / "vp", root / "vw")
-    view, seen, looks, stop = plane.profile / "atlas.view", [], [0], threading.Event()
+    view, seen, looks, stop, died = plane.profile / "atlas.view", [], [0], threading.Event(), []
 
     def check(step, passed, detail=None):
         steps.append((step, bool(passed), detail))
@@ -766,12 +766,18 @@ def view_across_kills(binary, root, seed, steps):
         except (IndexError, KeyError, TypeError, ValueError):
             return None
 
+    def look():
+        data = view.read_bytes()
+        looks[0] += 1
+        if not seen or data != seen[-1]:
+            seen.append(data)
+
     def watch():
-        while not stop.is_set():
-            data = view.read_bytes()
-            looks[0] += 1
-            if not seen or data != seen[-1]:
-                seen.append(data)
+        try:
+            while not stop.is_set():
+                look()
+        except Exception as e:  # In a thread nobody else would hear of it.
+            died.append(repr(e))
 
     def rebuild(op, **fields):
         return read(plane.by_a_person(plane.frame("op", op, "atlas.rebuild", fields, "operator")))
@@ -807,40 +813,68 @@ def view_across_kills(binary, root, seed, steps):
         check("a cut ahead of the log is refused", code(ahead) == "ATLAS_CUT_AHEAD", ahead)
         check("none of them touches the file", trace() == before, (before, trace()))
 
+        def killed(pool, n, delay):
+            """A server dies so long after somebody asked for a rebuild. Says what was there then: nothing new, the new
+            view without its record, or both. Nothing if no server comes after it."""
+            was = trace()
+            other, asked = pool.submit(mail, f"r{n}"), pool.submit(rebuild, f"r{n}")
+            time.sleep(delay)
+            plane.kill()
+            lost, _ = asked.exception() is not None, other.exception()
+            is_new, left = trace() != was, view.read_bytes()  # The next server saves its own, and ends a torn line of the log.
+            if not check(f"kill {n}: starts again", plane.serve().get("ok")):
+                return None
+            records = plane.chain()[0]
+            is_recorded = any(r["op_id"] == f"r{n}" for r in records)
+            check(f"kill {n}: the file was whole", whole(left, records), repr(left[:80]))
+            check(f"kill {n}: no record without the view, no reply without the record", is_new >= is_recorded >= (not lost),
+                  (is_new, is_recorded, lost))
+            # The same request again: it runs, or it gives the receipt. After that it is a repetition.
+            again, third = rebuild(f"r{n}"), rebuild(f"r{n}")
+            check(f"kill {n}: the same request works", again.get("ok") and third.get("ok") and third["data"]["replayed"]
+                  and bool(again["data"].get("replayed")) == is_recorded, (again, third))
+            fates["without a reply"] += lost
+            return "view and record" if is_recorded else "view only" if is_new else "nothing new"
+
         # Somebody reads the file all the time, an agent writes to the log, and some of the servers die.
+        first = plane.chain()[0][-1]
         watcher = threading.Thread(target=watch)
         watcher.start()
-        fates, long = [], 0.02
+        fates, asked_for, long = Counter(), REBUILDS, 0.02
         try:
             with ThreadPoolExecutor(2) as pool:
                 for n in range(REBUILDS):
-                    kills, began = n % 4 == 3, time.monotonic()
-                    other = pool.submit(mail, f"r{n}")
-                    asked = pool.submit(rebuild, f"r{n}")
-                    if kills:
-                        time.sleep(rng.uniform(0, 1.2 * long))
-                        plane.kill()
-                    lost = asked.exception() is not None
-                    if not kills:
-                        long = time.monotonic() - began
-                        check(f"rebuild {n}", not lost and asked.result().get("ok") and asked.result()["data"]["matched_live_cut"],
-                              repr(asked.exception() or asked.result()))
-                        check(f"mail {n}", other.exception() is None and other.result() == "ok")
+                    if n % 4 == 3:
+                        fate = killed(pool, n, rng.uniform(0, 1.2 * long))
+                        if not fate:
+                            return
+                        fates[fate] += 1
                         continue
-                    other.exception()
-                    left = view.read_bytes()  # The next server saves its own, and ends a torn line of the log.
-                    if not check(f"kill {n}: starts again", plane.serve().get("ok")):
+                    began = time.monotonic()
+                    other, asked = pool.submit(mail, f"r{n}"), pool.submit(rebuild, f"r{n}")
+                    lost = asked.exception() is not None
+                    long = time.monotonic() - began
+                    check(f"rebuild {n}", not lost and asked.result().get("ok") and asked.result()["data"]["matched_live_cut"],
+                          repr(asked.exception() or asked.result()))
+                    check(f"mail {n}", other.exception() is None and other.result() == "ok")
+                # Chance decides what the kills above hit. One before the new view is in place is necessary. The first of
+                # these comes as late as it can, each other one a little earlier, and the last one at once.
+                for tenth in range(9, -1, -1):
+                    if fates["nothing new"]:
+                        break
+                    fate = killed(pool, asked_for, long * tenth / 10)
+                    if not fate:
                         return
-                    check(f"kill {n}: the file was whole", whole(left, plane.chain()[0]), repr(left[:80]))
-                    # The same request again: it runs, or it gives the receipt. After that it is a repetition.
-                    again, third = rebuild(f"r{n}"), rebuild(f"r{n}")
-                    fates.append((lost, bool((again.get("data") or {}).get("replayed"))))
-                    check(f"kill {n}: the same request works", again.get("ok") and third.get("ok")
-                          and third["data"]["replayed"] and (lost or fates[-1][1]), (again, third))
+                    fates[fate], asked_for = fates[fate] + 1, asked_for + 1
         finally:
             stop.set()
             watcher.join()
+        check("some server died before the new view was there", fates["nothing new"], dict(fates))
+        check("the reader read until the end", not died, died)
+        look()  # What is there now is among what was seen.
         records, broken = plane.chain()
+        done = [r["op_id"] for r in records if r["payload"].get("event") == "request.done" and r["payload"]["method"] == "atlas.rebuild"]
+        check("each rebuild is in the log once", Counter(done) == Counter(f"r{n}" for n in range(asked_for)), done)
         cuts = [whole(data, records) for data in seen]
         check("every reader saw a whole view", all(cuts) and not broken, [repr(data[:80]) for data, cut in zip(seen, cuts) if not cut][:3])
         check("and never an older one than before", cuts == sorted(cuts, key=lambda cut: cut or 0), cuts)
@@ -875,9 +909,11 @@ def view_across_kills(binary, root, seed, steps):
         found = [f for f in plane.request("op", "doctor", "plane.doctor")["data"]["findings"]
                  if f["check_id"] == "atlas_witness_agreement"]
         check("the doctor finds the view in order", len(found) == 1 and found[0]["status"].lower() == "passed", found)
-        steps.append(("counts", True, {"rebuilds": REBUILDS, "kills": len(fates), "without a reply": sum(lost for lost, _ in fates),
-                                       "done before the kill": sum(done for _, done in fates), "looks": looks[0],
-                                       "views seen": len(seen), "records": len(records)}))
+        heads = {f"the log {when}": {"seq": r["seq"], "record_hash": r["record_hash"]}
+                 for when, r in (("before", first), ("after", records[-1]))}
+        steps.append(("counts", True, {"rebuilds": asked_for, "of them in the log": len(done), "killed servers left": dict(fates),
+                                       "looks": looks[0], "views seen": len(seen), **heads,
+                                       "records of": dict(Counter(r["principal"] for r in records))}))
     finally:
         stop.set()
         plane.close()
@@ -2304,6 +2340,8 @@ def every_method(binary, root, seed, steps, form=Plane):
                     wrong.append((method, sorted(more), code(reply), "files changed" if after != before else ""))
                 before = after
         check("a session that only reads changes nothing", len(others) > 50 and not wrong, (len(others), wrong[:9]))
+        old = ask("ron", "workspace.atlas", {"reset_view": True})  # Once it emptied the saved view.
+        check("nor does the old argument", code(old) == "INVALID_ARGUMENT" and (kept_files(), traces()) == before, old)
         wrong = []
         for method, fields in reads + sorted(own, reverse=True):  # The end of the session comes last.
             before = traces()

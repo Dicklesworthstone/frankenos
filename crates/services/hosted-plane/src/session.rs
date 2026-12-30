@@ -136,6 +136,19 @@ pub(crate) struct Seen {
 }
 
 impl Seen {
+    /// A command that a person gave: one process at a terminal, and nothing above it.
+    #[cfg(test)]
+    pub(crate) fn of_a_person(pid: u32) -> Self {
+        let process = Process {
+            name: format!("{pid}@1"),
+            terminal: Some("tty".into()),
+        };
+        Self {
+            known: BTreeMap::from([(pid, Ok(Some((process, 0))))]),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn look(&self, pid: u32) -> Found {
         let Some(known) = self.known.get(&pid) else {
             self.missing.borrow_mut().insert(pid);
@@ -1632,39 +1645,40 @@ mod tests {
         }
 
         // A changed record is not taken in.
-        let kid = log.records.last().unwrap();
-        let changed = |value: Option<JsonValue>| {
-            let JsonValue::Object(mut fields) = kid.payload.clone() else {
+        let changed = |nth: usize, value: Option<JsonValue>| {
+            let JsonValue::Object(mut fields) = log.records[nth].payload.clone() else {
                 panic!("a record has fields");
             };
             fields.remove("read_only");
             fields.extend(value.map(|value| ("read_only".to_owned(), value)));
             WitnessRecord {
                 payload: JsonValue::Object(fields),
-                ..kid.clone()
+                ..log.records[nth].clone()
             }
         };
-        let before = || {
+        let take = |nth: usize, value: Option<JsonValue>| {
             let mut before = Sessions::default();
-            for rec in &log.records[..log.records.len() - 1] {
+            for rec in &log.records[..nth] {
                 before.apply(rec).unwrap();
             }
-            before
+            let taken = before.apply(&changed(nth, value));
+            taken.map_err(|error| error.to_string())
         };
-        assert!(
-            before()
-                .apply(&changed(Some(JsonValue::Bool(true))))
-                .is_ok()
-        );
-        for wrong in [
-            None,
-            Some(JsonValue::Bool(false)),
-            Some(JsonValue::Null),
-            Some(JsonValue::str_val("true")),
-        ] {
-            let shown = format!("{wrong:?}");
-            assert!(before().apply(&changed(wrong)).is_err(), "{shown}");
+        // Nobody has started the second session, and a session that only reads the last one.
+        for nth in [1, 3] {
+            assert_eq!(take(nth, Some(JsonValue::Bool(true))), Ok(()), "{nth}");
+            for wrong in [
+                JsonValue::Bool(false),
+                JsonValue::Null,
+                JsonValue::str_val("true"),
+            ] {
+                let shown = format!("record {nth}, {wrong:?}");
+                let said = take(nth, Some(wrong)).unwrap_err();
+                assert!(said.contains("invalid `read_only`"), "{shown}: {said}");
+            }
         }
+        let said = take(3, None).unwrap_err();
+        assert!(said.contains("has more rights than"), "{said}");
     }
 
     #[test]

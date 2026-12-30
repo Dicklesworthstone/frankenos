@@ -2024,6 +2024,7 @@ ISOLATED = {
                 "bus::supervised_exit_tests::workspace_path_refuses_zone_staging_names_across_edit_fork_and_promote",
                 "bus::supervised_exit_tests::vault_custody_online_parity_recovery_and_zone_dir_sync",
                 "bus::turn::tests::fos_j446s_a_rebuild_that_ends_early_changes_nothing",
+                "bus::turn::tests::fos_j446s_a_rebuild_that_has_begun_comes_to_its_end",
                 "bus::turn::tests::fos_zckc7_4_a_branch_has_the_files_of_its_turn",
                 "bus::turn::tests::fos_zckc7_4_a_deadline_is_a_number_of_milliseconds",
                 "bus::turn::tests::fos_zckc7_4_a_request_that_ends_early_has_done_nothing",

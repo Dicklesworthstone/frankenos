@@ -609,6 +609,17 @@ pub(super) struct Ready {
     reading: Option<Reading>,
 }
 
+impl Ready {
+    /// For a request of the process `pid`, which a person started at a terminal.
+    #[cfg(test)]
+    pub(super) fn of_a_person(pid: u32) -> Self {
+        Self {
+            processes: session::Seen::of_a_person(pid),
+            ..Self::default()
+        }
+    }
+}
+
 /// What this turn knows about the files of the workspace and of the branches.
 pub(super) fn known_files<'a>(
     touched: &'a RefCell<Touched>,
@@ -1049,7 +1060,9 @@ pub(crate) mod tests {
         WITNESS_FILE, WitnessKind, mcp, roundtrip_unix,
     };
     use crate::witness::settle_tests::profile;
-    use crate::workflow::{WorkspaceJail, workspace_init};
+    use crate::workflow::{
+        WorkspaceJail, WorkspaceProfile, workspace_init, workspace_lease_release,
+    };
     use std::os::unix::fs::MetadataExt;
 
     const HOUR: Duration = Duration::from_secs(3600);
@@ -1315,6 +1328,37 @@ pub(crate) mod tests {
         let reply = plane.fork("ann", "new", JsonValue::Null);
         assert_eq!(code(&reply), "ok", "{reply:?}");
         assert_eq!(plane.seen(), (0, 1));
+
+        // A session that this one starts can only read too. The look before its turn has to
+        // know that, or the log would not get the processes behind it.
+        let secret = plane.client().secret_of("eve").unwrap();
+        let limit = vec![("read_only", JsonValue::Bool(true))];
+        let JsonValue::Object(mut frame) =
+            plane.frame(("eve", "kid"), "session.register", limit, JsonValue::Null)
+        else {
+            panic!("a request has fields");
+        };
+        let own = crate::session::new_secret().unwrap();
+        let who = [("principal", "kid"), ("session", own.as_str())];
+        for (key, value) in who.into_iter().chain([("spawner", secret.as_str())]) {
+            frame.insert(key.to_owned(), text(value));
+        }
+        let frame = JsonValue::Object(frame);
+        let reply = roundtrip_unix(plane.server.nerve_socket(), &frame).unwrap();
+        assert_eq!(code(&reply), "ok", "{reply:?}");
+        let state = plane.server.state().lock().unwrap();
+        for who in ["ann", "eve", "kid"] {
+            let records = state.witness.records().iter();
+            let mut made = records.filter(|rec| rec.kind == WitnessKind::SessionRegister);
+            let made = made.find(|rec| rec.principal == who).unwrap();
+            let peer = made.payload.get("peer").unwrap();
+            let processes = peer.get("processes").and_then(JsonValue::as_array);
+            assert!(
+                processes.is_some_and(|all| !all.is_empty()),
+                "{who}: {peer:?}"
+            );
+        }
+        drop(state);
         plane.remove();
     }
 
@@ -1702,6 +1746,134 @@ pub(crate) mod tests {
         let reply = ask(JsonValue::Null);
         assert_eq!(code(&reply), "ok", "{reply:?}");
         assert_ne!(seen(), before);
+        plane.remove();
+    }
+
+    /// A rebuild that has begun comes to its end, also when the time of its request is over
+    /// or its client goes away, and the same request then gets the receipt. Meanwhile
+    /// nobody writes to the log, neither another client nor another process
+    /// (`fos-j446s`).
+    #[test]
+    fn fos_j446s_a_rebuild_that_has_begun_comes_to_its_end() {
+        let plane = Running::new("t-begun");
+        let jail = ProfileJail::open(&plane.root).unwrap();
+        let nerve = plane.server.nerve_socket();
+        // The view in use gets a wrong entry, so only a new one from the log is right.
+        let hold = || {
+            let gates = [(); 2].map(|()| Arc::new(Gate::new()));
+            let mut state = plane.server.state().lock().unwrap();
+            let mut sessions = state.atlas.sessions.values_mut();
+            let ann = sessions.find(|session| session.principal == "ann");
+            ann.unwrap().alias = "wrong".to_owned();
+            state.faults.rebuild_gates = gates.clone().map(Some);
+            (gates, state.witness.head_seq())
+        };
+        let has_begun = |gate: &Gate| gate.state.lock().unwrap().0;
+        let files =
+            || ["atlas.view", WITNESS_FILE].map(|name| fs::read(plane.root.join(name)).unwrap());
+        let frame =
+            |op_id: &str, limit| plane.frame(("ann", op_id), "atlas.rebuild", vec![], limit);
+        let ask = |op_id: &str, limit| roundtrip_unix(nerve, &frame(op_id, limit)).unwrap();
+        let read_log = || HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).unwrap();
+        let told = |reply: &JsonValue| {
+            let of = |key| reply.get("data").and_then(|data| data.get(key)).cloned();
+            ["matched_live_cut", "cut_digest", "applied_seq"].map(of)
+        };
+        // The file is the view of all that was in the log. Right after that the log has this
+        // request once, and whoever asks again hears what the first one was told: that the
+        // view in use was wrong. Another rebuild would not say so.
+        let is_done = |op_id: &str, end: u64, reply: Option<&JsonValue>| {
+            let mut records = read_log();
+            records.retain(|rec| rec.seq <= end);
+            let view = HostedAtlas::rebuild_from_records(&records).unwrap();
+            assert!(view.matches_saved_view(&jail, "atlas.view"), "{op_id}");
+            let again = ask(op_id, JsonValue::Null);
+            let data = again.get("data").unwrap_or(&JsonValue::Null);
+            let is_replayed = data.get("replayed") == Some(&JsonValue::Bool(true));
+            assert!(is_replayed, "{again:?}");
+            assert_eq!(told(&again)[0], Some(JsonValue::Bool(false)), "{again:?}");
+            if let Some(reply) = reply {
+                assert_eq!(told(&again), told(reply), "{op_id}");
+            }
+            let records = read_log();
+            let of = records.iter().filter(|rec| rec.op_id == op_id);
+            assert_eq!(of.map(|rec| rec.seq).collect::<Vec<_>>(), [end + 1]);
+        };
+
+        // Its time is over. On a slow host that can be before it begins.
+        let (([gate, saved], end), before, mut limit) = (hold(), files(), 250_i64);
+        saved.release();
+        let (op_id, meanwhile, reply) = loop {
+            let op_id = format!("late-{limit}");
+            let (meanwhile, reply) = thread::scope(|scope| {
+                let late = scope.spawn(|| ask(&op_id, JsonValue::Int(limit)));
+                until("the rebuild", || late.is_finished() || has_begun(&gate));
+                let is_held = has_begun(&gate);
+                thread::sleep(Duration::from_millis(limit.unsigned_abs()));
+                let meanwhile = is_held.then(files);
+                if is_held {
+                    gate.release();
+                }
+                (meanwhile, late.join().unwrap())
+            });
+            if let Some(meanwhile) = meanwhile {
+                break (op_id, meanwhile, reply);
+            }
+            assert_eq!(code(&reply), "DEADLINE_EXCEEDED", "{reply:?}");
+            limit *= 2;
+        };
+        assert!(meanwhile == before, "a file changed before the end");
+        assert_eq!(code(&reply), "ok", "{reply:?}");
+        is_done(&op_id, end, Some(&reply));
+
+        // Nobody waits for the reply, and there is time to notice that.
+        let line = format!("{}\n", frame("left", JsonValue::Null).to_canonical_string());
+        let ([gate, saved], end) = hold();
+        saved.release();
+        let handled = plane.server.handled_requests();
+        let mut client = UnixStream::connect(nerve).unwrap();
+        client.write_all(line.as_bytes()).unwrap();
+        until("the rebuild", || has_begun(&gate));
+        drop(client);
+        thread::sleep(3 * LOOK_EVERY);
+        gate.release();
+        until("the end of the request", || {
+            plane.server.handled_requests() > handled
+        });
+        is_done("left", end, None);
+
+        // Others want to write, before the new view is saved and after that.
+        let ((gates, end), before) = (hold(), files());
+        let (meanwhile, replies) = thread::scope(|scope| {
+            let first = scope.spawn(|| ask("first", JsonValue::Null));
+            until("the rebuild", || has_begun(&gates[0]));
+            let other = scope.spawn(|| {
+                let (args, now) = (vec![("path", text("b"))], JsonValue::Null);
+                let frame = plane.frame(("bob", "second"), "workspace.lease.acquire", args, now);
+                roundtrip_unix(nerve, &frame).unwrap()
+            });
+            let meanwhile = gates.each_ref().map(|gate| {
+                until("the rebuild", || has_begun(gate));
+                let profile = WorkspaceProfile::offline(&plane.root);
+                let refused = workspace_lease_release(profile, &plane.ws, "ann", "a");
+                thread::sleep(Duration::from_millis(300));
+                let seen = (refused.err(), other.is_finished(), files());
+                gate.release();
+                seen
+            });
+            (meanwhile, [first, other].map(|of| of.join().unwrap()))
+        });
+        for (nth, (refused, is_finished, [view, log])) in meanwhile.into_iter().enumerate() {
+            let refused = refused.map(|error| error.code);
+            assert_eq!(refused, Some("WORKSPACE_BUSY"), "gate {nth}");
+            assert!(!is_finished && log == before[1], "gate {nth}: a record");
+            assert_eq!(view == before[0], nth == 0, "gate {nth}: the file");
+        }
+        assert_eq!(replies.each_ref().map(code), ["ok"; 2], "{replies:?}");
+        is_done("first", end, Some(&replies[0]));
+        let records = read_log();
+        let mut bob = records.iter().filter(|rec| rec.principal == "bob");
+        assert!(bob.next_back().is_some_and(|rec| rec.seq > end + 1));
         plane.remove();
     }
 
