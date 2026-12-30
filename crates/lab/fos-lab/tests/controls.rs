@@ -2453,26 +2453,44 @@ fn fos_gmu0o_9_oracle_catches_first_wins_grace_lengthening_and_reserve_cut() {
         kind: CancelKind::CostBudget,
         sub_reason: Some(CancelSubReason::Revoked),
     };
-    // Corrupt: restoring first-request-wins (keeping User) fails oracle with Fault::Phase!
-    control(&mut m, escalate, Fault::Phase, |s| {
-        s.accounts[1].first_cancel = Some(CancelKind::User);
-    });
-    // Corrupt: dropping the sub-reason fails oracle with Fault::Phase!
-    control(&mut m, escalate, Fault::Phase, |s| {
-        s.accounts[1].cancel_sub_reason = None;
-    });
-    // Corrupt: failing to shorten grace (keeping 18 instead of 12) fails oracle with Fault::Budget!
-    control(&mut m, escalate, Fault::Budget, |s| {
-        s.accounts[1].cpu_grace = Some(18);
-        s.accounts[1].cpu_free -= 6;
-    });
-    // Corrupt: reducing finalizer reserve (cpu_protected) fails oracle with Fault::Budget!
-    control(&mut m, escalate, Fault::Budget, |s| {
-        s.accounts[1].cpu_protected = Some(0);
-        s.accounts[1].cpu_free += 1;
-    });
-    observed(&mut m, escalate, Ok(Reply::Done));
+    // Step `escalate` ONCE from `User(grace=18, sub_reason=None)` to `CostBudget(grace=12,
+    // sub_reason=Some(Revoked))`, then apply all four planted corruptions to clones of that
+    // single transition so none of them degrades into a no-op repeat check (`H-01`).
+    let before_esc = m.state().clone();
+    let esc_reply = m.step(escalate);
+    assert_eq!(esc_reply, Ok(Reply::Done));
+    assert_eq!(check(&before_esc, escalate, esc_reply, m.state()), Ok(()));
     assert_eq!(m.state().accounts[1].cpu_grace, Some(12));
+    // Corrupt: restoring first-request-wins (keeping User) fails oracle with Fault::Phase!
+    let mut d1 = m.state().clone();
+    d1.accounts[1].first_cancel = Some(CancelKind::User);
+    assert_eq!(
+        check(&before_esc, escalate, esc_reply, &d1),
+        Err(Fault::Phase)
+    );
+    // Corrupt: dropping the sub-reason fails oracle with Fault::Phase!
+    let mut d2 = m.state().clone();
+    d2.accounts[1].cancel_sub_reason = None;
+    assert_eq!(
+        check(&before_esc, escalate, esc_reply, &d2),
+        Err(Fault::Phase)
+    );
+    // Corrupt: failing to shorten grace (keeping 18 instead of 12) fails oracle with Fault::Budget!
+    let mut d3 = m.state().clone();
+    d3.accounts[1].cpu_grace = Some(18);
+    d3.accounts[1].cpu_free -= 6;
+    assert_eq!(
+        check(&before_esc, escalate, esc_reply, &d3),
+        Err(Fault::Budget)
+    );
+    // Corrupt: reducing finalizer reserve (cpu_protected) fails oracle with Fault::Budget!
+    let mut d4 = m.state().clone();
+    d4.accounts[1].cpu_protected = Some(0);
+    d4.accounts[1].cpu_free += 1;
+    assert_eq!(
+        check(&before_esc, escalate, esc_reply, &d4),
+        Err(Fault::Budget)
+    );
 
     // Milder request changes nothing; lengthening grace back to 16 fails oracle!
     let milder = Op::CancelWith {

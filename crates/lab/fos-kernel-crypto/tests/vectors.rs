@@ -533,10 +533,40 @@ fn verify_fos_4954o_boot_csprng_controls() {
     assert_ne!(out_call_1, out_call_2);
     assert_ne!(out_call_1, [0u8; 32]);
 
-    // 7. Oversized single-call request rejected cleanly.
+    // 7. Oversized single-call request rejected cleanly without advancing ratchet or poisoning RNG.
     let mut empty = [];
+    let r_empty_before = proc1_a.ratchet_count();
     assert_eq!(getrandom_checked(Some(&mut proc1_a), &mut empty), Ok(0));
+    assert_eq!(proc1_a.ratchet_count(), r_empty_before);
     assert_eq!(MAX_SINGLE_CALL_BYTES, 64 * 1024 * 1024);
+
+    let mut oversized = vec![0xAAu8; MAX_SINGLE_CALL_BYTES + 1];
+    let r_oversized_before = proc1_a.ratchet_count();
+    assert_eq!(
+        getrandom_checked(Some(&mut proc1_a), &mut oversized),
+        Err(CsprngError::RequestTooLarge),
+        "getrandom_checked must reject requests exceeding MAX_SINGLE_CALL_BYTES"
+    );
+    assert_eq!(
+        proc1_a.fill_bytes(&mut oversized),
+        Err(CsprngError::RequestTooLarge),
+        "fill_bytes must reject requests exceeding MAX_SINGLE_CALL_BYTES"
+    );
+    assert_eq!(
+        proc1_a.ratchet_count(),
+        r_oversized_before,
+        "oversized rejection must not advance the fast-key-erasure ratchet"
+    );
+    assert_eq!(oversized[0], 0xAA);
+    assert_eq!(oversized[MAX_SINGLE_CALL_BYTES], 0xAA);
+    drop(oversized);
+    let mut post_oversized = [0u8; 32];
+    assert_eq!(
+        getrandom_checked(Some(&mut proc1_a), &mut post_oversized),
+        Ok(32)
+    );
+    assert_eq!(proc1_a.ratchet_count(), r_oversized_before + 1);
+    assert_ne!(post_oversized, [0u8; 32]);
 }
 
 #[test]

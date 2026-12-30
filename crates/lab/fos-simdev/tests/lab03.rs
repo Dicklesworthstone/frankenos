@@ -276,13 +276,25 @@ fn pass1_event_driven_ticks_short_deadline_and_post_completion_faults() {
             .any(|e| e == "storage:flush:refused:DeviceDisappeared")
     );
 
-    // (c) Net scenario wire_reordered / irq_delay_shifted_order honor arbitrary plan.reorder_pair.
+    // (c) Net scenario wire_reordered / irq_delay_shifted_order honor arbitrary plan.reorder_pair
+    // and verify exact delivery order + corruption rejection against the independent schedule oracle.
     let mut pair45 = NetScenarioPlan::default_g1();
     pair45.reorder_pair = Some((4, 5));
     pair45.delay_irq_for_seq = Some((5, 6));
     let rep45 = run_net_scenario(&pair45).expect("pair (4,5) net scenario");
+    assert_eq!(rep45.status, "passed");
     assert!(rep45.wire_reordered);
     assert!(rep45.irq_delay_shifted_order);
+    assert_eq!(rep45.delivery_order_seqs, vec![1, 2, 4, 4, 5]);
+    assert_eq!(
+        rep45
+            .observations
+            .iter()
+            .filter(|o| !o.accepted)
+            .map(|o| o.seq)
+            .collect::<Vec<_>>(),
+        vec![5]
+    );
 
     // (d) Wave F14c regressions: rescheduling a timer removes its stale deadline, mixed-tick
     // unmasked IRQs deliver strictly by priority, and invalid tear/bit_flip plans fail closed.

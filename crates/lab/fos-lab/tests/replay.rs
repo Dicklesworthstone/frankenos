@@ -1565,7 +1565,8 @@ fn crashpack_never_grants_native_provenance_from_flags_or_generated_bytes() {
         }
     );
 
-    // LAB-5: shrink_crashpack must reject a manifest whose oracle_fired disagrees with replay!
+    // LAB-5 (`H-02`): shrink_crashpack must reject a manifest whose oracle_fired disagrees
+    // with replay even when first_bad_transition matches exactly (no dual-fault shadowing).
     let mismatch_in = tmp.join("oracle_mismatch_in");
     let mismatch_out = tmp.join("oracle_mismatch_out");
     let race_events = fos_lab::crashpack::build_padded_three_step_race(8);
@@ -1577,7 +1578,7 @@ fn crashpack_never_grants_native_provenance_from_flags_or_generated_bytes() {
             build_id: "unbound",
             seed: 9,
             oracle_fired: "WrongOracleName",
-            first_bad_transition: "use_after_mutate:validated_len=8,observed_len=32",
+            first_bad_transition: "DoubleFetchLengthOverflow",
             config: "c\n",
             schedule_text: &race_sched,
             fault_plan: "f\n",
@@ -1585,10 +1586,13 @@ fn crashpack_never_grants_native_provenance_from_flags_or_generated_bytes() {
         },
     )
     .unwrap();
-    assert!(matches!(
+    assert_eq!(
         fos_lab::crashpack::shrink_crashpack(&mismatch_in, &mismatch_out),
-        Err(CrashpackError::ReplayMismatch { .. })
-    ));
+        Err(CrashpackError::ReplayMismatch {
+            expected: "WrongOracleName".to_owned(),
+            observed: "double_fetch_length_oracle_v1".to_owned(),
+        })
+    );
 
     // LAB-6: reduce_executable_replay must reject OOB/post-failure checkpoint_seq as
     // checkpoint_reproduced=false, and carry saw_loader/saw_paging across valid checkpoints.

@@ -841,7 +841,6 @@ pub fn run_net_scenario(plan: &NetScenarioPlan) -> Result<NetScenarioReport, Str
             })
             .collect()
     };
-    let unperturbed_obs_lines = format_obs(&observations);
 
     if plan.perturb_swap && observations.len() >= 2 {
         observations.swap(0, 1);
@@ -861,9 +860,44 @@ pub fn run_net_scenario(plan: &NetScenarioPlan) -> Result<NetScenarioReport, Str
             (false, false)
         };
 
+    // Independent delivery-order, multiplicity, and checksum oracle (no self-comparison).
+    let order_monotonic = observations.iter().enumerate().all(|(idx, row)| {
+        row.delivery_order == idx
+            && (idx == 0
+                || (observations[idx - 1].irq_tick,
+                    observations[idx - 1].deliver_tick,
+                    observations[idx - 1].seq)
+                    <= (row.irq_tick, row.deliver_tick, row.seq))
+    });
+    let packets_accounted = packets.iter().all(|&(seq, sent_tick, body)| {
+        let flapped = plan
+            .link_flap_window
+            .is_some_and(|(down, up)| sent_tick >= down && sent_tick < up);
+        let dropped = plan.drop_seq == Some(seq);
+        let expected_count = if flapped || dropped {
+            0
+        } else if plan.duplicate_seq == Some(seq) {
+            2
+        } else {
+            1
+        };
+        let matching: Vec<&NetObservationRow> =
+            observations.iter().filter(|o| o.seq == seq).collect();
+        let expected_crc = fnv1a64(body);
+        let is_corrupted = plan.corrupt_seq.is_some_and(|(cseq, _, _)| cseq == seq);
+        matching.len() == expected_count
+            && matching.iter().all(|o| {
+                if is_corrupted {
+                    !o.accepted && o.payload_crc != expected_crc
+                } else {
+                    o.accepted && o.payload_crc == expected_crc
+                }
+            })
+    });
+
     let obs_lines = format_obs(&observations);
     let observations_sha256 = sha256_hex(obs_lines.join("\n").as_bytes());
-    let parity_ok = obs_lines == unperturbed_obs_lines;
+    let parity_ok = order_monotonic && packets_accounted;
     let reorder_ok = plan.reorder_pair.is_none() || wire_reordered;
     let corrupt_ok = plan
         .corrupt_seq

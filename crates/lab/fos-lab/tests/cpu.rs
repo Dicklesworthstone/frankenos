@@ -2156,6 +2156,39 @@ fn pct_small_two_cpu_exhaustive_schedules_and_bound_holds() {
     );
     assert_eq!(exact_counts[&vec![0, 0, 1]], 2);
     assert_eq!(exact_counts[&vec![1, 0, 0]], 3);
+    // Drive the same 2-CPU K=3 program through production `explore_with_mode` (`Chooser`)
+    // so Part A validates the live PCT scheduler, not just the closed-form expectation (`#1`).
+    let k3_mode = ScheduleMode::pct(2, 3).unwrap();
+    let k3_bound = depth_probability_bound(2, 3, 2).unwrap();
+    assert!((k3_bound - (1.0 / 6.0)).abs() < 1e-12);
+    let mut k3_observed = std::collections::BTreeMap::<Vec<usize>, usize>::new();
+    let k3_trials = 600u64;
+    for seed in 0..k3_trials {
+        let run = explore_with_mode(2, k3_mode, seed, 16, |cpu| {
+            if cpu.id() == 0 {
+                cpu.yield_now()?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!run.exceeded_max_steps);
+        let order: Vec<usize> = run.turns.iter().map(|t| t.cpu).collect();
+        assert!(
+            exact_counts.contains_key(&order),
+            "unexpected K=3 schedule from production Chooser: {order:?}"
+        );
+        *k3_observed.entry(order).or_default() += 1;
+    }
+    assert_eq!(
+        k3_observed.len(),
+        3,
+        "production Chooser must explore all 3 K=3 schedules: {k3_observed:?}"
+    );
+    let rare_hits = k3_observed[&vec![0, 1, 0]];
+    assert!(
+        (rare_hits as f64 / k3_trials as f64) >= 0.10,
+        "production PCT d=2 rate for [0,1,0] ({rare_hits}/{k3_trials}) fell unreasonably far below 1/6"
+    );
 
     // Part B: 2-CPU program small enough to list EVERY schedule (CPU 0: 3 turns,
     // CPU 1: 2 turns => K = 5, C(5,2) = 10 total schedules).

@@ -257,14 +257,27 @@ pub fn parse_unsafe_diagnostics_with_prefix_strict(
             .unwrap_or("unsafe code")
             .to_owned();
         let is_error = val.get("level").and_then(Value::as_str) == Some("error");
-        let Some(spans) = val.get("spans").and_then(Value::as_arr) else {
-            continue;
+        let primary = match val.get("spans") {
+            None => None,
+            Some(v) => {
+                let Some(spans) = v.as_arr() else {
+                    return Err("unsafe_code diagnostic has non-array spans".to_owned());
+                };
+                spans
+                    .iter()
+                    .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
+                    .or_else(|| spans.first())
+            }
         };
-        let primary = spans
-            .iter()
-            .find(|s| s.get("is_primary").and_then(Value::as_bool) == Some(true))
-            .or_else(|| spans.first());
         let Some(primary) = primary else {
+            // Fail closed: never silently drop a spanless `unsafe_code` diagnostic.
+            out.push(UnsafeDiagnostic {
+                expanded_span: Span::unknown(),
+                call_site_span: Span::unknown(),
+                macro_name: None,
+                message,
+                is_error,
+            });
             continue;
         };
         let expanded_span = json_span(primary, strip_prefix);
@@ -503,6 +516,9 @@ pub fn parse_mir_file(raw: &str, strip_prefix: &str) -> Result<Option<MirFunctio
                 if code.trim().starts_with("asm!(") {
                     return Err(format!("unparsed asm terminator: {code}"));
                 }
+                if is_yield_terminator_syntax(code) {
+                    return Err(format!("unparsed yield terminator: {code}"));
+                }
                 let stmt = parse_stmt(code, &span, const_ty.as_deref(), strip_prefix);
                 stmts.push(stmt);
                 i = look;
@@ -601,7 +617,11 @@ fn strip_leading_path_dirs_in_spans(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'/' {
+        let starts_abs_path = bytes[i] == b'/'
+            && (i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric()
+                    && !matches!(bytes[i - 1], b'_' | b'-' | b'.')));
+        if starts_abs_path {
             // Check if this starts a filesystem path ending in `.rs:`
             let rest = &line[i..];
             let token_end = rest
@@ -948,7 +968,7 @@ fn parse_terminator(
     strip_prefix: &str,
 ) -> Option<MirTerminator> {
     let clean = code.trim_end_matches(';').trim();
-    if clean == "return" {
+    if clean == "return" || clean == "coroutine_drop" || clean == "generator_drop" {
         return Some(MirTerminator::Return { span: span.clone() });
     }
     if clean == "resume" {
@@ -956,6 +976,12 @@ fn parse_terminator(
     }
     if clean == "unreachable" {
         return Some(MirTerminator::Unreachable);
+    }
+    if let Some((yield_lhs, arrow_part)) = clean.rsplit_once(" -> ")
+        && is_yield_lhs(yield_lhs)
+        && let Some(targets) = parse_yield_targets(arrow_part)
+    {
+        return Some(MirTerminator::SwitchInt { targets });
     }
     if let Some(rest) = clean.strip_prefix("goto -> ")
         && let Some(bb) = parse_bb_ref(rest.trim())
@@ -1996,6 +2022,53 @@ fn is_valid_unwind_action(s: &str) -> bool {
     parse_bb_ref(s).is_some()
         || matches!(s, "continue" | "unreachable" | "cleanup")
         || s.starts_with("terminate(")
+}
+
+fn is_yield_lhs(yield_lhs: &str) -> bool {
+    let expr = if let Some((lhs, rhs)) = yield_lhs.split_once(" = ")
+        && parse_local_id(lhs.trim()).is_some()
+    {
+        rhs.trim()
+    } else {
+        yield_lhs.trim()
+    };
+    expr.starts_with("yield(") && expr.ends_with(')')
+}
+
+fn is_yield_terminator_syntax(code: &str) -> bool {
+    let clean = code.trim_end_matches(';').trim();
+    clean
+        .rsplit_once(" -> ")
+        .is_some_and(|(lhs, _)| is_yield_lhs(lhs))
+}
+
+fn parse_yield_targets(arrow: &str) -> Option<Vec<usize>> {
+    let inner = arrow.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut resume_bb = None;
+    let mut drop_bb = None;
+    for part in split_top_level(inner, ',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some(r) = p.strip_prefix("resume: ") {
+            resume_bb = Some(parse_bb_ref(r.trim())?);
+        } else if let Some(d) = p.strip_prefix("drop: ") {
+            drop_bb = Some(parse_bb_ref(d.trim())?);
+        } else if p.starts_with("resume_arg: ") {
+            // Coroutine resume argument place; not a CFG edge.
+        } else {
+            return None;
+        }
+    }
+    let resume = resume_bb?;
+    let mut targets = vec![resume];
+    if let Some(drop) = drop_bb
+        && drop != resume
+    {
+        targets.push(drop);
+    }
+    Some(targets)
 }
 
 fn parse_arrow_targets(arrow: &str) -> Option<(Option<usize>, Option<usize>)> {

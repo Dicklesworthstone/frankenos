@@ -2251,7 +2251,10 @@ pub fn self_deadlock_via_closure(a: &LockA, n: usize) {
 }
 pub struct P<const C: char>;
 pub fn header_char_open(_x: P<'('>) {}
-pub fn header_char_close(_x: P<')'>) {}
+pub fn header_char_close(_x: P<')'>, a: &LockA) {
+    let g = a.lock();
+    core::mem::forget(g);
+}
 "#,
     );
     let bad_rep = verify_source(&GateConfig {
@@ -2264,6 +2267,7 @@ pub fn header_char_close(_x: P<')'>) {}
         "leak_opt_take",
         "leak_rc_clone",
         "many_non_guard_moves_then_leak",
+        "header_char_close",
     ] {
         assert!(
             bad_rep
@@ -2294,9 +2298,222 @@ pub fn header_char_close(_x: P<')'>) {}
         bad_rep.findings
     );
 
-    // 3. Receipt binds edition and non-unsafe submodule source bytes.
+    // 3. Receipt binds edition and non-unsafe submodule source bytes, and relative
+    //    subdirectory spans (`sub/mod.rs:2:1:`) keep their directory separator intact (C-06).
     let sub_dir = dir.join("receipt_sub");
-    fs::create_dir_all(&sub_dir).expect("mkdir sub_dir");
+    fs::create_dir_all(sub_dir.join("sub")).expect("mkdir sub_dir/sub");
+    write_file(
+        &sub_dir.join("sub"),
+        "mod.rs",
+        r#"
+pub struct Driver;
+pub trait Runner {
+    fn alloc_trait() -> Vec<u8>;
+}
+impl Driver {
+    pub fn alloc_static() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.push(1);
+        v
+    }
+}
+impl Runner for Driver {
+    fn alloc_trait() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.push(2);
+        v
+    }
+}
+"#,
+    );
+    let sub_irq_src = write_file(
+        &sub_dir,
+        "sub_irq.rs",
+        r#"
+mod sub;
+use sub::Runner;
+pub fn irq_sub_entry() {
+    let _a = sub::Driver::alloc_static();
+    let _b = <sub::Driver as Runner>::alloc_trait();
+}
+"#,
+    );
+    let sub_irq_rep = verify_source(&GateConfig {
+        source_path: sub_irq_src,
+        package: "fos-frame-sub".into(),
+        irq_entries: vec!["irq_sub_entry".into()],
+        ..GateConfig::default()
+    })
+    .expect("subdir impl irq fixture must run");
+    assert!(
+        sub_irq_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::IrqAllocation && f.detail.contains("alloc_static")),
+        "C-06: expected IrqAllocation through sub::Driver::alloc_static: {:?}",
+        sub_irq_rep.findings
+    );
+    assert!(
+        sub_irq_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::IrqAllocation && f.detail.contains("alloc_trait")),
+        "C-06: expected IrqAllocation through <sub::Driver as Runner>::alloc_trait: {:?}",
+        sub_irq_rep.findings
+    );
+
+    // 4. Wave 17 `#15`: spanless `unsafe_code` JSON diagnostics never silently drop,
+    //    non-array `spans` fails closed, and coroutine `yield(...) -> [resume: bbN, ...]`
+    //    preserves CFG reachability across `.await` and `coroutine_drop` cancellation.
+    let empty_spans_json =
+        r#"{"code":{"code":"unsafe_code"},"level":"warning","message":"unsafe op","spans":[]}"#;
+    let missing_spans_json =
+        r#"{"code":{"code":"unsafe_code"},"level":"warning","message":"unsafe op"}"#;
+    let bad_spans_json =
+        r#"{"code":{"code":"unsafe_code"},"level":"warning","message":"unsafe op","spans":42}"#;
+    let empty_diags =
+        fos_mir_gate::mir::parse_unsafe_diagnostics_with_prefix_strict(empty_spans_json, "")
+            .expect("empty spans must emit unknown span diagnostic");
+    assert_eq!(empty_diags.len(), 1);
+    assert_eq!(empty_diags[0].expanded_span.file, "<unknown>");
+    let missing_diags =
+        fos_mir_gate::mir::parse_unsafe_diagnostics_with_prefix_strict(missing_spans_json, "")
+            .expect("missing spans must emit unknown span diagnostic");
+    assert_eq!(missing_diags.len(), 1);
+    assert!(
+        fos_mir_gate::mir::parse_unsafe_diagnostics_with_prefix_strict(bad_spans_json, "").is_err(),
+        "non-array spans must fail closed"
+    );
+    let spanless_analysis = fos_mir_gate::analysis::run_analysis(
+        &fos_mir_gate::analysis::AnalysisInput {
+            package: "fos-frame-mm".into(),
+            target_kind: "lib".into(),
+            target_name: "subject".into(),
+            edition: "2024".into(),
+            irq_entries: Vec::new(),
+            compiler_version: "rustc-test".into(),
+            compiler_tag: "pinned".into(),
+            deps_digest: "none".into(),
+            proof_digest: "none".into(),
+            source_bytes: vec![("lib.rs".into(), b"pub fn ok() {}\n".to_vec())],
+            registry_bytes: Vec::new(),
+            expected_receipt: None,
+        },
+        &fos_mir_gate::ledger::PolicyInputs::default(),
+        &empty_diags,
+        &[],
+    );
+    assert!(
+        spanless_analysis
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::HiddenUnsafe && f.span == "<unknown>"),
+        "spanless unsafe_code diagnostic must fail closed as HiddenUnsafe: {:?}",
+        spanless_analysis.findings
+    );
+
+    let async_clean_src = write_file(
+        &dir,
+        "async_clean.rs",
+        r#"
+pub struct LockA;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+async fn step() {}
+pub async fn clean_across_await(a: &LockA) {
+    let g = a.lock();
+    step().await;
+    drop(g);
+}
+"#,
+    );
+    let async_clean_rep = verify_source(&GateConfig {
+        source_path: async_clean_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("clean async fixture must run");
+    assert!(
+        async_clean_rep.passed(),
+        "clean async Drop guard across .await must pass: {:?}",
+        async_clean_rep.findings
+    );
+
+    let async_bad_src = write_file(
+        &dir,
+        "async_bad.rs",
+        r#"
+pub struct LockA;
+pub struct LockB;
+pub struct Guard<'a, T>(&'a T);
+impl<T> Drop for Guard<'_, T> {
+    fn drop(&mut self) {}
+}
+impl LockA { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+impl LockB { pub fn lock(&self) -> Guard<'_, Self> { Guard(self) } }
+pub struct RawLock;
+pub struct RawGuard;
+impl RawLock {
+    pub fn lock(&self) -> RawGuard { RawGuard }
+    pub fn unlock(&self, _g: RawGuard) {}
+}
+async fn step() {}
+pub async fn leak_after_await(a: &LockA) {
+    let g = a.lock();
+    step().await;
+    core::mem::forget(g);
+}
+pub async fn inversion_after_await(a: &LockA, b: &LockB) {
+    let _ga = a.lock();
+    step().await;
+    let _gb = b.lock();
+}
+pub fn ba_order_sync(a: &LockA, b: &LockB) {
+    let _gb = b.lock();
+    let _ga = a.lock();
+}
+pub async fn cancel_leaks_raw_guard(r: &RawLock) {
+    let g = r.lock();
+    step().await;
+    r.unlock(g);
+}
+"#,
+    );
+    let async_bad_rep = verify_source(&GateConfig {
+        source_path: async_bad_src,
+        package: "fos-nucleus-lock".into(),
+        ..GateConfig::default()
+    })
+    .expect("bad async fixture must run");
+    assert!(
+        async_bad_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockNotReleased && f.owner.contains("leak_after_await")),
+        "yield CFG must catch LockNotReleased after .await: {:?}",
+        async_bad_rep.findings
+    );
+    assert!(
+        async_bad_rep.findings.iter().any(|f| {
+            f.rule == Rule::LockOrderInversion
+                && f.detail.contains("LockA")
+                && f.detail.contains("LockB")
+        }),
+        "yield CFG must catch LockOrderInversion after .await: {:?}",
+        async_bad_rep.findings
+    );
+    assert!(
+        async_bad_rep
+            .findings
+            .iter()
+            .any(|f| f.rule == Rule::LockNotReleased && f.owner.contains("cancel_leaks_raw_guard")),
+        "yield drop/coroutine_drop CFG must catch non-Drop guard leak on async cancellation: {:?}",
+        async_bad_rep.findings
+    );
+
     write_file(
         &sub_dir,
         "sub.rs",
