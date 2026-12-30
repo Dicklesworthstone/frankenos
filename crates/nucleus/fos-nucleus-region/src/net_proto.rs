@@ -5484,6 +5484,9 @@ mod receive_tests {
             (false, 9, b"x", 0, true),
             (false, 8, b"xy", 0, true),
             (false, 8, b"x", TCP_FIN, true),
+            // The second time the first missing byte lies before the 0 and the edge behind it.
+            (false, 10, b"", 0, true),
+            (false, 10, b"x", 0, true),
             (false, edge - 1, b"", 0, true),
             (false, edge - 1, b"x", 0, true),
             (false, edge, b"", 0, true),
@@ -5541,6 +5544,35 @@ mod receive_tests {
             // The bytes without room stay outside, also of a segment that counts.
             assert!(stream.ready().len() <= STREAM_WINDOW, "{case:?}");
         }
+
+        // The same holds for the acknowledgement that ends the handshake of a listener.
+        for (start, counts) in [(8, false), (edge + 3, false), (9, true)] {
+            let hello = peer(cfg, TCP_SYN, 8, 0, &[]);
+            let own = (cfg.local_mac, cfg.local_ip);
+            let mut stream = TcpStream::asked_for(&hello, own, cfg.local_port, 1, budget)
+                .unwrap()
+                .unwrap();
+            let mut seq = None;
+            let done = stream.run(
+                StreamCall::Connect,
+                1,
+                |tx, _, _| {
+                    if let Some(tx) = tx {
+                        let header = decode_tcp_eth_frame(tx)?.2;
+                        assert_eq!((header.flags, header.ack), (TCP_SYN | TCP_ACK, 9));
+                        assert!(seq.replace(header.seq).is_none());
+                    }
+                    Ok(None)
+                },
+                budget,
+            );
+            assert_eq!(done, Err(StreamError::TimedOut));
+            let frame = peer(cfg, TCP_ACK, start, seq.unwrap().wrapping_add(1), &[]);
+            stream
+                .on_frame(StreamInput::Raw(frame.len()), &frame, budget)
+                .unwrap();
+            assert_eq!(!stream.opening(), counts, "{start}");
+        }
     }
 
     #[test]
@@ -5552,12 +5584,20 @@ mod receive_tests {
             tcp: &mut TcpTable::default(),
             datagrams: &mut DatagramTable::new(),
         };
-        for answering in [false, true] {
+        // The peer says nothing, or something that the window does not hold, or that it still has no room. Only the
+        // last one shows that it is there.
+        for (said, answering) in [
+            (None, false),
+            (Some((399, 8)), false),
+            (Some((60_199, 9)), true),
+        ] {
             let (mut stream, seq) = open_with_window(cfg, 0, &mut sockets, &mut budget);
             let mut probes = Vec::new();
             for now in [200, 200, 399, 400, 599, 600, 60_199, 60_200] {
-                if answering && now == 60_199 {
-                    let shut = peer_window(cfg, TCP_ACK, 9, seq, &[], 0);
+                if let Some((at, number)) = said
+                    && now == at
+                {
+                    let shut = peer_window(cfg, TCP_ACK, number, seq, &[], 0);
                     assert_eq!(sockets.deliver(&shut, None, &mut budget), Routed::Taken);
                 }
                 let got = stream.run_shared(
@@ -5605,8 +5645,14 @@ mod receive_tests {
         let (mut stream, seq) = open_with_window(cfg, 4096, &mut sockets, &mut budget);
         let mut transmissions = Vec::new();
         for now in [
-            200, 60_200, 120_000, 120_199, 120_200, 120_599, 120_600, 180_000,
+            200, 60_200, 120_000, 120_199, 120_200, 120_599, 120_600, 121_399, 121_400, 180_000,
         ] {
+            if now == 120_599 {
+                // The window does not hold this number, so neither the acknowledgement counts nor does the pause
+                // before the next copy begin again at its shortest.
+                let old = peer(cfg, TCP_ACK, 8, seq.wrapping_add(4), &[]);
+                assert_eq!(sockets.deliver(&old, None, &mut budget), Routed::Taken);
+            }
             let call = if now == 120_000 {
                 StreamCall::Send(b"test")
             } else {
@@ -5636,7 +5682,12 @@ mod receive_tests {
         }
         assert_eq!(
             transmissions,
-            [(120_000, seq), (120_200, seq), (120_600, seq)]
+            [
+                (120_000, seq),
+                (120_200, seq),
+                (120_600, seq),
+                (121_400, seq)
+            ]
         );
     }
 
