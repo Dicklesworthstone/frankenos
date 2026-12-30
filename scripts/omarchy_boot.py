@@ -60,13 +60,58 @@ RGB_OK = (0x3F, 0xB9, 0x50)
 RGB_FAIL = (0xF8, 0x51, 0x49)
 
 
-def _parse_kv_fields(line: str) -> dict[str, str]:
+def _parse_kv_fields_strict(line: str, *, expect_tail: str | None = None) -> dict[str, str] | None:
+    if not isinstance(line, str) or "\n" in line or "\r" in line:
+        return None
+    tokens = line.strip().split()
+    if len(tokens) < 2:
+        return None
+    if expect_tail is not None:
+        if tokens[-1] != expect_tail:
+            return None
+        body = tokens[1:-1]
+    else:
+        body = tokens[1:]
     fields: dict[str, str] = {}
-    for token in line.split()[1:]:
-        if "=" in token:
-            k, v = token.split("=", 1)
-            fields[k] = v
+    for token in body:
+        if "=" not in token:
+            return None
+        k, v = token.split("=", 1)
+        if not k or not v or k in fields:
+            return None
+        fields[k] = v
     return fields
+
+
+def verify_boot_markers(serial_text: str, arch: str, attempt: str) -> tuple[bool, dict[str, object]]:
+    """Validate full ordered 6-stage `FOS_BOOT:` markers via `check_lab06.parse_and_judge_markers`."""
+    cleaned = lab06.serial_text(serial_text.encode("utf-8", errors="replace"))
+    verdict = lab06.parse_and_judge_markers(cleaned, arch, attempt, frame_profile=False)
+    return verdict.get("verdict") == "passed", verdict
+
+
+def verify_smp_start_lines(serial_text: str, arch: str, attempt: str, smp: int) -> bool:
+    """Validate `FOS_SMP:` markers strictly (single matching `FOS_SMP:start`, zero `fail` lines)."""
+    smp_lines = [
+        ln.strip() for ln in serial_text.splitlines() if ln.lstrip(" \t").startswith("FOS_SMP:")
+    ]
+    if any(ln.endswith(" fail") for ln in smp_lines):
+        return False
+    if smp <= 1:
+        return True
+    start_lines = [ln for ln in smp_lines if ln.startswith("FOS_SMP:start ")]
+    if len(start_lines) != 1:
+        return False
+    kv = _parse_kv_fields_strict(start_lines[0], expect_tail="ok")
+    if kv is None:
+        return False
+    return (
+        kv.get("arch") == arch
+        and kv.get("attempt") == attempt
+        and kv.get("listed") == str(smp)
+        and kv.get("started") == str(smp - 1)
+        and kv.get("online") == str(smp)
+    )
 
 
 def fnv1a64(data: bytes) -> int:
@@ -95,7 +140,9 @@ def verify_nvme_probe_line(
     stripped = line.strip()
     if not stripped.startswith("FOS_NVME:probe ") or not stripped.endswith(" ok"):
         return False, {"reason": "missing_ok_marker", "line": stripped}
-    kv = _parse_kv_fields(stripped)
+    kv = _parse_kv_fields_strict(stripped, expect_tail="ok")
+    if kv is None:
+        return False, {"reason": "malformed_or_duplicate_fields", "line": stripped}
     expected_hex = f"{expected_digest:016x}"
     at = kv.get("at", "")
     bdf_match = PCI_BDF_RE.fullmatch(at)
@@ -138,7 +185,9 @@ def verify_nvme_gpt_line(
     stripped = line.strip()
     if not stripped.startswith("FOS_NVME:gpt ") or not stripped.endswith(" ok"):
         return False, {"reason": "missing_ok_marker", "line": stripped}
-    kv = _parse_kv_fields(stripped)
+    kv = _parse_kv_fields_strict(stripped, expect_tail="ok")
+    if kv is None:
+        return False, {"reason": "malformed_or_duplicate_fields", "line": stripped}
     expected_hex = f"{expected_esp_fnv:016x}"
     ok = (
         kv.get("arch") == arch
@@ -173,7 +222,9 @@ def verify_nvme_fs_line(
     stripped = line.strip()
     if not stripped.startswith("FOS_NVME:fs ") or not stripped.endswith(" ok"):
         return False, {"reason": "missing_ok_marker", "line": stripped}
-    kv = _parse_kv_fields(stripped)
+    kv = _parse_kv_fields_strict(stripped, expect_tail="ok")
+    if kv is None:
+        return False, {"reason": "malformed_or_duplicate_fields", "line": stripped}
     expected_cfg_hex = f"{expected_cfg_fnv:016x}"
     expected_osrel_hex = f"{expected_osrel_fnv:016x}"
     ok = (
@@ -371,15 +422,40 @@ def parse_oq60_lines(lines: list[str]) -> dict[str, object]:
     acpi_lines: list[str] = []
     topo_lines: list[str] = []
     boot_lines: list[str] = []
+    blockers: list[str] = []
     for ln in lines:
         if ln.startswith("FOS_OQ60:probe "):
-            probe = _parse_kv_fields(ln)
+            parsed_kv = _parse_kv_fields_strict(ln)
+            if parsed_kv is None:
+                blockers.append("malformed_oq60_line(FOS_OQ60:probe)")
+            elif probe:
+                blockers.append("duplicate_oq60_line(FOS_OQ60:probe)")
+            else:
+                probe = parsed_kv
         elif ln.startswith("FOS_OQ60:gop "):
-            gop = _parse_kv_fields(ln)
+            parsed_kv = _parse_kv_fields_strict(ln)
+            if parsed_kv is None:
+                blockers.append("malformed_oq60_line(FOS_OQ60:gop)")
+            elif gop:
+                blockers.append("duplicate_oq60_line(FOS_OQ60:gop)")
+            else:
+                gop = parsed_kv
         elif ln.startswith("FOS_OQ60:cpu "):
-            cpu = _parse_kv_fields(ln)
+            parsed_kv = _parse_kv_fields_strict(ln)
+            if parsed_kv is None:
+                blockers.append("malformed_oq60_line(FOS_OQ60:cpu)")
+            elif cpu:
+                blockers.append("duplicate_oq60_line(FOS_OQ60:cpu)")
+            else:
+                cpu = parsed_kv
         elif ln.startswith("FOS_OQ60:mem "):
-            mem = _parse_kv_fields(ln)
+            parsed_kv = _parse_kv_fields_strict(ln)
+            if parsed_kv is None:
+                blockers.append("malformed_oq60_line(FOS_OQ60:mem)")
+            elif mem:
+                blockers.append("duplicate_oq60_line(FOS_OQ60:mem)")
+            else:
+                mem = parsed_kv
         elif ln.startswith("FOS_ACPI:"):
             acpi_lines.append(ln)
         elif ln.startswith("FOS_TOPO:"):
@@ -387,7 +463,6 @@ def parse_oq60_lines(lines: list[str]) -> dict[str, object]:
         elif ln.startswith("FOS_BOOT:"):
             boot_lines.append(ln)
 
-    blockers: list[str] = []
     for bl in boot_lines:
         if bl.rstrip().endswith(" fail"):
             blockers.append(f"recorded_boot_failure({bl.strip()})")
@@ -1159,23 +1234,11 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         marker_lines = [
             ln for ln in serial_text.splitlines() if ln.lstrip(" \t").startswith("FOS_BOOT:")
         ]
-        required_stages = ("loader", "handoff", "mmu", "trap", "timer", "ready")
-        has_fail_marker = any(ln.rstrip().endswith(" fail") for ln in marker_lines)
-        stages_ok = not has_fail_marker and all(
-            any(
-                ln.startswith(f"FOS_BOOT:{st} arch=x86_64 attempt={attempt} ")
-                and ln.rstrip().endswith(" ok")
-                for ln in marker_lines
-            )
-            for st in required_stages
-        )
+        stages_ok, _boot_verdict = verify_boot_markers(serial_text, "x86_64", attempt)
         smp_lines = [
             ln for ln in serial_text.splitlines() if ln.lstrip(" \t").startswith("FOS_SMP:")
         ]
-        smp_ok = True
-        if smp > 1:
-            expected_smp = f"listed={smp} started={smp - 1} online={smp} ok"
-            smp_ok = any(expected_smp in ln for ln in smp_lines)
+        smp_ok = verify_smp_start_lines(serial_text, "x86_64", attempt, smp)
         nvme_lines = [
             ln for ln in serial_text.splitlines() if ln.lstrip(" \t").startswith("FOS_NVME:")
         ]
@@ -1244,7 +1307,10 @@ def cmd_qemu_gop_verify(args: argparse.Namespace) -> int:
         ppm_report: dict[str, object] = {"captured": False}
         if tmp_ppm.is_file():
             ppm_bytes = tmp_ppm.read_bytes()
-            ppm_report = {"captured": True, **analyze_gop_ppm(ppm_bytes)}
+            try:
+                ppm_report = {"captured": True, **analyze_gop_ppm(ppm_bytes)}
+            except ValueError as exc:
+                ppm_report = {"captured": True, "rendered_ok": False, "error": str(exc)}
             if out_ppm_dest is not None:
                 out_ppm_dest.parent.mkdir(parents=True, exist_ok=True)
                 out_ppm_dest.write_bytes(ppm_bytes)
@@ -1387,16 +1453,7 @@ def cmd_qemu_arm64_nvme_verify(args: argparse.Namespace) -> int:
             return 1
         lines = res.stdout.splitlines()
         marker_lines = [ln for ln in lines if ln.lstrip(" \t").startswith("FOS_BOOT:")]
-        required_stages = ("loader", "handoff", "mmu", "trap", "timer", "ready")
-        has_fail_marker = any(ln.rstrip().endswith(" fail") for ln in marker_lines)
-        stages_ok = not has_fail_marker and all(
-            any(
-                ln.startswith(f"FOS_BOOT:{st} arch=aarch64 attempt={attempt} ")
-                and ln.rstrip().endswith(" ok")
-                for ln in marker_lines
-            )
-            for st in required_stages
-        )
+        stages_ok, _boot_verdict = verify_boot_markers(res.stdout, "aarch64", attempt)
         nvme_lines = [ln for ln in lines if ln.lstrip(" \t").startswith("FOS_NVME:")]
         probe_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:probe ")]
         gpt_lines = [ln for ln in nvme_lines if ln.lstrip(" \t").startswith("FOS_NVME:gpt ")]
@@ -1790,7 +1847,50 @@ def cmd_unit() -> int:
             except ValueError:
                 pass
 
-    print(json.dumps({"status": "passed", "mode": "unit", "checks": 25}, indent=2))
+    # 8. Strict duplicate-key, ordered-boot-marker, and SMP start verification controls.
+    dup_nvme = good_nvme.replace(" ok", " ns=99 ok")
+    assert not verify_nvme_probe_line(dup_nvme, "nv1", sample_digest, expect_nonzero_bus=True)[0]
+    malformed_nvme = good_nvme.replace(" ok", " stray_token ok")
+    assert not verify_nvme_probe_line(malformed_nvme, "nv1", sample_digest, expect_nonzero_bus=True)[0]
+    dup_gpt = good_gpt.replace(" ok", " ext4=0 ok")
+    assert not verify_nvme_gpt_line(
+        dup_gpt, "nv1", arch="aarch64", expected_parts=3, expected_esp="2048+6144",
+        expected_esp_fnv=esp_digest, expected_data="8192+1024", expected_linux="9216+990",
+        expected_ext4=1, expected_ext4_bs=4096,
+    )[0]
+    dup_fs = good_fs.replace(" ok", " fat=32 ok")
+    assert not verify_nvme_fs_line(
+        dup_fs, "nv1", arch="x86_64", expected_fat=16, expected_cfg_bytes=len(sample_cfg),
+        expected_cfg_fnv=fnv1a64(sample_cfg), expected_efi_bytes=949248, expected_ext4_ino=16,
+        expected_osrel_bytes=len(sample_osrel), expected_osrel_fnv=fnv1a64(sample_osrel),
+        expected_os_id="frankenos-nvme",
+    )[0]
+    dup_oq60 = parse_oq60_lines(
+        [
+            "FOS_OQ60:probe arch=x86_64 attempt=sb attempt=sb2 ecam=1",
+            "FOS_OQ60:cpu req_ok=1",
+            "FOS_OQ60:mem present=1 conv=12 usable=12 low_pages=50000 text_below_3g=1",
+        ]
+    )["phase2_readiness"]
+    assert dup_oq60["ready_for_phase2"] is False and any("malformed_oq60_line" in b for b in dup_oq60["blockers"])
+    valid_boot = lab06.make_valid_marker_stream("x86_64", "om1")
+    assert verify_boot_markers(valid_boot, "x86_64", "om1")[0]
+    boot_lines_list = valid_boot.splitlines()
+    swapped_boot = "\n".join([boot_lines_list[0], boot_lines_list[2], boot_lines_list[1], *boot_lines_list[3:]]) + "\n"
+    assert not verify_boot_markers(swapped_boot, "x86_64", "om1")[0]
+    dup_stage_boot = valid_boot + boot_lines_list[-1] + "\n"
+    assert not verify_boot_markers(dup_stage_boot, "x86_64", "om1")[0]
+    foreign_boot = valid_boot + "FOS_BOOT:loader arch=aarch64 attempt=other ok\n"
+    assert not verify_boot_markers(foreign_boot, "x86_64", "om1")[0]
+    good_smp = "FOS_SMP:start arch=x86_64 attempt=om1 listed=4 started=3 online=4 ok\n"
+    assert verify_smp_start_lines(good_smp, "x86_64", "om1", 4)
+    assert not verify_smp_start_lines(good_smp.replace("attempt=om1", "attempt=other"), "x86_64", "om1", 4)
+    assert not verify_smp_start_lines(good_smp + good_smp, "x86_64", "om1", 4)
+    assert not verify_smp_start_lines(good_smp.replace(" ok", " online=4 ok"), "x86_64", "om1", 4)
+    assert not verify_smp_start_lines(good_smp + "FOS_SMP:extra fail\n", "x86_64", "om1", 4)
+    assert not verify_smp_start_lines("FOS_SMP:start arch=x86_64 attempt=om1 fail\n", "x86_64", "om1", 1)
+
+    print(json.dumps({"status": "passed", "mode": "unit", "checks": 36}, indent=2))
     return 0
 
 

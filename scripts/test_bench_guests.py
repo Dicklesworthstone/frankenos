@@ -96,10 +96,34 @@ class Judged(unittest.TestCase):
             row["samples"] = []
         self.assertEqual(bench.judge(zero_samples_plan, zero_samples_boots)["status"], "did_not_run")
 
+        # Non-finite, inverted, boolean, or non-positive control_band / max_log_sd / blocks fail closed.
+        for bad_band in ([0.0, float("inf")], [1.05, 0.95], [True, 2.0], [0.95], [-1.0, 2.0]):
+            bp, bb = comparison()
+            bp["control_band"] = bad_band
+            self.assertEqual(bench.judge(bp, bb)["status"], "did_not_run", bad_band)
+        for bad_sd in (float("nan"), float("inf"), 0, -0.1, True):
+            sp, sb = comparison()
+            sp["max_log_sd"] = bad_sd
+            self.assertEqual(bench.judge(sp, sb)["status"], "did_not_run", bad_sd)
+        for bad_blocks in (0, -1, True):
+            kp, kb = comparison()
+            kp["blocks"] = bad_blocks
+            self.assertEqual(bench.judge(kp, kb)["status"], "did_not_run", bad_blocks)
+
     def test_a_wrong_answer_fails_whatever_else_holds(self):
         plan, boots = comparison()
         boots[5]["said"] = ["bench failed: stat: 3 of 4 are right", DONE.replace("failed=0", "failed=1")]
         self.assertEqual(self.status(plan, boots), "failed")
+        # Nonzero failed= summary without a preceding bench failed line is still a failure.
+        plan2, boots2 = comparison()
+        boots2[5]["said"] = [DONE.replace("failed=0", "failed=1")]
+        self.assertEqual(self.status(plan2, boots2), "failed")
+        # A declared --plant fault that went undetected must fail, never measure green.
+        planted_plan, planted_boots = comparison()
+        planted_plan["prepared"]["planted"] = "stat"
+        res = bench.judge(planted_plan, planted_boots)
+        self.assertEqual(res["status"], "failed")
+        self.assertTrue(any("planted fault" in msg for msg in res["wrong"]))
 
     def test_a_boot_that_is_missing_late_or_swapped_gives_no_result(self):
         plan, good = comparison()
@@ -115,6 +139,15 @@ class Judged(unittest.TestCase):
             self.assertEqual(self.status(plan, boots), "did_not_run")
         for boots, said in ((short, "0 samples of stat"), (thin, "4 samples of spawn_wait")):
             self.assertEqual(bench.judge(plan, boots)["missing"][0], f"boot 8 linux: {said}, not 5")
+        # Boolean stop=False is not integer exit code 0, and undeclared foreign cells cannot pass silently.
+        bool_stop = copy.deepcopy(good)
+        bool_stop[2]["stop"] = False
+        self.assertEqual(self.status(plan, bool_stop), "did_not_run")
+        foreign = copy.deepcopy(good)
+        foreign[2]["samples"].append(["rogue_cell", 100, 100_000])
+        res_foreign = bench.judge(plan, foreign)
+        self.assertEqual(res_foreign["status"], "did_not_run")
+        self.assertTrue(any("unexpected cell rogue_cell" in msg for msg in res_foreign["missing"]))
 
     def test_a_block_counts_only_with_the_boots_that_were_declared(self):
         plan, good = comparison()
@@ -139,6 +172,16 @@ class Judged(unittest.TestCase):
             self.assertEqual(result["status"], "did_not_run")
             self.assertEqual(result["missing"][0], f"boot 8 linux: {5 - damaged} samples of stat, not 5")
             self.assertEqual("stat: 5 complete blocks, not 6" in result["missing"], damaged == 5)
+        # Booleans (0 < True < TOO_MUCH) and truncated 1-element samples must not pass or crash.
+        for bad_sample in (["stat", True, 100_000], ["stat", 100, True], ["stat"]):
+            boots = copy.deepcopy(good)
+            for i, row in enumerate(boots[8]["samples"]):
+                if row[0] == "stat":
+                    boots[8]["samples"][i] = bad_sample
+                    break
+            result = bench.judge(plan, boots)
+            self.assertEqual(result["status"], "did_not_run")
+            self.assertEqual(result["missing"][0], "boot 8 linux: 4 samples of stat, not 5")
 
     def test_a_ratio_without_an_interval_is_no_result(self):
         plan, boots = comparison()
@@ -158,6 +201,14 @@ class Judged(unittest.TestCase):
         result = bench.judge(plan, boots)
         self.assertEqual((result["status"], result["missing"]), ("did_not_run", ["the processor was imitated"]))
         self.assertAlmostEqual(result["cells"]["stat"]["ratio"], 3, delta=0.1)
+        # Unknown or non-hardware accelerators cannot pass as measured, and strict JSON rejects NaN/duplicates.
+        for bad_accel in ("", "fake", "tcg-icount", None):
+            ap, ab = comparison()
+            ap["accel"] = bad_accel
+            self.assertEqual(bench.judge(ap, ab)["status"], "did_not_run", bad_accel)
+        for bad_json in ('{"a": NaN}', '{"a": Infinity}', '{"a": 1, "a": 2}'):
+            with self.assertRaises(ValueError):
+                bench._strict_json(bad_json)
 
     def test_fewer_blocks_than_a_result_needs_only_describe(self):
         result = bench.judge(*comparison(blocks=5))

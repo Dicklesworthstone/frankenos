@@ -965,6 +965,12 @@ class Lab09G1UnitTests(unittest.TestCase):
         c_fail, s_fail = reconcile(CASES, bad)
         self.assertEqual((c_fail, s_fail["status"], s_fail["cases_failed"]), (1, "failed", 1))
 
+        # Contradictory passed row carrying non-None first_divergence -> failed (exit 1)
+        contradictory = list(good)
+        contradictory[0] = dict(case=CASES[0], status="passed", first_divergence="silently ignored mismatch")
+        c_con, s_con = reconcile(CASES, contradictory)
+        self.assertEqual((c_con, s_con["status"], s_con["cases_failed"], s_con["cases_passed"]), (1, "failed", 1, len(CASES) - 1))
+
         # Minimized & campaign validators reject bool/float coercion, zero digests, symlinks, and subtle type drift.
         with tempfile.TemporaryDirectory(prefix="fos-lab09-g1-unit-", dir=os.getenv("BIG_SCRATCH") or None) as tmp:
             out_p = Path(tmp) / "min.bin"

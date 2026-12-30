@@ -28,11 +28,16 @@ def reconcile(cases, events):
         if bool(row.get("leaked_canary")):
             failures.append(f'{row["case"]}: {row.get("first_divergence") or "canary leaked"}')
         elif row["status"] == "failed":
-            failures.append(f'{row["case"]}: {row["first_divergence"]}')
+            failures.append(f'{row["case"]}: {row.get("first_divergence") or "failed"}')
         elif row["status"] == "did-not-run":
             gaps.append(row["case"])
-        elif row["status"] == "passed" and counts[row["case"]] == 1 and row["case"] in cases:
-            passed += 1
+        elif row["status"] == "passed":
+            if row.get("first_divergence") is not None:
+                failures.append(
+                    f'{row["case"]}: contradictory passed row with first_divergence={row["first_divergence"]}'
+                )
+            elif counts[row["case"]] == 1 and row["case"] in cases:
+                passed += 1
     code = 1 if invalid or failures else 2 if gaps else 0
     return code, dict(status=("passed", "failed", "did-not-run")[code],
                       cases_total=len(cases), cases_unrun=len(gaps), unrun=gaps,

@@ -45,6 +45,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import check_lab08 as lab08  # noqa: E402
 
 ORDER = ("linux", "fos", "fos", "linux")
+HARDWARE_ACCELS = ("hvf", "kvm")
+BENCH_DONE_FAILED = re.compile(r"^bench done cells=\d+ failed=[1-9]\d*$")
 # The work without a call. Both systems need the same time for it, or their clocks or processors differ.
 CONTROL = "compute"
 CONTROL_BAND = (0.95, 1.05)
@@ -204,6 +206,32 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token!r}")
+
+
+def _strict_json(raw: str | bytes) -> Any:
+    return json.loads(raw, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_json_constant)
+
+
+def _valid_sample(sample: Any) -> bool:
+    return (
+        isinstance(sample, (list, tuple))
+        and len(sample) == 3
+        and isinstance(sample[0], str)
+        and all(type(n) is int and 0 < n < TOO_MUCH for n in sample[1:])
+    )
+
+
 def spread(values: list[float]) -> float:
     return statistics.stdev(map(math.log, values)) if len(values) > 1 else 0.0
 
@@ -211,75 +239,111 @@ def spread(values: list[float]) -> float:
 def judge(plan: dict[str, Any], boots: list[dict[str, Any]]) -> dict[str, Any]:
     """What the boots say, held to what `plan` declared. The value of a boot is the median of a cell's samples, in
     nanoseconds for one operation, and that of a system in a block the geometric mean of its two boots."""
-    order = tuple(plan["order"])
-    wanted = [(number, system) for number, system in enumerate(order * plan["blocks"])]
-    finished = f"bench done cells={len(plan['cells'])} failed=0"
-    wrong = [f"boot {row['boot']} {row['system']}: {line}" for row in boots for line in row["said"]
-             if line.startswith("bench failed")]
-    missing = [] if [(row["boot"], row["system"]) for row in boots] == wanted else ["the boots are not those declared"]
+    raw_order = plan.get("order")
+    order = tuple(raw_order) if isinstance(raw_order, (list, tuple)) else ()
+    blocks = plan.get("blocks")
+    valid_blocks = type(blocks) is int and blocks >= 1
+    cells_spec = plan.get("cells") if isinstance(plan.get("cells"), dict) else {}
+    wanted = [(number, system) for number, system in enumerate(order * blocks)] if valid_blocks else []
+    finished = f"bench done cells={len(cells_spec)} failed=0"
+    wrong = [
+        f"boot {row['boot']} {row['system']}: {line}"
+        for row in boots
+        for line in row["said"]
+        if isinstance(line, str) and (line.startswith("bench failed") or BENCH_DONE_FAILED.fullmatch(line))
+    ]
+    prepared = plan.get("prepared")
+    planted = prepared.get("planted") if isinstance(prepared, dict) else None
+    if planted and not wrong:
+        wrong.append(f"planted fault {planted!r} did not fail")
+    missing = []
+    if not valid_blocks:
+        missing.append(f"blocks {blocks!r} must be a positive integer")
+    if [(row["boot"], row["system"]) for row in boots] != wanted:
+        missing.append("the boots are not those declared")
     if order != ORDER:
         missing.append(f"boot order {list(order)} is not {list(ORDER)}")
-    if type(plan["samples"]) is not int or plan["samples"] < 1:
-        missing.append(f"samples {plan['samples']!r} must be a positive integer")
-    if not plan["cells"]:
+    if type(plan.get("samples")) is not int or plan["samples"] < 1:
+        missing.append(f"samples {plan.get('samples')!r} must be a positive integer")
+    max_log_sd = plan.get("max_log_sd")
+    valid_max_log_sd = type(max_log_sd) in (int, float) and math.isfinite(max_log_sd) and max_log_sd > 0
+    if not valid_max_log_sd:
+        missing.append(f"max_log_sd {max_log_sd!r} must be finite and positive")
+    if not cells_spec:
         missing.append("no benchmark cells were declared")
-    elif CONTROL not in plan["cells"]:
+    elif CONTROL not in cells_spec:
         missing.append(f"{CONTROL}: control cell was not declared")
     missing += [f"boot {row['boot']} {row['system']}: stop={row['stop']} said={row['said']}" for row in boots
-                if row["stop"] != 0 or row["said"] != [finished]]
-    if plan["accel"] == "tcg":
+                if type(row["stop"]) is not int or row["stop"] != 0 or row["said"] != [finished]]
+    accel = plan.get("accel")
+    if accel == "tcg":
         missing.append("the processor was imitated")
+    elif accel not in HARDWARE_ACCELS:
+        missing.append(f"accel {accel!r} is not a hardware accelerator")
     # A batch without a call, or one so short that the clock did not see it, says nothing about a call. It is missing.
-    boots = [dict(row, samples=[sample for sample in row["samples"] if all(0 < n < TOO_MUCH for n in sample[1:])])
+    boots = [dict(row, samples=[sample for sample in row["samples"] if _valid_sample(sample)])
              for row in boots]
     for row in boots:
         counts = collections.Counter(name for name, _, _ in row["samples"])
-        missing += [f"boot {row['boot']} {row['system']}: {counts[cell]} samples of {cell}, not {plan['samples']}"
-                    for cell in plan["cells"] if counts[cell] != plan["samples"]]
+        missing += [f"boot {row['boot']} {row['system']}: {counts[cell]} samples of {cell}, not {plan.get('samples')}"
+                    for cell in cells_spec if counts[cell] != plan.get("samples")]
+        missing += [f"boot {row['boot']} {row['system']}: unexpected cell {cell}"
+                    for cell in sorted(set(counts) - set(cells_spec))]
     values: dict[str, list[float | None]] = {}
-    for cell in plan["cells"]:
+    for cell in cells_spec:
         values[cell] = []
         for row in boots:
             each = [took / count for name, count, took in row["samples"] if name == cell]
             values[cell].append(statistics.median(each) if each else None)
-    size, cells, unstable = len(plan["order"]), {}, []
-    for cell, lane in plan["cells"].items():
-        whole = []
-        for start in range(0, len(boots) - size + 1, size):
-            block = list(zip(boots[start:start + size], values[cell][start:start + size]))
-            if all(value for _, value in block) and [row["system"] for row, _ in block] == list(plan["order"]):
-                whole.append({system: statistics.geometric_mean([v for row, v in block if row["system"] == system])
-                              for system in ("linux", "fos")})
-        if len(whole) != plan["blocks"]:
-            missing.append(f"{cell}: {len(whole)} complete blocks, not {plan['blocks']}")
-        if not whole:
-            continue
-        series = lab08.evaluate_paired_series(dict(
-            polarity="cost", predeclared_blocks=plan["blocks"], max_log_sd=plan["max_log_sd"],
-            block_pairs=[dict(incumbent=pair["linux"], candidate=pair["fos"]) for pair in whole]))
-        if any(series.get(key) is None for key in ("geom_mean_ratio", "ci_95_low", "ci_95_high")):
-            missing.append(f"{cell}: {series.get('code') or series['verdict']} {series.get('detail', '')}")
-            continue
-        sides = {system: [v for row, v in zip(boots, values[cell]) if v and row["system"] == system]
-                 for system in ("linux", "fos")}
-        spreads = {system: round(spread(side), 4) for system, side in sides.items()}
-        if series["variance_failed"] or max(spreads.values()) > plan["max_log_sd"]:
-            unstable.append(cell)
-        cells[cell] = dict(
-            lane=lane, blocks=len(whole), linux_ns=round(statistics.geometric_mean([p["linux"] for p in whole]), 3),
-            fos_ns=round(statistics.geometric_mean([p["fos"] for p in whole]), 3), ratio=series["geom_mean_ratio"],
-            low=series["ci_95_low"], high=series["ci_95_high"], log_sd=series["log_sd"], spread=spreads,
-            verdict=series["verdict"], samples=sorted(took / count for row in boots if row["system"] == "fos"
-                                                      for name, count, took in row["samples"] if name == cell))
-    low, high = plan["control_band"]
-    control = cells.get(CONTROL)
-    if control is None:
-        if CONTROL in plan["cells"]:
-            missing.append(f"{CONTROL}: control cell produced no measured result")
-    elif not low <= control["low"] <= control["high"] <= high:
-        missing.append(f"{CONTROL}: {control['low']} to {control['high']} is not within {low} to {high}")
-    if plan["blocks"] < lab08.MIN_ABBA_BLOCKS:
-        missing.append(f"{plan['blocks']} blocks were declared, a result needs {lab08.MIN_ABBA_BLOCKS}")
+    size, cells, unstable = len(order), {}, []
+    if size > 0 and valid_blocks and valid_max_log_sd:
+        for cell, lane in cells_spec.items():
+            whole = []
+            for start in range(0, len(boots) - size + 1, size):
+                block = list(zip(boots[start:start + size], values[cell][start:start + size]))
+                if all(value for _, value in block) and [row["system"] for row, _ in block] == list(order):
+                    whole.append({system: statistics.geometric_mean([v for row, v in block if row["system"] == system])
+                                  for system in ("linux", "fos")})
+            if len(whole) != blocks:
+                missing.append(f"{cell}: {len(whole)} complete blocks, not {blocks}")
+            if not whole:
+                continue
+            series = lab08.evaluate_paired_series(dict(
+                polarity="cost", predeclared_blocks=blocks, max_log_sd=max_log_sd,
+                block_pairs=[dict(incumbent=pair["linux"], candidate=pair["fos"]) for pair in whole]))
+            if any(series.get(key) is None for key in ("geom_mean_ratio", "ci_95_low", "ci_95_high")):
+                missing.append(f"{cell}: {series.get('code') or series['verdict']} {series.get('detail', '')}")
+                continue
+            sides = {system: [v for row, v in zip(boots, values[cell]) if v and row["system"] == system]
+                     for system in ("linux", "fos")}
+            spreads = {system: round(spread(side), 4) for system, side in sides.items()}
+            if series["variance_failed"] or max(spreads.values()) > max_log_sd:
+                unstable.append(cell)
+            cells[cell] = dict(
+                lane=lane, blocks=len(whole), linux_ns=round(statistics.geometric_mean([p["linux"] for p in whole]), 3),
+                fos_ns=round(statistics.geometric_mean([p["fos"] for p in whole]), 3), ratio=series["geom_mean_ratio"],
+                low=series["ci_95_low"], high=series["ci_95_high"], log_sd=series["log_sd"], spread=spreads,
+                verdict=series["verdict"], samples=sorted(took / count for row in boots if row["system"] == "fos"
+                                                          for name, count, took in row["samples"] if name == cell))
+    band = plan.get("control_band")
+    valid_band = (
+        isinstance(band, (list, tuple))
+        and len(band) == 2
+        and all(type(bound) in (int, float) and math.isfinite(bound) and bound > 0 for bound in band)
+        and band[0] <= band[1]
+    )
+    if not valid_band:
+        missing.append(f"control_band {band!r} must be a positive finite [low, high] pair")
+    else:
+        low, high = band
+        control = cells.get(CONTROL)
+        if control is None:
+            if CONTROL in cells_spec:
+                missing.append(f"{CONTROL}: control cell produced no measured result")
+        elif not low <= control["low"] <= control["high"] <= high:
+            missing.append(f"{CONTROL}: {control['low']} to {control['high']} is not within {low} to {high}")
+    if valid_blocks and blocks < lab08.MIN_ABBA_BLOCKS:
+        missing.append(f"{blocks} blocks were declared, a result needs {lab08.MIN_ABBA_BLOCKS}")
     status = "failed" if wrong else "did_not_run" if missing else "failed" if unstable else "measured"
     return dict(status=status, embedding="Native", wrong=wrong, missing=missing, unstable=unstable, cells=cells)
 
@@ -320,9 +384,19 @@ def ledger(plan: dict[str, Any], result: dict[str, Any], samples: str) -> str:
 
 
 def evaluate(args: argparse.Namespace) -> int:
-    plan = json.loads((args.out / "plan.json").read_text())
-    raw = (args.out / "samples.jsonl").read_bytes()
-    result = judge(plan, [json.loads(line) for line in raw.splitlines()])
+    try:
+        plan = _strict_json((args.out / "plan.json").read_text(encoding="utf-8"))
+        if not isinstance(plan, dict):
+            raise ValueError("plan.json must be a JSON object")
+        raw = (args.out / "samples.jsonl").read_bytes()
+        boots = [_strict_json(line) for line in raw.splitlines()]
+        if any(not isinstance(row, dict) for row in boots):
+            raise ValueError("samples.jsonl rows must be JSON objects")
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        result = dict(status="did_not_run", embedding="Native", wrong=[], missing=[str(exc)], unstable=[], cells={})
+        print(json.dumps(result, indent=1))
+        return 2
+    result = judge(plan, boots)
     print(json.dumps(result, indent=1))
     if args.rows and result["status"] == "measured":
         print(ledger(plan, result, sha256(raw)))
