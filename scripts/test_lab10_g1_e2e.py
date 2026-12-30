@@ -469,7 +469,8 @@ def run_e2e(*, run_tlc: bool = False) -> int:
                 capture_output=True,
                 env=env,
                 check=False,
-                timeout=30,
+                # A receipt check replays all nine models: 12 s of CPU time, 32 s by the clock on a loaded machine.
+                timeout=120,
             )
             rc_obs: int | None = proc.returncode
             stdout_b, stderr_b = proc.stdout, proc.stderr
