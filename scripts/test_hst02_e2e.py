@@ -1046,7 +1046,7 @@ def crashed_profile(binary, root, seed, steps):
             opened = request("op", f"unlock-{n}", "secret.unlock", passphrase=PASSPHRASE)
             check(f"the vault opens {n}", opened.get("ok"), opened)
             if n == 0:
-                answers = [request("op", "add", "secret.add", secret_id="key", value=f"value-{seed}"),
+                answers = [request("op", "add", "secret.add", secret_id="key", value=f"value-{seed}-long-enough"),
                            request("op", "enroll", "identity.enroll", enrollment_id="e", login_key_id="l",
                                    login_fp="f1", approval_key_id="a", approval_fp="f2",
                                    recovery_key_id="r", recovery_fp="f3")]
