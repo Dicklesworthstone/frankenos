@@ -116,6 +116,25 @@ fn fos_gmu0o_3_3_lab_a_refused_call_on_the_tables_changes_nothing() {
     );
 }
 
+/// Pages that were code wait in a list for a flush. A CPU that has flushed takes the whole list, and puts back
+/// what came too late. The CPU that has brought such a page can find the list empty meanwhile.
+#[test]
+fn fos_gmu0o_3_12_lab_a_page_that_was_code_needs_no_second_question() {
+    let (campaign, total) = (Campaign::Returns, Mutex::default());
+    side_by_side(1536, |seed| {
+        sound(campaign, seed, &total);
+    });
+    reached(
+        campaign,
+        total,
+        &[
+            "sealed page back in the pool",
+            "flush for sealed pages that waits",
+            "list in the hands of another CPU",
+        ],
+    );
+}
+
 /// Each mistake of the machine is found by the rule that it breaks.
 #[test]
 fn fos_gmu0o_3_3_lab_judge_of_the_tables_catches_each_planted_mistake() {
@@ -140,6 +159,13 @@ fn fos_gmu0o_3_3_lab_judge_of_the_tables_catches_each_planted_mistake() {
         // Here the entry that a CPU still has is the one of a page that was sealed before.
         (Slip::AnswersFirst, Campaign::Any, 0, 1, "for the kernel"),
         (Slip::StaysSealed, Campaign::Any, 0, 1, "for the kernel"),
+        (
+            Slip::AsksNobody,
+            Campaign::Returns,
+            0,
+            1,
+            "still wait for a flush",
+        ),
         (
             Slip::LosesEntry,
             Campaign::Pairs,

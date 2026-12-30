@@ -33,8 +33,8 @@ use fos_frame_api::space::{
 use fos_frame_sync::{AllocBudget, IrqMask, NoopYield, YieldHook};
 use fos_lab::cpu::{self, ScheduleMode};
 use fos_nucleus_vm::shared::{
-    Above, AreaKey, At, Forked, Hardware, MAX_LOCKED_ROOTS, ObjectKey, Places, ROOTS, RegionKey,
-    Request, Resolved, Slice, SpaceKey, Span, Step, VmCore,
+    Above, AreaKey, At, Forked, Hardware, MAX_LOCKED_ROOTS, ObjectKey, Places, RECORDS_IN_A_STEP,
+    ROOTS, RegionKey, Request, Resolved, Slice, SpaceKey, Span, Step, VmCore,
 };
 use fos_nucleus_vm::{
     self as vm, Access, AreaId, AreaRights, MapRequest, ObjectHandle, ObjectId, ObjectKind, PAGE,
@@ -79,6 +79,9 @@ pub enum Campaign {
     /// The same as [`Campaign::Pairs`] with one part of [`AREA_PARTS`] each, in a space with an area in
     /// another one.
     Areas,
+    /// The same with one part of [`END_PARTS`] each, in a space whose program and memory hang from one leaf
+    /// table. CPU 1 also stops once, with a table in hand that nothing leads to any more.
+    Ends,
 }
 
 impl Campaign {
@@ -100,6 +103,7 @@ impl Campaign {
             Self::Forks => Some(2 * FORK_PARTS * FORK_PARTS),
             Self::Loads => Some(LOAD_PARTS * LOAD_PARTS),
             Self::Areas => Some(AREA_PARTS * AREA_PARTS),
+            Self::Ends => Some(END_PARTS * END_PARTS),
             _ => None,
         }
     }
@@ -134,6 +138,13 @@ pub const LOAD_PARTS: u64 = 14;
 /// area in the child, discard the inner one, end the space, close the region of the mappings, or make an area
 /// where the eighth part maps.
 pub const AREA_PARTS: u64 = 14;
+
+/// What a CPU does in [`Campaign::Ends`]: end the space, end it and try after each step to end the program's
+/// object or to seal the memory, unmap the program and end its object, unmap the memory and seal it, the same
+/// two with the region of the mapping closed instead, unmap both at once and then do both, unmap the memory
+/// only, fork without a place for the child's object, look in with the key of a space that is gone, or use
+/// all of it.
+pub const END_PARTS: u64 = 12;
 
 const PLACES: Places = Places {
     spaces: 5,
@@ -197,6 +208,10 @@ pub enum Slip {
     OnlyEmpties,
     /// A caller gives a new area every right.
     EveryRight,
+    /// The machine says of no page that an entry names it.
+    Unnamed,
+    /// The machine looks for sealed pages on their way back only when an object ends.
+    LateReclaim,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -221,6 +236,8 @@ struct Kernel {
     since: u64,
 }
 
+/// Where a CPU is about to flush, and has page tables in hand that nothing leads to any more.
+const WITH_TABLES: &str = "vm_flush_tables";
 /// A CPU is asked to forget the kernel's translations, and not those of a space.
 const KERNEL: usize = usize::MAX;
 /// No CPU waits for the answer.
@@ -327,6 +344,8 @@ struct Call {
     late: bool,
     /// Another call ran at the same time.
     company: bool,
+    /// For the end of an object: another one of the same object ran at the same time.
+    rival: bool,
     /// The machine has told it that a program is inside the space.
     visited: bool,
     answer: Option<Answer>,
@@ -340,7 +359,8 @@ struct Call {
     /// How many pages it has copied, and what it writes, or has read as the reference has it.
     copied: u64,
     bytes: Vec<u8>,
-    /// For a discard: every rule that refused it at its moment,
+    /// For a seal: what refused it when it began, and what the machine has told it since. For a discard:
+    /// every rule that refused it at its moment,
     rules: Vec<VmError>,
     /// the pages of each object that its range has shown since it began,
     reach: BTreeSet<(ObjectId, u64, u64)>,
@@ -352,8 +372,55 @@ struct Call {
     inner: Vec<AreaId>,
 }
 
+/// What the machine has seen a CPU do in one slice of an end, whatever the core says about it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Work {
+    flushes: usize,
+    reclaims: usize,
+    /// How many mappings the reference has lost by that.
+    mappings: usize,
+    /// Since the last pause: how many entries of leaf tables it has emptied, those that were empty among
+    /// them,
+    entries: usize,
+    /// how many tables it has taken out,
+    tables: usize,
+    /// how many times it has let go of a page,
+    pages: usize,
+    /// and how many mappings have gone.
+    records: usize,
+    /// One of these was more than a step may do.
+    is_large: bool,
+}
+
+impl Work {
+    /// The CPU is about to flush, or to reclaim in the end of an object, or the slice is over. Each step does
+    /// that once, and nothing of one kind on both sides of it. So what it has done of one kind since the last
+    /// time belongs to one step.
+    fn pause(&mut self) {
+        // A leaf table goes with the two above it at most.
+        self.is_large |= self.entries > FANOUT
+            || self.tables > 3
+            || self.pages > FANOUT
+            || self.records > RECORDS_IN_A_STEP;
+        (self.entries, self.tables, self.pages, self.records) = (0, 0, 0, 0);
+    }
+
+    /// How many steps in the end of `what` this is. `None` if one of them did more than a step may.
+    fn steps(mut self, what: &What) -> Option<usize> {
+        self.pause();
+        // The end of a space flushes once in each step, and that of an object asks once for sealed pages.
+        // In the end of a region a step is a mapping of any size.
+        match what {
+            What::CloseRegion(_) => Some(self.mappings),
+            What::DestroySpace(_) => (!self.is_large).then_some(self.flushes),
+            _ => (!self.is_large).then_some(self.reclaims),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Processor {
+    work: Work,
     tlb: Vec<Cached>,
     /// Leaf tables that a walk may start from: the space, the first address and the table.
     near: Vec<(usize, u64, usize)>,
@@ -413,6 +480,9 @@ struct Turns {
     left: u64,
     now: usize,
     each: bool,
+    /// The first time that CPU 1 is about to flush with a table in hand, CPU 0 goes on, to its end or until
+    /// it has to wait.
+    gives: bool,
 }
 
 struct Object {
@@ -458,6 +528,8 @@ struct World {
     stored: u64,
     /// Where each space begins and ends.
     ends: Span,
+    /// How many objects the core has room for.
+    object_places: usize,
     cpus: Vec<Processor>,
     model: Vm,
     /// A region, a space and its area that only the reference has. There it gets the pages of an object
@@ -520,12 +592,6 @@ impl World {
             self.blame(|| format!("CPU {me} is told {open} about {key:x?}, which is {life:?}"));
         }
         self.cpus[me].runs = open;
-    }
-
-    /// How many mappings the call of this CPU has removed until now.
-    fn removed_by(&self, cpu: usize) -> usize {
-        let call = self.cpus[cpu].call.as_ref();
-        call.map_or(0, |call| call.removed as usize)
     }
 
     /// What each region can pay for.
@@ -787,7 +853,8 @@ impl World {
             }
             What::CloseRegion(region) => self.life_of_region(*region) == Life::Gone,
             What::DestroySpace(space) => self.life_of_space(*space) == Life::Gone,
-            What::DestroyObject(object) | What::Load(object, _) | What::Seal(object) => {
+            What::DestroyObject(object) => self.life_of_object(*object) == Life::Gone,
+            What::Load(object, _) | What::Seal(object) => {
                 self.life_of_object(*object) != Life::Live
             }
             What::Fork(space, region) => {
@@ -1205,16 +1272,27 @@ impl World {
             self.count("stopped");
         } else if cpu == 0 {
             turns.left -= 1;
+        } else if turns.gives && point == WITH_TABLES {
+            // CPU 0 does not stop a second time.
+            (turns.gives, turns.now, turns.left) = (false, 0, u64::MAX);
+            self.count("stopped with a table");
         }
     }
 
     fn begin(&mut self, cpu: usize, what: What) {
         let late = self.is_dead(&what);
         self.begun += 1;
-        let mut company = false;
+        let (mut company, mut rival) = (false, false);
+        let ended = |what: &What| match *what {
+            What::DestroyObject(key) => Some(key),
+            _ => None,
+        };
         for call in self.cpus.iter_mut().filter_map(|cpu| cpu.call.as_mut()) {
             company = true;
             call.company = true;
+            let same = ended(&what).is_some() && ended(&call.what) == ended(&what);
+            rival |= same;
+            call.rival |= same;
         }
         // Each word that it writes is a new one. The other bytes belong to no word.
         let (span, writes) = what.bytes().unwrap_or_default();
@@ -1246,12 +1324,17 @@ impl World {
                 owed.extend(there.filter(|&(page, _)| contains(part, page)));
             }
         }
+        let rules = match what {
+            What::Seal(_) => self.refusals(&what),
+            _ => Vec::new(),
+        };
         self.cpus[cpu].cleared = false;
         self.cpus[cpu].copied = None;
         self.cpus[cpu].call = Some(Call {
             what,
             late,
             company,
+            rival,
             visited: false,
             answer: None,
             removed: 0,
@@ -1260,7 +1343,7 @@ impl World {
             areas: Vec::new(),
             copied: 0,
             bytes,
-            rules: Vec::new(),
+            rules,
             reach: BTreeSet::new(),
             owed,
             barred,
@@ -1554,7 +1637,14 @@ impl World {
             Step::Closed => {
                 self.live(&call.what, Life::Closing);
                 if matches!(call.what, What::DestroyObject(_)) {
-                    call.answer = Some(self.ask_model(&call.what));
+                    // Its pages go one after the other from here on, and nobody reaches one of them. So
+                    // the reference has none any more.
+                    let gone = self.ask_model(&call.what);
+                    if gone != Ok(0) {
+                        self.blame(|| {
+                            format!("CPU {cpu}: {:x?} begins, reference {gone:?}", call.what)
+                        });
+                    }
                 }
                 if matches!(call.what, What::Seal(_)) {
                     let sealed = self.seal(&call.what);
@@ -1586,6 +1676,9 @@ impl World {
                     self.blame(|| format!("CPU {cpu}: {step:x?}, reference {met:?}"));
                 }
                 call.removed += met.len() as u64;
+                let work = &mut self.cpus[cpu].work;
+                work.mappings += met.len();
+                work.records += met.len();
                 let leaves = self.revoke(space.place(), (start, end));
                 call.leaves.push(leaves);
             }
@@ -1597,6 +1690,16 @@ impl World {
             }
             Step::Answer if let What::Copy(space, span, access) = call.what => {
                 self.copy_step(cpu, &mut call, (space, span, access));
+            }
+            // The reference has done all of this at its beginning.
+            Step::Answer if let What::DestroyObject(key) = call.what => {
+                // Of all the CPUs that end it, one gets to its last step.
+                let life = self.life_of_object(key);
+                if life != Life::Closing {
+                    self.blame(|| format!("CPU {cpu}: {key:x?} ends, and it is {life:?}"));
+                }
+                self.live(&call.what, Life::Gone);
+                call.answer = Some(Ok(0));
             }
             Step::Answer => {
                 if let What::Discard(area, span) = call.what {
@@ -1697,8 +1800,8 @@ impl World {
     fn is_full(&self, space: SpaceKey) -> bool {
         let spaces = self.spaces.iter().filter(|space| space.3 != Life::Gone);
         let objects = self.objects.iter().filter(|o| o.life != Life::Gone);
-        let own = self.objects.iter().filter(|o| o.owner == Some(space));
-        spaces.count() >= PLACES.spaces || objects.count() + own.count() > PLACES.objects
+        let own = objects.clone().filter(|o| o.owner == Some(space));
+        spaces.count() >= PLACES.spaces || objects.count() + own.count() > self.object_places
     }
 
     /// The call of `cpu` has returned with `got`.
@@ -1762,7 +1865,16 @@ impl World {
                     (_, VmError::Range) => "seal without all pages",
                     _ => "seal that is refused",
                 });
-                call.company || self.refusals(&call.what).contains(&error)
+                // Another call can have the object just now. But a seal says no other rule only because
+                // somebody else is there: it was so when the seal began, or it is so now, or the machine
+                // has shown it a shared page. If another seal comes before it, it hears `Busy` or `Stale`.
+                let is_seal = matches!(call.what, What::Seal(_));
+                let may = if is_seal && error != VmError::Busy {
+                    call.rules.contains(&error)
+                } else {
+                    call.company
+                };
+                may || self.refusals(&call.what).contains(&error)
             }
             (None, Ok(_) | Err(VmError::Overlap)) => false,
             (None, Err(VmError::Stale)) => {
@@ -1770,6 +1882,14 @@ impl World {
                     self.count("space that another call has ended");
                 }
                 self.is_dead(&call.what)
+            }
+            // Once it is closed, only another CPU that gives pages of it back can still have it.
+            (None, Err(VmError::Busy))
+                if let What::DestroyObject(key) = call.what
+                    && self.life_of_object(key) != Life::Live =>
+            {
+                self.count("object that another call ends");
+                call.rival
             }
             (None, Err(VmError::Busy)) => {
                 self.count("busy");
@@ -1811,6 +1931,7 @@ impl World {
                     _ => false,
                 };
                 self.count(match call.what {
+                    What::Fork(..) => "fork without a place",
                     _ if large => "too many root slots",
                     What::MakeArea(..) => "too many areas",
                     _ => "too many mappings",
@@ -2266,9 +2387,9 @@ impl Board {
     }
 
     /// The CPU is about to wait for the others.
-    fn before_flush<M: IrqMask>(&self, at: At<'_, M>, range: Span) {
+    fn before_flush<M: IrqMask>(&self, at: At<'_, M>, range: Span, point: &'static str) {
         let me = at.cpu;
-        at.hook.yield_at("vm_flush");
+        at.hook.yield_at(point);
         let mut world = self.world();
         if at.mask.is_masked() {
             world.blame(|| format!("CPU {me} waits for the others with interrupts masked"));
@@ -2301,7 +2422,7 @@ impl Hardware for Board {
     }
 
     fn close<M: IrqMask>(&self, at: At<'_, M>, space: usize) {
-        self.before_flush(at, ALL);
+        self.before_flush(at, ALL, "vm_flush");
         {
             let mut world = self.world();
             if world.tops[space].iter().any(|entry| *entry != Entry::Empty) {
@@ -2375,6 +2496,7 @@ impl Hardware for Board {
     fn give_frame(&self, Page(page, own): Page) -> bool {
         let last = self.spaces.give_page(own);
         let mut world = self.world();
+        world.cpus[CPU.get()].work.pages += 1;
         let (holders, is_code) = (world.pages[page].0, world.is_code(page));
         world.pages[page].0 = holders.saturating_sub(1);
         if world.whole && last != (holders == 1 && !is_code) {
@@ -2415,7 +2537,22 @@ impl Hardware for Board {
         if world.whole && shared != real {
             world.blame(|| format!("page {:x} is shared: {shared}, and {real}", page.0));
         }
+        if shared
+            && let Some(call) = world.cpus[CPU.get()].call.as_mut()
+            && matches!(call.what, What::Seal(_))
+        {
+            call.rules.push(VmError::Rule);
+        }
         shared
+    }
+
+    fn is_named(&self, page: &Page) -> bool {
+        let mut world = self.world();
+        let named = self.spaces.is_named(&page.1) && world.slip != Slip::Unnamed;
+        if named {
+            world.count("page that a table in hand names");
+        }
+        named
     }
 
     fn copy(&self, from: &Page, to: &mut Page) {
@@ -2488,7 +2625,21 @@ impl Hardware for Board {
             let mut world = self.world();
             world.blame(|| format!("CPU {} can wait here with interrupts masked", at.cpu));
         }
-        Hardware::reclaim(&self.spaces, at);
+        let is_skipped = {
+            let mut world = self.world();
+            let late = world.slip == Slip::LateReclaim;
+            let cpu = &mut world.cpus[at.cpu];
+            let what = cpu.call.as_ref().map(|call| call.what);
+            let ends_object = matches!(what, Some(What::DestroyObject(_)));
+            if ends_object {
+                cpu.work.pause();
+            }
+            cpu.work.reclaims += 1;
+            late && !ends_object
+        };
+        if !is_skipped {
+            Hardware::reclaim(&self.spaces, at);
+        }
     }
 
     fn link(&self, above: Above<'_, Sheet>, index: usize, below: &mut Sheet) {
@@ -2513,6 +2664,7 @@ impl Hardware for Board {
             if old != Entry::Table(below.0) {
                 world.blame(|| format!("entry {index} was {old:?} and not table {}", below.0));
             }
+            world.cpus[CPU.get()].work.tables += 1;
             if world.slip == Slip::EarlyTable {
                 world.early.insert(below.0);
                 world.tables[below.0].fill(Entry::Poison);
@@ -2561,7 +2713,9 @@ impl Hardware for Board {
             let mut world = self.world();
             let entry = &mut world.table(Place::Table(leaf.0))[index];
             let old = std::mem::replace(entry, Entry::Empty);
-            world.cpus[CPU.get()].cleared |= old != Entry::Empty;
+            let cpu = &mut world.cpus[CPU.get()];
+            cpu.cleared |= old != Entry::Empty;
+            cpu.work.entries += 1;
         }
         self.spaces.clear(&mut leaf.1, index);
         self.same(Place::Table(leaf.0), index);
@@ -2573,7 +2727,14 @@ impl Hardware for Board {
     }
 
     fn flush<M: IrqMask>(&self, at: At<'_, M>, space: usize, range: Span) {
-        self.before_flush(at, range);
+        let point = {
+            let work = &mut self.world().cpus[at.cpu].work;
+            let has_tables = work.tables != 0;
+            work.pause();
+            work.flushes += 1;
+            if has_tables { WITH_TABLES } else { "vm_flush" }
+        };
+        self.before_flush(at, range, point);
         self.spaces
             .flush(at.cpu, space, &mut || at.hook.yield_at("vm_shootdown"));
     }
@@ -2698,6 +2859,10 @@ const BEHIND: Span = (2 * ROOT - LEAF, 2 * ROOT + LEAF);
 const FREE: Span = (ROOT + 2 * LEAF, ROOT + 4 * LEAF);
 const INNER_FREE: Span = (ROOT + LEAF, ROOT + 2 * LEAF);
 
+/// What hangs from one leaf table in [`Campaign::Ends`]: a program and a piece of memory.
+const PROGRAM: Span = (2 * ROOT, 2 * ROOT + 3 * PAGE);
+const MEMORY: Span = (2 * ROOT + 4 * PAGE, 2 * ROOT + 7 * PAGE);
+
 const WITHOUT_PROTECT: AreaRights = AreaRights::MAP
     .union(AreaRights::UNMAP)
     .union(AreaRights::SUBDIVIDE);
@@ -2729,28 +2894,31 @@ fn whole((object, rights): (ObjectKey, Rights), region: RegionKey) -> Request {
     }
 }
 
-/// End something slice by slice, as its owner does. CPU 0 takes one mapping out at a time, and each of
-/// the others one more than the CPU before it. The answer is how many went in all.
+/// End something slice by slice, as its owner does. CPU 0 takes one step at a time, and each of the others
+/// one more than the CPU before it. The machine has to have seen as many steps as the core says, and none
+/// that was too large. The answer is how many there were in all.
 fn in_slices<T, M: IrqMask>(
     core: &VmCore<Board>,
     at: At<'_, M>,
-    slip: Slip,
+    (what, slip): (What, Slip),
     mut next: impl FnMut(usize) -> Result<Slice<T>, VmError>,
 ) -> Result<usize, VmError> {
     let (most, mut all) = (at.cpu + 1, 0);
     loop {
-        let before = core.hardware().world().removed_by(at.cpu);
+        core.hardware().world().cpus[at.cpu].work = Work::default();
         let got = next(most);
         let mut world = core.hardware().world();
-        let went = world.removed_by(at.cpu) - before;
-        let told = got.as_ref().map_or(0, |slice| slice.mappings);
-        let idle = got.as_ref().is_ok_and(|slice| slice.end.is_none()) && went == 0;
-        if world.fault.is_none() && (told != went || went > most || idle) {
+        let work = world.cpus[at.cpu].work;
+        let told = got.as_ref().map_or(0, |slice| slice.steps);
+        let idle = got.as_ref().is_ok_and(|slice| slice.end.is_none()) && told == 0;
+        if world.fault.is_none() && (work.steps(&what) != Some(told) || told > most || idle) {
             let cpu = at.cpu;
-            world.blame(|| format!("CPU {cpu}: {told} of at most {most} went, and really {went}"));
+            world.blame(|| {
+                format!("CPU {cpu}: {what:x?} tells {told} steps of at most {most} for {work:?}")
+            });
         }
         let slice = got?;
-        all += slice.mappings;
+        all += slice.steps;
         if slice.end.is_some() || slip == Slip::OneSlice || world.fault.is_some() {
             return Ok(all);
         }
@@ -2803,12 +2971,12 @@ fn call<M: IrqMask>(
                     Resolved::Parked => 4,
                 })
         }
-        What::CloseRegion(region) => in_slices(core, at, slip, |most| {
+        What::CloseRegion(region) => in_slices(core, at, (what, slip), |most| {
             core.region_close(at, region, most, alloc)
         })
         .map(|removed| removed as u64),
-        What::DestroySpace(space) => in_slices(core, at, slip, |most| {
-            let slice = core.space_destroy(at, space, most, alloc)?;
+        What::DestroySpace(space) => in_slices(core, at, (what, slip), |most| {
+            let slice = core.space_destroy(at, space, most)?;
             if slice.end.as_ref().is_some_and(|gone| gone.space() != space) {
                 let mut world = core.hardware().world();
                 world.blame(|| format!("the end of {space:x?} names another space"));
@@ -2816,7 +2984,10 @@ fn call<M: IrqMask>(
             Ok(slice)
         })
         .map(|_| 0),
-        What::DestroyObject(object) => core.object_destroy(at, object).map(|()| 0),
+        What::DestroyObject(object) => in_slices(core, at, (what, slip), |most| {
+            core.object_destroy(at, object, most)
+        })
+        .map(|_| 0),
         What::Fork(space, region) => core.fork(at, space, region, alloc).map(|forked| {
             let mut world = core.hardware().world();
             world.name_objects(at.cpu, forked.space, &forked.objects);
@@ -3892,6 +4063,89 @@ impl<M: IrqMask> Script<'_, M> {
         }
     }
 
+    /// A part of [`Campaign::Ends`].
+    fn end_part(&mut self, part: u64) {
+        let (space, gone, regions, program, memory) = {
+            let slots = self.slots();
+            let regions = [1, 2, 3].map(|at| slots.regions[at]);
+            let (program, memory) = (slots.objects[2].0, slots.objects[3].0);
+            (slots.spaces[0], slots.spaces[1], regions, program, memory)
+        };
+        let [of_program, payer, of_memory] = regions;
+        let (end, seal) = (What::DestroyObject(program), What::Seal(memory));
+        let unmap = |span| What::Unmap(space.area(), span);
+        match part {
+            0 => self.destroy_space(space),
+            1 | 2 => {
+                // What the space had mapped can go as soon as its records have gone, also if the other CPU
+                // still has a table of it in hand.
+                let last = if part == 1 { end } else { seal };
+                loop {
+                    let got = self.call(What::DestroySpace(space));
+                    self.make(last);
+                    let mut world = self.world();
+                    if got.is_ok() {
+                        world.count("space destroyed");
+                    }
+                    if got != Err(VmError::Busy) || world.fault.is_some() {
+                        break;
+                    }
+                    drop(world);
+                    self.at.hook.yield_at("vm_idle");
+                }
+                self.finish(last);
+            }
+            3 => {
+                self.finish(unmap(PROGRAM));
+                self.finish(end);
+            }
+            4 => {
+                self.finish(unmap(MEMORY));
+                self.finish(seal);
+            }
+            5 => {
+                self.finish(What::CloseRegion(of_program));
+                self.finish(end);
+            }
+            6 => {
+                self.finish(What::CloseRegion(of_memory));
+                self.finish(seal);
+            }
+            7 => {
+                self.finish(unmap((PROGRAM.0, MEMORY.1)));
+                self.finish(end);
+                self.finish(seal);
+            }
+            8 => self.finish(unmap(MEMORY)),
+            9 => {
+                // Every place for an object is taken, so the child goes again before anybody has its key.
+                // If the other CPU has ended an object, there is room for it.
+                if self.insist(What::Fork(space, payer)).is_ok() {
+                    let mut world = self.world();
+                    world.count("fork");
+                    let made = world.cpus[self.at.cpu].forked.take();
+                    drop(world);
+                    if let Some((child, _)) = made {
+                        self.leave(child);
+                    }
+                }
+            }
+            10 => self.touch(gone, ROOT, Access::Read),
+            _ => {
+                self.touch(space, PROGRAM.0, Access::Execute);
+                self.touch(space, MEMORY.0, Access::Write);
+                self.touch(space, ROOT, Access::Write);
+            }
+        }
+    }
+
+    /// Make a call until nothing else is in its way, and count it if it was not refused.
+    fn finish(&mut self, what: What) {
+        if self.insist(what).is_ok() {
+            self.world().count(what.class());
+        }
+    }
+
     /// The object goes, and then the region that pays for its pages. The next one in that place
     /// comes at once.
     fn take_away(&mut self, object: ObjectKey) {
@@ -4007,6 +4261,7 @@ fn machine_for(places: usize, cpus: usize, short: bool, whole: bool, slip: Slip)
         kernel: vec![Kernel::default(); size + CODE as usize],
         stored: 0,
         ends: (USER_START, USER_END),
+        object_places: PLACES.objects,
         cpus: (0..cpus).map(|_| Processor::default()).collect(),
         model,
         aside: (region, space, area),
@@ -4196,26 +4451,77 @@ pub fn small_core() -> Result<(), String> {
                 return Err(format!("{what}, {addr:#x}: {got:?} and {mapping:?}"));
             }
         }
-        let ended = core.space_destroy(rest(&mask), space, 1, alloc);
-        let ended = ended.map(|slice| (slice.mappings, slice.end.map(|gone| gone.space())));
+        let ended = core.space_destroy(rest(&mask), space, 1);
+        let ended = ended.map(|slice| (slice.steps, slice.end.map(|gone| gone.space())));
         right(format!("the end of {what}"), ended, Ok((1, Some(space))))?;
         // Whoever still has the old id finds nothing, wherever the next space begins.
         let late = core.mapping_at(rest(&mask), space, end - PAGE).map(drop);
         right(format!("{what} after its end"), late, Err(VmError::Stale))?;
     }
-    let ended = core.object_destroy(rest(&mask), object);
-    right("the end of the object".into(), ended, Ok(()))?;
+    // The object has one page, so its index has one node. That of code needs none.
+    let all = |steps| {
+        Ok(Slice {
+            steps,
+            end: Some(()),
+        })
+    };
+    let ended = core.object_destroy(rest(&mask), object, 1);
+    right("the end of the object".into(), ended, all(1))?;
     let (key, _) = core.code_create(region, CODE - 1, 1).map_err(failed)?;
-    let ended = core.object_destroy(rest(&mask), key);
-    right("the end of the code".into(), ended, Ok(()))?;
+    let ended = core.object_destroy(rest(&mask), key, 1);
+    right("the end of the code".into(), ended, all(0))?;
     let charged = core.charged(region);
     right("what the region still pays for".into(), charged, Ok(0))?;
     let ended = core.region_close(rest(&mask), region, 1, alloc);
-    let all = Slice {
-        mappings: 0,
-        end: Some(()),
+    right("the end of the region".into(), ended, all(0))
+}
+
+/// End a space and then an object of it, one step in each slice. The space has two mappings of the object
+/// and 130 of one page. The larger one reaches over the border of two root slots and has pages behind two of
+/// the three leaf tables that begin there. The object has pages in two of its three nodes. So the later root
+/// slot takes two steps, one for each table. The earlier one takes two for its tables, in the second of which
+/// the first records go, and two more for the other records. The object takes one for each node that is there and
+/// one for that above them. The reference judges it all, and the answer is how many steps each of the two had.
+pub fn ends_in_steps() -> Result<([u64; 2], Outcome), VmError> {
+    const PAGES: u64 = 3 * FANOUT as u64;
+    const BORDER: u64 = 3 * ROOT;
+    let mask = Nest::default();
+    let board = machine(1, false, true, Slip::None);
+    let mut core = VmCore::try_new(board, PLACES, &mut unlimited())?;
+    let slots = first_slots(&core, Campaign::OnePage, 1)?;
+    let space = first_space(&core)?;
+    let region = slots.regions[1];
+    let go = |what| call(&core, rest(&mask), what, &mut unlimited());
+    let map = |object, start, pages| {
+        let request = Request {
+            start,
+            len: pages * PAGE,
+            ..whole(object, region)
+        };
+        go(What::Map(space.area(), request)).map(drop)
     };
-    right("the end of the region".into(), ended, Ok(all))
+    let own = new_object(&core, 0, PAGES, Some(space))?;
+    let first = BORDER - 2 * PAGE;
+    map(own, first, PAGES)?;
+    for at in 0..130 {
+        map(slots.objects[0], 2 * ROOT + 2 * at * PAGE, 1)?;
+    }
+    for page in [first, BORDER, first + 1029 * PAGE, 2 * ROOT] {
+        go(What::Fault(space, page, Access::Write))?;
+    }
+    let steps = |what| {
+        let slices = || core.hardware().world().tally.get("slice").copied();
+        let before = slices().unwrap_or(0);
+        go(what)?;
+        Ok::<_, VmError>(1 + slices().unwrap_or(0) - before)
+    };
+    let steps = [
+        steps(What::DestroySpace(space))?,
+        steps(What::DestroyObject(own.0))?,
+    ];
+    clean_up(&mut core);
+    let outcome = core.hardware().world().outcome();
+    Ok((steps, outcome))
 }
 
 /// Discard across every border at which a discard has to stop and go on: the end of a leaf table and that of a
@@ -4702,11 +5008,16 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
     let mut places = PLACES;
     if matches!(
         campaign,
-        Campaign::Forks | Campaign::Loads | Campaign::Areas
+        Campaign::Forks | Campaign::Loads | Campaign::Areas | Campaign::Ends
     ) {
         // A fork looks at each root slot, so there are only a few.
         places.roots = 4;
         board.world().ends = (USER_START, 4 * ROOT);
+    }
+    if campaign == Campaign::Ends {
+        // The first ones take all of them, so a fork finds none.
+        places.objects = 4;
+        board.world().object_places = 4;
     }
     let failed = |error: VmError| format!("no core: {error:?}");
     let mut core = VmCore::try_new(board, places, &mut unlimited()).map_err(failed)?;
@@ -4732,6 +5043,7 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
             left: seed / cases,
             now: 0,
             each: false,
+            gives: campaign == Campaign::Ends,
         });
     }
     let on_cpu = |vcpu: &mut cpu::Cpu| {
@@ -4780,6 +5092,9 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
                 Campaign::Areas => {
                     script.area_part(seed / AREA_PARTS.pow(id as u32) % AREA_PARTS);
                 }
+                Campaign::Ends => {
+                    script.end_part(seed / END_PARTS.pow(id as u32) % END_PARTS);
+                }
                 Campaign::OnePage => {
                     let space = script.slots().spaces[0];
                     script.touch(space, ROOT + 5 * LEAF, Access::Write);
@@ -4827,11 +5142,11 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
         Campaign::Apart | Campaign::Together => (2, cpus, 1),
         Campaign::OnePage => (2, 1, 1),
         Campaign::Pairs => (3, 1, 1),
-        Campaign::Forks | Campaign::Loads | Campaign::Areas => (4, 1, 1),
+        Campaign::Forks | Campaign::Loads | Campaign::Areas | Campaign::Ends => (4, 1, 1),
     };
     let owners = match campaign {
         Campaign::Mixed | Campaign::Short | Campaign::Nested => 2,
-        Campaign::Forks | Campaign::Loads | Campaign::Areas => 1,
+        Campaign::Forks | Campaign::Loads | Campaign::Areas | Campaign::Ends => 1,
         _ => 0,
     };
     let mut slots = Slots {
@@ -4912,6 +5227,9 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
     }
     if campaign == Campaign::Areas {
         first_areas(core, &mut slots)?;
+    }
+    if campaign == Campaign::Ends {
+        first_ends(core, &mut slots)?;
     }
     if campaign == Campaign::Nested {
         for space in &slots.spaces {
@@ -5047,6 +5365,46 @@ fn first_program(core: &VmCore<Board>, slots: &mut Slots) -> Result<(), VmError>
     let load = What::Load(memory, (0, pages));
     call(core, rest(&mask), load, &mut unlimited())?;
     slots.objects[2] = run_sealed(core, (space, slots.regions[1]), memory, (FIRST, pages))?;
+    Ok(())
+}
+
+/// A program and a piece of loaded memory below one leaf table, each mapped for a region of its own. Before
+/// them a shared object over the border of two root slots, with a leaf table on one side and two on the
+/// other. Behind them the private object, which nobody has touched. A fork copies the mappings in this
+/// order, so it has made all others when it finds no place for the copy of that object. Every CPU has used
+/// each page that is there. The second space is gone, and the next child comes into its place.
+fn first_ends(core: &VmCore<Board>, slots: &mut Slots) -> Result<(), VmError> {
+    let (mask, space) = (Nest::default(), slots.spaces[0]);
+    let [of_program, payer, of_memory] = [1, 2, 3].map(|at| slots.regions[at]);
+    let (shared, own) = (slots.objects[0], slots.objects[1]);
+    let go = |what| call(core, rest(&mask), what, &mut unlimited()).map(drop);
+    let pages = (PROGRAM.1 - PROGRAM.0) / PAGE;
+    let program = new_object(core, 2, pages, Some(space))?.0;
+    go(What::Load(program, (0, pages)))?;
+    let program = run_sealed(core, (space, of_program), program, (PROGRAM.0, pages))?;
+    let memory = new_object(core, 2, pages, None)?;
+    go(What::Load(memory.0, (0, pages)))?;
+    slots.objects.extend([program, memory]);
+    let part = |object, region, (start, end): Span| Request {
+        start,
+        len: end - start,
+        ..whole(object, region)
+    };
+    for request in [
+        part(memory, of_memory, MEMORY),
+        part(shared, payer, HALVES),
+        part(own, payer, (3 * ROOT, 4 * ROOT)),
+    ] {
+        go(What::Map(space.area(), request))?;
+    }
+    let memory = (0..pages).map(|page| MEMORY.0 + page * PAGE);
+    for page in memory.chain([ROOT - PAGE, ROOT, ROOT + LEAF]) {
+        first_write(core, space, page)?;
+    }
+    core.hardware().world().warm(space.place());
+    let gone = first_space(core)?;
+    go(What::DestroySpace(gone))?;
+    slots.spaces.push(gone);
     Ok(())
 }
 

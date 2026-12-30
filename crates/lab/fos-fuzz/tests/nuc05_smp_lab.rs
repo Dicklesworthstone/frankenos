@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fos_fuzz::each;
 use fos_fuzz::nuc05::{
-    AREA_PARTS, Campaign, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region,
-    discards_across_borders, full_region, large_program, parts_of_mappings, refused_seals,
-    rights_of_areas, run, small_core,
+    AREA_PARTS, Campaign, END_PARTS, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region,
+    discards_across_borders, ends_in_steps, full_region, large_program, parts_of_mappings,
+    refused_seals, rights_of_areas, run, small_core,
 };
 use fos_nucleus_vm::VmError;
 
@@ -214,6 +214,22 @@ fn fos_ovzy_lab_any_two_operations_on_areas_agree_with_the_reference() {
     reached(&total, &["fault without a mapping", "access"]);
 }
 
+/// Every pair of ends in a space whose program and memory hang from one leaf table. One CPU stops before each of
+/// its steps in turn, and the other one once with a table in hand that nothing leads to any more. Until that goes
+/// back, its entries still name pages of objects that are mapped nowhere. Among them: a fork that finds no
+/// place, and takes its child back while somebody looks in.
+#[test]
+fn fos_gmu0o_3_12_lab_any_two_ends_agree_with_the_reference() {
+    let total = every_stop(Campaign::Ends);
+    reached(&total, &["stopped with a table", "space destroyed"]);
+    reached(&total, &["object destroyed", "region closed", "unmap"]);
+    reached(&total, &["seal", "page that a table in hand names"]);
+    reached(&total, &["space that another call has ended"]);
+    reached(&total, &["object that another call ends"]);
+    reached(&total, &["fork without a place", "program without a space"]);
+    reached(&total, &["busy with a program", "fork"]);
+}
+
 /// Each right that an area lacks refuses the calls that need it, and all in an area goes with it.
 #[test]
 fn fos_ovzy_lab_an_area_allows_what_its_rights_say() {
@@ -317,19 +333,27 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
         (Campaign::Areas, Slip::OnlyEmpties, [1, 0], "reference None"),
         (Campaign::Areas, Slip::EveryRight, [8, 0], "gave Ok(1)"),
         (Campaign::Areas, Slip::NoShootdown, [1, 0], "still reaches"),
+        // CPU 1 has the table in hand when the memory is sealed, or when the object of the program ends.
+        (Campaign::Ends, Slip::Unnamed, [2, 0], "gave Err(Rule)"),
+        (Campaign::Ends, Slip::Unnamed, [4, 7], "gave Err(Rule)"),
+        (Campaign::Ends, Slip::LateReclaim, [1, 0], "the records say"),
+        (Campaign::Ends, Slip::LateReclaim, [3, 8], "the records say"),
     ];
     for (campaign, slip, [first, second], words) in planted {
         let parts = match campaign {
             Campaign::Forks => FORK_PARTS,
             Campaign::Loads => LOAD_PARTS,
             Campaign::Areas => AREA_PARTS,
+            Campaign::Ends => END_PARTS,
             _ => PARTS,
         };
+        // Only then are the records of Frame compared, and a late reclaim shows nowhere else.
+        let whole = campaign == Campaign::Ends;
         let cases = campaign.cases().unwrap();
         let (mut stops, mut found) = (0, Vec::new());
         loop {
             let seed = first + second * parts + stops * cases;
-            let ran = run(campaign, seed, false, slip).unwrap();
+            let ran = run(campaign, seed, whole, slip).unwrap();
             stops += 1;
             found.extend(ran.fault.filter(|fault| fault.contains(words)));
             if !ran.tally.contains_key("stopped") {
@@ -364,6 +388,15 @@ fn fos_gmu0o_3_3_lab_a_large_program_runs_as_a_whole() {
     assert_eq!(outcome.fault, None);
     reached(&outcome.tally, &["seal without all pages"]);
     assert_eq!(outcome.tally.get("loaded program"), Some(&515));
+}
+
+/// The end of a space takes one step for each of its four leaf tables and two more for its records, and that of
+/// an object one for each of its three nodes. The machine has counted what each of them did.
+#[test]
+fn fos_gmu0o_3_12_lab_an_end_goes_in_small_steps() {
+    let (steps, outcome) = ends_in_steps().unwrap();
+    assert_eq!(outcome.fault, None);
+    assert_eq!(steps, [6, 3]);
 }
 
 /// A discard goes on behind each border at which it has to stop, and nothing that has to refuse it gets lost.

@@ -343,6 +343,7 @@ ISOLATED = {
                 "fos_gmu0o_3_3_lab_no_caller_of_the_tables_gets_a_used_page_into_the_pool",
                 "fos_gmu0o_3_3_lab_any_two_calls_on_the_tables_keep_a_used_page",
                 "fos_gmu0o_3_3_lab_a_refused_call_on_the_tables_changes_nothing",
+                "fos_gmu0o_3_12_lab_a_page_that_was_code_needs_no_second_question",
                 "fos_gmu0o_3_3_lab_judge_of_the_tables_catches_each_planted_mistake",
             ],
             "nuc03_smp_lab": [
@@ -377,6 +378,8 @@ ISOLATED = {
                 "fos_gmu0o_3_3_lab_spaces_share_the_mappings_of_their_region",
                 "fos_gmu0o_3_3_lab_what_a_small_core_refuses_leaves_nothing",
                 "fos_gmu0o_3_3_lab_a_large_program_runs_as_a_whole",
+                "fos_gmu0o_3_12_lab_an_end_goes_in_small_steps",
+                "fos_gmu0o_3_12_lab_any_two_ends_agree_with_the_reference",
                 "fos_gmu0o_3_3_lab_a_refused_seal_keeps_the_contents",
                 "fos_gmu0o_3_3_lab_a_discard_goes_on_behind_every_border",
                 "fos_gmu0o_3_3_lab_parts_of_a_mapping_come_together_again",

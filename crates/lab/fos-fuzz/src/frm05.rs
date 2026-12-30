@@ -44,7 +44,8 @@ const NOBODY: usize = usize::MAX;
 /// So many flushes have a number that fits into the lower part of a cleared entry.
 const LOWER_PART: u64 = 1 << 11;
 
-/// A mistake that the judge has to find. The machine makes it, and [`Slip::LateInside`] the script.
+/// A mistake that the judge has to find. The machine makes it, and the script makes [`Slip::LateInside`] and
+/// [`Slip::AsksNobody`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slip {
     None,
@@ -74,6 +75,8 @@ pub enum Slip {
     OldNumber,
     /// It has only the lower part of its number.
     LosesUpperPart,
+    /// The script says that it has asked for the pages that were code, and has not.
+    AsksNobody,
 }
 
 /// What a record says that a page is.
@@ -158,6 +161,8 @@ struct Processor {
     /// So many steps it has made since then.
     late: u64,
     waits: usize,
+    /// The pages that were code and that it has given back last, and for which it has not asked since.
+    owes: Vec<PageNumber>,
     done: bool,
 }
 
@@ -672,6 +677,11 @@ impl Machine for &Port<'_> {
         if world.slip != Slip::StaysSealed {
             world.change_kernel(page, false);
         }
+        // Somebody has had the page since another CPU has given it back.
+        for cpu in &mut world.cpus {
+            cpu.owes.retain(|&owed| owed != page);
+        }
+        world.cpus[self.me()].owes.push(page);
         drop(world);
         self.step("unsealed");
     }
@@ -841,12 +851,42 @@ impl Script<'_, '_> {
         let ram = self.ram;
         self.spaces
             .flush_sealed(self.me, &mut || ram.step("irq_spin_wait"));
+        ram.world().cpus[self.me].owes.clear();
     }
 
     fn reclaim(&mut self) {
         let ram = self.ram;
-        self.spaces
-            .reclaim(self.me, &mut || ram.step("irq_spin_wait"));
+        ram.step("reclaim");
+        let asks = ram.world().slip != Slip::AsksNobody;
+        if asks {
+            self.spaces
+                .reclaim(self.me, &mut || ram.step("irq_spin_wait"));
+        }
+        let mut world = ram.world();
+        let own = std::mem::take(&mut world.cpus[self.me].owes);
+        // Not every CPU has forgotten its translations since this one has given the page back. So this one
+        // has not flushed: another CPU has the page in hand, and has not come to the end of its flush.
+        let waits = |page: &PageNumber| {
+            let since = world.kernel[page.0 as usize].since;
+            parts_of(&ram.records[page.0 as usize]).0 == Kind::Going
+                && world.cpus.iter().any(|cpu| since > cpu.forgot)
+        };
+        if asks && own.iter().any(waits) {
+            world.count("list in the hands of another CPU");
+        }
+    }
+
+    /// Pages that become code and go back at once, each before the flush for that. Then the CPU asks for them.
+    fn give_code_back(&mut self) {
+        for _ in 0..3 {
+            for _ in 0..2 {
+                if let Some(mut page) = self.spaces.take_page() {
+                    self.spaces.seal(&mut page);
+                    self.spaces.give_page(page);
+                }
+            }
+            self.reclaim();
+        }
     }
 
     /// Every address that a walk finds now.
@@ -1460,6 +1500,8 @@ pub enum Campaign {
     Pairs,
     /// One CPU makes single calls. A call that is refused must change nothing.
     Alone,
+    /// Every CPU gives back pages that were code and asks for them. Then none of them waits any more.
+    Returns,
 }
 
 /// Run one schedule. `Err` says that the run itself did not come to its end.
@@ -1467,7 +1509,7 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
     let pairs = campaign == Campaign::Pairs;
     let case = seed % PAIRS;
     let cpus = match campaign {
-        Campaign::Any => 2 + (seed % 3) as usize,
+        Campaign::Any | Campaign::Returns => 2 + (seed % 3) as usize,
         Campaign::Pairs => 2,
         Campaign::Alone => 1,
     };
@@ -1582,6 +1624,8 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
             port.step("start");
             script.part(case / PARTS.pow(me as u32) % PARTS);
             ram.world().turns = None;
+        } else if campaign == Campaign::Returns {
+            script.give_code_back();
         } else {
             for _ in 0..60 {
                 if ram.world().fault.is_some() {
@@ -1606,6 +1650,14 @@ pub fn run(campaign: Campaign, seed: u64, slip: Slip) -> Result<Outcome, String>
         let ran = cpu::explore_with_mode(cpus, mode, seed, 1 << 17, on_cpu);
         if ran.is_err() && ram.world().fault.is_none() {
             return Err(format!("fos-lab stopped: {:?}", ran.err()));
+        }
+    }
+    // Nobody has to come once more for a page that somebody has asked for.
+    if ram.world().fault.is_none() {
+        let left = alone.census().going;
+        let mut world = ram.world();
+        if left != 0 && world.cpus.iter().all(|cpu| cpu.owes.is_empty()) {
+            world.blame(|| format!("{left} pages still wait for a flush, and all CPUs have asked"));
         }
     }
     // Whatever the caller has done, a flush gives the pool each page that was code.

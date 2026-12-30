@@ -39,7 +39,7 @@ const PLACES: Places = Places {
 };
 /// A table of the loader grows by so many places.
 const MORE: usize = 8;
-/// So many mappings go in one call at most.
+/// So many steps of an end go in one call at most.
 const FEW: usize = 8;
 /// So often a call is made again while something else is under way there. Only another CPU can have
 /// something under way, so this is never reached as long as the others run no programs.
@@ -580,7 +580,7 @@ impl<R: Runner> Processes<R> {
     }
 
     fn end_object(&self, object: ObjectKey) -> Result<(), &'static str> {
-        self.end(|core, at, _| core.object_destroy(at, object).map(Some))
+        self.end(|core, at, _| Ok(core.object_destroy(at, object, FEW)?.end))
     }
 
     /// The region of the instance.
@@ -809,8 +809,7 @@ impl<R: Runner> Processes<R> {
     fn end_memory(&mut self, memory: usize) -> Result<u64, &'static str> {
         let old = take(&mut self.memories, memory)?;
         // Nobody runs there: this is the only processor that runs loaded programs.
-        let gone =
-            self.end(|core, at, alloc| Ok(core.space_destroy(at, old.space, FEW, alloc)?.end))?;
+        let gone = self.end(|core, at, _| Ok(core.space_destroy(at, old.space, FEW)?.end))?;
         for object in old.blocks.into_iter().flatten() {
             self.end_object(object)?;
         }

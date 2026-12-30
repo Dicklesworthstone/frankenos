@@ -26,7 +26,7 @@ const KIND: u64 = 7 << 61;
 const MEMORY: u64 = 1 << 61;
 const TABLE: u64 = 2 << 61;
 /// It was sealed, and the kernel may write to it again. That is not known everywhere until a flush has
-/// covered the stamp. The number of the next page of this kind plus one stands in the lower half.
+/// ended that began later. The number of the next page of this kind plus one stands in the lower half.
 const GOING: u64 = 3 << 61;
 /// Nobody writes to it any more. It is code when a flush has covered the stamp.
 const SEALING: u64 = 4 << 61;
@@ -463,7 +463,7 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
                 MEMORY => self.free(page),
                 SEALING | SEALED => {
                     self.machine.unseal(page);
-                    self.let_go(page, self.machine.sealed().flushes.stamp());
+                    self.let_go(page);
                 }
                 _ => {}
             }
@@ -471,13 +471,12 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
         left
     }
 
-    /// Keep a page that was sealed until a flush has covered this stamp.
-    fn let_go(&self, page: PageNumber, stamp: u64) {
+    /// Keep a page that was sealed for the next flush that begins.
+    fn let_go(&self, page: PageNumber) {
         let (record, going) = (self.machine.record(page), &self.machine.sealed().going);
         let mut next = going.load(SeqCst);
         loop {
-            let link = GOING | (stamp & STAMP) << STAMP_AT | u64::from(next);
-            record.store(link, SeqCst);
+            record.store(GOING | u64::from(next), SeqCst);
             match going.compare_exchange(next, page.0 + 1, SeqCst, SeqCst) {
                 Ok(_) => return,
                 Err(other) => next = other,
@@ -525,6 +524,12 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
         holders(record) > 1 || record & KIND != MEMORY
     }
 
+    /// Whether an entry names the page. One that has been cleared does so until it is settled, or until
+    /// its table goes back.
+    pub fn is_named(&self, page: &Page) -> bool {
+        entries(self.machine.record(page.0).load(SeqCst)) != 0
+    }
+
     /// Let a page of memory become code for good. Nobody else has it, and no entry names it. Programs can
     /// run it after the next [`Spaces::flush_sealed`].
     pub fn seal(&self, page: &mut Page) {
@@ -543,24 +548,21 @@ impl<M: Machine, S: AsRef<[Space]>> Spaces<M, S> {
     /// the instructions that are there. The caller has no lock and can be interrupted.
     pub fn flush_sealed(&self, cpu: usize, pause: &mut dyn FnMut()) {
         let sealed = self.machine.sealed();
+        // The flush begins after all of these have come, so it covers each of them. Whoever brings another
+        // one meanwhile finds that in the list.
+        let mut next = sealed.going.swap(0, SeqCst);
         sealed
             .flushes
             .run(|| self.machine.drop_kernel_translations(cpu, pause));
-        let mut next = sealed.going.swap(0, SeqCst);
         while let Some(page) = next.checked_sub(1).map(PageNumber) {
-            let record = self.machine.record(page).load(SeqCst);
-            next = record as u32;
-            let stamp = record >> STAMP_AT & STAMP;
-            if sealed.flushes.have_covered(stamp) {
-                self.free(page);
-            } else {
-                self.let_go(page, stamp);
-            }
+            next = self.machine.record(page).load(SeqCst) as u32;
+            self.free(page);
         }
     }
 
-    /// Give the pool what was code and only waits for a flush. The caller has no lock and can be
-    /// interrupted.
+    /// Give the pool what was code and only waits for a flush. A page that the caller has brought and that
+    /// is not in the list any more is in the hands of another processor, whose flush gives it to the pool.
+    /// The caller has no lock and can be interrupted.
     pub fn reclaim(&self, cpu: usize, pause: &mut dyn FnMut()) {
         if self.machine.sealed().going.load(SeqCst) != 0 {
             self.flush_sealed(cpu, pause);

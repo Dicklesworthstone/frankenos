@@ -152,6 +152,10 @@ impl<R: Runner> Hardware for Faulty<R> {
         self.runner.hardware().is_shared(frame)
     }
 
+    fn is_named(&self, frame: &Frame<R>) -> bool {
+        self.runner.hardware().is_named(frame)
+    }
+
     fn read(&self, frame: &Frame<R>, at: usize, into: &mut [u8]) {
         self.runner.hardware().read(frame, at, into);
     }
@@ -691,8 +695,8 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
         self.must(self.insist(|at, alloc| core.map(at, space.area(), &request, alloc)));
     }
 
-    /// Take one mapping out at a time until nothing is left. Each call that is not the last
-    /// one takes something, so this ends.
+    /// Take one step at a time until nothing is left. Each call that is not the last one takes
+    /// something away, so this ends.
     fn end<T>(
         &self,
         mut slice: impl FnMut(At<'_, P::Mask>, &mut AllocBudget) -> Result<Slice<T>, VmError>,
@@ -702,12 +706,12 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
 
     fn destroy_space(&self, space: SpaceKey) {
         let core = &self.play.core;
-        self.end(|at, alloc| core.space_destroy(at, space, 1, alloc));
+        self.end(|at, _| core.space_destroy(at, space, 1));
     }
 
     fn destroy_object(&self, object: ObjectKey) {
         let core = &self.play.core;
-        self.must(self.insist(|at, _| core.object_destroy(at, object)));
+        self.end(|at, _| core.object_destroy(at, object, 1));
     }
 
     fn close_region(&self, region: RegionKey) {

@@ -117,6 +117,9 @@ pub trait Hardware {
     /// Whether the page has another holder, is sealed, or is one of code. If not, this
     /// CPU sees all that the others did with the page before they gave it back.
     fn is_shared(&self, frame: &Self::Frame) -> bool;
+    /// Whether an entry of a page table names the page. One that has been cleared does
+    /// so until it is settled, or until its table goes back.
+    fn is_named(&self, frame: &Self::Frame) -> bool;
     /// Give one page the contents of another.
     fn copy(&self, from: &Self::Frame, to: &mut Self::Frame);
     /// Read bytes of a page, which a program can change meanwhile.
@@ -196,6 +199,10 @@ impl<M: Machine, S: AsRef<[space::Space]>> Hardware for Spaces<M, S> {
 
     fn is_shared(&self, frame: &Self::Frame) -> bool {
         self.is_shared(frame)
+    }
+
+    fn is_named(&self, frame: &Self::Frame) -> bool {
+        self.is_named(frame)
     }
 
     fn copy(&self, from: &Self::Frame, to: &mut Self::Frame) {
@@ -354,12 +361,13 @@ impl Area {
     }
 }
 
-/// What one call did to end a space or a region.
+/// What one call did to end a space, an object or a region.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "there can be more to do"]
 pub struct Slice<T> {
-    /// So many mappings went.
-    pub mappings: usize,
+    /// So many steps it took. In a region that is one mapping, in an object one node of its
+    /// index, and in a space what [`VmCore::space_destroy`] says.
+    pub steps: usize,
     /// `None` if there is more to do. Then the caller calls again.
     pub end: Option<T>,
 }
@@ -367,16 +375,16 @@ pub struct Slice<T> {
 impl<T> Slice<T> {
     /// A call ends early. The caller has to hear what it has done, so an error always
     /// means that this was nothing. If the reason stays, the next call names it.
-    fn stopped(mappings: usize, error: VmError) -> Result<Self, VmError> {
-        if mappings == 0 {
+    fn stopped(steps: usize, error: VmError) -> Result<Self, VmError> {
+        if steps == 0 {
             return Err(error);
         }
-        Ok(Self {
-            mappings,
-            end: None,
-        })
+        Ok(Self { steps, end: None })
     }
 }
+
+/// So many records of mappings go in one step of the end of a space.
+pub const RECORDS_IN_A_STEP: usize = 64;
 
 /// The space with this key has ended: no program runs there, and none ever will. Only
 /// [`VmCore::space_destroy`] makes this.
@@ -491,7 +499,9 @@ const CLOSING: u64 = 3;
 const MAPPING: u64 = 1;
 /// One of anything else in the 14 bits after that. In a region: a space or an
 /// object that it is home to, or a call that has a page on its account and has
-/// not used it yet. In a space: an unmap that is still running.
+/// not used it yet. In a space: an unmap, an area that is being made, a fork, a page
+/// that is being copied, a part of a discard, or a step of the end. In an object: a step
+/// of the end.
 const HOLD: u64 = 1 << 16;
 const MAX_HOLDS: u64 = (1 << 14) - 1;
 /// Spaces and objects leave room for the calls.
@@ -1560,6 +1570,15 @@ fn node_mut<F>(index: &mut Option<Hung<Index<F>>>, pages: u64, page: u64) -> Opt
     Some(node)
 }
 
+/// Take out a node that has none below it. So the rest is still a tree, and an index of which only a
+/// part is left says itself how far its end has come.
+fn take_node<F>(mut index: &mut Option<Hung<Index<F>>>) -> Option<Link<Index<F>>> {
+    while let Some(slot) = index.as_ref()?.below.iter().position(Option::is_some) {
+        index = &mut index.as_mut()?.below[slot];
+    }
+    index.take().map(Hung::down)
+}
+
 /// Every page that the object has itself.
 fn frames<F>(index: &Option<Hung<Index<F>>>, pages: u64) -> impl Iterator<Item = &F> {
     let mut from = 0;
@@ -1590,9 +1609,9 @@ enum Which {
     Range(u64),
     /// The area with this number, whose range this is, with each area and mapping in it.
     Area(u64),
-    /// The mapping with exactly this range, if it is still there. A close asks
-    /// for that, with its region, and so does the teardown of a space.
-    Mapping(Option<RegionKey>),
+    /// The mapping of this region with exactly this range, if it is still there. The close of a
+    /// region asks for that.
+    Mapping(RegionKey),
 }
 
 /// What an unmap gives back when no CPU can reach the range any more.
@@ -1840,12 +1859,17 @@ impl<H: Hardware> VmCore<H> {
     fn give_index(&self, index: Option<Hung<Index<H::Frame>>>, home: RegionKey) {
         let mut nodes = Chain::default();
         index.into_iter().for_each(|node| nodes.push(node.down()));
-        while let Some(mut node) = nodes.fell() {
-            for page in &mut node.slots {
-                let page = mem::replace(page, Page::Nothing);
-                if let Page::Here(frame) | Page::Leaving(frame) = page {
-                    self.give_frame(frame, home);
-                }
+        while let Some(node) = nodes.fell() {
+            self.give_node(node, home);
+        }
+    }
+
+    /// The end of one node, without those below it.
+    fn give_node(&self, mut node: Link<Index<H::Frame>>, home: RegionKey) {
+        for page in &mut node.slots {
+            let page = mem::replace(page, Page::Nothing);
+            if let Page::Here(frame) | Page::Leaving(frame) = page {
+                self.give_frame(frame, home);
             }
         }
     }
@@ -2124,7 +2148,8 @@ impl<H: Hardware> VmCore<H> {
     /// Make an anonymous object that nothing maps a sealed one, which no space owns. The
     /// old key is `Stale` from then on. `Range` if the object lacks a page, `Rule` if
     /// another object has a page of it too, and `Busy` if something maps it or writes
-    /// into it just now. An object that is refused keeps its key and its contents. If the
+    /// into it just now, or if another CPU still has a page table in hand that names a
+    /// page of it. An object that is refused keeps its key and its contents. If the
     /// machine has sealed only some of its pages, which is `Rule` too, those stay sealed. A
     /// write to one through a mapping gets a copy. Until each of them has been replaced,
     /// another seal is refused, and so is an [`Self::object_write`] that meets one.
@@ -2140,8 +2165,8 @@ impl<H: Hardware> VmCore<H> {
             return Err(VmError::Rule);
         }
         cell.word.hold_alone(object.0)?;
-        // Nobody else gets at the object now, so its pages need no lock. Nothing maps it,
-        // and what has unmapped it has settled its entries, so none names its pages.
+        // Nobody else gets at the object now, so its pages need no lock. Nothing maps it, so
+        // no page of it gets a new entry.
         let mut index = cell.index.lock(at.cpu, at.mask, at.hook).take();
         let refused = if cell.word.read().generation() == u32::MAX {
             Some(VmError::Limit)
@@ -2181,15 +2206,21 @@ impl<H: Hardware> VmCore<H> {
         index: &mut Option<Hung<Index<H::Frame>>>,
         pages: u64,
     ) -> Result<(), VmError> {
-        let mut count = 0;
+        let (mut count, mut named) = (0, false);
         for frame in frames(index, pages) {
             if self.hardware.is_shared(frame) {
                 return Err(VmError::Rule);
             }
+            named |= self.hardware.is_named(frame);
             count += 1;
         }
         if count != pages {
             return Err(VmError::Range);
+        }
+        // Another CPU still has a table in hand that nothing leads to any more. Its cleared
+        // entries name pages until it goes back.
+        if named {
+            return Err(VmError::Busy);
         }
         for first in (0..pages).step_by(FANOUT_4K) {
             let node = node_mut(index, pages, first).ok_or(VmError::Range)?;
@@ -2205,27 +2236,71 @@ impl<H: Hardware> VmCore<H> {
         all.then_some(()).ok_or(VmError::Rule)
     }
 
-    /// Destroy an object that nothing maps, with its pages. `Busy` while a
-    /// mapping or an unmap that is still running needs it.
+    /// Destroy an object that nothing maps, with its pages. A step gives back one node of its
+    /// index, which has at most 512 pages, and one call takes at most `most` steps, which should
+    /// not be 0. `Busy` without any change while a mapping or an unmap that is still running needs
+    /// the object. `Busy` also while another CPU gives a node back. The object stays closed then,
+    /// and the caller calls again. Any CPU can go on where another one has stopped.
     pub fn object_destroy<M: IrqMask>(
         &self,
         at: At<'_, M>,
         object: ObjectKey,
-    ) -> Result<(), VmError> {
+        most: usize,
+    ) -> Result<Slice<()>, VmError> {
         let cell = self.object(object)?;
         let mapped = |seen: Seen| seen.mappings() != 0;
-        if !cell.word.close(object.0, mapped)? {
-            return Err(VmError::Stale);
+        if cell.word.close(object.0, mapped)? {
+            self.effect(at, Step::Closed);
         }
-        self.effect(at, Step::Closed);
+        let mut steps = 0;
+        loop {
+            match self.end_node(at, object, steps < most) {
+                Ok(true) => steps += 1,
+                Ok(false) => break,
+                Err(error) => return Slice::stopped(steps, error),
+            }
+        }
+        if let Err(error) = cell.word.finish(object.0) {
+            return Slice::stopped(steps, error);
+        }
+        self.effect(at, Step::Answer);
         let home = RegionKey(Key::unpack(cell.home.load(SeqCst)));
-        let index = cell.index.lock(at.cpu, at.mask, at.hook).take();
-        self.give_index(index, home);
-        self.hardware.reclaim(at);
-        cell.word.finish(object.0)?;
         cell.word.free();
         self.payer(home).leave(HOLD, at.hook);
-        Ok(())
+        Ok(Slice {
+            steps,
+            end: Some(()),
+        })
+    }
+
+    /// One step of the end of a closing object, or `Busy` if there is one and the caller may not
+    /// take it. The answer is whether there was one.
+    fn end_node<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        object: ObjectKey,
+        may: bool,
+    ) -> Result<bool, VmError> {
+        let cell = self.object(object)?;
+        let node = {
+            let mut index = cell.index.lock(at.cpu, at.mask, at.hook);
+            at.hook.yield_at("vm_object");
+            if index.is_none() {
+                return Ok(false);
+            }
+            if !may {
+                return Err(VmError::Busy);
+            }
+            // The object ends only when nobody has a node of it in hand. If the node is one of the
+            // next object in this place, the key says so.
+            cell.word.join(object.0, HOLD, MAX_HOLDS, true)?;
+            take_node(&mut index)
+        };
+        let home = RegionKey(Key::unpack(cell.home.load(SeqCst)));
+        node.into_iter().for_each(|node| self.give_node(node, home));
+        self.hardware.reclaim(at);
+        cell.word.leave(HOLD);
+        Ok(true)
     }
 
     /// What an area is. This stays true until its end.
@@ -2610,6 +2685,9 @@ impl<H: Hardware> VmCore<H> {
         self.sweep(at, space, span, Sweep::TakeOut(&mut gone))?;
         self.hardware.flush(at, space.place(), span);
         self.give_tables(home, &mut gone);
+        // Such a table can have the last entry of a sealed page that another CPU has cleared, and
+        // the object of that page can have gone since.
+        self.hardware.reclaim(at);
         self.sweep(at, space, span, Sweep::Settle)?;
         self.lift(at, space, span, &cut)?;
         Ok(true)
@@ -2655,9 +2733,7 @@ impl<H: Hardware> VmCore<H> {
                     reach = (reach.0.min(first), reach.1.max(last));
                     live |= match which {
                         Which::Range(_) | Which::Area(_) => true,
-                        Which::Mapping(region) => {
-                            m.span() == span && region.is_none_or(|region| region == m.region)
-                        }
+                        Which::Mapping(region) => m.span() == span && m.region == region,
                     };
                 }
                 if !live && closing {
@@ -2857,6 +2933,14 @@ impl<H: Hardware> VmCore<H> {
         cell.word.leave(MAPPING);
     }
 
+    /// A mapping of this region, whose pages no CPU reaches any more, lets go of its object. The space
+    /// still counts it.
+    fn leave_mapping(&self, region: RegionKey, object: ObjectKey, hook: &dyn YieldHook) {
+        self.leave_object(object);
+        self.payer(region).refund(MAPPING_BYTES);
+        self.payer(region).leave(MAPPING, hook);
+    }
+
     /// The end of an unmap: the fence goes, and with it what the removed
     /// mappings still held. The space comes last, because it can go away then.
     fn lift<M: IrqMask>(
@@ -2879,9 +2963,7 @@ impl<H: Hardware> VmCore<H> {
                     {
                         *entry = None;
                         if let Some((region, object)) = holds {
-                            self.leave_object(object);
-                            self.payer(region).refund(MAPPING_BYTES);
-                            self.payer(region).leave(MAPPING, at.hook);
+                            self.leave_mapping(region, object, at.hook);
                         }
                     }
                 }
@@ -3535,12 +3617,12 @@ impl<H: Hardware> VmCore<H> {
         Ok(roots.iter().find_map(|(_, root)| root.at(addr)).copied())
     }
 
-    /// Some mapping in this root slot that is `wanted`.
+    /// Some mapping of this region in this root slot.
     fn find<M: IrqMask>(
         &self,
         at: At<'_, M>,
         (place, slot): (usize, usize),
-        wanted: impl Fn(&Mapping) -> bool,
+        region: RegionKey,
     ) -> Option<(SpaceKey, Span)> {
         let cell = self.spaces.get(place)?;
         at.hook.yield_at("vm_lock");
@@ -3551,7 +3633,7 @@ impl<H: Hardware> VmCore<H> {
             place: place as u32,
             generation: cell.word.read().generation(),
         });
-        let found = root.live(root_span(slot)).find(|m| wanted(m))?;
+        let found = root.live(root_span(slot)).find(|m| m.region == region)?;
         Some((key, found.span()))
     }
 
@@ -3559,8 +3641,9 @@ impl<H: Hardware> VmCore<H> {
     /// in one call, which should not be 0. `Busy` without any change while it is home
     /// to a space or an object, or while another call has a page that it pays for.
     /// `Busy` also if another CPU is still removing one of its mappings. The region
-    /// stays closed then, and the caller calls again. This waits for a CPU only if a
-    /// program runs there in a space from which it removes something.
+    /// stays closed then, and the caller calls again. This waits for the CPUs with a
+    /// program in a space from which it removes something, and for all of them if
+    /// pages that were sealed are on their way back to the pool.
     pub fn region_close<M: IrqMask>(
         &self,
         at: At<'_, M>,
@@ -3572,7 +3655,7 @@ impl<H: Hardware> VmCore<H> {
         if cell.word.close(region.0, |seen| seen.holds() != 0)? {
             self.effect(at, Step::Closed);
         }
-        let mut mappings = 0;
+        let mut steps = 0;
         let slots = (0..).zip(self.spaces.as_slice()).flat_map(|(place, cell)| {
             // A space with a mapping of this region has been there since before the close.
             let (start, end) = (cell.start.load(SeqCst), cell.end.load(SeqCst));
@@ -3583,40 +3666,43 @@ impl<H: Hardware> VmCore<H> {
             if cell.word.read().mappings() == 0 {
                 break;
             }
-            while let Some((space, span)) = self.find(at, slot, |m| m.region == region) {
-                if mappings == most {
-                    return Slice::stopped(mappings, VmError::Busy);
+            while let Some((space, span)) = self.find(at, slot, region) {
+                if steps == most {
+                    return Slice::stopped(steps, VmError::Busy);
                 }
-                match self.take_out(at, space, span, Which::Mapping(Some(region)), alloc) {
-                    Ok(done) => mappings += usize::from(done),
+                match self.take_out(at, space, span, Which::Mapping(region), alloc) {
+                    Ok(done) => steps += usize::from(done),
                     // The space has gone meanwhile, and the mapping with it.
                     Err(VmError::Stale) => {}
-                    Err(error) => return Slice::stopped(mappings, error),
+                    Err(error) => return Slice::stopped(steps, error),
                 }
             }
         }
         if let Err(error) = cell.word.finish(region.0) {
-            return Slice::stopped(mappings, error);
+            return Slice::stopped(steps, error);
         }
         self.effect(at, Step::Answer);
         cell.word.free();
         Ok(Slice {
-            mappings,
+            steps,
             end: Some(()),
         })
     }
 
-    /// Destroy an address space with all its mappings, but not with more than `most`
-    /// of them in one call, which should not be 0. `Busy` at once while a program is
-    /// inside, and also if another CPU is still unmapping something there. The space
-    /// stays closed then, so no program comes in any more, and the caller calls again.
-    /// This waits for no program.
+    /// Destroy an address space with all its mappings. One call takes at most `most` steps, which
+    /// should not be 0. A step empties one page table of the last level at most, takes out those
+    /// tables that have nothing left, and flushes. If the root slot has no table any more, the
+    /// records of up to [`RECORDS_IN_A_STEP`] of its mappings go too. This asks for no memory.
+    ///
+    /// `Busy` at once while a program is inside or a fork needs the space, and also if another CPU
+    /// is still removing something there. The space stays closed then, so no program comes in any
+    /// more, and the caller calls again. Any CPU can go on where another one has stopped. This waits
+    /// for no program.
     pub fn space_destroy<M: IrqMask>(
         &self,
         at: At<'_, M>,
         space: SpaceKey,
         most: usize,
-        alloc: &mut AllocBudget,
     ) -> Result<Slice<Gone>, VmError> {
         let cell = self.space(space)?;
         if cell.word.close(space.0, |_| false)? {
@@ -3628,27 +3714,22 @@ impl<H: Hardware> VmCore<H> {
         }
         let facts = self.facts(space)?;
         let (home, (first, last)) = (facts.home, roots_of((facts.start, facts.end)));
-        let mut mappings = 0;
-        for slot in first..=last {
+        let mut steps = 0;
+        // A mapping counts by its record in the first of its root slots, so that slot comes last.
+        for slot in (first..=last).rev() {
             if cell.word.read().mappings() == 0 {
                 break;
             }
-            while let Some((found, span)) = self.find(at, (space.place(), slot), |_| true) {
-                // Another CPU has ended this space, and the next one is in its place.
-                if found != space {
-                    return Slice::stopped(mappings, VmError::Stale);
-                }
-                if mappings == most {
-                    return Slice::stopped(mappings, VmError::Busy);
-                }
-                match self.take_out(at, space, span, Which::Mapping(None), alloc) {
-                    Ok(done) => mappings += usize::from(done),
-                    Err(error) => return Slice::stopped(mappings, error),
+            loop {
+                match self.end_slot(at, (space, home), slot, steps < most) {
+                    Ok(true) => steps += 1,
+                    Ok(false) => break,
+                    Err(error) => return Slice::stopped(steps, error),
                 }
             }
         }
         if let Err(error) = cell.word.finish(space.0) {
-            return Slice::stopped(mappings, error);
+            return Slice::stopped(steps, error);
         }
         self.effect(at, Step::Answer);
         self.hardware.close(at, space.place());
@@ -3657,9 +3738,93 @@ impl<H: Hardware> VmCore<H> {
         self.payer(home).refund(areas * AREA_BYTES + PAGE);
         self.payer(home).leave(HOLD, at.hook);
         Ok(Slice {
-            mappings,
+            steps,
             end: Some(Gone(space)),
         })
+    }
+
+    /// One step of the end of a closing space in this root slot, or `Busy` if there is one and the
+    /// caller may not take it. The answer is whether there was one.
+    ///
+    /// Nobody brings a table or a mapping into a closing space, so the tree of tables only gets
+    /// smaller, and what is left of it says how far the end has come. The records stay until nothing
+    /// hangs from the root slot and a flush has come since. Another CPU can still have a table of it
+    /// in hand then. It keeps the pages of its cleared entries, and this CPU's hold keeps the space.
+    fn end_slot<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        (space, home): (SpaceKey, RegionKey),
+        slot: usize,
+        may: bool,
+    ) -> Result<bool, VmError> {
+        let (word, here) = (&self.space(space)?.word, root_span(slot));
+        let mut gone = Chain::default();
+        let is_bare = {
+            let mut roots = self.lock(at, space, (slot, slot), true)?;
+            // One that begins later finds the space closed before it reads anything.
+            self.no_fork(space)?;
+            let (_, root) = roots.iter_mut().next().ok_or(VmError::Stale)?;
+            if root.used == 0 && root.live(here).next().is_none() {
+                return Ok(false);
+            }
+            if !may {
+                return Err(VmError::Busy);
+            }
+            word.join(space.0, HOLD, MAX_HOLDS, true)?;
+            let mut how = Sweep::TakeOut(&mut gone);
+            root.slot(space.place(), slot)
+                .sweep(LEVELS, here.0, here, &self.hardware, &mut how);
+            root.used == 0
+        };
+        // It also covers what another CPU has taken out before and not flushed yet.
+        self.hardware.flush(at, space.place(), here);
+        self.give_tables(home, &mut gone);
+        // Another CPU can have ended the records meanwhile, and then a sealed object. Its pages
+        // had their last entries in these tables.
+        self.hardware.reclaim(at);
+        let done = if is_bare {
+            self.end_records(at, space, slot)
+        } else {
+            Ok(())
+        };
+        word.leave(HOLD);
+        done.map(|()| true)
+    }
+
+    /// Take records of mappings out of a root slot of a closing space, which has no table any more
+    /// and has been flushed since. The caller is counted in the space.
+    fn end_records<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        slot: usize,
+    ) -> Result<(), VmError> {
+        let word = &self.space(space)?.word;
+        let mut roots = self.lock(at, space, (slot, slot), true)?;
+        for (_, root) in roots.iter_mut() {
+            let mut left = RECORDS_IN_A_STEP;
+            for place in 0..root.entries.len() {
+                let Some(entry) = root.entries.get_mut(place) else {
+                    continue;
+                };
+                let Some(Entry::Live(m)) = *entry else {
+                    continue;
+                };
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
+                *entry = None;
+                // Its records in the later root slots have gone before.
+                if root_slot(m.start) == slot {
+                    let (start, end) = m.span();
+                    self.effect(at, Step::Removed { space, start, end });
+                    self.leave_mapping(m.region, m.object, at.hook);
+                    word.leave(MAPPING);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Take the records of all areas out of a space that this call has to itself. The answer
@@ -3724,7 +3889,7 @@ impl<H: Hardware> VmCore<H> {
             let done = self.fork_marked(at, space, region, &mut made, alloc);
             let forked = match (made, done) {
                 (Some(forked), Ok(())) => Ok(forked),
-                (Some(forked), Err(error)) => self.take_back(at, forked, alloc).and(Err(error)),
+                (Some(forked), Err(error)) => self.take_back(at, forked).and(Err(error)),
                 (None, done) => done.and(Err(VmError::Stale)),
             };
             cell.forking.store(false, SeqCst);
@@ -3767,19 +3932,22 @@ impl<H: Hardware> VmCore<H> {
     }
 
     /// What a refused fork has made goes again. On the stack this lies beside the frame of
-    /// [`VmCore::fork_marked`] and not on top of it, because it is the deepest call here.
+    /// [`VmCore::fork_marked`] and not on top of it.
     #[inline(never)]
-    fn take_back<M: IrqMask>(
-        &self,
-        at: At<'_, M>,
-        forked: Forked,
-        alloc: &mut AllocBudget,
-    ) -> Result<(), VmError> {
-        // Nobody knows the new space, so nothing of it is busy.
-        let gone = self.space_destroy(at, forked.space, usize::MAX, alloc)?;
+    fn take_back<M: IrqMask>(&self, at: At<'_, M>, forked: Forked) -> Result<(), VmError> {
+        // Nobody knows the new space, so no call and no program needs it. But a CPU with the key of a
+        // space that had this place before can look in. It is told that this is another one, and
+        // leaves at once, with its interrupts masked until then.
+        let gone = loop {
+            match self.space_destroy(at, forked.space, usize::MAX) {
+                Err(VmError::Busy) => at.hook.yield_at("vm_shootdown"),
+                gone => break gone?,
+            }
+        };
         gone.end.ok_or(VmError::Busy)?;
         for (_, object) in forked.objects {
-            self.object_destroy(at, object)?;
+            let gone = self.object_destroy(at, object, usize::MAX)?;
+            gone.end.ok_or(VmError::Busy)?;
         }
         Ok(())
     }
