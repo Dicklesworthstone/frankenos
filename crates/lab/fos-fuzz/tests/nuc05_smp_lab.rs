@@ -1,5 +1,5 @@
-//! `NUC.05` G1 (`fos-i2be`, `fos-gmu0o.3.3`): address spaces that several CPUs change and fork at the
-//! same time (`docs/spec/vm.md`, lab scenarios 16 to 18).
+//! `NUC.05` G1 (`fos-i2be`, `fos-gmu0o.3.3`, `fos-ovzy`): address spaces that several CPUs change and fork
+//! at the same time, and their areas (`docs/spec/vm.md`, lab scenarios 16 to 18).
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fos_fuzz::each;
 use fos_fuzz::nuc05::{
-    Campaign, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region, discards_across_borders,
-    full_region, large_program, parts_of_mappings, refused_seals, run, small_core,
+    AREA_PARTS, Campaign, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region,
+    discards_across_borders, full_region, large_program, parts_of_mappings, refused_seals,
+    rights_of_areas, run, small_core,
 };
 use fos_nucleus_vm::VmError;
 
@@ -191,6 +192,36 @@ fn fos_gmu0o_3_3_lab_a_program_is_what_was_loaded_and_nobody_changes_it() {
     reached(&total, &["copy that waits", "copy that ends early", "fork"]);
 }
 
+/// Everything at once with areas in each other, through the keys of those that are there and of those that
+/// are gone. In half of the seeds memory is short.
+#[test]
+fn fos_ovzy_lab_cpus_that_share_areas_agree_with_the_reference() {
+    let total = sound(Campaign::Nested, 192);
+    reached(&total, &["area", "area ended", "map", "unmap", "protect"]);
+    reached(&total, &["discard", "fork", "busy", "no memory"]);
+    let ends = ["region closed", "space destroyed", "too many root slots"];
+    reached(&total, &ends);
+}
+
+/// Every pair of operations around an area that lies in another one, with one CPU stopped before each of its
+/// steps in turn: calls through both, their ends, new ones in their place, and a fork that has both.
+#[test]
+fn fos_ovzy_lab_any_two_operations_on_areas_agree_with_the_reference() {
+    let total = every_stop(Campaign::Areas);
+    reached(&total, &["area", "area ended", "map", "unmap", "protect"]);
+    reached(&total, &["discard", "fork", "page copied", "busy"]);
+    reached(&total, &["region closed", "space destroyed"]);
+    reached(&total, &["fault without a mapping", "access"]);
+}
+
+/// Each right that an area lacks refuses the calls that need it, and all in an area goes with it.
+#[test]
+fn fos_ovzy_lab_an_area_allows_what_its_rights_say() {
+    let outcome = rights_of_areas().unwrap();
+    assert_eq!(outcome.fault, None);
+    assert_eq!(outcome.tally.get("too many areas"), Some(&1));
+}
+
 /// Calls in different root slots, with different objects, have no lock in common.
 #[test]
 fn fos_i2be_lab_separate_root_slots_share_no_lock() {
@@ -275,11 +306,23 @@ fn fos_i2be_lab_judge_catches_each_planted_mistake() {
         (Campaign::Loads, Slip::OldInstructions, [1, 10], "has value"),
         (Campaign::Loads, Slip::LostHolder, [4, 5], "takes no bytes"),
         (Campaign::Loads, Slip::EmptyCopy, [4, 5], "reference"),
+        (Campaign::Areas, Slip::WholeKey, [4, 0], "gave Err(Overlap)"),
+        // The next area finds it there, or the last comparison does.
+        (
+            Campaign::Areas,
+            Slip::OnlyEmpties,
+            [3, 0],
+            "gave Err(Overlap)",
+        ),
+        (Campaign::Areas, Slip::OnlyEmpties, [1, 0], "reference None"),
+        (Campaign::Areas, Slip::EveryRight, [8, 0], "gave Ok(1)"),
+        (Campaign::Areas, Slip::NoShootdown, [1, 0], "still reaches"),
     ];
     for (campaign, slip, [first, second], words) in planted {
         let parts = match campaign {
             Campaign::Forks => FORK_PARTS,
             Campaign::Loads => LOAD_PARTS,
+            Campaign::Areas => AREA_PARTS,
             _ => PARTS,
         };
         let cases = campaign.cases().unwrap();

@@ -1,4 +1,4 @@
-//! `NUC.05` G1 (`fos-i2be`, `fos-gmu0o.3.3`): several virtual CPUs change and use the same address spaces.
+//! `NUC.05` G1 (`fos-i2be`, `fos-gmu0o.3.3`, `fos-ovzy`): several virtual CPUs change and use the same address spaces.
 //!
 //! [`run`] gives each `fos-lab` CPU a seeded script of calls to one [`VmCore`]. The machine under
 //! it is a fake: each CPU has a TLB and remembers leaf tables, a page walk reads one table at a
@@ -33,12 +33,12 @@ use fos_frame_api::space::{
 use fos_frame_sync::{AllocBudget, IrqMask, NoopYield, YieldHook};
 use fos_lab::cpu::{self, ScheduleMode};
 use fos_nucleus_vm::shared::{
-    Above, At, Hardware, MAX_LOCKED_ROOTS, ObjectKey, Places, ROOTS, RegionKey, Request, Resolved,
-    Slice, SpaceKey, Span, Step, VmCore,
+    Above, AreaKey, At, Forked, Hardware, MAX_LOCKED_ROOTS, ObjectKey, Places, ROOTS, RegionKey,
+    Request, Resolved, Slice, SpaceKey, Span, Step, VmCore,
 };
 use fos_nucleus_vm::{
-    self as vm, Access, AreaId, MapRequest, ObjectHandle, ObjectId, ObjectKind, PAGE, Perm,
-    RegionId, Rights, Sharing, SpaceId, USER_END, USER_START, Vm, VmError,
+    self as vm, Access, AreaId, AreaRights, MapRequest, ObjectHandle, ObjectId, ObjectKind, PAGE,
+    Perm, RegionId, Rights, Sharing, SpaceId, USER_END, USER_START, Vm, VmError,
 };
 
 use crate::frm04::LabYield;
@@ -72,9 +72,25 @@ pub enum Campaign {
     /// The same with one part of [`LOAD_PARTS`] each, in a space that has forked before and has a program
     /// that every CPU has run.
     Loads,
+    // The number of a campaign is a part of its seeds, so a new one comes last.
+    /// [`Campaign::Mixed`] with areas, and with calls that go through them. Two of four seeds have a small
+    /// pool and small budgets.
+    Nested,
+    /// The same as [`Campaign::Pairs`] with one part of [`AREA_PARTS`] each, in a space with an area in
+    /// another one.
+    Areas,
 }
 
 impl Campaign {
+    /// Its CPUs do everything, in two spaces.
+    const fn is_mixed(self) -> bool {
+        matches!(self, Self::Mixed | Self::Short | Self::Nested)
+    }
+
+    const fn is_short(self, seed: u64) -> bool {
+        matches!(self, Self::Short) || matches!(self, Self::Nested) && seed % 4 >= 2
+    }
+
     /// How many cases a small campaign has. Its seed is a case and this many times the step before
     /// which CPU 0 stops. The run counts "stopped" if CPU 0 has that many steps.
     #[must_use]
@@ -83,6 +99,7 @@ impl Campaign {
             Self::Pairs => Some(PARTS * PARTS),
             Self::Forks => Some(2 * FORK_PARTS * FORK_PARTS),
             Self::Loads => Some(LOAD_PARTS * LOAD_PARTS),
+            Self::Areas => Some(AREA_PARTS * AREA_PARTS),
             _ => None,
         }
     }
@@ -110,6 +127,13 @@ pub const FORK_PARTS: u64 = 14;
 /// unmap or protect these pages, let the program write and read them, run the first program, end the
 /// space with its objects, close the region of the mappings, or seal the second program too early.
 pub const LOAD_PARTS: u64 = 14;
+
+/// What a CPU does in [`Campaign::Areas`]: use the inner area, end it, end the outer one, end the inner one
+/// and make the next in its place, unmap a part of it, unmap all through the outer one, protect it, map beside it
+/// and into it through the outer one, make an area without `PROTECT` in it and use that, fork and end the outer
+/// area in the child, discard the inner one, end the space, close the region of the mappings, or make an area
+/// where the eighth part maps.
+pub const AREA_PARTS: u64 = 14;
 
 const PLACES: Places = Places {
     spaces: 5,
@@ -167,6 +191,12 @@ pub enum Slip {
     LateSealFlush,
     /// The kernel cannot write to a page again that was sealed.
     StaysSealed,
+    /// A caller goes through the key of the whole space.
+    WholeKey,
+    /// A caller empties an area, and does not end it.
+    OnlyEmpties,
+    /// A caller gives a new area every right.
+    EveryRight,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -226,11 +256,14 @@ struct Cached {
 
 type Answer = Result<u64, VmError>;
 
+/// The areas and the private objects of a space in the reference, each with its copy.
+type Copies = (Vec<(AreaId, AreaId)>, Vec<(ObjectId, ObjectId)>);
+
 #[derive(Clone, Copy, Debug)]
 enum What {
-    Map(SpaceKey, Request),
-    Unmap(SpaceKey, Span),
-    Protect(SpaceKey, Span, Perm),
+    Map(AreaKey, Request),
+    Unmap(AreaKey, Span),
+    Protect(AreaKey, Span, Perm),
     Fault(SpaceKey, u64, Access),
     CloseRegion(RegionKey),
     DestroySpace(SpaceKey),
@@ -242,7 +275,10 @@ enum What {
     /// Write into an object, from the beginning of the first of these pages to the first word of the last.
     Load(ObjectKey, Span),
     Seal(ObjectKey),
-    Discard(SpaceKey, Span),
+    Discard(AreaKey, Span),
+    MakeArea(AreaKey, Span, AreaRights),
+    /// End the second one, which was made in the first.
+    EndArea(AreaKey, AreaKey),
 }
 
 impl What {
@@ -260,6 +296,8 @@ impl What {
             Self::Load(..) => "load",
             Self::Seal(_) => "seal",
             Self::Discard(..) => "discard",
+            Self::MakeArea(..) => "area",
+            Self::EndArea(..) => "area ended",
         }
     }
 
@@ -297,6 +335,8 @@ struct Call {
     leaves: Vec<(usize, Span, u64)>,
     /// The private objects of a space, each with its copy in the fork, or an object and what it is after a seal.
     born: Vec<(ObjectId, ObjectId)>,
+    /// The areas of a space, each with its copy in the fork, or the area that it has made, twice.
+    areas: Vec<(AreaId, AreaId)>,
     /// How many pages it has copied, and what it writes, or has read as the reference has it.
     copied: u64,
     bytes: Vec<u8>,
@@ -306,8 +346,10 @@ struct Call {
     reach: BTreeSet<(ObjectId, u64, u64)>,
     /// the pages that were there all the time, by their addresses, which have to go,
     owed: Vec<(u64, (ObjectId, u64))>,
-    /// and the maps that have to refuse it as long as something of them is there.
+    /// the maps that have to refuse it as long as something of them is there,
     barred: Vec<u64>,
+    /// and the areas in its own one, which have to refuse it as long as they are there.
+    inner: Vec<AreaId>,
 }
 
 #[derive(Default)]
@@ -329,6 +371,10 @@ struct Processor {
     copied: Option<(usize, usize)>,
     /// What its last fork has made: the space and its private objects.
     forked: Option<(SpaceKey, Vec<ObjectKey>)>,
+    /// What the core has said about that. It knows the copy of each area.
+    copies: Option<Forked>,
+    /// The area that it has made last.
+    area: Option<AreaKey>,
     /// What its last seal has made.
     sealed: Option<(ObjectKey, Rights)>,
     /// The value of each page from which it has fetched instructions, as it was then.
@@ -418,6 +464,8 @@ struct World {
     /// that no space maps.
     aside: (RegionId, SpaceId, AreaId),
     spaces: Vec<(SpaceKey, SpaceId, AreaId, Life)>,
+    /// Every area whose key somebody has got, also if it is gone. The whole spaces are not here.
+    areas: Vec<(AreaKey, AreaId)>,
     objects: Vec<Object>,
     regions: Vec<(RegionKey, RegionId, Life)>,
     /// The page that an object page has.
@@ -480,8 +528,62 @@ impl World {
         call.map_or(0, |call| call.removed as usize)
     }
 
+    /// What each region can pay for.
+    const fn budget(&self) -> u64 {
+        if self.short { 24 * PAGE } else { u64::MAX }
+    }
+
     fn space(&self, key: SpaceKey) -> Option<&(SpaceKey, SpaceId, AreaId, Life)> {
         self.spaces.iter().rev().find(|space| space.0 == key)
+    }
+
+    /// What the reference calls an area.
+    fn area(&self, key: AreaKey) -> Option<AreaId> {
+        if key == key.space().area() {
+            return self.space(key.space()).map(|space| space.2);
+        }
+        let mut areas = self.areas.iter().rev();
+        areas.find(|area| area.0 == key).map(|area| area.1)
+    }
+
+    /// An area as the reference has it, if it is still there.
+    fn shape(&self, key: AreaKey) -> Option<&vm::Area> {
+        self.area(key).and_then(|id| self.model.area(id))
+    }
+
+    fn span_of(&self, key: AreaKey) -> Option<Span> {
+        self.shape(key).map(|area| (area.start, area.end))
+    }
+
+    /// The key of the area in which this one was made, as long as it is there.
+    fn around(&self, key: AreaKey) -> Option<AreaKey> {
+        let parent = self.shape(key)?.parent?;
+        let mut areas = self.areas.iter().rev();
+        let found = areas.find(|area| area.1 == parent).map(|area| area.0);
+        Some(found.unwrap_or(key.space().area()))
+    }
+
+    /// The areas that were made in this one and meet a range.
+    fn inside(&self, key: AreaKey, span: Span) -> impl Iterator<Item = AreaId> {
+        let id = self.area(key);
+        let areas = self.model.areas();
+        let areas = areas.filter(move |(_, a)| a.parent.is_some() && a.parent == id);
+        let areas = areas.filter(move |(_, a)| a.start < span.1 && span.0 < a.end);
+        areas.map(|(id, _)| id)
+    }
+
+    /// The mappings of this area that meet a range. Those of an area in it are not among them.
+    fn own(&self, key: AreaKey, span: Span) -> impl Iterator<Item = &vm::Mapping> {
+        let id = self.area(key);
+        let mappings = self.meets(key.space(), span);
+        mappings.filter(move |m| Some(m.area) == id)
+    }
+
+    fn life_of_area(&self, key: AreaKey) -> Life {
+        match self.shape(key) {
+            Some(_) => self.life_of_space(key.space()),
+            None => Life::Gone,
+        }
     }
 
     fn life_of_region(&self, key: RegionKey) -> Life {
@@ -564,15 +666,36 @@ impl World {
         }
     }
 
+    /// The rule by which this area itself forbids a discard.
+    fn forbids(area: &vm::Area, span: Span) -> Option<VmError> {
+        let is_outside = span.0 < area.start || area.end < span.1;
+        match area.rights.contains(AreaRights::UNMAP) {
+            false => Some(VmError::Rights),
+            true => is_outside.then_some(VmError::Range),
+        }
+    }
+
+    /// Every rule that can refuse a discard now. What the area forbids comes first, because the core
+    /// looks at that before it takes the locks of a step.
+    fn bars(&self, key: AreaKey, span: Span) -> Vec<VmError> {
+        let Some(area) = self.shape(key) else {
+            return vec![VmError::Stale];
+        };
+        let own = self.own(key, span).filter_map(|m| self.keeps(m));
+        let inner = self.inside(key, span).map(|_| VmError::Overlap);
+        let first = Self::forbids(area, span).into_iter();
+        first.chain(own).chain(inner).collect()
+    }
+
     /// The pages that a discard can take out in a range: the object, the first and the end.
-    fn shown(&self, space: SpaceKey, span: Span) -> Vec<(ObjectId, u64, u64)> {
+    fn shown(&self, area: AreaKey, span: Span) -> Vec<(ObjectId, u64, u64)> {
         let part = |m: &vm::Mapping| {
             let number = |at: u64| (m.offset + (at - m.start)) / PAGE;
             let (first, end) = (span.0.max(m.start), span.1.min(m.end));
             (m.object, number(first), number(end))
         };
         let open = |m: &&vm::Mapping| self.keeps(m).is_none();
-        self.meets(space, span).filter(open).map(part).collect()
+        self.own(area, span).filter(open).map(part).collect()
     }
 
     /// After each step: what the range of each discard shows now, and what of the pages that it
@@ -582,9 +705,9 @@ impl World {
             let Some(mut call) = self.cpus[cpu].call.take() else {
                 continue;
             };
-            if let What::Discard(space, span) = call.what {
-                call.reach.extend(self.shown(space, span));
-                let id = self.space(space).map(|space| space.1);
+            if let What::Discard(area, span) = call.what {
+                call.reach.extend(self.shown(area, span));
+                let id = self.space(area.space()).map(|space| space.1);
                 call.owed.retain(|&(page, key)| {
                     let found = id.and_then(|id| self.mapped(id, page));
                     let same = found.is_some_and(|(m, number)| (m.object, number) == key);
@@ -627,14 +750,14 @@ impl World {
 
     /// A map of a private object in another space, or while the object is mapped already.
     fn breaks_ownership(&self, what: &What) -> (bool, bool) {
-        let What::Map(space, request) = what else {
+        let What::Map(area, request) = what else {
             return (false, false);
         };
         let object = self.object(request.object);
         let Some((id, owner)) = object.and_then(|o| Some((o.id, o.owner?))) else {
             return (false, false);
         };
-        (owner != *space, self.is_mapped(id))
+        (owner != area.space(), self.is_mapped(id))
     }
 
     fn life_of_space(&self, key: SpaceKey) -> Life {
@@ -644,17 +767,24 @@ impl World {
     /// Whether `Stale` is a right answer now.
     fn is_dead(&self, what: &What) -> bool {
         match what {
-            What::Map(space, request) => {
-                self.life_of_space(*space)
+            What::Map(area, request) => {
+                self.life_of_area(*area)
                     .max(self.life_of_object(request.object))
                     .max(self.life_of_region(request.region))
                     != Life::Live
             }
-            What::Unmap(space, ..)
-            | What::Protect(space, ..)
-            | What::Fault(space, ..)
-            | What::Copy(space, ..)
-            | What::Discard(space, ..) => self.life_of_space(*space) != Life::Live,
+            What::Unmap(area, ..)
+            | What::Protect(area, ..)
+            | What::Discard(area, ..)
+            | What::MakeArea(area, ..) => self.life_of_area(*area) != Life::Live,
+            What::EndArea(area, inner) => {
+                let there = self.life_of_area(*area).max(self.life_of_area(*inner)) == Life::Live;
+                // The key of an area that was made in another one names nothing here.
+                !there || self.shape(*inner).and_then(|a| a.parent) != self.area(*area)
+            }
+            What::Fault(space, ..) | What::Copy(space, ..) => {
+                self.life_of_space(*space) != Life::Live
+            }
             What::CloseRegion(region) => self.life_of_region(*region) == Life::Gone,
             What::DestroySpace(space) => self.life_of_space(*space) == Life::Gone,
             What::DestroyObject(object) | What::Load(object, _) | What::Seal(object) => {
@@ -1100,9 +1230,10 @@ impl World {
                 }
             }
         }
-        let (mut owed, mut barred) = (Vec::new(), Vec::new());
-        if let What::Discard(space, span) = what {
-            for m in self.meets(space, span) {
+        let (mut owed, mut barred, mut inner) = (Vec::new(), Vec::new(), Vec::new());
+        if let What::Discard(area, span) = what {
+            inner.extend(self.inside(area, span));
+            for m in self.own(area, span) {
                 barred.extend(self.keeps(m).map(|_| m.origin_gen));
                 let there = self.backing.range((m.object, 0)..(m.object, u64::MAX));
                 let there = there.map(|(&key, _)| {
@@ -1126,12 +1257,14 @@ impl World {
             removed: 0,
             leaves: Vec::new(),
             born: Vec::new(),
+            areas: Vec::new(),
             copied: 0,
             bytes,
             rules: Vec::new(),
             reach: BTreeSet::new(),
             owed,
             barred,
+            inner,
         });
         self.follow_discards();
     }
@@ -1139,8 +1272,8 @@ impl World {
     fn ask_model(&mut self, what: &What) -> Answer {
         let alloc = &mut unlimited();
         match *what {
-            What::Map(space, request) => {
-                let area = self.space(space).ok_or(VmError::Stale)?.2;
+            What::Map(area, request) => {
+                let area = self.area(area).ok_or(VmError::Stale)?;
                 let object = self.object(request.object);
                 let region = self.regions.iter().rev().find(|r| r.0 == request.region);
                 let handle = ObjectHandle {
@@ -1158,13 +1291,13 @@ impl World {
                 let mapped = self.model.vm_map(area, handle, request, alloc);
                 mapped.map(|_| 0)
             }
-            What::Unmap(space, (start, end)) => {
-                let area = self.space(space).ok_or(VmError::Stale)?.2;
+            What::Unmap(area, (start, end)) => {
+                let area = self.area(area).ok_or(VmError::Stale)?;
                 let unmapped = self.model.vm_unmap(area, start, end - start, alloc);
                 unmapped.map(|()| 0)
             }
-            What::Protect(space, (start, end), perm) => {
-                let area = self.space(space).ok_or(VmError::Stale)?.2;
+            What::Protect(area, (start, end), perm) => {
+                let area = self.area(area).ok_or(VmError::Stale)?;
                 let before = self.model.mappings().count();
                 let changed = self.model.vm_protect(area, start, end - start, perm, alloc);
                 let after = self.model.mappings().count();
@@ -1203,27 +1336,40 @@ impl World {
                 self.values.retain(|key, _| key.0 != object);
                 Ok(0)
             }
-            What::Discard(space, span) => {
-                let rule = self.meets(space, span).find_map(|m| self.keeps(m));
-                rule.map_or(Ok(0), Err)
+            What::Discard(area, span) => {
+                let rules = self.bars(area, span);
+                rules.first().map_or(Ok(0), |rule| Err(*rule))
+            }
+            // The answer is what the reference calls it. See `step`.
+            What::MakeArea(area, (start, end), rights) => {
+                let area = self.area(area).ok_or(VmError::Stale)?;
+                let made = self
+                    .model
+                    .area_create(area, start, end - start, rights, alloc);
+                made.map(|made| made.0 as u64)
+            }
+            What::EndArea(area, inner) => {
+                let area = self.area(area).ok_or(VmError::Stale)?;
+                let inner = self.area(inner).ok_or(VmError::Stale)?;
+                self.model.area_destroy(area, inner).map(|()| 0)
             }
             // See `fork`, `copy_step`, `copies` and `seal`.
             What::Fork(..) | What::Copy(..) | What::Load(..) | What::Seal(_) => Ok(0),
         }
     }
 
-    /// The reference makes the same mappings in a new space, with a copy of each private object. The
-    /// copy is at home where the object is.
+    /// The reference makes the same areas and mappings in a new space, with a copy of each private
+    /// object. The copy is at home where the object is.
     fn fork(
         &mut self,
         (space, region): (SpaceKey, RegionKey),
         child: SpaceKey,
-    ) -> Result<Vec<(ObjectId, ObjectId)>, VmError> {
+    ) -> Result<Copies, VmError> {
         if self.is_dead(&What::Fork(space, region)) {
             return Err(VmError::Stale);
         }
         let alloc = &mut unlimited();
-        let parent = self.space(space).ok_or(VmError::Stale)?.1;
+        let &(_, parent, whole, _) = self.space(space).ok_or(VmError::Stale)?;
         let region = self.regions.iter().rev().find(|r| r.0 == region);
         let region = region.ok_or(VmError::Stale)?.1;
         let mappings = self.model.mappings().map(|(_, mapping)| *mapping);
@@ -1231,6 +1377,24 @@ impl World {
         let (start, end) = self.ends;
         let (id, area) = self.model.space_create(region, start, end, alloc)?;
         self.spaces.push((child, id, area, Life::Live));
+        let mut copies = vec![(whole, area)];
+        let copy_of = |copies: &[(AreaId, AreaId)], id: AreaId| {
+            let copy = copies.iter().find(|pair| pair.0 == id);
+            copy.map(|pair| pair.1).ok_or(VmError::Stale)
+        };
+        // An area comes after the one in which it was made.
+        let areas = self.model.areas().filter(|(_, a)| a.space == parent);
+        let areas: Vec<_> = areas.map(|(id, a)| (id, *a)).collect();
+        for (id, a) in areas {
+            if let Some(around) = a.parent {
+                let around = copy_of(&copies, around)?;
+                let len = a.end - a.start;
+                let copy = self
+                    .model
+                    .area_create(around, a.start, len, a.rights, alloc)?;
+                copies.push((id, copy));
+            }
+        }
         let mut born: Vec<(ObjectId, ObjectId)> = Vec::new();
         for m in mappings {
             let known = born.iter().find(|pair| pair.0 == m.object);
@@ -1272,6 +1436,7 @@ impl World {
                 sharing: Sharing::Shared,
                 region,
             };
+            let area = copy_of(&copies, m.area)?;
             self.model.vm_map_copy(area, handle, request, &m, alloc)?;
         }
         for &(old, new) in &born {
@@ -1287,7 +1452,41 @@ impl World {
                 .collect();
             self.values.extend(values);
         }
-        Ok(born)
+        Ok((copies, born))
+    }
+
+    /// `cpu` gets the key of the area that it has made.
+    fn name_area(&mut self, cpu: usize, key: AreaKey) {
+        let call = self.cpus[cpu].call.as_ref();
+        let made = call.and_then(|call| call.areas.first().copied());
+        let is_known = self.areas.iter().any(|area| area.0 == key);
+        match made {
+            Some((made, _)) if !is_known => self.areas.push((key, made)),
+            _ => self.blame(|| format!("CPU {cpu}: {key:x?} is a new area, for {made:?}")),
+        }
+        self.cpus[cpu].area = Some(key);
+    }
+
+    /// The fork of `cpu` returns. Every key that somebody has by now names the copy of its area, or
+    /// nothing if that was not there in the moment of the fork.
+    fn name_copies(&mut self, cpu: usize, old: SpaceKey, forked: Forked) {
+        let call = self.cpus[cpu].call.as_ref();
+        let copies = call.map_or(Vec::new(), |call| call.areas.clone());
+        let known = self.areas.iter().filter(|area| area.0.space() == old);
+        let known: Vec<_> = known.copied().collect();
+        for (key, id) in known {
+            let copy = copies.iter().find(|pair| pair.0 == id).map(|pair| pair.1);
+            match (forked.area(key), copy) {
+                (Some(key), Some(copy)) => self.areas.push((key, copy)),
+                // The reference has no area with this name.
+                (Some(key), None) => self.areas.push((key, AreaId(usize::MAX))),
+                (None, None) => {}
+                (None, Some(copy)) => {
+                    self.blame(|| format!("CPU {cpu}: {key:x?} has no copy, and it is {copy:?}"));
+                }
+            }
+        }
+        self.cpus[cpu].copies = Some(forked);
     }
 
     /// The fork of `cpu` returns with these objects.
@@ -1343,7 +1542,7 @@ impl World {
                     _ => Err(VmError::Rule),
                 };
                 match made {
-                    Ok(born) => call.born = born,
+                    Ok(copies) => (call.areas, call.born) = copies,
                     Err(error) => {
                         self.blame(|| format!("CPU {cpu}: {:x?} forks, {error:?}", call.what));
                     }
@@ -1364,25 +1563,29 @@ impl World {
                 }
             }
             Step::Removed { space, start, end } => {
-                let met = self.meets(space, (start, end));
-                let owners: Vec<_> = met.map(|mapping| mapping.region).collect();
+                let id = self.space(space).map(|space| space.1);
+                let meets = |m: &vm::Mapping| Some(m.space) == id && m.start < end && start < m.end;
+                let met = self.model.mappings().filter(|(_, m)| meets(m));
+                let met = met.map(|(id, m)| (id, m.region, (m.start, m.end) == (start, end)));
+                let met: Vec<_> = met.collect();
                 // The end of a region leaves the mappings of every other one alone, and that of a space
                 // leaves the next space in its place alone.
                 let own = match call.what {
                     What::CloseRegion(key) => {
                         let region = self.regions.iter().rev().find(|r| r.0 == key);
-                        region.is_some_and(|region| owners.iter().all(|&owner| owner == region.1))
+                        region.is_some_and(|region| met.iter().all(|m| m.1 == region.1))
                     }
                     What::DestroySpace(key) => key == space,
                     _ => true,
                 };
-                let removed = self.ask_model(&What::Unmap(space, (start, end)));
-                if removed != Ok(0) || !own {
-                    self.blame(|| {
-                        format!("CPU {cpu}: {step:x?} of {owners:?}, reference {removed:?}")
-                    });
+                // It goes as a whole, whatever its area allows.
+                let is_whole = met
+                    .iter()
+                    .all(|m| m.2 && self.model.mapping_end(m.0).is_ok());
+                if !is_whole || !own {
+                    self.blame(|| format!("CPU {cpu}: {step:x?}, reference {met:?}"));
                 }
-                call.removed += owners.len() as u64;
+                call.removed += met.len() as u64;
                 let leaves = self.revoke(space.place(), (start, end));
                 call.leaves.push(leaves);
             }
@@ -1396,10 +1599,13 @@ impl World {
                 self.copy_step(cpu, &mut call, (space, span, access));
             }
             Step::Answer => {
-                if let What::Discard(space, span) = call.what {
-                    let met = self.meets(space, span);
-                    call.rules = met.filter_map(|m| self.keeps(m)).collect();
+                if let What::Discard(area, span) = call.what {
+                    call.rules = self.bars(area, span);
                 }
+                let ends = match call.what {
+                    What::EndArea(_, inner) => self.span_of(inner),
+                    _ => None,
+                };
                 let broken = self.breaks_ownership(&call.what);
                 let mut answer = self.ask_model(&call.what);
                 if answer.is_ok() && broken != (false, false) {
@@ -1407,19 +1613,31 @@ impl World {
                 }
                 match call.what {
                     // Its object can have gone since. Then two rules refuse it.
-                    What::Map(space, request) if answer == Err(VmError::Stale) => {
+                    What::Map(area, request)
+                        if answer == Err(VmError::Stale) && self.shape(area).is_some() =>
+                    {
                         let range = (request.start, request.start + request.len);
-                        if self.meets(space, range).next().is_some() {
+                        let mapped = self.meets(area.space(), range).next().is_some();
+                        if mapped || self.inside(area, range).next().is_some() {
                             answer = Err(VmError::Overlap);
                         }
                     }
-                    What::Unmap(space, span) if answer.is_ok() => {
-                        let leaves = self.revoke(space.place(), span);
+                    What::Unmap(area, span) if answer.is_ok() => {
+                        let leaves = self.revoke(area.space().place(), span);
                         call.leaves.push(leaves);
                     }
+                    What::EndArea(area, _) if let (Ok(_), Some(span)) = (answer, ends) => {
+                        let leaves = self.revoke(area.space().place(), span);
+                        call.leaves.push(leaves);
+                    }
+                    What::MakeArea(..) => {
+                        let made = answer.map(|id| AreaId(id as usize));
+                        call.areas.extend(made.ok().map(|id| (id, id)));
+                        answer = made.map(|_| 0);
+                    }
                     // Without a mapping there it promises nothing.
-                    What::Protect(space, span, _) if matches!(answer, Ok(1..)) => {
-                        let leaves = self.revoke(space.place(), span);
+                    What::Protect(area, span, _) if matches!(answer, Ok(1..)) => {
+                        let leaves = self.revoke(area.space().place(), span);
                         call.leaves.push(leaves);
                     }
                     What::Fault(space, addr, _) if matches!(answer, Ok(2..)) => {
@@ -1503,15 +1721,21 @@ impl World {
             }
             // What is done has none of the pages that it had to take out, and nothing that refuses it.
             // The rest has to wait for another CPU.
-            (None, Ok(done)) if let What::Discard(space, (start, end)) = call.what => {
+            (None, Ok(done)) if let What::Discard(area, (start, end)) = call.what => {
                 let done = start + done;
                 if done < end {
                     self.count("discard that waits");
                 }
                 let is_clean = call.owed.iter().all(|&(page, _)| page >= done);
-                let mut met = self.meets(space, (start, done));
-                let is_open = done == start || !met.any(|m| call.barred.contains(&m.origin_gen));
-                is_clean && is_open && (done == end || done < end && call.company)
+                let mut met = self.own(area, (start, done));
+                let mut inner = self.inside(area, (start, done));
+                let has_bar = met.any(|m| call.barred.contains(&m.origin_gen))
+                    || inner.any(|id| call.inner.contains(&id));
+                let is_open = done == start || !has_bar;
+                // An area that has gone since cannot be asked any more.
+                let shape = self.shape(area);
+                let may = shape.is_none_or(|a| Self::forbids(a, (start, end)).is_none());
+                may && is_clean && is_open && (done == end || done < end && call.company)
             }
             (None, Err(VmError::Busy)) if matches!(call.what, What::Discard(..)) => false,
             // If several rules refuse it, either may be named.
@@ -1577,15 +1801,22 @@ impl World {
             (None, Err(VmError::Limit)) => {
                 let large = match call.what {
                     What::Map(_, r) => slots((r.start, r.start + r.len)) > MAX_LOCKED_ROOTS as u64,
-                    What::Unmap(space, span) | What::Protect(space, span, _) => {
-                        let met = self.meets(space, span);
+                    What::MakeArea(_, span, _) => slots(span) > MAX_LOCKED_ROOTS as u64,
+                    What::Unmap(area, span) | What::Protect(area, span, _) => {
+                        let met = self.meets(area.space(), span);
                         let met = met.fold(span, |all, m| (all.0.min(m.start), all.1.max(m.end)));
                         call.company || slots(met) > MAX_LOCKED_ROOTS as u64
                     }
                     What::Fork(space, _) => call.company || self.is_full(space),
                     _ => false,
                 };
-                self.count(["too many mappings", "too many root slots"][usize::from(large)]);
+                self.count(match call.what {
+                    _ if large => "too many root slots",
+                    What::MakeArea(..) => "too many areas",
+                    _ => "too many mappings",
+                });
+                // The core does not mark the moment of its count, so the reference is asked only now. Another
+                // CPU could have made room since, but no campaign is likely to fill a space.
                 large || self.ask_model(&call.what) == got
             }
             (None, Err(_)) => {
@@ -2424,6 +2655,8 @@ struct Slots {
     regions: Vec<RegionKey>,
     /// How far above [`HALVES`] a pair of parts has the mapping of the first space.
     up: u64,
+    /// In [`Campaign::Areas`]: the outer and the inner one.
+    areas: Vec<AreaKey>,
 }
 
 struct Script<'a, M: IrqMask> {
@@ -2453,6 +2686,35 @@ const EDGES: [u64; 13] = [
 
 /// Half of one root slot and half of the next.
 const HALVES: Span = (ROOT / 2, ROOT / 2 + ROOT);
+
+/// The areas of [`Campaign::Areas`]. The inner one lies in the outer one, and each in two root slots.
+const OUTER: Span = HALVES;
+const INNER: Span = (ROOT - 2 * LEAF, ROOT + 2 * LEAF);
+/// What is mapped there: in the outer one, in the inner one, and beside both.
+const BESIDE: Span = (ROOT - 4 * LEAF, ROOT - 2 * LEAF);
+const MIDDLE: Span = (ROOT - LEAF, ROOT + LEAF);
+const BEHIND: Span = (2 * ROOT - LEAF, 2 * ROOT + LEAF);
+/// The parts of the outer and of the inner one that map something there.
+const FREE: Span = (ROOT + 2 * LEAF, ROOT + 4 * LEAF);
+const INNER_FREE: Span = (ROOT + LEAF, ROOT + 2 * LEAF);
+
+const WITHOUT_PROTECT: AreaRights = AreaRights::MAP
+    .union(AreaRights::UNMAP)
+    .union(AreaRights::SUBDIVIDE);
+const WITHOUT_UNMAP: AreaRights = AreaRights::MAP
+    .union(AreaRights::PROTECT)
+    .union(AreaRights::SUBDIVIDE);
+
+/// The pages of the object that [`whole`] maps in this range.
+fn piece(object: (ObjectKey, Rights), region: RegionKey, (start, end): Span) -> Request {
+    let all = whole(object, region);
+    Request {
+        start,
+        len: end - start,
+        offset: start - all.start,
+        ..all
+    }
+}
 
 /// The mapping of the small campaigns.
 fn whole((object, rights): (ObjectKey, Rights), region: RegionKey) -> Request {
@@ -2505,25 +2767,31 @@ fn call<M: IrqMask>(
     what: What,
     alloc: &mut AllocBudget,
 ) -> Answer {
-    let slip = {
+    let (slip, alone) = {
         let mut world = core.hardware().world();
         world.begin(at.cpu, what);
-        world.slip
+        (world.slip, world.alone)
+    };
+    // The setup uses the right key, or it would be refused already.
+    let through = |area: AreaKey| match slip {
+        Slip::WholeKey if !alone => area.space().area(),
+        _ => area,
     };
     let got = match what {
-        What::Map(space, request) => core.map(at, space, &request, alloc).map(|()| 0),
-        What::Unmap(space, (start, end)) => {
+        What::Map(area, request) => core.map(at, through(area), &request, alloc).map(|()| 0),
+        What::Unmap(area, (start, end)) => {
+            let area = through(area);
             let middle = end & !(ROOT - 1);
             let split = slip == Slip::TwoSteps && start < middle && middle < end;
             let first = if split { middle } else { end };
-            let mut unmapped = core.unmap(at, space, start, first - start, alloc);
+            let mut unmapped = core.unmap(at, area, start, first - start, alloc);
             if split && unmapped.is_ok() {
-                unmapped = core.unmap(at, space, middle, end - middle, alloc);
+                unmapped = core.unmap(at, area, middle, end - middle, alloc);
             }
             unmapped.map(|()| 0)
         }
-        What::Protect(space, (start, end), perm) => core
-            .protect(at, space, start, end - start, perm, alloc)
+        What::Protect(area, (start, end), perm) => core
+            .protect(at, through(area), start, end - start, perm, alloc)
             .map(|count| count as u64),
         What::Fault(space, addr, access) => {
             core.fault(at, space, addr, access, alloc)
@@ -2552,6 +2820,7 @@ fn call<M: IrqMask>(
         What::Fork(space, region) => core.fork(at, space, region, alloc).map(|forked| {
             let mut world = core.hardware().world();
             world.name_objects(at.cpu, forked.space, &forked.objects);
+            world.name_copies(at.cpu, space, forked);
             0
         }),
         What::Copy(space, span, access) => {
@@ -2591,10 +2860,29 @@ fn call<M: IrqMask>(
             core.hardware().world().name_sealed(at.cpu, made);
             0
         }),
-        What::Discard(space, (start, end)) => {
-            let done = core.discard(at, space, start, end - start);
+        What::Discard(area, (start, end)) => {
+            let done = core.discard(at, through(area), start, end - start);
             let all = slip == Slip::ShortDiscard;
             done.map(|done| if all { end - start } else { done })
+        }
+        What::MakeArea(area, (start, end), rights) => {
+            let rights = match slip {
+                Slip::EveryRight => AreaRights::ALL,
+                _ => rights,
+            };
+            let made = core.area_create(at, area, (start, end - start), rights, alloc);
+            made.map(|key| {
+                core.hardware().world().name_area(at.cpu, key);
+                0
+            })
+        }
+        What::EndArea(area, inner) => {
+            let span = core.hardware().world().span_of(inner);
+            let ended = match span.filter(|_| slip == Slip::OnlyEmpties) {
+                Some((start, end)) => core.unmap(at, inner, start, end - start, alloc),
+                None => core.area_destroy(at, area, inner, alloc),
+            };
+            ended.map(|()| 0)
         }
     };
     let closes = matches!(what, What::CloseRegion(_) | What::DestroySpace(_));
@@ -2626,7 +2914,8 @@ impl<M: IrqMask> Script<'_, M> {
 
     fn call(&mut self, what: What) -> Answer {
         // One of its first allocations is refused.
-        let refuses = self.campaign == Campaign::Short && self.one_in(4);
+        let short = self.world().short;
+        let refuses = short && self.one_in(4);
         let mut alloc = if refuses {
             let forks = matches!(what, What::Fork(..));
             AllocBudget::fail_on(1 + self.below(if forks { 24 } else { 6 }) as usize)
@@ -2795,10 +3084,7 @@ impl<M: IrqMask> Script<'_, M> {
     /// Put something new where the scripts found something that is gone. No new space begins below
     /// `from`.
     fn revive(&mut self, from: u64) {
-        let budget = match self.campaign {
-            Campaign::Short => 24 * PAGE,
-            _ => u64::MAX,
-        };
+        let budget = self.world().budget();
         let mut pick = self.below(3) as usize;
         if self.campaign == Campaign::Pairs {
             // A part ends the last region and waits until nothing has its home there.
@@ -2822,7 +3108,7 @@ impl<M: IrqMask> Script<'_, M> {
         }
         let home = slots.regions[pick % slots.regions.len()];
         // The others come with a fork only.
-        let mixed = matches!(self.campaign, Campaign::Mixed | Campaign::Short);
+        let mixed = self.campaign.is_mixed();
         let ours = if mixed { OURS } else { slots.objects.len() };
         for at in 0..ours {
             if world.life_of_object(slots.objects[at].0) == Life::Gone {
@@ -2935,6 +3221,34 @@ impl<M: IrqMask> Script<'_, M> {
         (EDGES[first as usize], end)
     }
 
+    /// The whole space, or an area of it. A few of them are gone. Only [`Campaign::Nested`] has areas
+    /// for this.
+    fn key_in(&mut self, space: SpaceKey) -> AreaKey {
+        if self.campaign != Campaign::Nested {
+            return space.area();
+        }
+        let (old, pick) = (self.one_in(8), self.below(1 << 20) as usize);
+        let world = self.world();
+        let known = world.areas.iter().map(|area| area.0);
+        let known = known.filter(|key| key.space() == space);
+        let mut known: Vec<_> = known
+            .filter(|key| old || world.shape(*key).is_some())
+            .collect();
+        known.push(space.area());
+        known[pick % known.len()]
+    }
+
+    /// A range, which most often lies in this area.
+    fn range_in(&mut self, area: AreaKey) -> Span {
+        let range = self.range();
+        if area == area.space().area() || self.one_in(8) {
+            return range;
+        }
+        let around = self.world().span_of(area).unwrap_or(range);
+        let both = (range.0.max(around.0), range.1.min(around.1));
+        if both.0 < both.1 { both } else { around }
+    }
+
     fn page(&mut self) -> u64 {
         let (start, end) = self.range();
         if self.one_in(2) { start } else { end - PAGE }
@@ -2952,8 +3266,12 @@ impl<M: IrqMask> Script<'_, M> {
 
     /// One step of the mixed script.
     fn act(&mut self) {
-        let closes = matches!(self.campaign, Campaign::Mixed | Campaign::Short);
-        let dice = self.below(if closes { 132 } else { 84 });
+        let closes = self.campaign.is_mixed();
+        let dice = self.below(match self.campaign {
+            Campaign::Nested => 156,
+            _ if closes => 132,
+            _ => 84,
+        });
         let pick = self.below(1 << 20) as usize;
         let (space, object, region) = {
             let (slots, world) = (self.slots(), self.world());
@@ -2994,7 +3312,8 @@ impl<M: IrqMask> Script<'_, M> {
                 self.touch(space, page, access);
             }
             45..63 => {
-                let (start, end) = self.range();
+                let area = self.key_in(space);
+                let (start, end) = self.range_in(area);
                 let offset = [0, 1, 512, start / PAGE % (1 << 18)][self.below(4) as usize];
                 // Most requests obey the rules for the kind of the object.
                 let (usual, other) = match object.1.contains(Rights::EXECUTE) {
@@ -3018,16 +3337,18 @@ impl<M: IrqMask> Script<'_, M> {
                     perm: perm[self.below(6) as usize],
                     region,
                 };
-                self.make(What::Map(space, request));
+                self.make(What::Map(area, request));
             }
             63..76 => {
-                let range = self.range();
-                self.make(What::Unmap(space, range));
+                let area = self.key_in(space);
+                let range = self.range_in(area);
+                self.make(What::Unmap(area, range));
             }
             76..84 => {
-                let range = self.range();
+                let area = self.key_in(space);
+                let range = self.range_in(area);
                 let perm = [Perm::R, Perm::RW, Perm::None, Perm::RX][self.below(4) as usize];
-                if let Ok(1..) = self.call(What::Protect(space, range, perm)) {
+                if let Ok(1..) = self.call(What::Protect(area, range, perm)) {
                     self.world().count("protect");
                 }
             }
@@ -3059,9 +3380,31 @@ impl<M: IrqMask> Script<'_, M> {
                     self.make(What::Seal(object.0));
                 }
             }
+            132..148 => {
+                let area = self.key_in(space);
+                let range = self.range_in(area);
+                let rights = [
+                    AreaRights::ALL,
+                    AreaRights::ALL,
+                    WITHOUT_PROTECT,
+                    WITHOUT_UNMAP,
+                    AreaRights::UNMAP.union(AreaRights::SUBDIVIDE),
+                    AreaRights::MAP,
+                ];
+                let rights = rights[self.below(6) as usize];
+                self.make_area(area, range, rights);
+            }
+            148.. => {
+                let inner = self.key_in(space);
+                let around = self.world().around(inner);
+                // Sometimes it names one in which the area does not lie, or not directly.
+                let around = around.filter(|_| !self.one_in(8));
+                self.make(What::EndArea(around.unwrap_or(space.area()), inner));
+            }
             124.. => {
-                let range = self.range();
-                self.discard(space, range);
+                let area = self.key_in(space);
+                let range = self.range_in(area);
+                self.discard(area, range);
             }
             119.. => {
                 let slot = OURS - 1;
@@ -3095,8 +3438,8 @@ impl<M: IrqMask> Script<'_, M> {
     }
 
     /// Discard until the end, or until something in the range refuses it.
-    fn discard(&mut self, space: SpaceKey, mut span: Span) {
-        while let Ok(done) = self.call(What::Discard(space, span)) {
+    fn discard(&mut self, area: AreaKey, mut span: Span) {
+        while let Ok(done) = self.call(What::Discard(area, span)) {
             span.0 += done;
             if span.0 >= span.1 {
                 return self.world().count("discard");
@@ -3106,6 +3449,13 @@ impl<M: IrqMask> Script<'_, M> {
             }
             self.at.hook.yield_at("vm_idle");
         }
+    }
+
+    fn make_area(&mut self, around: AreaKey, span: Span, rights: AreaRights) -> Option<AreaKey> {
+        self.insist(What::MakeArea(around, span, rights)).ok()?;
+        let mut world = self.world();
+        world.count("area");
+        world.cpus[self.at.cpu].area.take()
     }
 
     /// Load the object in this slot, seal it, map all of it from `start` on and run each page.
@@ -3151,7 +3501,7 @@ impl<M: IrqMask> Script<'_, M> {
             perm: Perm::RX,
             region,
         };
-        self.make(What::Map(space, request));
+        self.make(What::Map(space.area(), request));
         for page in 0..pages {
             self.touch(space, start + page * PAGE, Access::Execute);
         }
@@ -3164,14 +3514,14 @@ impl<M: IrqMask> Script<'_, M> {
             (slots.spaces[0], slots.objects[0], regions[1], regions[0])
         };
         if part == 4 {
-            self.make(What::Unmap(space, HALVES));
+            self.make(What::Unmap(space.area(), HALVES));
         }
         let what = match part {
             0 => return self.touch(space, ROOT + 5 * LEAF, Access::Write),
-            1 => What::Unmap(space, HALVES),
-            2 => What::Unmap(space, (ROOT - LEAF, ROOT + LEAF)),
-            3 => What::Protect(space, HALVES, Perm::R),
-            4 => What::Map(space, whole(object, other)),
+            1 => What::Unmap(space.area(), HALVES),
+            2 => What::Unmap(space.area(), (ROOT - LEAF, ROOT + LEAF)),
+            3 => What::Protect(space.area(), HALVES, Perm::R),
+            4 => What::Map(space.area(), whole(object, other)),
             5 => What::CloseRegion(region),
             6 | 13 => {
                 self.destroy_space(space);
@@ -3182,14 +3532,14 @@ impl<M: IrqMask> Script<'_, M> {
                 self.slots().up = up;
                 let request = whole(object, other);
                 let start = request.start + up;
-                What::Map(self.slots().spaces[0], Request { start, ..request })
+                What::Map(self.slots().spaces[0].area(), Request { start, ..request })
             }
             7 => What::Fault(space, ROOT - 5 * LEAF, Access::Read),
             8 => return self.take_away(object.0),
             9 => {
                 let middle = (ROOT - LEAF, ROOT + LEAF);
-                self.make(What::Protect(space, middle, Perm::R));
-                What::Protect(space, middle, Perm::RW)
+                self.make(What::Protect(space.area(), middle, Perm::R));
+                What::Protect(space.area(), middle, Perm::RW)
             }
             _ => {
                 let mut world = self.world();
@@ -3305,14 +3655,14 @@ impl<M: IrqMask> Script<'_, M> {
                     self.touch(space, ROOT + PAGE, Access::Read);
                 }
             }
-            4 => self.make(What::Unmap(space, HALVES)),
-            5 => self.make(What::Unmap(space, (ROOT - LEAF, ROOT + LEAF))),
-            6 => self.make(What::Protect(space, HALVES, Perm::R)),
+            4 => self.make(What::Unmap(space.area(), HALVES)),
+            5 => self.make(What::Unmap(space.area(), (ROOT - LEAF, ROOT + LEAF))),
+            6 => self.make(What::Protect(space.area(), HALVES, Perm::R)),
             7 => self.make(What::CloseRegion(region)),
             8 => self.leave(space),
             9 => {
                 let old = self.own_objects(space);
-                if self.insist(What::Unmap(space, HALVES)).is_err() {
+                if self.insist(What::Unmap(space.area(), HALVES)).is_err() {
                     return;
                 }
                 // The pages of this one are zero, whoever is just copying one of the other.
@@ -3321,7 +3671,7 @@ impl<M: IrqMask> Script<'_, M> {
                 let new = self.core.object_create(payer, pages_of(0), Some(space));
                 self.note_object(&mut world, &mut made, payer, (0, Some(space)), new);
                 drop(world);
-                self.make(What::Map(space, whole(made, region)));
+                self.make(What::Map(space.area(), whole(made, region)));
                 self.touch(space, ROOT + PAGE, Access::Read);
                 // Another CPU can still copy a page of the first. It gets the time to come back and find
                 // the new one. It can also map one that it has just made in the same way.
@@ -3336,7 +3686,7 @@ impl<M: IrqMask> Script<'_, M> {
                             break;
                         }
                         if tries % 64 == 0 {
-                            self.make(What::Unmap(space, HALVES));
+                            self.make(What::Unmap(space.area(), HALVES));
                         }
                         self.at.hook.yield_at("vm_idle");
                     }
@@ -3347,7 +3697,7 @@ impl<M: IrqMask> Script<'_, M> {
                 self.touch(space, ROOT, Access::Read);
             }
             13 => {
-                self.discard(space, (ROOT - LEAF, ROOT + LEAF));
+                self.discard(space.area(), (ROOT - LEAF, ROOT + LEAF));
                 self.touch(space, ROOT + PAGE, Access::Read);
             }
             _ => {
@@ -3374,7 +3724,7 @@ impl<M: IrqMask> Script<'_, M> {
             1 => {
                 let first = self.slots().objects[2].0;
                 for what in [
-                    What::Unmap(space, (FIRST, FIRST + 3 * PAGE)),
+                    What::Unmap(space.area(), (FIRST, FIRST + 3 * PAGE)),
                     What::DestroyObject(first),
                 ] {
                     if self.insist(what).is_err() {
@@ -3400,12 +3750,12 @@ impl<M: IrqMask> Script<'_, M> {
                     perm: Perm::RW,
                     region,
                 };
-                self.make(What::Map(space, request));
+                self.make(What::Map(space.area(), request));
                 for page in [0, 2] {
                     self.touch(space, SECOND + page * PAGE, Access::Write);
                 }
                 let range = (SECOND, SECOND + 3 * PAGE);
-                if self.insist(What::Unmap(space, range)).is_ok() {
+                if self.insist(What::Unmap(space.area(), range)).is_ok() {
                     self.world().count("unmap");
                 }
             }
@@ -3425,8 +3775,8 @@ impl<M: IrqMask> Script<'_, M> {
                 // The first program could not go as long as this space has it.
                 self.leave(child);
             }
-            7 => self.make(What::Unmap(space, HALVES)),
-            8 => self.make(What::Protect(space, HALVES, Perm::R)),
+            7 => self.make(What::Unmap(space.area(), HALVES)),
+            8 => self.make(What::Protect(space.area(), HALVES, Perm::R)),
             9 => {
                 self.touch(space, ROOT, Access::Write);
                 self.touch(space, ROOT + PAGE, Access::Read);
@@ -3449,6 +3799,99 @@ impl<M: IrqMask> Script<'_, M> {
         }
     }
 
+    /// A part of [`Campaign::Areas`].
+    fn area_part(&mut self, part: u64) {
+        let (space, region, payer, object, outer, inner) = {
+            let slots = self.slots();
+            let (regions, areas) = (&slots.regions, &slots.areas);
+            let (outer, inner) = (areas[0], areas[1]);
+            let shared = slots.objects[0];
+            (
+                slots.spaces[0],
+                regions[1],
+                regions[2],
+                shared,
+                outer,
+                inner,
+            )
+        };
+        match part {
+            0 => {
+                self.touch(space, ROOT, Access::Write);
+                self.touch(space, ROOT - PAGE, Access::Read);
+            }
+            1 => self.make(What::EndArea(outer, inner)),
+            2 => self.make(What::EndArea(space.area(), outer)),
+            3 => {
+                if self.insist(What::EndArea(outer, inner)).is_err() {
+                    return;
+                }
+                self.world().count("area ended");
+                let Some(next) = self.make_area(outer, INNER, AreaRights::ALL) else {
+                    return;
+                };
+                self.make(What::Map(next, piece(object, region, MIDDLE)));
+                self.touch(space, ROOT, Access::Write);
+            }
+            4 => self.make(What::Unmap(inner, (ROOT - PAGE, ROOT + PAGE))),
+            5 => {
+                // The first is refused as long as the inner one is there.
+                self.make(What::Unmap(outer, OUTER));
+                self.make(What::Unmap(outer, BESIDE));
+            }
+            6 => {
+                self.make(What::Protect(inner, MIDDLE, Perm::R));
+                self.make(What::Protect(outer, MIDDLE, Perm::RW));
+            }
+            7 => {
+                self.make(What::Map(outer, piece(object, region, FREE)));
+                self.make(What::Map(outer, piece(object, region, INNER_FREE)));
+                self.touch(space, FREE.0, Access::Write);
+            }
+            8 => {
+                let Some(made) = self.make_area(inner, INNER_FREE, WITHOUT_PROTECT) else {
+                    return;
+                };
+                self.make(What::Map(made, piece(object, region, INNER_FREE)));
+                self.touch(space, INNER_FREE.0, Access::Write);
+                self.make(What::Protect(made, INNER_FREE, Perm::R));
+            }
+            9 => {
+                if self.insist(What::Fork(space, payer)).is_err() {
+                    return;
+                }
+                let mut world = self.world();
+                world.count("fork");
+                let cpu = &mut world.cpus[self.at.cpu];
+                let made = cpu.forked.take().zip(cpu.copies.take());
+                drop(world);
+                let Some(((child, _), copies)) = made else {
+                    return;
+                };
+                if let Some(copy) = copies.area(outer) {
+                    self.make(What::EndArea(child.area(), copy));
+                }
+                for (space, page) in [(child, ROOT), (child, 2 * ROOT), (space, ROOT)] {
+                    self.touch(space, page, Access::Write);
+                }
+                self.leave(child);
+            }
+            10 => {
+                self.discard(inner, MIDDLE);
+                self.touch(space, ROOT, Access::Read);
+            }
+            11 => self.leave(space),
+            12 => self.make(What::CloseRegion(region)),
+            _ => {
+                let Some(made) = self.make_area(outer, FREE, AreaRights::ALL) else {
+                    return;
+                };
+                self.make(What::Map(made, piece(object, region, FREE)));
+                self.touch(space, FREE.0, Access::Write);
+            }
+        }
+    }
+
     /// The object goes, and then the region that pays for its pages. The next one in that place
     /// comes at once.
     fn take_away(&mut self, object: ObjectKey) {
@@ -3462,7 +3905,7 @@ impl<M: IrqMask> Script<'_, M> {
                         let slots = self.slots();
                         (slots.spaces[0], slots.up)
                     };
-                    self.make(What::Unmap(space, (HALVES.0 + up, HALVES.1 + up)));
+                    self.make(What::Unmap(space.area(), (HALVES.0 + up, HALVES.1 + up)));
                 }
                 if self.call(what) != Err(VmError::Busy) || self.world().fault.is_some() {
                     break;
@@ -3568,6 +4011,7 @@ fn machine_for(places: usize, cpus: usize, short: bool, whole: bool, slip: Slip)
         model,
         aside: (region, space, area),
         spaces: Vec::new(),
+        areas: Vec::new(),
         objects: Vec::new(),
         regions: Vec::new(),
         backing: BTreeMap::new(),
@@ -3618,7 +4062,7 @@ pub fn crowded_region() -> Result<(usize, bool), VmError> {
             Err(error) => return Err(error),
         }
     }
-    core.map(rest(&mask), space, &whole(object, region), alloc)?;
+    core.map(rest(&mask), space.area(), &whole(object, region), alloc)?;
     let got = core.fault(rest(&mask), space, ROOT, Access::Write, alloc)?;
     Ok((objects, matches!(got, Resolved::Mapped { committed: true })))
 }
@@ -3638,13 +4082,13 @@ pub fn full_region() -> Result<(usize, [Result<(), VmError>; 2]), VmError> {
     let core = VmCore::try_new(board, places, alloc)?;
     let (region, other) = (core.region_create(u64::MAX)?, core.region_create(u64::MAX)?);
     let object = core.object_create(region, 1, None)?;
-    let mut map = |space, at: u64, region| {
+    let mut map = |space: SpaceKey, at: u64, region| {
         let request = Request {
             start: LEAF + 2 * at * PAGE,
             len: PAGE,
             ..whole(object, region)
         };
-        core.map(rest(&mask), space, &request, alloc)
+        core.map(rest(&mask), space.area(), &request, alloc)
     };
     let mut mappings = 0;
     loop {
@@ -3731,7 +4175,7 @@ pub fn small_core() -> Result<(), String> {
         };
         right(
             what.clone(),
-            core.map(rest(&mask), space, &request, alloc),
+            core.map(rest(&mask), space.area(), &request, alloc),
             Ok(()),
         )?;
         let got = core.fault(rest(&mask), space, end - PAGE, Access::Write, alloc);
@@ -3793,7 +4237,7 @@ pub fn discards_across_borders() -> Result<Outcome, VmError> {
             perm,
             ..whole((object, rights), region)
         };
-        go(What::Map(space, request))
+        go(What::Map(space.area(), request))
     };
     let touch = |start: u64, pages: &[u64], access| {
         pages.iter().try_for_each(|page| {
@@ -3801,7 +4245,7 @@ pub fn discards_across_borders() -> Result<Outcome, VmError> {
             go(What::Copy(space, (word, word + WORD), access)).map(drop)
         })
     };
-    let refused = |span, error| match go(What::Discard(space, span)) {
+    let refused = |span, error| match go(What::Discard(space.area(), span)) {
         Err(got) if got == error => Ok(()),
         _ => Err(VmError::Busy),
     };
@@ -3813,7 +4257,7 @@ pub fn discards_across_borders() -> Result<Outcome, VmError> {
     let pages = [0, 1, 411, 412, 511, 512, PAGES - 2, PAGES - 1];
     touch(first, &pages, Access::Write)?;
     go(What::Discard(
-        space,
+        space.area(),
         (first + PAGE, first + (PAGES - 1) * PAGE),
     ))?;
     touch(first, &pages, Access::Read)?;
@@ -3824,7 +4268,10 @@ pub fn discards_across_borders() -> Result<Outcome, VmError> {
     map(behind, sparse, PAGES, Perm::RW)?;
     touch(behind, &[600], Access::Write)?;
     touch(first, &pages, Access::Write)?;
-    go(What::Discard(space, (first + PAGE, behind + PAGES * PAGE)))?;
+    go(What::Discard(
+        space.area(),
+        (first + PAGE, behind + PAGES * PAGE),
+    ))?;
     touch(first, &pages, Access::Read)?;
     touch(behind, &[0, 600], Access::Read)?;
 
@@ -3876,9 +4323,9 @@ fn cut_and_join(
             len,
             ..whole(object, region)
         };
-        go(What::Map(space, request))
+        go(What::Map(space.area(), request))
     };
-    go(What::Unmap(space, HALVES))?;
+    go(What::Unmap(space.area(), HALVES))?;
     // In one root slot, and across four of them.
     for (start, end, cut) in [
         (
@@ -3897,7 +4344,7 @@ fn cut_and_join(
                 .filter(|page| contains((start, end), *page)),
         );
         let protect = |span, perm| {
-            go(What::Protect(space, span, perm))?;
+            go(What::Protect(space.area(), span, perm))?;
             compare(core, &pages);
             Ok::<(), VmError>(())
         };
@@ -3908,7 +4355,8 @@ fn cut_and_join(
         go(What::Fork(space, region))?;
         let forked = core.hardware().world().cpus[0].forked.take();
         let (child, copies) = forked.ok_or(VmError::Stale)?;
-        go(What::Protect(child, cut, Perm::RW))?;
+        let all = child.area();
+        go(What::Protect(all, cut, Perm::RW))?;
         compare(core, &pages);
         // What the copy maps itself is none, also where it goes on with the next page of the object.
         let border = (end - PAGE, end + PAGE);
@@ -3919,11 +4367,11 @@ fn cut_and_join(
                 offset: end - start,
                 ..whole(object, region)
             };
-            go(What::Map(child, request))?;
-            go(What::Protect(child, border, Perm::R))?;
+            go(What::Map(all, request))?;
+            go(What::Protect(all, border, Perm::R))?;
             compare(core, &pages);
-            go(What::Protect(child, border, Perm::RW))?;
-            go(What::Unmap(child, (end, end + PAGE)))?;
+            go(What::Protect(all, border, Perm::RW))?;
+            go(What::Unmap(all, (end, end + PAGE)))?;
         }
         go(What::DestroySpace(child))?;
         for copy in copies {
@@ -3933,7 +4381,7 @@ fn cut_and_join(
         protect((start, to), Perm::R)?;
         protect((from, end), Perm::R)?;
         protect((start, end), Perm::RW)?;
-        go(What::Unmap(space, (start, end)))?;
+        go(What::Unmap(space.area(), (start, end)))?;
         compare(core, &pages);
     }
 
@@ -3944,16 +4392,195 @@ fn cut_and_join(
         map(last + 16 * at * PAGE, PAGE)?;
     }
     let both = (last + 2 * PAGE, last + 5 * PAGE);
-    if go(What::Protect(space, both, Perm::R)) != Err(VmError::Limit) {
+    if go(What::Protect(space.area(), both, Perm::R)) != Err(VmError::Limit) {
         return Err(VmError::Busy);
     }
     let pages = [last, both.0, both.1, last + 7 * PAGE];
     compare(core, &pages);
-    go(What::Protect(space, (last, both.1), Perm::R))?;
+    go(What::Protect(space.area(), (last, both.1), Perm::R))?;
     compare(core, &pages);
     if map(last + 8 * PAGE, PAGE) != Err(VmError::Limit) {
         return Err(VmError::Busy);
     }
+    Ok(())
+}
+
+/// Areas on one CPU: what each right allows, that an area takes all with it that is in it, that the end of a
+/// region does not ask them, how the two sides of a fork change theirs, and how many a space can have. `Err`
+/// names the first call with an answer that the spec does not allow. The reference judges each one too.
+pub fn rights_of_areas() -> Result<Outcome, String> {
+    let board = machine(1, false, true, Slip::None);
+    let mut core = VmCore::try_new(board, PLACES, &mut unlimited()).map_err(no_core)?;
+    let done = use_rights(&core);
+    // After a first difference a later call can fail too. The first one is the reason.
+    if core.hardware().world().fault.is_none() {
+        done?;
+        clean_up(&mut core);
+    }
+    let outcome = core.hardware().world().outcome();
+    Ok(outcome)
+}
+
+fn no_core(error: VmError) -> String {
+    format!("no core: {error:?}")
+}
+
+fn use_rights(core: &VmCore<Board>) -> Result<(), String> {
+    const RIGHTS: [AreaRights; 4] = [
+        AreaRights::MAP,
+        AreaRights::UNMAP,
+        AreaRights::PROTECT,
+        AreaRights::SUBDIVIDE,
+    ];
+    const AROUND: Span = (3 * ROOT - 2 * LEAF, 3 * ROOT + 2 * LEAF);
+    const LOW: Span = (3 * ROOT - LEAF, 3 * ROOT + LEAF);
+    const HIGH: Span = (3 * ROOT + LEAF, 3 * ROOT + 2 * LEAF);
+    const LATE: Span = (5 * ROOT, 5 * ROOT + LEAF);
+    let mask = Nest::default();
+    let slots = first_slots(core, Campaign::OnePage, 1).map_err(no_core)?;
+    let (space, shared) = (slots.spaces[0], slots.objects[0]);
+    let (home, payer) = (slots.regions[0], slots.regions[1]);
+    let own = new_object(core, 0, 2 * FANOUT as u64, Some(space)).map_err(no_core)?;
+    let expect = |what: What, want: Result<(), VmError>| {
+        let got = call(core, rest(&mask), what, &mut unlimited()).map(drop);
+        if got == want {
+            return Ok(());
+        }
+        Err(format!("{what:x?} gave {got:?} and not {want:?}"))
+    };
+    let make = |around, span, rights| {
+        expect(What::MakeArea(around, span, rights), Ok(()))?;
+        let made = core.hardware().world().cpus[0].area.take();
+        made.ok_or_else(|| "an area without a key".to_owned())
+    };
+    let part = |object, region, (start, end): Span| Request {
+        start,
+        len: end - start,
+        ..whole(object, region)
+    };
+    let write = |addr| {
+        let word = (addr, addr + WORD);
+        expect(What::Copy(space, word, Access::Write), Ok(()))
+    };
+    let pages = [LOW.0, 3 * ROOT, HIGH.0, LATE.0];
+
+    let all = space.area();
+    for lacks in RIGHTS {
+        let others = RIGHTS.into_iter().filter(|right| *right != lacks);
+        let rights = others.fold(AreaRights::NONE, AreaRights::union);
+        let needs = |right| match rights.contains(right) {
+            true => Ok(()),
+            false => Err(VmError::Rights),
+        };
+        let area = make(all, AROUND, rights)?;
+        let map = What::Map(area, part(own, payer, LOW));
+        expect(map, needs(AreaRights::MAP))?;
+        write(3 * ROOT)?;
+        let protect = What::Protect(area, LOW, Perm::R);
+        expect(protect, needs(AreaRights::PROTECT))?;
+        expect(What::Discard(area, LOW), needs(AreaRights::UNMAP))?;
+        expect(What::Unmap(area, LOW), needs(AreaRights::UNMAP))?;
+        // The right is asked for before the range.
+        let beyond = needs(AreaRights::UNMAP).and(Err(VmError::Range));
+        expect(What::Unmap(area, LATE), beyond)?;
+        expect(What::Discard(area, LATE), beyond)?;
+        // It cannot give what it does not have.
+        let more = What::MakeArea(area, HIGH, lacks);
+        expect(more, Err(VmError::Rights))?;
+        let same = What::MakeArea(area, HIGH, rights);
+        expect(same, needs(AreaRights::SUBDIVIDE))?;
+        let inner = core.hardware().world().cpus[0].area.take();
+        if let Some(inner) = inner {
+            let end = What::EndArea(area, inner);
+            expect(end, needs(AreaRights::UNMAP))?;
+        }
+        compare(core, &pages);
+        expect(What::EndArea(all, area), Ok(()))?;
+        expect(What::Unmap(area, LOW), Err(VmError::Stale))?;
+        compare(core, &pages);
+    }
+
+    // Three with the same range. The middle one goes with the inner one, and the outer one stays.
+    let outer = make(all, AROUND, AreaRights::ALL)?;
+    let middle = make(outer, AROUND, AreaRights::ALL)?;
+    let inner = make(middle, AROUND, WITHOUT_UNMAP)?;
+    expect(What::Map(inner, part(own, payer, LOW)), Ok(()))?;
+    write(3 * ROOT)?;
+    expect(What::Unmap(middle, LOW), Err(VmError::Overlap))?;
+    compare(core, &pages);
+    // It goes only through the one in which it was made.
+    expect(What::EndArea(all, inner), Err(VmError::Stale))?;
+    expect(What::EndArea(outer, middle), Ok(()))?;
+    for gone in [middle, inner] {
+        expect(What::Discard(gone, LOW), Err(VmError::Stale))?;
+    }
+    compare(core, &pages);
+    expect(What::Map(outer, part(own, payer, LOW)), Ok(()))?;
+    write(3 * ROOT)?;
+
+    // Each side of a fork has the areas that were there, and changes them alone.
+    let inner = make(outer, HIGH, WITHOUT_PROTECT)?;
+    let larger = What::MakeArea(inner, AROUND, AreaRights::NONE);
+    expect(larger, Err(VmError::Range))?;
+    expect(What::Map(inner, part(shared, payer, HIGH)), Ok(()))?;
+    expect(What::Fork(space, home), Ok(()))?;
+    let made = {
+        let mut world = core.hardware().world();
+        let cpu = &mut world.cpus[0];
+        cpu.forked.take().zip(cpu.copies.take())
+    };
+    let ((child, objects), copies) = made.ok_or("a fork without a child")?;
+    let copy = |key| {
+        let copy = copies.area(key);
+        copy.ok_or_else(|| format!("{key:x?} has no copy"))
+    };
+    let late = make(all, LATE, AreaRights::ALL)?;
+    if let Some(copy) = copies.area(late) {
+        return Err(format!("{late:x?} is younger than its copy {copy:x?}"));
+    }
+    let other = make(child.area(), LATE, WITHOUT_UNMAP)?;
+    let protect = What::Protect(copy(inner)?, HIGH, Perm::R);
+    expect(protect, Err(VmError::Rights))?;
+    expect(What::EndArea(copy(outer)?, copy(inner)?), Ok(()))?;
+    compare(core, &pages);
+    expect(What::Unmap(inner, HIGH), Ok(()))?;
+    expect(What::EndArea(all, late), Ok(()))?;
+    expect(What::Map(other, part(shared, payer, LATE)), Ok(()))?;
+    compare(core, &pages);
+    expect(What::DestroySpace(child), Ok(()))?;
+    for object in objects {
+        expect(What::DestroyObject(object), Ok(()))?;
+    }
+
+    // An area comes and goes in one step, and that has the locks of at most eight root slots.
+    let nine = What::MakeArea(all, (10 * ROOT, 19 * ROOT), AreaRights::ALL);
+    expect(nine, Err(VmError::Limit))?;
+    let eight = make(all, (10 * ROOT, 18 * ROOT), AreaRights::ALL)?;
+    expect(What::EndArea(all, eight), Ok(()))?;
+
+    // Who pays for a mapping can always end it.
+    let fixed = make(all, LATE, WITHOUT_UNMAP)?;
+    expect(What::Map(fixed, part(shared, payer, LATE)), Ok(()))?;
+    expect(What::Unmap(fixed, LATE), Err(VmError::Rights))?;
+    expect(What::CloseRegion(payer), Ok(()))?;
+    compare(core, &pages);
+    expect(What::Map(fixed, part(shared, home, LATE)), Ok(()))?;
+
+    // The next space in the same place has none of them. The whole space counts as one.
+    expect(What::DestroySpace(space), Ok(()))?;
+    expect(What::DestroyObject(own.0), Ok(()))?;
+    let next = first_space(core).map_err(no_core)?;
+    compare(core, &pages);
+    let (all, mut last) = (next.area(), next.area());
+    for at in 1..vm::MAX_AREAS as u64 {
+        let start = LOW.0 + at * PAGE;
+        last = make(all, (start, start + PAGE), AreaRights::NONE)?;
+    }
+    let more = What::MakeArea(all, HIGH, AreaRights::NONE);
+    expect(more, Err(VmError::Limit))?;
+    expect(What::EndArea(all, last), Ok(()))?;
+    expect(more, Ok(()))?;
+    compare(core, &pages);
     Ok(())
 }
 
@@ -4013,7 +4640,7 @@ pub fn refused_seals() -> Result<Outcome, VmError> {
         len: PAGES * PAGE,
         ..whole((memory, rights), region)
     };
-    go(What::Map(space, request))?;
+    go(What::Map(space.area(), request))?;
     let busy = go(What::Load(memory, (0, 1)));
     if busy != Err(VmError::Busy) {
         return Err(VmError::Rights);
@@ -4025,7 +4652,7 @@ pub fn refused_seals() -> Result<Outcome, VmError> {
     go(What::Fork(space, region))?;
     let forked = core.hardware().world().cpus[0].forked.take();
     let (child, copies) = forked.ok_or(VmError::Stale)?;
-    go(What::Unmap(space, span))?;
+    go(What::Unmap(space.area(), span))?;
     refused(What::Seal(memory))?;
     refused(What::Load(memory, (0, 1)))?;
     go(What::DestroySpace(child))?;
@@ -4034,7 +4661,7 @@ pub fn refused_seals() -> Result<Outcome, VmError> {
     }
 
     let sealed = run_sealed(&core, (space, region), memory, (span.0, PAGES))?.0;
-    go(What::Unmap(space, span))?;
+    go(What::Unmap(space.area(), span))?;
     refused(What::Seal(sealed))?;
     refused(What::Load(sealed, (0, 1)))?;
     // Who gets its place next has an object of memory.
@@ -4071,9 +4698,12 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
         Some(_) => 2,
         None => 2 + (seed % 3) as usize,
     };
-    let board = machine(cpus, campaign == Campaign::Short, whole, slip);
+    let board = machine(cpus, campaign.is_short(seed), whole, slip);
     let mut places = PLACES;
-    if matches!(campaign, Campaign::Forks | Campaign::Loads) {
+    if matches!(
+        campaign,
+        Campaign::Forks | Campaign::Loads | Campaign::Areas
+    ) {
         // A fork looks at each root slot, so there are only a few.
         places.roots = 4;
         board.world().ends = (USER_START, 4 * ROOT);
@@ -4083,7 +4713,8 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
     let slots = Mutex::new(first_slots(&core, campaign, cpus).map_err(failed)?);
 
     let steps = match campaign {
-        Campaign::OnePage | Campaign::Pairs | Campaign::Forks | Campaign::Loads => 1,
+        Campaign::OnePage => 1,
+        _ if campaign.cases().is_some() => 1,
         _ => 40,
     };
     // PCT stops a CPU once, at one of so many yields. A CPU that waits makes no progress then. The
@@ -4146,6 +4777,9 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
                 Campaign::Loads => {
                     script.load_part(seed / LOAD_PARTS.pow(id as u32) % LOAD_PARTS);
                 }
+                Campaign::Areas => {
+                    script.area_part(seed / AREA_PARTS.pow(id as u32) % AREA_PARTS);
+                }
                 Campaign::OnePage => {
                     let space = script.slots().spaces[0];
                     script.touch(space, ROOT + 5 * LEAF, Access::Write);
@@ -4187,20 +4821,17 @@ pub fn run(campaign: Campaign, seed: u64, whole: bool, slip: Slip) -> Result<Out
 
 fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<Slots, VmError> {
     let alloc = &mut unlimited();
-    let limit = match campaign {
-        Campaign::Short => 24 * PAGE,
-        _ => u64::MAX,
-    };
+    let limit = core.hardware().world().budget();
     let (regions, objects, spaces) = match campaign {
-        Campaign::Mixed | Campaign::Short => (3, 3, 2),
+        Campaign::Mixed | Campaign::Short | Campaign::Nested => (3, 3, 2),
         Campaign::Apart | Campaign::Together => (2, cpus, 1),
         Campaign::OnePage => (2, 1, 1),
         Campaign::Pairs => (3, 1, 1),
-        Campaign::Forks | Campaign::Loads => (4, 1, 1),
+        Campaign::Forks | Campaign::Loads | Campaign::Areas => (4, 1, 1),
     };
     let owners = match campaign {
-        Campaign::Mixed | Campaign::Short => 2,
-        Campaign::Forks | Campaign::Loads => 1,
+        Campaign::Mixed | Campaign::Short | Campaign::Nested => 2,
+        Campaign::Forks | Campaign::Loads | Campaign::Areas => 1,
         _ => 0,
     };
     let mut slots = Slots {
@@ -4208,6 +4839,7 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
         objects: Vec::new(),
         regions: Vec::new(),
         up: 0,
+        areas: Vec::new(),
     };
     for _ in 0..regions {
         let key = core.region_create(limit)?;
@@ -4222,22 +4854,14 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
     };
     let home = region(0);
     let owner = match campaign {
-        Campaign::Pairs | Campaign::Forks | Campaign::Loads => region(2),
+        _ if campaign.cases().is_some() => region(2),
         _ => home,
     };
     for _ in 0..spaces {
-        let (start, end) = core.hardware().world().ends;
-        let key = core.space_create(home.0, start, end)?;
-        let mut world = core.hardware().world();
-        let (space, area) = world.model.space_create(home.1, start, end, alloc)?;
-        world.spaces.push((key, space, area, Life::Live));
-        slots.spaces.push(key);
+        slots.spaces.push(first_space(core)?);
     }
     let private = slots.spaces.iter().take(owners).map(|space| Some(*space));
-    let more = match campaign {
-        Campaign::Mixed | Campaign::Short => OURS - 5,
-        _ => 0,
-    };
+    let more = if campaign.is_mixed() { OURS - 5 } else { 0 };
     for (at, only) in std::iter::repeat_n(None, objects)
         .chain(private)
         .chain(std::iter::repeat_n(None, more))
@@ -4286,9 +4910,17 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
     if campaign == Campaign::Loads {
         first_program(core, &mut slots)?;
     }
+    if campaign == Campaign::Areas {
+        first_areas(core, &mut slots)?;
+    }
+    if campaign == Campaign::Nested {
+        for space in &slots.spaces {
+            first_area(core, space.area(), (ROOT - LEAF, 2 * ROOT))?;
+        }
+    }
     if matches!(campaign, Campaign::OnePage | Campaign::Pairs) {
         let (mask, space) = (Nest::default(), slots.spaces[0]);
-        let what = What::Map(space, whole(slots.objects[0], slots.regions[1]));
+        let what = What::Map(space.area(), whole(slots.objects[0], slots.regions[1]));
         call(core, rest(&mask), what, alloc)?;
         if campaign == Campaign::Pairs {
             // So there is something to clear on both sides of the border.
@@ -4306,26 +4938,80 @@ fn first_slots(core: &VmCore<Board>, campaign: Campaign, cpus: usize) -> Result<
     Ok(slots)
 }
 
+/// A space for the core and the reference, at home in the first region.
+fn first_space(core: &VmCore<Board>) -> Result<SpaceKey, VmError> {
+    let ((home, region, _), (start, end)) = {
+        let world = core.hardware().world();
+        (world.regions[0], world.ends)
+    };
+    let key = core.space_create(home, start, end)?;
+    let mut world = core.hardware().world();
+    let made = world
+        .model
+        .space_create(region, start, end, &mut unlimited())?;
+    world.spaces.push((key, made.0, made.1, Life::Live));
+    Ok(key)
+}
+
+/// A program writes a word to this page before the CPUs start.
+fn first_write(core: &VmCore<Board>, space: SpaceKey, page: u64) -> Result<(), VmError> {
+    let (mask, fault) = (Nest::default(), What::Fault(space, page, Access::Write));
+    call(core, rest(&mask), fault, &mut unlimited())?;
+    let mut world = core.hardware().world();
+    world.cpus[0].inside = Some(space);
+    for (.., entry) in world.installed(space.place(), (page, page + PAGE)) {
+        world.access(0, entry, Access::Write);
+    }
+    world.cpus[0].inside = None;
+    Ok(())
+}
+
+/// An area that is there before the CPUs start. It allows everything.
+fn first_area(core: &VmCore<Board>, around: AreaKey, span: Span) -> Result<AreaKey, VmError> {
+    let mask = Nest::default();
+    let what = What::MakeArea(around, span, AreaRights::ALL);
+    call(core, rest(&mask), what, &mut unlimited())?;
+    let made = core.hardware().world().cpus[0].area.take();
+    made.ok_or(VmError::Stale)
+}
+
+/// An area in another one, with a mapping in each and one beside them. The one in the inner area is of
+/// the private object. Every CPU has used two pages of that one and a page of each other one.
+fn first_areas(core: &VmCore<Board>, slots: &mut Slots) -> Result<(), VmError> {
+    let (mask, space) = (Nest::default(), slots.spaces[0]);
+    let outer = first_area(core, space.area(), OUTER)?;
+    let inner = first_area(core, outer, INNER)?;
+    slots.areas = vec![outer, inner];
+    let (shared, own) = (slots.objects[0], slots.objects[1]);
+    for (area, object, span) in [
+        (outer, shared, BESIDE),
+        (inner, own, MIDDLE),
+        (space.area(), shared, BEHIND),
+    ] {
+        let what = What::Map(area, piece(object, slots.regions[1], span));
+        call(core, rest(&mask), what, &mut unlimited())?;
+    }
+    for page in [BESIDE.0, ROOT - PAGE, ROOT, 2 * ROOT] {
+        first_write(core, space, page)?;
+    }
+    core.hardware().world().warm(space.place());
+    Ok(())
+}
+
 /// A space with a private and a shared object, and its child. Both have the page on each side of the
 /// border, and the parent has written a third one since. Every CPU has used all of them.
 fn first_fork(core: &VmCore<Board>, slots: &mut Slots) -> Result<(), VmError> {
     let (mask, parent) = (Nest::default(), slots.spaces[0]);
     let go = |what| call(core, rest(&mask), what, &mut unlimited());
-    let write = |page| {
-        go(What::Fault(parent, page, Access::Write))?;
-        let mut world = core.hardware().world();
-        world.cpus[0].inside = Some(parent);
-        for (.., entry) in world.installed(parent.place(), (page, page + PAGE)) {
-            world.access(0, entry, Access::Write);
-        }
-        world.cpus[0].inside = None;
-        Ok::<(), VmError>(())
-    };
+    let write = |page| first_write(core, parent, page);
     let shared = whole(slots.objects[0], slots.regions[1]);
-    go(What::Map(parent, whole(slots.objects[1], slots.regions[1])))?;
+    go(What::Map(
+        parent.area(),
+        whole(slots.objects[1], slots.regions[1]),
+    ))?;
     let (start, len) = (2 * ROOT, LEAF);
     go(What::Map(
-        parent,
+        parent.area(),
         Request {
             start,
             len,
@@ -4407,7 +5093,7 @@ fn run_sealed(
         perm: Perm::RX,
         ..whole(sealed, region)
     };
-    go(What::Map(space, request))?;
+    go(What::Map(space.area(), request))?;
     for page in 0..pages {
         go(What::Fault(space, start + page * PAGE, Access::Execute))?;
     }
@@ -4528,6 +5214,18 @@ fn compare(core: &VmCore<Board>, more: &[u64]) {
             if !same {
                 world.blame(|| format!("{page:#x}: {found:x?}, reference {wanted:x?}"));
             }
+        }
+    }
+    // Also of those that are gone, and of the copies.
+    for at in 0..world.areas.len() {
+        let key = world.areas[at].0;
+        drop(world);
+        let found = core.area(rest(&mask), key).ok();
+        world = core.hardware().world();
+        let found = found.map(|a| (a.start, a.end, a.rights));
+        let wanted = world.shape(key).map(|a| (a.start, a.end, a.rights));
+        if found != wanted {
+            world.blame(|| format!("{key:x?}: {found:x?}, reference {wanted:x?}"));
         }
     }
     for at in 0..world.regions.len() {

@@ -609,7 +609,7 @@ impl<R: Runner> Processes<R> {
             perm,
             region: self.region()?,
         };
-        self.insist(|core, at, alloc| core.map(at, space, &request, alloc))
+        self.insist(|core, at, alloc| core.map(at, space.area(), &request, alloc))
     }
 }
 
@@ -688,7 +688,8 @@ impl<R: Runner> Processes<R> {
             let span = (span.base, span.end());
             at(&mut self.memories, memory)?.codes[number] = Some(Part { span, code });
             let (start, len) = (span.0, span.1 - span.0);
-            let cut = self.insist(|core, at, alloc| core.unmap(at, space, start, len, alloc))?;
+            let cut =
+                self.insist(|core, at, alloc| core.unmap(at, space.area(), start, len, alloc))?;
             if cut.is_none() {
                 return Ok(None);
             }
@@ -1124,7 +1125,7 @@ impl<R: Runner> Processes<R> {
             if narrows && (image.is_linux() || from != image.gateway) {
                 let len = to - from;
                 let done = self.insist(|core, at, alloc| {
-                    core.protect(at, space, from, len, perm(access), alloc)
+                    core.protect(at, space.area(), from, len, perm(access), alloc)
                 })?;
                 if done.is_none() {
                     return Ok(None);
@@ -1474,7 +1475,7 @@ impl<R: Runner> Processes<R> {
         }
         let (start, len) = (span.0, span.1 - span.0);
         let protect = |core: &VmCore<R::Hardware>, at: At<'_, _>, alloc: &mut AllocBudget| {
-            core.protect(at, space, start, len, perm(access), alloc)
+            core.protect(at, space.area(), start, len, perm(access), alloc)
         };
         if self.insist(protect)?.is_none() {
             return Ok(LoadedStop::MemoryDenied);
@@ -1508,7 +1509,7 @@ impl<R: Runner> Processes<R> {
             let later = parts().map(|span| span.0).filter(|&start| start > from);
             let to = later.min().unwrap_or(end).min(end);
             let mut discard = |core: &VmCore<R::Hardware>, at: At<'_, _>, _: &mut AllocBudget| {
-                core.discard(at, space, from, to - from)
+                core.discard(at, space.area(), from, to - from)
             };
             let bytes = self.ask(&mut discard)?.ok_or(RULE)?;
             if bytes == 0 {

@@ -740,6 +740,14 @@ impl Vm {
         self.unlist(id, &m);
     }
 
+    /// Take out one mapping whatever its area allows. A region or a space that ends step by step
+    /// ends its mappings with this.
+    pub fn mapping_end(&mut self, id: MappingId) -> Result<(), VmError> {
+        self.mapping(id).ok_or(VmError::Stale)?;
+        self.drop_mapping(id);
+        Ok(())
+    }
+
     /// Take a mapping whose record is gone out of the lists and counts. Never allocates.
     fn unlist(&mut self, id: MappingId, m: &Mapping) {
         if !self.seeded(Seed::ForgetUnlink) {

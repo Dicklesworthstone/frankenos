@@ -688,7 +688,7 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
             region,
         };
         let core = &self.play.core;
-        self.must(self.insist(|at, alloc| core.map(at, space, &request, alloc)));
+        self.must(self.insist(|at, alloc| core.map(at, space.area(), &request, alloc)));
     }
 
     /// Take one mapping out at a time until nothing is left. Each call that is not the last
@@ -887,7 +887,7 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
         let code = self.must(self.insist(|at, _| core.object_seal(at, memory)));
         let late = self.insist(|at, alloc| core.object_write(at, code.0, 0, &bytes, alloc));
         self.answer("sealed", refused(late), End::Refused(VmError::Rule));
-        self.must(self.insist(|at, alloc| core.unmap(at, to.0, CODE_AT, PAGE, alloc)));
+        self.must(self.insist(|at, alloc| core.unmap(at, to.0.area(), CODE_AT, PAGE, alloc)));
         self.destroy_object(image);
         self.map(to, code, (CODE_AT, 1), Perm::RX);
         code.0
@@ -1010,7 +1010,7 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
             self.compare("frozen", self.load(copy.0, address), End::Result(word));
         }
         let (start, len) = (OWN_AT + PAGE, (MEMBERS - 1) * PAGE);
-        self.must(self.insist(|at, alloc| core.unmap(at, space, start, len, alloc)));
+        self.must(self.insist(|at, alloc| core.unmap(at, space.area(), start, len, alloc)));
         self.set_scene(scene);
         self.meet_family();
 
@@ -1019,7 +1019,9 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
             self.until_it_counts(space, VIEW_AT + at(member), word);
         }
         let len = MEMBERS * PAGE;
-        self.must(self.insist(|at, alloc| core.protect(at, space, SHARED_AT, len, Perm::R, alloc)));
+        self.must(
+            self.insist(|at, alloc| core.protect(at, space.area(), SHARED_AT, len, Perm::R, alloc)),
+        );
         for member in self.partners() {
             let still = self.load(space, VIEW_AT + at(member));
             self.dawdle(space, OWN_AT);

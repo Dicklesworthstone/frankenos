@@ -18,8 +18,9 @@ pub use fos_nucleus_collections::FallibleVec;
 
 use crate::table::{FANOUT_4K, LEVELS, slot_span};
 use crate::{
-    AREA_BYTES, Access, FaultEvent, MAPPING_BYTES, MAX_REGION_MAPPINGS, MAX_SPACE_MAPPINGS,
-    ObjectKind, PAGE, Perm, Rights, USER_END, USER_START, Vm, VmError, overlaps, span_with_page,
+    AREA_BYTES, Access, AreaRights, FaultEvent, MAPPING_BYTES, MAX_AREAS, MAX_REGION_MAPPINGS,
+    MAX_SPACE_MAPPINGS, ObjectKind, PAGE, Perm, Rights, USER_END, USER_START, Vm, VmError,
+    overlaps, span_with_page,
 };
 
 /// Root slots of the user half.
@@ -301,6 +302,56 @@ impl SpaceKey {
     pub const fn pack(self) -> u64 {
         self.0.pack()
     }
+
+    /// The area that is the whole space. It allows everything.
+    pub const fn area(self) -> AreaKey {
+        AreaKey {
+            space: self,
+            id: WHOLE,
+            start: 0,
+        }
+    }
+}
+
+/// The number of the area that is the whole space. It has no record.
+const WHOLE: u64 = 0;
+
+/// Names an area of a space, which never gives a number out twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AreaKey {
+    space: SpaceKey,
+    id: u64,
+    /// Where it begins, so that a call finds its record.
+    start: u64,
+}
+
+impl AreaKey {
+    pub const fn space(self) -> SpaceKey {
+        self.space
+    }
+}
+
+/// A range of a space with rights of its own. It stays as it is until its end. Each root slot
+/// that it reaches has this record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub start: u64,
+    pub end: u64,
+    pub rights: AreaRights,
+    /// Higher than that of each area around it.
+    id: u64,
+    /// The number of the area in which it was made.
+    parent: u64,
+}
+
+impl Area {
+    const fn span(&self) -> Span {
+        (self.start, self.end)
+    }
+
+    const fn contains(&self, span: Span) -> bool {
+        self.start <= span.0 && span.1 <= self.end
+    }
 }
 
 /// What one call did to end a space or a region.
@@ -338,7 +389,7 @@ impl Gone {
     }
 }
 
-/// What `map` needs besides the space.
+/// What `map` needs besides the area.
 #[derive(Clone, Copy, Debug)]
 pub struct Request {
     pub start: u64,
@@ -378,6 +429,19 @@ pub struct Forked {
     pub space: SpaceKey,
     /// The private objects of the old space, each with that of the new one.
     pub objects: Vec<(ObjectKey, ObjectKey)>,
+    old: SpaceKey,
+    /// The last number that the old space had given out. From here on both give out the same ones.
+    last: u64,
+}
+
+impl Forked {
+    /// The area of the new space that is the copy of this one. `None` if it is not of the old
+    /// space, or was made after the fork. If it was not there in the moment of the fork, the new
+    /// key is `Stale`.
+    pub fn area(&self, old: AreaKey) -> Option<AreaKey> {
+        let space = self.space;
+        (old.space == self.old && old.id <= self.last).then_some(AreaKey { space, ..old })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -944,10 +1008,11 @@ enum Sweep<'a, T> {
     Settle,
 }
 
-/// What a root slot knows about a mapping or about an unmap.
+/// What a root slot knows about a mapping, about an area or about an unmap.
 #[derive(Clone, Copy)]
 enum Entry {
     Live(Mapping),
+    Area(Area),
     /// Until the unmap with this ticket has ended, nothing new comes into `span`.
     /// If this was a whole mapping, `holds` says what it still needs.
     Fence {
@@ -994,6 +1059,17 @@ impl<T> Root<T> {
             .iter()
             .filter_map(move |entry| match entry {
                 Some(Entry::Live(m)) if overlaps(m.span(), span) => Some(m),
+                _ => None,
+            })
+    }
+
+    /// Every area that meets `span`, except the whole space.
+    fn areas(&self, span: Span) -> impl Iterator<Item = &Area> {
+        self.entries
+            .as_slice()
+            .iter()
+            .filter_map(move |entry| match entry {
+                Some(Entry::Area(a)) if overlaps(a.span(), span) => Some(a),
                 _ => None,
             })
     }
@@ -1173,6 +1249,35 @@ impl<T, M: IrqMask> Locked<'_, T, M> {
         numbers.zip(self.roots.iter().flatten().map(|root| &**root))
     }
 
+    /// Whether this area is still there. Each locked root slot that `span` meets has to know it,
+    /// and `span` lies in the area.
+    fn has_area(&self, area: u64, span: Span) -> bool {
+        let mut here = self
+            .iter()
+            .filter(|(slot, _)| overlaps(root_span(*slot), span));
+        area == WHOLE || here.all(|(_, root)| root.areas(span).any(|a| a.id == area))
+    }
+
+    /// Whether a call through this area can have this range of it. `Overlap` if a part belongs
+    /// to an area in it, which has a key of its own.
+    fn check_area(&self, area: u64, span: Span) -> Result<(), VmError> {
+        if !self.has_area(area, span) {
+            return Err(VmError::Stale);
+        }
+        let mut areas = self.iter().flat_map(|(_, root)| root.areas(span));
+        if areas.any(|a| a.parent == area) {
+            return Err(VmError::Overlap);
+        }
+        Ok(())
+    }
+
+    /// The same for something new, which needs the range for itself.
+    fn check_free(&self, area: u64, span: Span) -> Result<(), VmError> {
+        self.check_area(area, span)?;
+        let mut mappings = self.iter().flat_map(|(_, root)| root.live(span));
+        mappings.next().map_or(Ok(()), |_| Err(VmError::Overlap))
+    }
+
     fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut Root<T>)> {
         let numbers = self.first..;
         numbers.zip(self.roots.iter_mut().flatten().map(|root| &mut **root))
@@ -1285,6 +1390,9 @@ struct SpaceCell<T> {
     end: AtomicU64,
     home: AtomicU64,
     tickets: AtomicU64,
+    /// How many areas there are, with the whole space. Whoever changes this has the locks of the
+    /// root slots that the area reaches.
+    areas: AtomicU64,
     /// A fork is running. Then the mappings stay as they are, and so do the pages
     /// of the private objects. Whoever wants to change them looks here under the
     /// lock of a root slot.
@@ -1477,8 +1585,11 @@ struct Facts {
 
 #[derive(Clone, Copy)]
 enum Which {
-    /// Whatever is in the range, in whole or in part.
-    Range,
+    /// Whatever is in the range, in whole or in part. The call came through the area with this
+    /// number.
+    Range(u64),
+    /// The area with this number, whose range this is, with each area and mapping in it.
+    Area(u64),
     /// The mapping with exactly this range, if it is still there. A close asks
     /// for that, with its region, and so does the teardown of a space.
     Mapping(Option<RegionKey>),
@@ -1549,6 +1660,7 @@ impl<H: Hardware> VmCore<H> {
                         end: AtomicU64::new(0),
                         home: AtomicU64::new(0),
                         tickets: AtomicU64::new(0),
+                        areas: AtomicU64::new(0),
                         forking: AtomicBool::new(false),
                         roots: cells(places.roots, |slot, _| root(space, slot), alloc)?,
                     })
@@ -1859,6 +1971,7 @@ impl<H: Hardware> VmCore<H> {
             cell.start.store(start, SeqCst);
             cell.end.store(end, SeqCst);
             cell.home.store(home.0.pack(), SeqCst);
+            cell.areas.store(1, SeqCst);
             cell.word.publish();
             return Ok(SpaceKey(Key { place, generation }));
         }
@@ -2115,6 +2228,190 @@ impl<H: Hardware> VmCore<H> {
         Ok(())
     }
 
+    /// What an area is. This stays true until its end.
+    pub fn area<M: IrqMask>(&self, at: At<'_, M>, area: AreaKey) -> Result<Area, VmError> {
+        if area.id == WHOLE {
+            let facts = self.facts(area.space)?;
+            return Ok(Area {
+                start: facts.start,
+                end: facts.end,
+                rights: AreaRights::ALL,
+                id: WHOLE,
+                parent: WHOLE,
+            });
+        }
+        let slot = self.slot_for(area.space, area.start)?;
+        let roots = self.lock(at, area.space, (slot, slot), false)?;
+        let first = (area.start, area.start.saturating_add(PAGE));
+        let mut areas = roots.iter().flat_map(|(_, root)| root.areas(first));
+        let found = areas.find(|a| a.id == area.id).copied();
+        found.ok_or(VmError::Stale)
+    }
+
+    /// The range that a call through this area wants to change, for which the area needs this
+    /// right. Whether it is still there, and whether another area lies in the range, shows only
+    /// under the locks of the call ([`Locked::check_area`]).
+    fn within<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        area: AreaKey,
+        right: AreaRights,
+        (start, len): (u64, u64),
+    ) -> Result<Span, VmError> {
+        let around = self.area(at, area)?;
+        if !around.rights.contains(right) {
+            return Err(VmError::Rights);
+        }
+        span_with_page(start, len, around.start, around.end, PAGE)
+    }
+
+    /// Make an area in this one, which needs `SUBDIVIDE`. It can have the rights that this one
+    /// has. From now on the range changes only through the new key, or goes as a whole.
+    /// `Overlap` if something is there already. The home of the space pays for it.
+    pub fn area_create<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        parent: AreaKey,
+        (start, len): (u64, u64),
+        rights: AreaRights,
+        alloc: &mut AllocBudget,
+    ) -> Result<AreaKey, VmError> {
+        let space = parent.space;
+        let needs = AreaRights::SUBDIVIDE.union(rights);
+        let (start, end) = self.within(at, parent, needs, (start, len))?;
+        let (first, last) = roots_of((start, end));
+        if last - first >= MAX_LOCKED_ROOTS {
+            return Err(VmError::Limit);
+        }
+        // The first number is 1, because the whole space has 0.
+        let id = self.space(space)?.tickets.fetch_add(1, SeqCst) + 1;
+        let area = Area {
+            start,
+            end,
+            rights,
+            id,
+            parent: parent.id,
+        };
+        self.put_area(at, space, &area, alloc)?;
+        Ok(AreaKey { space, id, start })
+    }
+
+    fn put_area<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        space: SpaceKey,
+        area: &Area,
+        alloc: &mut AllocBudget,
+    ) -> Result<(), VmError> {
+        let home = self.facts(space)?.home;
+        let mut supply = Supply::new();
+        let done = self.publish_area(at, (space, home), area, &mut supply, alloc);
+        self.give_back(at.hook, supply);
+        done
+    }
+
+    fn publish_area<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        (space, home): (SpaceKey, RegionKey),
+        area: &Area,
+        supply: &mut Supply<H>,
+        alloc: &mut AllocBudget,
+    ) -> Result<(), VmError> {
+        let span = area.span();
+        loop {
+            let mut need = Need::default();
+            {
+                let mut roots = self.lock(at, space, roots_of(span), false)?;
+                self.no_fork(space)?;
+                supply.make_room(&mut roots);
+                if let Err(error) = roots.check_free(area.parent, span) {
+                    self.effect(at, Step::Answer);
+                    return Err(error);
+                }
+                for (slot, root) in roots.iter() {
+                    need.entries(slot, root, 1);
+                }
+                if supply.covers(&need) {
+                    self.count_area(space, home)?;
+                    for (_, root) in roots.iter_mut() {
+                        root.put(Entry::Area(*area));
+                    }
+                    self.effect(at, Step::Answer);
+                    self.space(space)?.word.leave(HOLD);
+                    return Ok(());
+                }
+            }
+            self.get(at.hook, home, &need, supply, alloc)?;
+        }
+    }
+
+    /// Count one more area in a space, and charge it. The space also counts the call, which
+    /// leaves when its records are there. So whoever ends the space finds them.
+    fn count_area(&self, space: SpaceKey, home: RegionKey) -> Result<(), VmError> {
+        let cell = self.space(space)?;
+        cell.word.join(space.0, HOLD, MAX_HOLDS, false)?;
+        let more = |areas: u64| (areas < MAX_AREAS as u64).then_some(areas + 1);
+        let counted = cell.areas.try_update(SeqCst, SeqCst, more);
+        let done = counted.map_err(|_| VmError::Limit).and_then(|_| {
+            self.payer(home).charge(AREA_BYTES).inspect_err(|_| {
+                cell.areas.fetch_sub(1, SeqCst);
+            })
+        });
+        done.inspect_err(|_| cell.word.leave(HOLD))
+    }
+
+    /// End an area with everything in it: its mappings, the areas in it and theirs. `parent` is
+    /// the area in which it was made, and needs `UNMAP`. When this returns, no CPU reaches the
+    /// range any more.
+    pub fn area_destroy<M: IrqMask>(
+        &self,
+        at: At<'_, M>,
+        parent: AreaKey,
+        child: AreaKey,
+        alloc: &mut AllocBudget,
+    ) -> Result<(), VmError> {
+        let around = self.area(at, parent)?;
+        let area = self.area(at, child)?;
+        // The whole space lies in no area.
+        if parent.space != child.space || child.id == WHOLE || area.parent != parent.id {
+            return Err(VmError::Stale);
+        }
+        if !around.rights.contains(AreaRights::UNMAP) {
+            return Err(VmError::Rights);
+        }
+        self.take_out(at, child.space, area.span(), Which::Area(child.id), alloc)?;
+        Ok(())
+    }
+
+    /// The records of this area, whose range `span` is, and of all in it go. They are those that
+    /// lie in the range. An area around it can be as large, but has a lower number.
+    fn drop_areas<M: IrqMask>(
+        &self,
+        (space, home): (SpaceKey, RegionKey),
+        (area, span): (u64, Span),
+        roots: &mut Locked<'_, H::Table, M>,
+    ) -> Result<(), VmError> {
+        let mut gone = 0;
+        for (slot, root) in roots.iter_mut() {
+            for place in 0..root.entries.len() {
+                if let Some(entry) = root.entries.get_mut(place)
+                    && let Some(Entry::Area(a)) = *entry
+                    && span.0 <= a.start
+                    && a.end <= span.1
+                    && area <= a.id
+                {
+                    gone += u64::from(root_slot(a.start) == slot);
+                    *entry = None;
+                }
+            }
+        }
+        // The space may end as soon as it does not count them any more, and then its home too.
+        self.payer(home).refund(gone * AREA_BYTES);
+        self.space(space)?.areas.fetch_sub(gone, SeqCst);
+        Ok(())
+    }
+
     /// Count a new mapping in its space, its region and its object, and charge it.
     /// `counted`: it is a part of one that was counted already. `alone`: `Busy` if
     /// something else needs the object.
@@ -2168,15 +2465,17 @@ impl<H: Hardware> VmCore<H> {
             .inspect_err(|_| words.iter().for_each(|(word, ..)| word.leave(MAPPING)))
     }
 
-    /// Map a part of an object at a fixed address.
+    /// Map a part of an object at a fixed address of this area, which needs `MAP`.
     pub fn map<M: IrqMask>(
         &self,
         at: At<'_, M>,
-        space: SpaceKey,
+        area: AreaKey,
         request: &Request,
         alloc: &mut AllocBudget,
     ) -> Result<(), VmError> {
-        let facts = self.facts(space)?;
+        let space = area.space;
+        let around = self.area(at, area)?;
+        let home = self.facts(space)?.home;
         let object = self.object(request.object)?;
         let size = object.pages.load(SeqCst) * PAGE;
         let (owner, kind) = (object.owner.load(SeqCst), object.kind());
@@ -2184,7 +2483,8 @@ impl<H: Hardware> VmCore<H> {
         if !object.word.read().is(request.object.0) || !region.word.read().is(request.region.0) {
             return Err(VmError::Stale);
         }
-        if !request.rights.contains(request.perm.needs()) {
+        let may_map = around.rights.contains(AreaRights::MAP);
+        if !may_map || !request.rights.contains(request.perm.needs()) {
             return Err(VmError::Rights);
         }
         Vm::rule(kind, request.perm)?;
@@ -2194,7 +2494,7 @@ impl<H: Hardware> VmCore<H> {
         }
         let alone = private || object.partial_seal.load(SeqCst);
         let (start, end) =
-            span_with_page(request.start, request.len, facts.start, facts.end, PAGE)?;
+            span_with_page(request.start, request.len, around.start, around.end, PAGE)?;
         let last = request.offset.checked_add(request.len);
         if !request.offset.is_multiple_of(PAGE) || last.is_none_or(|last| last > size) {
             return Err(VmError::Range);
@@ -2214,7 +2514,7 @@ impl<H: Hardware> VmCore<H> {
             origin: self.space(space)?.tickets.fetch_add(1, SeqCst),
         };
         let mut supply = Supply::new();
-        let done = self.publish(at, space, facts.home, &mapping, alone, &mut supply, alloc);
+        let done = self.publish(at, area, home, &mapping, alone, &mut supply, alloc);
         self.give_back(at.hook, supply);
         done
     }
@@ -2223,26 +2523,23 @@ impl<H: Hardware> VmCore<H> {
     fn publish<M: IrqMask>(
         &self,
         at: At<'_, M>,
-        space: SpaceKey,
+        area: AreaKey,
         home: RegionKey,
         mapping: &Mapping,
         alone: bool,
         supply: &mut Supply<H>,
         alloc: &mut AllocBudget,
     ) -> Result<(), VmError> {
-        let span = mapping.span();
+        let (space, span) = (area.space, mapping.span());
         loop {
             let mut need = Need::default();
             {
                 let mut roots = self.lock(at, space, roots_of(span), false)?;
                 self.no_fork(space)?;
                 supply.make_room(&mut roots);
-                if roots
-                    .iter()
-                    .any(|(_, root)| root.live(span).next().is_some())
-                {
+                if let Err(error) = roots.check_free(area.id, span) {
                     self.effect(at, Step::Answer);
-                    return Err(VmError::Overlap);
+                    return Err(error);
                 }
                 if roots.iter().any(|(_, root)| root.fenced(span)) {
                     return Err(VmError::Busy);
@@ -2278,19 +2575,18 @@ impl<H: Hardware> VmCore<H> {
         }
     }
 
-    /// Remove, trim or split every mapping that meets the range. When this
-    /// returns, no CPU reaches the range any more.
+    /// Remove, trim or split every mapping that meets the range. The area needs `UNMAP`.
+    /// When this returns, no CPU reaches the range any more.
     pub fn unmap<M: IrqMask>(
         &self,
         at: At<'_, M>,
-        space: SpaceKey,
+        area: AreaKey,
         start: u64,
         len: u64,
         alloc: &mut AllocBudget,
     ) -> Result<(), VmError> {
-        let facts = self.facts(space)?;
-        let span = span_with_page(start, len, facts.start, facts.end, PAGE)?;
-        self.take_out(at, space, span, Which::Range, alloc)?;
+        let span = self.within(at, area, AreaRights::UNMAP, (start, len))?;
+        self.take_out(at, area.space, span, Which::Range(area.id), alloc)?;
         Ok(())
     }
 
@@ -2343,13 +2639,22 @@ impl<H: Hardware> VmCore<H> {
                 let mut roots = self.lock(at, space, slots, closing)?;
                 self.no_fork(space)?;
                 supply.make_room(&mut roots);
+                let allowed = match which {
+                    Which::Range(area) => roots.check_area(area, span),
+                    Which::Area(area) if !roots.has_area(area, span) => Err(VmError::Stale),
+                    Which::Area(_) | Which::Mapping(_) => Ok(()),
+                };
+                if let Err(error) = allowed {
+                    self.effect(at, Step::Answer);
+                    return Err(error);
+                }
                 let mut reach = slots;
                 let mut live = false;
                 for m in roots.iter().flat_map(|(_, root)| root.live(span)) {
                     let (first, last) = roots_of(m.span());
                     reach = (reach.0.min(first), reach.1.max(last));
                     live |= match which {
-                        Which::Range => true,
+                        Which::Range(_) | Which::Area(_) => true,
                         Which::Mapping(region) => {
                             m.span() == span && region.is_none_or(|region| region == m.region)
                         }
@@ -2359,6 +2664,9 @@ impl<H: Hardware> VmCore<H> {
                     return Ok(None);
                 }
                 if !live && !roots.iter().any(|(_, root)| root.fenced(span)) {
+                    if let Which::Area(area) = which {
+                        self.drop_areas((space, home), (area, span), &mut roots)?;
+                    }
                     self.effect(at, Step::Answer);
                     return Ok(None);
                 }
@@ -2372,8 +2680,11 @@ impl<H: Hardware> VmCore<H> {
                 }
                 if supply.covers(&need) {
                     let cut = self.commit_cut(space, span, &mut roots, supply)?;
+                    if let Which::Area(area) = which {
+                        self.drop_areas((space, home), (area, span), &mut roots)?;
+                    }
                     match which {
-                        Which::Range => self.effect(at, Step::Answer),
+                        Which::Range(_) | Which::Area(_) => self.effect(at, Step::Answer),
                         Which::Mapping(_) => {
                             let (start, end) = span;
                             self.effect(at, Step::Removed { space, start, end });
@@ -2584,23 +2895,24 @@ impl<H: Hardware> VmCore<H> {
         Ok(())
     }
 
-    /// Change the permission of all that is mapped in the range. A mapping that the range
-    /// cuts is split, and parts of one map that are alike again become one mapping. When
-    /// this returns, no CPU uses the old permission. The answer is how many mappings the
-    /// range met.
+    /// Change the permission of all that is mapped in the range. The area needs `PROTECT`. A
+    /// mapping that the range cuts is split, and parts of one map that are alike again become
+    /// one mapping. When this returns, no CPU uses the old permission. The answer is how many
+    /// mappings the range met.
     pub fn protect<M: IrqMask>(
         &self,
         at: At<'_, M>,
-        space: SpaceKey,
+        area: AreaKey,
         start: u64,
         len: u64,
         perm: Perm,
         alloc: &mut AllocBudget,
     ) -> Result<usize, VmError> {
-        let facts = self.facts(space)?;
-        let span = span_with_page(start, len, facts.start, facts.end, PAGE)?;
+        let space = area.space;
+        let span = self.within(at, area, AreaRights::PROTECT, (start, len))?;
+        let home = self.facts(space)?.home;
         let mut supply = Supply::new();
-        let count = self.change(at, space, facts.home, (span, perm), &mut supply, alloc);
+        let count = self.change(at, area, home, (span, perm), &mut supply, alloc);
         self.give_back(at.hook, supply);
         let count = count?;
         // If the space is gone meanwhile, its teardown has done this.
@@ -2614,12 +2926,13 @@ impl<H: Hardware> VmCore<H> {
     fn change<M: IrqMask>(
         &self,
         at: At<'_, M>,
-        space: SpaceKey,
+        area: AreaKey,
         home: RegionKey,
         (span, perm): (Span, Perm),
         supply: &mut Supply<H>,
         alloc: &mut AllocBudget,
     ) -> Result<usize, VmError> {
+        let space = area.space;
         let mut slots = roots_of(span);
         loop {
             if slots.1 - slots.0 >= MAX_LOCKED_ROOTS {
@@ -2630,6 +2943,10 @@ impl<H: Hardware> VmCore<H> {
                 let mut roots = self.lock(at, space, slots, false)?;
                 self.no_fork(space)?;
                 supply.make_room(&mut roots);
+                if let Err(error) = roots.check_area(area.id, span) {
+                    self.effect(at, Step::Answer);
+                    return Err(error);
+                }
                 let mut count = 0;
                 let mut cuts = [None; 2];
                 let mut reach = roots_of(span);
@@ -2889,22 +3206,22 @@ impl<H: Hardware> VmCore<H> {
         })
     }
 
-    /// Take back the pages that a program has in private memory there. The next access
-    /// finds zeros, and when this returns no CPU reaches an old page. The answer is how
-    /// many bytes are done, from the start on. If these are not all, another CPU is
-    /// forking the space or has the next page away, and the caller lets others run and
-    /// goes on from there. An error can come after some pages.
+    /// Take back the pages that a program has in private memory there. The area needs
+    /// `UNMAP`. The next access finds zeros, and when this returns no CPU reaches an old
+    /// page. The answer is how many bytes are done, from the start on. If these are not
+    /// all, another CPU is forking the space or has the next page away, and the caller lets
+    /// others run and goes on from there. An error can come after some pages.
     pub fn discard<M: IrqMask>(
         &self,
         at: At<'_, M>,
-        space: SpaceKey,
+        area: AreaKey,
         start: u64,
         len: u64,
     ) -> Result<u64, VmError> {
-        let facts = self.facts(space)?;
-        let (mut from, end) = span_with_page(start, len, facts.start, facts.end, PAGE)?;
+        let space = area.space;
+        let (mut from, end) = self.within(at, area, AreaRights::UNMAP, (start, len))?;
         while from < end {
-            let (to, marked) = self.mark(at, space, (from, end))?;
+            let (to, marked) = self.mark(at, area, (from, end))?;
             if to == from {
                 break;
             }
@@ -2930,12 +3247,16 @@ impl<H: Hardware> VmCore<H> {
     fn mark<M: IrqMask>(
         &self,
         at: At<'_, M>,
-        space: SpaceKey,
+        area: AreaKey,
         (from, end): Span,
     ) -> Result<(u64, Option<(ObjectKey, u64)>), VmError> {
-        let slot = root_slot(from);
+        let (space, slot) = (area.space, root_slot(from));
         let end = end.min(root_span(slot).1);
         let mut roots = self.lock(at, space, (slot, slot), false)?;
+        if let Err(error) = roots.check_area(area.id, (from, end)) {
+            self.effect(at, Step::Answer);
+            return Err(error);
+        }
         let (_, root) = roots.iter_mut().next().ok_or(VmError::Stale)?;
         let next = root.live((from, end)).min_by_key(|m| m.start).copied();
         let Some(m) = next.filter(|m| m.start <= from) else {
@@ -3331,13 +3652,37 @@ impl<H: Hardware> VmCore<H> {
         }
         self.effect(at, Step::Answer);
         self.hardware.close(at, space.place());
+        let areas = 1 + Self::clear_areas(at, cell);
         cell.word.free();
-        self.payer(home).refund(AREA_BYTES + PAGE);
+        self.payer(home).refund(areas * AREA_BYTES + PAGE);
         self.payer(home).leave(HOLD, at.hook);
         Ok(Slice {
             mappings,
             end: Some(Gone(space)),
         })
+    }
+
+    /// Take the records of all areas out of a space that this call has to itself. The answer
+    /// is how many areas there were besides the whole space.
+    fn clear_areas<M: IrqMask>(at: At<'_, M>, cell: &SpaceCell<H::Table>) -> u64 {
+        // Nobody makes one any more, and most spaces never had one.
+        if cell.areas.load(SeqCst) == 1 {
+            return 0;
+        }
+        let mut gone = 0;
+        for (slot, root) in (cell.first_root()..).zip(cell.roots.as_slice()) {
+            at.hook.yield_at("vm_lock");
+            let mut root = root.lock(at.cpu, at.mask, at.hook);
+            for place in 0..root.entries.len() {
+                if let Some(entry) = root.entries.get_mut(place)
+                    && let Some(Entry::Area(a)) = *entry
+                {
+                    gone += u64::from(root_slot(a.start) == slot);
+                    *entry = None;
+                }
+            }
+        }
+        gone
     }
 
     /// Let a program run in a space. `enter` gets the machine, the place of the
@@ -3359,7 +3704,7 @@ impl<H: Hardware> VmCore<H> {
         enter(&self.hardware, space.place(), &is_open)
     }
 
-    /// Make a space with the same mappings and the same contents. `region` is its
+    /// Make a space with the same areas, mappings and contents. `region` is its
     /// home and has its mappings. A private object gets a second one with the same
     /// home, and the two share their frames until one of them writes. `Busy` while
     /// another call changes a mapping or copies a page of the space.
@@ -3400,16 +3745,18 @@ impl<H: Hardware> VmCore<H> {
         alloc: &mut AllocBudget,
     ) -> Result<(), VmError> {
         let facts = self.facts(space)?;
-        let mappings = self.freeze(at, space, &facts, alloc)?;
+        let (areas, mappings) = self.freeze(at, space, &facts, alloc)?;
+        let last = self.space(space)?.tickets.load(SeqCst);
         let forked = made.insert(Forked {
             space: self.space_create(region, facts.start, facts.end)?,
             objects: Vec::new(),
+            old: space,
+            last,
         });
-        // Each mapping keeps its number, so parts of one map can become one again there too. What
-        // the new space maps itself gets later ones.
-        let used = self.space(space)?.tickets.load(SeqCst);
-        self.space(forked.space)?.tickets.fetch_max(used, SeqCst);
-        self.fill_fork(at, &mappings, region, forked, alloc)?;
+        // Each area and each mapping keeps its number, so parts of one map can become one again
+        // there too. What the new space makes itself gets later ones.
+        self.space(forked.space)?.tickets.fetch_max(last, SeqCst);
+        self.fill_fork(at, (&areas, &mappings), region, forked, alloc)?;
         // Its contents are still those of the freeze, so this is the moment.
         if self.space(space)?.word.read().state() != LIVE {
             return Err(VmError::Stale);
@@ -3437,33 +3784,43 @@ impl<H: Hardware> VmCore<H> {
         Ok(())
     }
 
-    /// Every mapping of a space that is marked as forking. When this returns, no
-    /// CPU has a translation of a private page there, and none gets one.
+    /// Every area and every mapping of a space that is marked as forking. When this returns,
+    /// no CPU has a translation of a private page there, and none gets one.
     fn freeze<M: IrqMask>(
         &self,
         at: At<'_, M>,
         space: SpaceKey,
         facts: &Facts,
         alloc: &mut AllocBudget,
-    ) -> Result<Vec<Mapping>, VmError> {
+    ) -> Result<(Vec<Area>, Vec<Mapping>), VmError> {
         let (first, last) = roots_of((facts.start, facts.end));
         // A call that saw no fork has left its lock when this has had it, and later
         // ones see the fork. So what is counted here stays as it is.
-        let mut most = 0;
+        let (mut most, mut most_areas) = (0, 0);
         for slot in first..=last {
             let roots = self.lock(at, space, (slot, slot), false)?;
             for (_, root) in roots.iter() {
                 let here = root.live(root_span(slot));
                 most += here.filter(|m| root_slot(m.start) == slot).count();
+                let here = root.areas(root_span(slot));
+                most_areas += here.filter(|a| root_slot(a.start) == slot).count();
             }
         }
+        let mut areas: Vec<Area> = room_for(most_areas, alloc)?;
         let mut mappings: Vec<Mapping> = room_for(most, alloc)?;
         for slot in first..=last {
             let roots = self.lock(at, space, (slot, slot), false)?;
             for (_, root) in roots.iter() {
+                let here = root.areas(root_span(slot));
+                for a in here.filter(|a| root_slot(a.start) == slot) {
+                    // Nothing may be allocated under the lock.
+                    if areas.len() == most_areas {
+                        return Err(VmError::Busy);
+                    }
+                    areas.push(*a);
+                }
                 let here = root.live(root_span(slot));
                 for m in here.filter(|m| root_slot(m.start) == slot) {
-                    // Nothing may be allocated under the lock.
                     if mappings.len() == most {
                         return Err(VmError::Busy);
                     }
@@ -3491,18 +3848,24 @@ impl<H: Hardware> VmCore<H> {
         }
         self.hardware
             .flush(at, space.place(), (facts.start, facts.end));
-        Ok(mappings)
+        Ok((areas, mappings))
     }
 
     fn fill_fork<M: IrqMask>(
         &self,
         at: At<'_, M>,
-        mappings: &[Mapping],
+        (areas, mappings): (&[Area], &[Mapping]),
         region: RegionKey,
         forked: &mut Forked,
         alloc: &mut AllocBudget,
     ) -> Result<(), VmError> {
         let space = forked.space;
+        // In the order of their numbers, so each comes after the one in which it was made.
+        let mut last = WHOLE;
+        while let Some(area) = areas.iter().filter(|a| last < a.id).min_by_key(|a| a.id) {
+            self.put_area(at, space, area, alloc)?;
+            last = area.id;
+        }
         forked.objects = room_for(mappings.len(), alloc)?;
         for m in mappings {
             let known = forked.objects.iter().find(|(old, _)| *old == m.object);
@@ -3520,8 +3883,17 @@ impl<H: Hardware> VmCore<H> {
                 region,
                 ..*m
             };
+            // Of all areas around it, the one in which it lies has the highest number.
+            let around = areas.iter().filter(|a| a.contains(m.span()));
+            let area = around
+                .max_by_key(|a| a.id)
+                .map_or(space.area(), |a| AreaKey {
+                    space,
+                    id: a.id,
+                    start: a.start,
+                });
             let mut supply = Supply::new();
-            let done = self.publish(at, space, region, &mapping, false, &mut supply, alloc);
+            let done = self.publish(at, area, region, &mapping, false, &mut supply, alloc);
             self.give_back(at.hook, supply);
             done?;
         }
@@ -3679,8 +4051,70 @@ fn each_mapping<T>(cell: &mut SpaceCell<T>, mut visit: impl FnMut(&Mapping)) {
     }
 }
 
+/// Every area of a space once, except the whole space, by its record in its first root slot.
+fn each_area<T>(cell: &mut SpaceCell<T>, mut visit: impl FnMut(&Area)) {
+    for slot in cell.root_slots() {
+        if let Some(root) = cell.root_mut(slot) {
+            let first = root.areas(root_span(slot));
+            first
+                .filter(|a| root_slot(a.start) == slot)
+                .for_each(&mut visit);
+        }
+    }
+}
+
+/// Check the areas of a space against each other, their count and the mappings.
+fn census_areas<T>(cell: &mut SpaceCell<T>) -> Result<(), &'static str> {
+    let mut count = 0;
+    each_area(cell, |_| count += 1);
+    let live = cell.word.read().state() == LIVE;
+    if count != 0 && !live || live && cell.areas.load(SeqCst) != 1 + count {
+        return Err("a space counts its areas wrong");
+    }
+    for slot in cell.root_slots() {
+        let entries = cell.root_mut(slot).map_or(0, |root| root.entries.len());
+        for at in 0..entries {
+            let root = cell.root_mut(slot).ok_or("a root slot is missing")?;
+            let Some(Some(Entry::Area(a))) = root.entries.get(at).copied() else {
+                continue;
+            };
+            if !root.live(a.span()).all(|m| a.contains(m.span())) {
+                return Err("an area and a mapping share a part");
+            }
+            // Each root slot that it reaches has one record of it, and no other one has.
+            let (first, last) = roots_of(a.span());
+            let copies = |root: &Root<T>| root.areas(a.span()).filter(|b| **b == a).count();
+            if !(first..=last).contains(&slot)
+                || !(first..=last).all(|slot| cell.root_mut(slot).is_some_and(|r| copies(r) == 1))
+            {
+                return Err("the records of an area differ");
+            }
+            // The areas around it were there before it, and the last one of them is its parent.
+            let (mut parent, mut shares): (Option<Area>, bool) = (None, false);
+            each_area(cell, |b| {
+                if b.id < a.id && overlaps(a.span(), b.span()) {
+                    shares |= !b.contains(a.span());
+                    if parent.is_none_or(|parent| parent.id < b.id) {
+                        parent = Some(*b);
+                    }
+                }
+            });
+            if shares {
+                return Err("two areas share a part");
+            }
+            if parent.map_or(WHOLE, |parent| parent.id) != a.parent {
+                return Err("an area lies in another one than it was made in");
+            }
+            if parent.is_some_and(|parent| !parent.rights.contains(a.rights)) {
+                return Err("an area allows more than the one around it");
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<H: Hardware> VmCore<H> {
-    /// Check every count, charge and table against the mappings alone, while no
+    /// Check every count, charge and table against the mappings and areas alone, while no
     /// call is running and none was given up. `shows` says whether an entry of a
     /// leaf table translates to nothing, or to this frame with this permission.
     /// `is_first` sees every holder of every page once, and says whether it is the
@@ -3712,6 +4146,7 @@ impl<H: Hardware> VmCore<H> {
                 if live && cell.home.load(SeqCst) == key.0.pack() {
                     holds += 1;
                     bytes += AREA_BYTES + PAGE;
+                    each_area(cell, |_| bytes += AREA_BYTES);
                     for slot in cell.root_slots() {
                         let root = cell.root_mut(slot).ok_or("a root slot is missing")?;
                         if let Some(first) = &root.below {
@@ -3788,6 +4223,7 @@ impl<H: Hardware> VmCore<H> {
         if cell.forking.load(SeqCst) {
             return Err("a space is half forked");
         }
+        census_areas(cell)?;
         let seen = cell.word.read();
         let mut mappings = 0;
         each_mapping(cell, |_| mappings += 1);
