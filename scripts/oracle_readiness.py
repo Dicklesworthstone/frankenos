@@ -338,12 +338,9 @@ def execute_case(binary, unit, page, replays, event, gate_canary=None):
     except subprocess.TimeoutExpired as exc:
         leaked = _blob_contains_canary(exc.stdout, str_needles) or _blob_contains_canary(exc.stderr, str_needles)
         event["leaked_canary"] = leaked
-        if leaked:
-            event.update(status="failed", first_divergence="canary leaked")
-        else:
-            event.update(status="did-not-run", first_divergence="reporter unavailable or timed out")
+        event.update(status="failed", first_divergence="canary leaked" if leaked else "reporter timed out")
     except OSError:
-        event.update(status="did-not-run", first_divergence="reporter unavailable or timed out")
+        event.update(status="did-not-run", first_divergence="reporter unavailable")
     event["elapsed_ms"] = int((time.monotonic() - start) * 1000)
 
 
@@ -396,6 +393,8 @@ def run_suite(lab, cases, args):
     else:
         status = "passed"
     events_path = args.events
+    if events_path is not None and events_path.is_symlink():
+        raise Invalid("refusing symlink events path")
     try:
         if events_path is None:
             scratch = tempfile.mkdtemp(prefix=f"{lab}-e2e-", dir=os.environ.get("BIG_SCRATCH") or None)

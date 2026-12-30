@@ -365,7 +365,7 @@ def run_json(cmd: list[str], timeout: int) -> tuple[int | None, dict | None, str
     try:
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=timeout, check=False, shell=False)  # ubs:ignore — shell=False; argv[0] is fixed python3/CLI, --events is validated scratch_dir outside ROOT
     except subprocess.TimeoutExpired:
-        return None, None, f"did not finish within {timeout}s", int((time.monotonic() - started) * 1000)
+        return 124, None, f"did not finish within {timeout}s", int((time.monotonic() - started) * 1000)
     except OSError as exc:
         return None, None, f"failed to invoke command: {exc}", int((time.monotonic() - started) * 1000)
     return proc.returncode, last_json(proc.stdout), proc.stderr[-2000:], int((time.monotonic() - started) * 1000)
@@ -828,10 +828,16 @@ class Lab10IntegrationUnitTests(unittest.TestCase):
         )
 
     def test_run_json_and_replay_handle_oserror_and_malformed_steps(self) -> None:
+        from unittest import mock
+
         rc, parsed, stderr, _ = run_json(["/nonexistent/fos-missing-binary-xyz"], timeout=5)
         self.assertIsNone(rc)
         self.assertIsNone(parsed)
         self.assertIn("failed to invoke command", stderr)
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["x"], 5)):
+            rc_t, parsed_t, stderr_t, _ = run_json(["/bin/true"], timeout=5)
+        self.assertEqual((rc_t, parsed_t), (124, None))
+        self.assertIn("did not finish", stderr_t)
         rep = replay(Path("/nonexistent/fos-missing-binary-xyz"), [])
         self.assertFalse(rep["identical"])
         self.assertIn("replay unavailable", str(rep["replay_difference"]))

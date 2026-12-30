@@ -587,7 +587,8 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
         return [dict(code="InvalidSeedCount", scope="nucleus", name="*",
                      expected="positive integer seeds", observed=seeds, replay=None)]
     out: list[dict[str, object]] = []
-    valid_trees = {t for t in trees if t and t != "unbound"}
+    valid_trees = {t for t in trees if isinstance(t, str) and t and t != "unbound"}
+    valid_runs = {r for r in runs if isinstance(r, str) and r}
 
     def bad(code: str, cell: dict, expected: object, observed: object) -> None:
         out.append(dict(code=code, scope=cell.get("scope"), name=cell.get("name"),
@@ -599,7 +600,15 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
             out.append(dict(code="ForeignCell", scope=None, name=None,
                             expected="cell dict", observed=type(cell).__name__, replay=None))
             continue
-        identity = (cell.get("scope"), cell.get("name"))
+        scope, name = cell.get("scope"), cell.get("name")
+        if not isinstance(scope, str) or not isinstance(name, str):
+            out.append(dict(code="ForeignCell", scope=scope if isinstance(scope, str) else None,
+                            name=name if isinstance(name, str) else None,
+                            expected="an identity in the frozen inventory",
+                            observed=f"{type(scope).__name__} {type(name).__name__}",
+                            replay=cell.get("replay")))
+            continue
+        identity = (scope, name)
         producer = EXPECTED.get(identity)
         if producer is None:
             bad("ForeignCell", cell, "an identity in the frozen inventory", f"{identity[0]} {identity[1]}")
@@ -611,18 +620,20 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
             bad(code, cell, producer, cell.get("producer"))
             continue
         run_val = cell.get("run")
-        if not isinstance(run_val, str) or not run_val or run_val not in runs:
+        if not isinstance(run_val, str) or not run_val or run_val not in valid_runs:
             bad("StaleResult", cell, "a run launched by this integration", run_val)
             continue
-        if cell.get("tree") not in valid_trees:
-            bad("StaleResult", cell, "this checkout's tree", cell.get("tree"))
+        tree_val = cell.get("tree")
+        if not isinstance(tree_val, str) or tree_val not in valid_trees:
+            bad("StaleResult", cell, "this checkout's tree", tree_val)
             continue
         binaries = cell.get("binaries")
-        if binaries is not None and not isinstance(binaries, dict):
-            bad("StaleBinary", cell, "binaries metadata dict", type(binaries).__name__)
+        if not isinstance(binaries, dict) or not binaries:
+            bad("StaleBinary", cell, "non-empty binaries metadata dict",
+                "empty" if isinstance(binaries, dict) else type(binaries).__name__)
             continue
         stale = sorted(
-            name for name, rec in (binaries or {}).items()
+            bname for bname, rec in binaries.items()
             if not isinstance(rec, dict) or rec.get("stale") is not False
         )
         if stale:
@@ -630,7 +641,7 @@ def match_inventory(cells: list[dict], trees: set[str], runs: set[str], seeds: i
             continue
         # Never trust a newer timestamp over a mismatched, empty, or all-zero transitive source closure digest!
         bad_digest = sorted(
-            name for name, rec in (binaries or {}).items()
+            bname for bname, rec in binaries.items()
             if isinstance(rec, dict)
             and rec.get("expected_source_digest") is not None
             and not (
@@ -679,7 +690,9 @@ def run_cli(cmd: list[str], timeout: int = 1800) -> tuple[int | None, dict | Non
     started = time.monotonic()
     try:
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=timeout, check=False)
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired:
+        return 124, None, b"", int((time.monotonic() - started) * 1000)
+    except OSError:
         return None, None, b"", int((time.monotonic() - started) * 1000)
     try:
         report = base._strict_json_loads(proc.stdout)
@@ -697,7 +710,9 @@ def divergence_test_log(test_bin: Path, out: Path) -> tuple[int | None, Path]:
     try:
         proc = subprocess.run([str(test_bin), "--test-threads=1"], cwd=ROOT, capture_output=True,
                               text=True, timeout=900, check=False)
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired:
+        return 124, out
+    except OSError:
         return None, out
     out.write_text(f"     Running tests/divergences.rs ({test_bin})\n{proc.stdout}", encoding="utf-8")
     return proc.returncode, out
@@ -1037,6 +1052,19 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
         cells_u[_find(cells_u, "nucleus", "divergences")]["binaries"] = {"divergences-tests": {}}
         self.assertEqual(self.codes(cells_u, trees_u | {"unbound"}, runs_u),
                          [("StaleResult", "product", "LAB.04"), ("StaleBinary", "nucleus", "divergences")])
+        # Empty or missing binaries metadata must fail closed as StaleBinary (cannot bypass digest check).
+        cells_nb, trees_nb, runs_nb = _inventory()
+        cells_nb[_find(cells_nb, "product", "LAB.04")]["binaries"] = {}
+        cells_nb[_find(cells_nb, "nucleus", "objects-v1/4096")]["binaries"] = None
+        cells_nb[_find(cells_nb, "readiness", "LAB.11")].pop("binaries", None)
+        self.assertEqual(
+            self.codes(cells_nb, trees_nb, runs_nb),
+            [
+                ("StaleBinary", "product", "LAB.04"),
+                ("StaleBinary", "readiness", "LAB.11"),
+                ("StaleBinary", "nucleus", "objects-v1/4096"),
+            ],
+        )
 
     def test_foreign_wrong_producer_failed_and_empty_cells_never_pass(self) -> None:
         cells, trees, runs = _inventory()
@@ -1452,6 +1480,9 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
         self.assertEqual(self.codes(cells_zd, trees_zd, runs_zd), [("StaleSourceDigest", "nucleus", "objects-v1/4096")])
 
     def test_non_string_run_malformed_gaps_and_missing_cli_fail_closed(self) -> None:
+        from unittest import mock
+        import oracle_readiness
+
         cells, trees, runs = _inventory()
         cells[_find(cells, "product", "NUC.01")]["run"] = ""
         cells[_find(cells, "product", "NUC.02")]["gaps"] = False
@@ -1459,7 +1490,27 @@ class Lab11IntegrationUnitTests(unittest.TestCase):
             self.codes(cells, trees, runs | {""}),
             [("StaleResult", "product", "NUC.01"), ("FailedResult", "product", "NUC.02")],
         )
+        # Unhashable scope, name, and tree values must fail closed without raising TypeError.
+        cells_uh, trees_uh, runs_uh = _inventory()
+        cells_uh[_find(cells_uh, "product", "NUC.01")]["tree"] = ["t" * 12]
+        cells_uh.append(dict(cells_uh[0], scope=["nucleus"], name={"k": "v"}))
+        self.assertEqual(
+            self.codes(cells_uh, trees_uh, runs_uh),
+            [("StaleResult", "product", "NUC.01"), ("ForeignCell", None, None)],
+        )
         self.assertEqual(run_cli(["/nonexistent/fos-missing-bin-xyz"], timeout=5)[:3], (None, None, b""))
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["x"], 5)):
+            self.assertEqual(run_cli(["/bin/true"], timeout=5)[:3], (124, None, b""))
+            self.assertEqual(divergence_test_log(Path("/bin/true"), Path("/tmp/unused.log"))[0], 124)
+            # oracle_readiness.execute_case must classify an executed binary timeout as failed, not did-not-run!
+            ev_to: dict[str, object] = {}
+            oracle_readiness.execute_case(Path("/bin/true"), "lab11-trace", 4096, {}, ev_to)
+            self.assertEqual(ev_to["status"], "failed")
+            self.assertEqual(ev_to["first_divergence"], "reporter timed out")
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError("no binary")):
+            ev_os: dict[str, object] = {}
+            oracle_readiness.execute_case(Path("/nonexistent/bin"), "lab11-trace", 4096, {}, ev_os)
+            self.assertEqual(ev_os["status"], "did-not-run")
 
 
 if __name__ == "__main__":

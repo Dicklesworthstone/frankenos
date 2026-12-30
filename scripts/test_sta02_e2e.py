@@ -339,6 +339,22 @@ sys.exit((here / "exit").read_text() or 0)
             code, record = run(planted="nothing")
             self.assertEqual((code, record["verdict"]), (1, "failed"))
 
+            # Unknown-case failure or canary leak must NEVER be downgraded to did_not_run when atlasd is absent!
+            def bad_unknown(_run: str, _canary: str, case: str, number: int) -> dict[str, Any]:
+                started.append(case)
+                if case == "unknown-foreign-sta02-case":
+                    return {"case": case, "attempt": number, "outcome": "passed", "exit": 0, "leaked_canary": False, "report": {}}
+                return {"case": case, "attempt": number, "outcome": "did_not_run", "exit": 2, "report": {"reason": "no engine"}}
+
+            said_unk = io.StringIO()
+            with (mock.patch.dict(os.environ, {"PATH": f"{here}{os.pathsep}{os.environ['PATH']}"}),
+                  mock.patch.object(sta02, "CONSTELLATION_LOCK", sta02.CONSTELLATION_LOCK),
+                  mock.patch.dict(globals(), {"attempt": bad_unknown, "planted_stack": lambda: PLANTED_STACK}),
+                  contextlib.redirect_stdout(said_unk)):
+                code_unk = run_e2e()
+            rec_unk = json.loads(said_unk.getvalue().splitlines()[-1])
+            self.assertEqual((code_unk, rec_unk["verdict"]), (1, "failed"))
+
             refused = {"FileNotFoundError": (2, "did_not_run", {"lock": here / "missing"}),
                        "no registry": (2, "did_not_run", {"why": "no registry"}),
                        "Cargo.lock does not fit": (1, "failed", {"why": "error: because --locked was passed"}),
@@ -438,13 +454,25 @@ sys.exit((here / "exit").read_text() or 0)
             with self.assertRaises(ValueError):
                 sta02._strict_json_loads(bad_json)
 
-        # Unicode-escaped canary leak in child JSON output must be caught by attempt().
+        # Unicode-escaped canary leak in child JSON output must be caught AND redacted from emitted report!
         canary = "CANARY_STA02_ESC01"
         escaped_out = json.dumps({"matched": True, "note": canary}).replace("C", r"\u0043", 1).encode("utf-8")
         with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, escaped_out, b"")):
             ev = attempt("r-esc", canary, next(iter(UNITS)), 1)
         self.assertTrue(ev["leaked_canary"])
         self.assertEqual(ev["outcome"], "failed")
+        self.assertNotIn(canary, json.dumps(ev))
+
+        # Timeout carrying JSON-escaped canary in stderr must also be caught and redacted.
+        esc_err = ('{"err":"\\u0043' + canary[1:] + '"}').encode("utf-8")
+        with mock.patch.object(
+            subprocess, "run", side_effect=subprocess.TimeoutExpired(["x"], 600, output=b"", stderr=esc_err)
+        ):
+            ev_to = attempt("r-to", canary, next(iter(UNITS)), 1)
+        self.assertTrue(ev_to["leaked_canary"])
+        self.assertEqual(ev_to["outcome"], "failed")
+        self.assertNotIn(canary, json.dumps(ev_to))
+        self.assertNotIn("\\u0043", json.dumps(ev_to))
 
         # Duplicate JSON keys from child process must fail attempt().
         dup_out = b'{"matched": false, "matched": true}'
@@ -471,6 +499,29 @@ def _contains_canary(obj: Any, canary: str) -> bool:
     return False
 
 
+def _text_contains_canary(text: str, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    if canary in text:
+        return True
+    if "\\u" in text or "\\U" in text or "\\/" in text:
+        try:
+            if _contains_canary(json.loads(text), canary):
+                return True
+        except (ValueError, RecursionError):
+            for line in text.splitlines():
+                stripped = line.strip()
+                starts = [i for i in (stripped.find("{"), stripped.find("[")) if i != -1]
+                if not starts:
+                    continue
+                try:
+                    if _contains_canary(json.loads(stripped[min(starts):]), canary):
+                        return True
+                except (ValueError, RecursionError):
+                    pass
+    return False
+
+
 def _decode_stream(blob: bytes | str | None) -> str:
     if blob is None:
         return ""
@@ -493,7 +544,7 @@ def attempt(run_id: str, canary: str, case_id: str, number: int) -> dict[str, An
     except subprocess.TimeoutExpired as exc:
         out = _decode_stream(exc.stdout)
         err = _decode_stream(exc.stderr)
-        leaked = canary in out + err
+        leaked = _text_contains_canary(out, canary) or _text_contains_canary(err, canary)
         return {
             "run": run_id,
             "case": case_id,
@@ -503,7 +554,11 @@ def attempt(run_id: str, canary: str, case_id: str, number: int) -> dict[str, An
             "exit": -1,
             "leaked_canary": leaked,
             "elapsed_ms": int((time.monotonic() - started) * 1000),
-            "report": {"problem": f"case timed out after 600s: {err[-400:]!r}"},
+            "report": (
+                {"problem": "case timed out after 600s (canary redacted)"}
+                if leaked
+                else {"problem": f"case timed out after 600s: {err[-400:]!r}"}
+            ),
             "replay_cmd": f"python3 -IB scripts/check_sta02.py --atlasd PATH --case {case_id}",
         }
     except OSError as exc:
@@ -531,7 +586,13 @@ def attempt(run_id: str, canary: str, case_id: str, number: int) -> dict[str, An
             report = {"problem": f"non-object JSON report: {type(parsed).__name__}"}
     except ValueError as exc:
         report = {"problem": f"no valid report ({exc}): {out[:200]!r} {err[-400:]!r}"}
-    leaked = (canary in out + err) or _contains_canary(report, canary)
+    leaked = (
+        _text_contains_canary(out, canary)
+        or _text_contains_canary(err, canary)
+        or _contains_canary(report, canary)
+    )
+    if leaked:
+        report = {"problem": "canary leaked (output redacted)"}
     passed = parse_ok and done.returncode == 0 and report.get("matched") is True and not leaked
     return {
         "run": run_id,
@@ -632,7 +693,8 @@ def run_e2e() -> int:
     if not caught:
         divergences.append(f"a planted C stack got through; the check said: {planted}")
     unknown_res = unknown.result()
-    if unknown_res["exit"] != 2 or unknown_res.get("leaked_canary"):
+    unknown_ok = unknown_res["exit"] == 2 and not unknown_res.get("leaked_canary")
+    if not unknown_ok:
         divergences.append("an unknown case did not end cleanly with exit 2")
     for first, second in zip(events[::2], events[1::2]):
         steady = [{k: v for k, v in event["report"].items() if k != "sampled"} for event in (first, second)]
@@ -640,14 +702,14 @@ def run_e2e() -> int:
             if event["outcome"] != "passed":
                 why = event["report"].get("problem") or event["report"].get("reason") or event["report"].get("controls")
                 divergences.append(f"{event['case']}, attempt {event['attempt']}: {event['outcome']}: {why}")
-        if steady[0] != steady[1]:
+        if json.dumps(steady[0], sort_keys=True, allow_nan=False) != json.dumps(steady[1], sort_keys=True, allow_nan=False):
             divergences.append(f"{first['case']}: the two attempts differ")
     memory = events[-1]["report"]
     profile_sel = memory.get("profile_selection")
     if not isinstance(profile_sel, dict) or profile_sel.get("selected_profile") != "memory_fallback_checkpoint_replay":
         divergences.append("the memory profile was not selected")
     outcomes = [event["outcome"] for event in events]
-    did_not_run = "did_not_run" in outcomes and "failed" not in outcomes and caught
+    did_not_run = "did_not_run" in outcomes and "failed" not in outcomes and caught and unknown_ok
     summary = {
         **record,
         "oracle_version": sta02.ORACLE_VERSION,

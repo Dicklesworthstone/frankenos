@@ -239,7 +239,9 @@ def run_cli(cmd: list[str], timeout: int = 900) -> tuple[int | None, dict | None
     started = time.monotonic()
     try:
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=timeout, check=False)
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired:
+        return 124, None, b"", int((time.monotonic() - started) * 1000)
+    except OSError:
         return None, None, b"", int((time.monotonic() - started) * 1000)
     try:
         report = base._strict_json_loads(proc.stdout)
@@ -369,7 +371,9 @@ def main(argv: list[str] | None = None) -> int:
         own_rc: int | None = proc.returncode
         own_ok = proc.returncode == 0 and "test result: ok. 1 passed; 0 failed; 0 ignored;" in proc.stdout
         own_obs = proc.stdout.strip().splitlines()[-1:]
-    except (subprocess.TimeoutExpired, OSError) as exc:
+    except subprocess.TimeoutExpired:
+        own_rc, own_ok, own_obs = 124, False, ["timed out"]
+    except OSError as exc:
         own_rc, own_ok, own_obs = None, False, [f"unavailable: {type(exc).__name__}"]
     own_res = "did-not-run" if own_rc is None else ("passed" if own_ok else "failed")
     events.append(dict(cell="reference/Ownership", command=own_cmd, returncode=own_rc,
@@ -656,6 +660,9 @@ class Lab04IntegrationUnitTests(unittest.TestCase):
         )
         rc, parsed, raw, _ = run_cli(["/nonexistent/fos-missing-bin-xyz"], timeout=5)
         self.assertEqual((rc, parsed, raw), (None, None, b""))
+        from unittest import mock
+        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["x"], 5)):
+            self.assertEqual(run_cli(["/bin/true"], timeout=5)[:3], (124, None, b""))
 
 
 if __name__ == "__main__":
