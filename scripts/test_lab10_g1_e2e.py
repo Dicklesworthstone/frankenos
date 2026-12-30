@@ -3,7 +3,7 @@
 
 Joins every required LAB.10 G1 readiness unit row against `models/M3..M22`
 via `scripts/check_lab10_g1.py`:
-  - `fos-5j7e` (`M3`):  Completion rings & channel calls (park/wake & double-reply controls)
+  - `fos-5j7e` (`M3`):  A completion ring and its channel call (sleep/wake, blocked cancel, hole & stale activation)
   - `fos-09ht` (`M4`):  Pager epochs & write-back (out-of-order prefix-hole & sticky error)
   - `fos-p8wr` (`M5`):  Effect state machine, permits & receipts (lost-reply Unknown + M1 close)
   - `fos-4onb` (`M7`):  Label algebra (incomparable LUB commutativity & downward flow gate)
@@ -52,6 +52,19 @@ FROZEN_CASES: tuple[tuple[str, list[str], int], ...] = (
     ("fos-5j7e-m3-double-consume-reply", ["model-check", "--model", "M3", "--mutant", "double-consume-reply"], 1),
     ("fos-5j7e-m3-complete-after-close", ["model-check", "--model", "M3", "--mutant", "complete-after-close"], 1),
     ("fos-5j7e-m3-reuse-buffer-before-return", ["model-check", "--model", "M3", "--mutant", "reuse-buffer-before-return"], 1),
+    ("fos-9qmnm-m3-old-return-frees-the-buffer", ["model-check", "--model", "M3", "--mutant", "old-return-frees-the-buffer"], 1),
+    ("fos-9qmnm-m3-reserved-index-hole", ["model-check", "--model", "M3", "--mutant", "reserved-index-hole"], 1),
+    ("fos-9qmnm-m3-units-use-up-the-reserve", ["model-check", "--model", "M3", "--mutant", "units-use-up-the-reserve"], 1),
+    ("fos-9qmnm-m3-split-unit", ["model-check", "--model", "M3", "--mutant", "split-unit"], 1),
+    ("fos-9qmnm-m3-linked-operation-forgotten", ["model-check", "--model", "M3", "--mutant", "linked-operation-forgotten"], 1),
+    ("fos-9qmnm-m3-successor-starts-after-an-error", ["model-check", "--model", "M3", "--mutant", "successor-starts-after-an-error"], 1),
+    ("fos-9qmnm-m3-poller-sleeps-past-an-entry", ["model-check", "--model", "M3", "--mutant", "poller-sleeps-past-an-entry"], 1),
+    ("fos-9qmnm-m3-owner-ignores-the-flag", ["model-check", "--model", "M3", "--mutant", "owner-ignores-the-flag"], 1),
+    ("fos-9qmnm-m3-room-without-a-wake", ["model-check", "--model", "M3", "--mutant", "room-without-a-wake"], 1),
+    ("fos-9qmnm-m3-cancel-drops-a-taken-event", ["model-check", "--model", "M3", "--mutant", "cancel-drops-a-taken-event"], 1),
+    ("fos-9qmnm-m3-cancel-behind-a-blocked-head", ["model-check", "--model", "M3", "--mutant", "cancel-behind-a-blocked-head"], 1),
+    ("fos-9qmnm-m3-stale-activation-takes-an-entry", ["model-check", "--model", "M3", "--mutant", "stale-activation-takes-an-entry"], 1),
+    ("fos-9qmnm-m3-late-answer-counts", ["model-check", "--model", "M3", "--mutant", "late-answer-counts"], 1),
     ("fos-09ht-m4-clean", ["model-check", "--model", "M4", "--mutant", "none"], 0),
     ("fos-09ht-m4-sync-across-hole", ["model-check", "--model", "M4", "--mutant", "sync-across-hole"], 1),
     ("fos-09ht-m4-false-clean-on-error", ["model-check", "--model", "M4", "--mutant", "false-clean-on-error"], 1),
@@ -108,6 +121,19 @@ EXPECTED_VIOLATIONS: dict[str, str] = {
     "fos-5j7e-m3-double-consume-reply": "M3:InvSingleTerminalReply",
     "fos-5j7e-m3-complete-after-close": "M3:InvNoCompletionAfterClose",
     "fos-5j7e-m3-reuse-buffer-before-return": "M3:InvBufferReturnBeforeReuse",
+    "fos-9qmnm-m3-old-return-frees-the-buffer": "M3:InvBufferReturnBeforeReuse",
+    "fos-9qmnm-m3-reserved-index-hole": "M3:InvNoHole",
+    "fos-9qmnm-m3-units-use-up-the-reserve": "M3:InvRoom",
+    "fos-9qmnm-m3-split-unit": "M3:InvUnitWhole",
+    "fos-9qmnm-m3-linked-operation-forgotten": "M3:InvLinkFollowsOk",
+    "fos-9qmnm-m3-successor-starts-after-an-error": "M3:InvLinkFollowsOk",
+    "fos-9qmnm-m3-poller-sleeps-past-an-entry": "M3:InvPollerSeesEntries",
+    "fos-9qmnm-m3-owner-ignores-the-flag": "M3:InvPollerSeesEntries",
+    "fos-9qmnm-m3-room-without-a-wake": "M3:InvPollerSeesEntries",
+    "fos-9qmnm-m3-cancel-drops-a-taken-event": "M3:InvTakenEventHasRecord",
+    "fos-9qmnm-m3-cancel-behind-a-blocked-head": "M3:InvCancelReaches",
+    "fos-9qmnm-m3-stale-activation-takes-an-entry": "M3:InvNoStaleActivation",
+    "fos-9qmnm-m3-late-answer-counts": "M3:InvOneAnswer",
     "fos-09ht-m4-sync-across-hole": "M4:InvCompletePrefix",
     "fos-09ht-m4-false-clean-on-error": "M4:InvNoFalseClean",
     "fos-09ht-m4-durable-exceeds-visible": "M4:InvEpochOrder",
@@ -719,7 +745,7 @@ class Lab10G1UnitTests(unittest.TestCase):
 def main() -> int:
     parser = argparse.ArgumentParser(description="LAB.10 G1 readiness unit + E2E harness")
     parser.add_argument("--unit", action="store_true", help="Run unit tests")
-    parser.add_argument("--e2e", action="store_true", help="Run 36-case CLI E2E suite")
+    parser.add_argument("--e2e", action="store_true", help="Run every frozen case through the CLI")
     parser.add_argument(
         "--tlc",
         action="store_true",

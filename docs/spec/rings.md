@@ -286,6 +286,13 @@ counts, and never `user_data` or the content of an entry.
 Now: `rch exec --require-remote -- cargo test --locked -p fos-reference ring`. These tests hold
 the plain model against records that were worked out by hand from this page. The evidence is Simulated.
 
+The bounded model M3 (`models/M3_rings.tla`, with an exact twin in `scripts/check_lab10_g1.py`) goes
+through every order of the steps of one small ring: 4 or 5 places, a multishot with up to two events
+and one buffer, a linked pair, the owner, the poller, and one channel call. It has no timer pairs, no
+malformed chains, only one buffer, and an owner that waits for a single record. Its steps are
+interleaved, so the order of an index and a flag in memory is not its subject. It runs through
+`scripts/fos_refine.py --model M3` and `scripts/test_lab10_g1_e2e.py`, not in the landing gate.
+
 Still to come with the ring itself, and none of it exists yet:
 
 * **Calls.** One caller mixes all steps at random. After each one the answer, the records and the

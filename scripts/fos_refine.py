@@ -638,69 +638,78 @@ STANDALONE_MODELS = {
         "stem": "M3_rings",
         "due_gate": "G1",
         "owner": "NUC.07/NUC.08",
-        "bounds": {"Ops": [0, 1], "MaxCredit": 2, "BufGens": [1, 2]},
+        "bounds": {"Ops": [0, 1, 2], "Sizes": [4, 5], "MaxCredits": 2},
         "invariants": (
             "TypeOK",
             "InvNoLostWake",
             "InvSingleTerminalReply",
             "InvNoCompletionAfterClose",
             "InvBufferReturnBeforeReuse",
+            "InvNoHole",
+            "InvRoom",
+            "InvPollerSeesEntries",
+            "InvTakenEventHasRecord",
+            "InvUnitWhole",
+            "InvLinkFollowsOk",
+            "InvCancelReaches",
+            "InvNoStaleActivation",
+            "InvOneAnswer",
         ),
         "actions": (
-            "SubmitOp",
-            "ArmFence",
-            "PublishCompletion",
-            "ControlCancelOp",
+            "WriteEntry",
+            "WriteChain",
+            "LookAtFlag",
+            "PollerShowsFlag",
+            "PollerLooksAgain",
+            "TakeEntry",
+            "TakeChain",
+            "BeginEvent",
+            "PublishEvent",
+            "NoEvent",
+            "FinishOk",
+            "FinishErr",
+            "Cancel",
             "RefuseLateCancel",
-            "ParkAfterFence",
-            "WakeAndConsume",
+            "AddCredit",
+            "ArmWait",
+            "LookBeforeSleep",
+            "ReadRecord",
             "ReturnBuffer",
-            "ReuseReturnedBuffer",
+            "RefuseOldReturn",
+            "EndCall",
+            "RefuseLateAnswer",
+            "StopRing",
             "CloseRing",
         ),
         "python_twin": "g1_exact",
         "mutants": (
             (
-                "m3-typeok-bufgen-overflow",
+                "m3-credit-without-a-bound",
                 "TypeOK",
-                (
-                    (
-                        "    /\\ bufGen'   = 2",
-                        "    /\\ bufGen'   = 3",
-                    ),
-                ),
+                (("    /\\ credits + taken < MaxCredits\n", "    /\\ TRUE\n"),),
             ),
             (
                 "m3-sleep-past-wake",
                 "InvNoLostWake",
                 (
                     (
-                        '    /\\ wakePending\' = IF armedFence \\/ parked THEN TRUE ELSE wakePending\n    /\\ bufState\'    = IF op = 0 THEN "DeliveredToUser" ELSE bufState',
-                        '    /\\ wakePending\' = wakePending\n    /\\ bufState\'    = IF op = 0 THEN "DeliveredToUser" ELSE bufState',
-                    ),
-                    (
-                        "    /\\ IF cqPublished > cqConsumed \\/ wakePending",
-                        "    /\\ IF wakePending",
+                        '    /\\ owner\' = IF Unread > 0 THEN "Runs" ELSE "Sleeps"',
+                        '    /\\ owner\' = "Sleeps"',
                     ),
                 ),
             ),
             (
-                "m3-late-cancel-emits-second-cqe",
+                "m3-late-cancel-emits-second-record",
                 "InvSingleTerminalReply",
-                (
-                    (
-                        "    /\\ lateCancelDone' = [lateCancelDone EXCEPT ![op] = TRUE]\n    /\\ UNCHANGED <<closed, publishedAtClose, parked, armedFence, wakePending,\n                   cqPublished, cqConsumed, opState, termCount,\n                   bufState, bufGen, bufReused>>",
-                        "    /\\ lateCancelDone' = [lateCancelDone EXCEPT ![op] = TRUE]\n    /\\ termCount'      = [termCount EXCEPT ![op] = @ + 1]\n    /\\ UNCHANGED <<closed, publishedAtClose, parked, armedFence, wakePending,\n                   cqPublished, cqConsumed, opState,\n                   bufState, bufGen, bufReused>>",
-                    ),
-                ),
+                (("    /\\ ends' = ends\n", "    /\\ ends' = [ends EXCEPT ![op] = @ + 1]\n"),),
             ),
             (
-                "m3-close-with-submitted-op",
+                "m3-close-with-a-live-operation",
                 "InvNoCompletionAfterClose",
                 (
                     (
-                        '    /\\ \\A op \\in Ops : opState[op] \\in {"Completed", "Cancelled"}\n    /\\ cqPublished = cqConsumed',
-                        "    /\\ TRUE\n    /\\ cqPublished = cqConsumed",
+                        "    /\\ \\A op \\in Ops : ~Live(op)\n    /\\ closed' = TRUE",
+                        "    /\\ closed' = TRUE",
                     ),
                 ),
             ),
@@ -709,10 +718,130 @@ STANDALONE_MODELS = {
                 "InvBufferReturnBeforeReuse",
                 (
                     (
-                        '    /\\ ~closed /\\ bufState = "Returned" /\\ bufGen = 2 /\\ ~bufReused',
-                        '    /\\ ~closed /\\ bufState = "DeliveredToUser" /\\ ~bufReused',
+                        '    /\\ buffer = "Kernel"\n    /\\ stage\'   = [stage EXCEPT ![0] = "Acting"]',
+                        '    /\\ stage\'   = [stage EXCEPT ![0] = "Acting"]',
                     ),
                 ),
+            ),
+            (
+                "m3-old-return-frees-the-buffer",
+                "InvBufferReturnBeforeReuse",
+                (("    /\\ buffer' = buffer\n", "    /\\ buffer' = \"Kernel\"\n"),),
+            ),
+            (
+                "m3-reserved-index-hole",
+                "InvNoHole",
+                (
+                    (
+                        "NewIndexes(op, n) == (cqTail + 1)..(cqTail + n)",
+                        "NewIndexes(op, n) == IF n = 0 THEN {} ELSE {op + 1}",
+                    ),
+                ),
+            ),
+            (
+                "m3-units-use-up-the-reserve",
+                "InvRoom",
+                (
+                    (
+                        "    THEN Used + Width(op) <= places - 1 /\\ Promised + Width(op) <= places - 2",
+                        "    THEN Used + Width(op) <= places - 1",
+                    ),
+                ),
+            ),
+            (
+                "m3-poller-sleeps-past-an-entry",
+                "InvPollerSeesEntries",
+                (
+                    (
+                        '    /\\ poller\' = IF HeadFits THEN "Runs" ELSE "Rests"',
+                        '    /\\ poller\' = "Rests"',
+                    ),
+                ),
+            ),
+            (
+                "m3-owner-ignores-the-flag",
+                "InvPollerSeesEntries",
+                (
+                    (
+                        "    /\\ owesLook\n    /\\ owesLook' = FALSE\n    /\\ poller'   = \"Runs\"\n",
+                        "    /\\ owesLook\n    /\\ owesLook' = FALSE\n    /\\ poller'   = poller\n",
+                    ),
+                ),
+            ),
+            (
+                "m3-room-without-a-wake",
+                "InvPollerSeesEntries",
+                (
+                    (
+                        "GoOn == poller' = IF poller = \"Rests\" /\\ HeadFits' THEN \"Runs\" ELSE poller",
+                        "GoOn == poller' = poller",
+                    ),
+                ),
+            ),
+            (
+                "m3-cancel-drops-a-taken-event",
+                "InvTakenEventHasRecord",
+                (
+                    (
+                        '    /\\ \\/ /\\ stage[op] \\in {"Linked", "Resting"}\n',
+                        "    /\\ \\/ /\\ Live(op)\n",
+                    ),
+                ),
+            ),
+            (
+                "m3-split-unit",
+                "InvUnitWhole",
+                (
+                    (
+                        "TakeChain == IsHead(1) /\\ Take(1, {1, 2}, ",
+                        "TakeChain == IsHead(1) /\\ Take(1, {1}, ",
+                    ),
+                ),
+            ),
+            (
+                "m3-linked-operation-forgotten",
+                "InvLinkFollowsOk",
+                (
+                    (
+                        'FinishErr(op) == stage[op] = "Resting" /\\ EndOperation(op, FALSE, {op} \\cup Follower(op), {})',
+                        'FinishErr(op) == stage[op] = "Resting" /\\ EndOperation(op, FALSE, {op}, {})',
+                    ),
+                ),
+            ),
+            (
+                "m3-successor-starts-after-an-error",
+                "InvLinkFollowsOk",
+                (
+                    (
+                        'FinishErr(op) == stage[op] = "Resting" /\\ EndOperation(op, FALSE, {op} \\cup Follower(op), {})',
+                        'FinishErr(op) == stage[op] = "Resting" /\\ EndOperation(op, FALSE, {op}, Follower(op))',
+                    ),
+                ),
+            ),
+            (
+                "m3-cancel-behind-a-blocked-head",
+                "InvCancelReaches",
+                (
+                    (
+                        "    /\\ ~closed /\\ ~asked[op]\n",
+                        "    /\\ ~closed /\\ ~asked[op]\n    /\\ ~\\E head \\in Ops : IsHead(head) /\\ ~Fits(head)\n",
+                    ),
+                ),
+            ),
+            (
+                "m3-stale-activation-takes-an-entry",
+                "InvNoStaleActivation",
+                (
+                    (
+                        "    /\\ answers' = answers + 1\n    /\\ Stop\n",
+                        "    /\\ answers' = answers + 1\n    /\\ UNCHANGED <<places, stage, asked, ends, okay, events, taken, credits, cqTail, cqHead,\n                   written, buffer, reader, owner, poller, owesLook, stale, stopped, closed>>\n",
+                    ),
+                ),
+            ),
+            (
+                "m3-late-answer-counts",
+                "InvOneAnswer",
+                (("    /\\ answers' = answers\n", "    /\\ answers' = answers + 1\n"),),
             ),
         ),
     },

@@ -51,6 +51,8 @@ G1_MODEL_META: dict[str, dict[str, Any]] = {
         "file": MODELS_DIR / "M3_rings.tla",
         "non_claims": [
             "Bounded M3 model does not cover latency, throughput, or microarchitectural cache lines",
+            "Bounded M3 model interleaves whole steps; the barriers between an index and a flag belong to the weak-memory lane",
+            "Bounded M3 model has no timer pairs, malformed chains, second buffer, device memory or wait for more than one record",
             "FixtureReadiness supplies no product integration or native hardware evidence",
         ],
     },
@@ -379,24 +381,248 @@ def _model_envelope(
 
 
 # ---------------------------------------------------------------------------
-# M3 (`fos-5j7e`): Completion rings and channel calls (exact twin of M3_rings.tla)
+# M3 (`fos-5j7e`, `fos-9qmnm`): Completion rings and one channel call (exact twin of M3_rings.tla)
 # ---------------------------------------------------------------------------
 
 
 class M3State(NamedTuple):
+    places: int  # 4 or 5, chosen at the start
+    stage: tuple[str, str, str]  # Free, Queued, Linked, Resting, Acting, Over
+    asked: tuple[bool, bool, bool]  # a cancellation was noted, and the operation cannot end yet
+    ends: tuple[int, int, int]
+    okay: bool  # operation 1 has ended with Ok
+    events: int
+    taken: int
+    credits: int
+    cq_tail: int
+    cq_head: int
+    written: frozenset[int]
+    buffer: str  # Kernel, Owner
+    reader: bool
+    owner: str  # Runs, Arms, Sleeps
+    poller: str  # Runs, Flags, Rests
+    owes_look: bool
+    call: str  # Adopted, Over
+    answers: int
+    stale: bool
+    stopped: bool
     closed: bool
-    published_at_close: int
-    parked: bool
-    armed_fence: bool
-    wake_pending: bool
-    cq_published: int
-    cq_consumed: int
-    op_state: tuple[str, str]
-    term_count: tuple[int, int]
-    late_cancel_done: tuple[bool, bool]
-    buf_state: str  # KernelFree, DeliveredToUser, Returned
-    buf_gen: int
-    buf_reused: bool
+
+    def live(self, op: int) -> bool:
+        return self.stage[op] in ("Linked", "Resting", "Acting")
+
+    def promised(self) -> int:
+        return sum(self.live(op) for op in M3_OPS)
+
+    def used(self) -> int:
+        return self.cq_tail - self.cq_head + self.promised() + (self.stage[0] == "Acting")
+
+    def head(self) -> int | None:
+        """The first entry that was not taken. Entries 1 and 2 are one unit, so it is 0 or 1."""
+        return next((op for op in M3_OPS if self.stage[op] == "Queued"), None)
+
+
+M3_OPS = (0, 1, 2)
+M3_MAX_CREDITS = 2
+
+
+def _m3_at(row: tuple[Any, ...], op: int, value: Any) -> tuple[Any, ...]:
+    return (*row[:op], value, *row[op + 1 :])
+
+
+def _m3_fits(st: M3State, op: int, mutant: str) -> bool:
+    """While operation 0 lives, one place stays free for its next event and one for a control entry."""
+    width = 1 if op == 0 else 2
+    if op != 0 and not st.live(0):
+        return st.used() + width <= st.places
+    kept_free = st.promised() + width <= st.places - 2 or mutant == "units-use-up-the-reserve"
+    return st.used() + width <= st.places - 1 and kept_free
+
+
+def _m3_record(st: M3State, op: int, mutant: str) -> M3State:
+    index = op + 1 if mutant == "reserved-index-hole" else st.cq_tail + 1
+    return st._replace(
+        cq_tail=st.cq_tail + 1,
+        written=st.written | {index},
+        owner="Runs" if st.owner == "Sleeps" else st.owner,
+    )
+
+
+def _m3_go_on(st: M3State, mutant: str) -> M3State:
+    """After each step of the kernel: a poller that rests is woken if its entry fits now."""
+    head = st.head()
+    if st.poller != "Rests" or head is None or mutant == "room-without-a-wake" or not _m3_fits(st, head, mutant):
+        return st
+    return st._replace(poller="Runs")
+
+
+def _m3_over(st: M3State, op: int, mutant: str) -> M3State:
+    st = _m3_record(st, op, mutant)
+    return st._replace(
+        stage=_m3_at(st.stage, op, "Over"),
+        asked=_m3_at(st.asked, op, False),
+        ends=_m3_at(st.ends, op, st.ends[op] + 1),
+    )
+
+
+def _m3_end(st: M3State, op: int, ok: bool, mutant: str) -> M3State:
+    """The operation is over. The one that is linked to it starts, or ends in the same step."""
+    follows = op == 1 and st.stage[2] == "Linked"
+    st = _m3_over(st, op, mutant)
+    if op == 1:
+        st = st._replace(okay=ok)
+    if follows and (ok or mutant == "successor-starts-after-an-error"):
+        st = st._replace(stage=_m3_at(st.stage, 2, "Resting"))
+    elif follows and mutant != "linked-operation-forgotten":
+        st = _m3_over(st, 2, mutant)
+    return _m3_go_on(st, mutant)
+
+
+def _m3_take(st: M3State, mutant: str) -> M3State:
+    """The unit at the head gets the places of its last records. Whoever was cancelled in the queue ends at once."""
+    head = st.head()
+    st = st._replace(stale=st.stale or st.call == "Over")
+    if head == 0:
+        return _m3_over(st, 0, mutant) if st.asked[0] else st._replace(stage=_m3_at(st.stage, 0, "Resting"))
+    first, second = st.asked[1], st.asked[1] or st.asked[2]
+    st = _m3_over(st, 1, mutant) if first else st._replace(stage=_m3_at(st.stage, 1, "Resting"))
+    if mutant == "split-unit":
+        return st
+    return _m3_over(st, 2, mutant) if second else st._replace(stage=_m3_at(st.stage, 2, "Linked"))
+
+
+def _m3_cancel(st: M3State, op: int, mutant: str) -> M3State | None:
+    """What `ring_control` or the end of the ring does. It needs no entry, no place and no owner that reads."""
+    stage = st.stage[op]
+    if st.closed or st.asked[op] or stage in ("Free", "Over") or (stage == "Queued" and st.stopped):
+        return None
+    head = st.head()
+    if mutant == "cancel-behind-a-blocked-head" and head is not None and not _m3_fits(st, head, mutant):
+        return None
+    if stage in ("Linked", "Resting") or (stage == "Acting" and mutant == "cancel-drops-a-taken-event"):
+        return _m3_end(st, op, False, mutant)
+    return st._replace(asked=_m3_at(st.asked, op, True))
+
+
+def _m3_stop(st: M3State) -> M3State:
+    return st._replace(stopped=True, owner="Runs", poller="Runs", owes_look=False)
+
+
+def _m3_next(st: M3State, mutant: str) -> list[tuple[str, M3State]]:
+    if st.closed:
+        return []
+    out: list[tuple[str, M3State]] = []
+    unread = st.cq_tail - st.cq_head
+    head = st.head()
+    owner_acts = st.owner == "Runs" and not st.owes_look
+    head_fits = head is not None and _m3_fits(st, head, mutant)
+
+    if owner_acts and not st.stopped and st.stage[0] == "Free":
+        out.append(("WriteEntry", st._replace(stage=_m3_at(st.stage, 0, "Queued"), owes_look=True)))
+    elif owner_acts and not st.stopped and st.stage[1] == "Free":
+        out.append(("WriteChain", st._replace(stage=(st.stage[0], "Queued", "Queued"), owes_look=True)))
+    if st.owes_look:
+        poller = st.poller if mutant == "owner-ignores-the-flag" else "Runs"
+        out.append(("LookAtFlag", st._replace(owes_look=False, poller=poller)))
+
+    if not st.stopped and st.poller == "Runs":
+        out.append(("PollerShowsFlag", st._replace(poller="Flags")))
+    if st.poller == "Flags":
+        goes_on = head_fits and mutant != "poller-sleeps-past-an-entry"
+        out.append(("PollerLooksAgain", st._replace(poller="Runs" if goes_on else "Rests")))
+    if not st.stopped and st.poller == "Runs" and head is not None and head_fits:
+        out.append(("TakeEntry" if head == 0 else "TakeChain", _m3_take(st, mutant)))
+
+    if (
+        not st.stopped
+        and st.stage[0] == "Resting"
+        and st.credits > 0
+        and st.used() + 1 <= st.places - 1
+        and (st.buffer == "Kernel" or mutant == "reuse-buffer-before-return")
+    ):
+        out.append((
+            "BeginEvent",
+            st._replace(stage=_m3_at(st.stage, 0, "Acting"), credits=st.credits - 1, taken=st.taken + 1),
+        ))
+    if st.stage[0] == "Acting":
+        for name in ("PublishEvent", "NoEvent"):
+            nxt = st._replace(stage=_m3_at(st.stage, 0, "Resting"))
+            if name == "PublishEvent":
+                nxt = _m3_record(nxt, 0, mutant)._replace(events=st.events + 1, buffer="Owner", reader=True)
+            else:
+                nxt = nxt._replace(credits=st.credits + 1, taken=st.taken - 1)
+            out.append((name, _m3_end(nxt, 0, False, mutant) if st.asked[0] else _m3_go_on(nxt, mutant)))
+    for op in M3_OPS:
+        if st.stage[op] == "Resting":
+            out.append((f"Finish({op}, Ok)", _m3_end(st, op, True, mutant)))
+            out.append((f"Finish({op}, Err)", _m3_end(st, op, False, mutant)))
+        cancelled = _m3_cancel(st, op, mutant)
+        if cancelled is not None:
+            out.append((f"Cancel({op})", cancelled))
+        if st.stage[op] == "Over":
+            ends = st.ends[op] + (mutant == "double-consume-reply")
+            out.append((f"RefuseLateCancel({op})", st._replace(ends=_m3_at(st.ends, op, ends))))
+    if not st.stopped and st.stage[0] in ("Queued", "Resting", "Acting") and st.credits + st.taken < M3_MAX_CREDITS:
+        out.append(("AddCredit", st._replace(credits=st.credits + 1)))
+
+    if owner_acts and not st.stopped:
+        out.append(("ArmWait", st._replace(owner="Arms")))
+    if st.owner == "Arms":
+        stays = unread > 0 and mutant != "sleep-past-wake"
+        out.append(("LookBeforeSleep", st._replace(owner="Runs" if stays else "Sleeps")))
+    if owner_acts and unread > 0:
+        out.append(("ReadRecord", st._replace(cq_head=st.cq_head + 1, owes_look=not st.stopped)))
+    if owner_acts and st.reader:
+        out.append(("ReturnBuffer", st._replace(reader=False, buffer="Kernel")))
+    if owner_acts and st.events >= (2 if st.reader else 1):
+        freed = "Kernel" if mutant == "old-return-frees-the-buffer" else st.buffer
+        out.append(("RefuseOldReturn", st._replace(buffer=freed)))
+
+    if st.call == "Adopted":
+        over = st._replace(call="Over", answers=st.answers + 1)
+        out.append(("EndCall", over if mutant == "stale-activation-takes-an-entry" else _m3_stop(over)))
+    else:
+        out.append(("RefuseLateAnswer", st._replace(answers=st.answers + (mutant == "late-answer-counts"))))
+    if not st.stopped:
+        out.append(("StopRing", _m3_stop(st)))
+    elif mutant == "complete-after-close" or not st.promised():
+        out.append(("CloseRing", st._replace(closed=True)))
+    return out
+
+
+def _m3_broken(st: M3State, mutant: str) -> tuple[str, str] | None:
+    """The first invariant that does not hold, in the order of M3_rings.cfg."""
+    unread = st.cq_tail - st.cq_head
+    head = st.head()
+    if st.owner == "Sleeps" and (unread > 0 or st.stopped):
+        return ("M3:InvNoLostWake", f"the owner sleeps beside {unread} unread records, stopped={st.stopped}")
+    if any(st.ends[op] != (st.stage[op] == "Over") for op in M3_OPS):
+        return ("M3:InvSingleTerminalReply", f"stage={st.stage} ends={st.ends}")
+    if st.closed and st.promised():
+        return ("M3:InvNoCompletionAfterClose", f"the ring is closed, and stage={st.stage}")
+    if (st.stage[0] == "Acting" and st.buffer != "Kernel") or (st.reader and st.buffer != "Owner"):
+        return ("M3:InvBufferReturnBeforeReuse", f"stage={st.stage[0]} buffer={st.buffer} reader={st.reader}")
+    if st.written != frozenset(range(1, st.cq_tail + 1)) or st.cq_tail != sum(st.ends) + st.events:
+        return ("M3:InvNoHole", f"tail={st.cq_tail} written={sorted(st.written)} ends={st.ends} events={st.events}")
+    if st.used() > st.places or (st.live(0) and st.promised() > st.places - 2):
+        return ("M3:InvRoom", f"places={st.places} used={st.used()} stage={st.stage}")
+    if st.poller == "Rests" and head is not None and _m3_fits(st, head, "none") and not st.owes_look:
+        return ("M3:InvPollerSeesEntries", f"the poller rests, entry {head} fits, and nobody will look at the flag")
+    if st.taken != st.events + (st.stage[0] == "Acting"):
+        return ("M3:InvTakenEventHasRecord", f"taken={st.taken} events={st.events} stage={st.stage[0]}")
+    if any((st.stage[1] == name) != (st.stage[2] == name) for name in ("Free", "Queued")):
+        return ("M3:InvUnitWhole", f"half a unit was taken, stage={st.stage}")
+    if (st.stage[2] == "Linked" and not st.live(1)) or (st.stage[2] == "Resting" and not (st.stage[1] == "Over" and st.okay)):
+        return ("M3:InvLinkFollowsOk", f"stage={st.stage} and operation 1 ended with Ok: {st.okay}")
+    for op in M3_OPS:
+        reachable = st.live(op) or (st.stage[op] == "Queued" and not st.stopped)
+        if reachable and not st.closed and not st.asked[op] and _m3_cancel(st, op, mutant) is None:
+            return ("M3:InvCancelReaches", f"no cancellation reaches operation {op}, stage={st.stage}")
+    if st.stale:
+        return ("M3:InvNoStaleActivation", "an entry was taken for an activation that is over")
+    if st.answers != (st.call == "Over"):
+        return ("M3:InvOneAnswer", f"call={st.call} answers={st.answers}")
+    return None
 
 
 def check_m3(mutant: str = "none") -> dict[str, Any]:
@@ -406,187 +632,82 @@ def check_m3(mutant: str = "none") -> dict[str, Any]:
         "double-consume-reply",
         "complete-after-close",
         "reuse-buffer-before-return",
+        "old-return-frees-the-buffer",
+        "reserved-index-hole",
+        "units-use-up-the-reserve",
+        "split-unit",
+        "linked-operation-forgotten",
+        "successor-starts-after-an-error",
+        "poller-sleeps-past-an-entry",
+        "owner-ignores-the-flag",
+        "room-without-a-wake",
+        "cancel-drops-a-taken-event",
+        "cancel-behind-a-blocked-head",
+        "stale-activation-takes-an-entry",
+        "late-answer-counts",
     )
     if mutant not in allowed:
         raise ValueError(f"unsupported M3 mutant: {mutant}")
-    max_credit = 2
-    bounds = {"ops": [0, 1], "max_credit": max_credit, "buf_gens": [1, 2]}
-    init = M3State(
-        False, 0, False, False, False, 0, 0,
-        ("Free", "Free"), (0, 0), (False, False),
-        "KernelFree", 1, False,
-    )
-    visited: set[M3State] = {init}
-    queue: deque[tuple[M3State, list[str]]] = deque([(init, [])])
+    bounds = {"ops": list(M3_OPS), "places": [4, 5], "max_credits": M3_MAX_CREDITS, "buffers": 1, "calls": 1}
+    came: dict[M3State, tuple[M3State, str] | None] = {}
+    queue: deque[M3State] = deque()
+    for places in (4, 5):
+        init = M3State(
+            places, ("Free",) * 3, (False,) * 3, (0,) * 3, False, 0, 0, 1, 0, 0, frozenset(), "Kernel", False,
+            "Runs", "Runs", False, "Adopted", 0, False, False, False,
+        )
+        came[init] = None
+        queue.append(init)
     transitions = 0
-    park_races = 0
-    closed_reached = 0
-    buf_reuses = 0
-
-    def check_inv(st: M3State) -> tuple[str, str] | None:
-        if st.parked and st.cq_published > st.cq_consumed and not st.wake_pending:
-            return ("M3:InvNoLostWake", "consumer parked with unread published completion and no wake")
-        if (
-            any(tc > 1 for tc in st.term_count)
-            or any(st.op_state[i] in ("Completed", "Cancelled") and st.term_count[i] != 1 for i in (0, 1))
-            or st.cq_published != st.term_count[0] + st.term_count[1]
-            or st.cq_consumed > st.cq_published
-        ):
-            return (
-                "M3:InvSingleTerminalReply",
-                f"term_count={st.term_count} cq_published={st.cq_published} cq_consumed={st.cq_consumed}",
-            )
-        if st.closed and (
-            st.cq_published != st.published_at_close
-            or st.cq_published != st.cq_consumed
-            or any(s == "Submitted" for s in st.op_state)
-        ):
-            return ("M3:InvNoCompletionAfterClose", "completion published or submitted op active after ring close")
-        if (st.buf_reused and (st.buf_state != "Returned" or st.buf_gen != 2)) or (
-            st.closed and st.buf_state == "DeliveredToUser"
-        ):
-            return (
-                "M3:InvBufferReturnBeforeReuse",
-                f"buf_reused={st.buf_reused} buf_state={st.buf_state} buf_gen={st.buf_gen}",
-            )
-        return None
+    # Situations that the plan asks for (§10.3, NUC.08). A search that never meets one of them proves nothing about it.
+    met = {
+        "park_races_checked": 0,
+        "progress_past_a_stalled_operation": 0,
+        "chains_cut_by_an_error": 0,
+        "cancels_behind_a_blocked_head": 0,
+        "ends_beside_a_stalled_owner": 0,
+        "closed_states_reached": 0,
+        "closed_with_unread_records": 0,
+        "buf_reuses_checked": 0,
+        "late_answers_refused": 0,
+    }
 
     while queue:
-        cur, trace = queue.popleft()
-        if cur.closed:
-            closed_reached += 1
-        if cur.buf_reused:
-            buf_reuses += 1
-        nxt_list: list[tuple[str, M3State]] = []
-
-        for op in (0, 1):
-            if not cur.closed and cur.op_state[op] == "Free":
-                ops = list(cur.op_state)
-                ops[op] = "Submitted"
-                nxt_list.append((f"SubmitOp({op})", cur._replace(op_state=(ops[0], ops[1]))))
-
-        if not cur.closed and not cur.parked and not cur.armed_fence:
-            nxt_list.append(("ArmFence", cur._replace(armed_fence=True)))
-
-        for op in (0, 1):
-            if (
-                not cur.closed
-                and cur.op_state[op] == "Submitted"
-                and cur.cq_published < max_credit
-                and (op != 0 or cur.buf_state == "KernelFree")
-            ):
-                ops = list(cur.op_state)
-                ops[op] = "Completed"
-                tcs = list(cur.term_count)
-                tcs[op] += 1
-                wake = cur.wake_pending
-                if (cur.armed_fence or cur.parked) and mutant != "sleep-past-wake":
-                    wake = True
-                nxt_list.append((
-                    f"PublishCompletion({op})",
-                    cur._replace(
-                        op_state=(ops[0], ops[1]),
-                        term_count=(tcs[0], tcs[1]),
-                        cq_published=cur.cq_published + 1,
-                        wake_pending=wake,
-                        buf_state="DeliveredToUser" if op == 0 else cur.buf_state,
-                    ),
-                ))
-
-        for op in (0, 1):
-            if not cur.closed and cur.op_state[op] == "Submitted" and cur.cq_published < max_credit:
-                ops = list(cur.op_state)
-                ops[op] = "Cancelled"
-                tcs = list(cur.term_count)
-                tcs[op] += 1
-                lcs = list(cur.late_cancel_done)
-                lcs[op] = True
-                wake = cur.wake_pending
-                if (cur.armed_fence or cur.parked) and mutant != "sleep-past-wake":
-                    wake = True
-                nxt_list.append((
-                    f"ControlCancelOp({op})",
-                    cur._replace(
-                        op_state=(ops[0], ops[1]),
-                        term_count=(tcs[0], tcs[1]),
-                        cq_published=cur.cq_published + 1,
-                        wake_pending=wake,
-                        late_cancel_done=(lcs[0], lcs[1]),
-                    ),
-                ))
-
-        for op in (0, 1):
-            if not cur.closed and cur.op_state[op] in ("Completed", "Cancelled") and not cur.late_cancel_done[op]:
-                lcs = list(cur.late_cancel_done)
-                lcs[op] = True
-                if mutant == "double-consume-reply":
-                    tcs = list(cur.term_count)
-                    tcs[op] += 1
-                    nxt_list.append((
-                        f"RefuseLateCancel_MUTANT_DOUBLE_TERMINAL({op})",
-                        cur._replace(term_count=(tcs[0], tcs[1]), late_cancel_done=(lcs[0], lcs[1])),
-                    ))
-                else:
-                    nxt_list.append((f"RefuseLateCancel({op})", cur._replace(late_cancel_done=(lcs[0], lcs[1]))))
-
-        if not cur.closed and cur.armed_fence and not cur.parked:
-            if cur.cq_published > cur.cq_consumed or cur.wake_pending:
-                park_races += 1
-                if mutant == "sleep-past-wake" and not cur.wake_pending:
-                    nxt_list.append(("ParkAfterFence_MUTANT_LOST_WAKE", cur._replace(parked=True, armed_fence=False)))
-                else:
-                    nxt_list.append(("ParkAfterFence", cur._replace(armed_fence=False, wake_pending=False)))
-            else:
-                nxt_list.append(("ParkAfterFence", cur._replace(parked=True, armed_fence=False)))
-
-        if cur.cq_consumed < cur.cq_published:
-            nxt_list.append((
-                "WakeAndConsume",
-                cur._replace(cq_consumed=cur.cq_consumed + 1, parked=False, wake_pending=False),
-            ))
-
-        if cur.buf_state == "DeliveredToUser" and cur.cq_consumed > 0:
-            nxt_list.append(("ReturnBuffer", cur._replace(buf_state="Returned", buf_gen=2)))
-
-        if not cur.closed and cur.buf_state == "Returned" and cur.buf_gen == 2 and not cur.buf_reused:
-            nxt_list.append(("ReuseReturnedBuffer", cur._replace(buf_reused=True)))
-        elif mutant == "reuse-buffer-before-return" and not cur.closed and cur.buf_state == "DeliveredToUser" and cur.cq_consumed > 0 and not cur.buf_reused:
-            nxt_list.append(("ReuseReturnedBuffer_MUTANT_UNRETURNED", cur._replace(buf_reused=True)))
-
-        ops_done = all(s in ("Completed", "Cancelled") for s in cur.op_state) or (
-            mutant == "complete-after-close" and any(s == "Submitted" for s in cur.op_state)
-        )
-        if (
-            not cur.closed
-            and ops_done
-            and cur.cq_published == cur.cq_consumed
-            and cur.buf_state != "DeliveredToUser"
-        ):
-            nxt_list.append((
-                "CloseRing",
-                cur._replace(closed=True, published_at_close=cur.cq_published, parked=False, armed_fence=False),
-            ))
-
-        for act, nxt in nxt_list:
+        cur = queue.popleft()
+        head = cur.head()
+        blocked = head is not None and not _m3_fits(cur, head, "none")
+        for act, nxt in _m3_next(cur, mutant):
             transitions += 1
-            viol = check_inv(nxt)
+            met["park_races_checked"] += act == "LookBeforeSleep" and nxt.owner == "Runs"
+            met["progress_past_a_stalled_operation"] += act == "Finish(1, Ok)" and cur.live(0)
+            met["chains_cut_by_an_error"] += act == "Finish(1, Err)" and cur.stage[2] == "Linked"
+            met["cancels_behind_a_blocked_head"] += act == "Cancel(0)" and blocked
+            met["ends_beside_a_stalled_owner"] += act == "Cancel(0)" and cur.used() == cur.places - 1 and not cur.credits
+            met["closed_states_reached"] += act == "CloseRing" and nxt not in came
+            met["closed_with_unread_records"] += act == "CloseRing" and nxt.cq_tail > nxt.cq_head
+            met["buf_reuses_checked"] += act == "BeginEvent" and cur.events > 0
+            met["late_answers_refused"] += act == "RefuseLateAnswer"
+            if nxt in came:
+                continue
+            came[nxt] = (cur, act)
+            viol = _m3_broken(nxt, mutant)
             if viol is not None:
+                trace: list[str] = []
+                step = came[nxt]
+                while step is not None:
+                    trace.insert(0, step[1])
+                    step = came[step[0]]
                 return _model_envelope(
-                    "M3", mutant, "failed", bounds, len(visited), transitions,
-                    viol[0], act, viol[1], [*trace, act],
-                    {"park_races_checked": park_races, "closed_states_reached": closed_reached, "buf_reuses_checked": buf_reuses},
+                    "M3", mutant, "failed", bounds, len(came), transitions, viol[0], act, viol[1], trace, met,
                 )
-            if nxt not in visited:
-                visited.add(nxt)
-                queue.append((nxt, [*trace, act]))
+            queue.append(nxt)
 
-    ok = len(visited) >= 100 and park_races > 0 and closed_reached > 0 and buf_reuses > 0
+    ok = len(came) >= 10_000 and all(met.values())
     return _model_envelope(
-        "M3", mutant, "passed" if ok else "failed", bounds, len(visited), transitions,
+        "M3", mutant, "passed" if ok else "failed", bounds, len(came), transitions,
         None if ok else "VacuousExploration", None,
-        "all bounded M3 completion-ring, cancel-control, and buffer-return invariants held" if ok else "vacuous exploration",
-        None,
-        {"park_races_checked": park_races, "closed_states_reached": closed_reached, "buf_reuses_checked": buf_reuses},
+        "all bounded M3 ring, poller, buffer, cancellation and call invariants held" if ok else "vacuous exploration",
+        None, met,
     )
 
 
