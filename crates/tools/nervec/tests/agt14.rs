@@ -467,11 +467,7 @@ fn run_all_other_ten_families_in_fos_lab() {
             text(field(&challenge, "error"), "code"),
             "APPROVAL_REQUIRED"
         );
-        let cid = text(
-            field(field(&challenge, "error"), "evidence"),
-            "challenge_id",
-        )
-        .to_owned();
+        let cid = text(field(&challenge, "meta"), "challenge_id").to_owned();
         approvals_requested += 1;
         calls += 1;
         let approved = dispatch(
