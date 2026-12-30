@@ -68,6 +68,45 @@ export function watchCalls(read: (used: ReadonlySet<number>) => void) {
   read(used);
 }
 
+export interface ReplayCursor {
+  text: number;
+  trace: number;
+}
+
+/**
+ * Slices a replayed report past already-shown text and visible (non-`"off"`) trace events.
+ * Counting only visible trace events prevents the prior turn's shutdown `{ on: "off" }` event
+ * from dropping the first new trace event on the next non-shared replay turn.
+ */
+export function sliceReport(
+  report: Report,
+  seen: ReplayCursor,
+  shown: ReplayCursor,
+): { report: Report; seen: ReplayCursor } {
+  const visible = report.trace.filter((t) => t.on !== "off");
+  const text = report.text.slice(Math.max(0, shown.text - seen.text));
+  const trace = visible.slice(Math.max(0, shown.trace - seen.trace));
+  return {
+    report: { text, trace },
+    seen: { text: seen.text + report.text.length, trace: seen.trace + visible.length },
+  };
+}
+
+/** Routes a worker `"ended"` message: non-shared interactive turns wait only on stdin EOF. */
+export function routeEnded(
+  news: { ms: number; eof?: boolean },
+  nonSharedInteractive: boolean,
+  seen: ReplayCursor,
+  on: Listener,
+): { ended: boolean; shown?: ReplayCursor } {
+  if (nonSharedInteractive && news.eof) {
+    on.waiting?.();
+    return { ended: false, shown: seen };
+  }
+  on.ended?.(news.ms);
+  return { ended: true };
+}
+
 /** Boots a program and leaves it running for `type`. With `once`, its input ends after `typed` instead. */
 export async function boot(name: Program, setup: Setup, on: Listener, once = false, typed = ""): Promise<Running> {
   const [module, disk] = await prepare(name);
@@ -75,48 +114,51 @@ export async function boot(name: Program, setup: Setup, on: Listener, once = fal
   let stopped = false;
   const SHARED_CAP = 4096;
   const shared = !once && canShare() ? new SharedArrayBuffer(4 + SHARED_CAP) : undefined;
+  const sharedLen = shared && new Int32Array(shared, 0, 1);
   const encoder = new TextEncoder();
   const queue: Uint8Array[] = [];
   let ready = false;
   // Without shared memory, each new line starts the machine over with everything typed so far, and
   // what has been shown already is left out.
   let history = typed;
-  let shown = { text: 0, trace: 0 };
+  let shown: ReplayCursor = { text: 0, trace: 0 };
 
   const send = () => {
+    if (!shared || !sharedLen) return;
+    if (Atomics.load(sharedLen, 0) !== 0) return;
     while (queue.length && queue[0]!.length === 0) queue.shift();
     const bytes = queue.shift();
-    if (!bytes || !shared) return;
+    if (!bytes) return;
     ready = false;
     new Uint8Array(shared, 4).set(bytes);
-    const length = new Int32Array(shared, 0, 1);
-    Atomics.store(length, 0, bytes.length);
-    Atomics.notify(length, 0);
+    Atomics.store(sharedLen, 0, bytes.length);
+    Atomics.notify(sharedLen, 0);
   };
   const go = () => {
     worker?.terminate();
     const w = (worker = new Worker(about().worker, { type: "module" }));
-    let seen = { text: 0, trace: 0 };
+    let seen: ReplayCursor = { text: 0, trace: 0 };
     const total = { ...shown };
     w.onmessage = ({ data }: MessageEvent<News>) => {
       if (stopped) return;
       // A worker outlives its program, with the whole machine in its memory, until it is told to go.
       if (data.is === "ended" || data.is === "failed") w.terminate();
       if (data.is === "report") {
-        const text = data.text.slice(Math.max(0, total.text - seen.text));
-        const trace = data.trace.slice(Math.max(0, total.trace - seen.trace)).filter((t) => t.on !== "off");
-        seen = { text: seen.text + data.text.length, trace: seen.trace + data.trace.length };
-        note(trace);
-        if (text || trace.length) on.report({ text, trace });
+        const next = sliceReport(data, seen, total);
+        seen = next.seen;
+        note(next.report.trace);
+        if (next.report.text || next.report.trace.length) on.report(next.report);
       } else if (data.is === "waiting") {
+        if (sharedLen && Atomics.load(sharedLen, 0) !== 0) return;
         ready = true;
         if (queue.length) send();
         else on.waiting?.();
       } else if (data.is === "failed") on.failed?.(data.why);
-      else if (!shared && !once) {
-        shown = seen;
-        on.waiting?.();
-      } else on.ended?.(data.ms);
+      else {
+        const routed = routeEnded(data, !shared && !once, seen, on);
+        if (routed.shown) shown = routed.shown;
+        if (routed.ended) stopped = true;
+      }
     };
     w.onerror = (e) => {
       w.terminate();

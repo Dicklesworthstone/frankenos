@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { attacks, HELPERS, HOME, KEY, LABELS, leaked, setup, SINK, ways } from "./attacks";
 import { machine, preamble, type Disk, type Setup, type Trace } from "./client/guest";
-import { entries, entry, type Program } from "./client/machine";
+import { createInputReader } from "./client/guest-worker";
+import { entries, entry, routeEnded, sliceReport, type Program, type ReplayCursor } from "./client/machine";
 import { ask } from "./client/engine";
 import { supply } from "./client/wasi";
 import { queries, songs, tour } from "./programs";
@@ -51,6 +52,48 @@ test("Lua runs each of the page's examples", async () => {
   expect(stop.filter((s) => !s.includes("loaded_status"))).toEqual([]);
   if (process.env.SHOW) console.log(text);
   for (const s of songs) expect(text).toContain(s.says!);
+
+  // P3-2 regression: non-shared replay must preserve every visible trace event across turns
+  // (without dropping 1 event per turn on `{ on: "off" }`) and invoke `on.ended` on `os.exit(0)`.
+  const [about, image] = disk("lua");
+  const encoder = new TextEncoder();
+  let shown: ReplayCursor = { text: 0, trace: 0 };
+  const combinedTrace: Trace[] = [];
+  let waitingCount = 0;
+  let endedCount = 0;
+
+  const replayTurn = async (history: string) => {
+    let seen: ReplayCursor = { text: 0, trace: 0 };
+    const total = { ...shown };
+    const reader = createInputReader(encoder.encode(history), undefined, () => {});
+    const ms = await machine(kernel, about, image, { args: ["-i"] }, reader.read, (r) => {
+      const next = sliceReport(r, seen, total);
+      seen = next.seen;
+      combinedTrace.push(...next.report.trace);
+    });
+    const routed = routeEnded(
+      { ms, eof: reader.hitEof() },
+      true,
+      seen,
+      {
+        report() {},
+        waiting: () => waitingCount++,
+        ended: () => endedCount++,
+      },
+    );
+    if (routed.shown) shown = routed.shown;
+    return { eof: reader.hitEof(), ended: routed.ended };
+  };
+
+  expect(await replayTurn("x = 40\n")).toEqual({ eof: true, ended: false });
+  expect([waitingCount, endedCount]).toEqual([1, 0]);
+  expect(await replayTurn("x = 40\nprint(x + 2)\n")).toEqual({ eof: true, ended: false });
+  expect([waitingCount, endedCount]).toEqual([2, 0]);
+  expect(await replayTurn("x = 40\nprint(x + 2)\nos.exit(0)\n")).toEqual({ eof: false, ended: true });
+  expect([waitingCount, endedCount]).toEqual([2, 1]);
+
+  const single = await run("lua", { args: ["-i"] }, "x = 40\nprint(x + 2)\nos.exit(0)\n");
+  expect(combinedTrace).toEqual(single.trace.filter((t) => t.on !== "off"));
 });
 
 test("the console's tour works, across a reboot onto the same disk", async () => {
@@ -189,4 +232,36 @@ test("a leaked key is recognized however it is written", () => {
   expect(say(...KEY)).toBe(true);
   expect(say(...[...Buffer.from(KEY)].map(String))).toBe(true);
   for (const text of ["", "hello", KEY.slice(1), "110 112 109"]) expect([text, say(text)]).toEqual([text, false]);
+
+  // P3-1 regression: spurious Atomics.wait wakeups must emit `{ is: "waiting" }` only ONCE per wait
+  // and deliver multi-chunk shared input cleanly without truncation or EOF.
+  const sab = new SharedArrayBuffer(4 + 16);
+  const lenView = new Int32Array(sab, 0, 1);
+  const dataView = new Uint8Array(sab, 4);
+  const encoder = new TextEncoder();
+  let waitsPosted = 0;
+  let waitCalls = 0;
+  const reader = createInputReader(new Uint8Array(0), sab, () => waitsPosted++, () => {
+    waitCalls++;
+    if (waitCalls >= 3) {
+      const payload = encoder.encode("hello world");
+      dataView.set(payload);
+      Atomics.store(lenView, 0, payload.length);
+    }
+    return "ok";
+  });
+  const part1 = new Uint8Array(5);
+  const n1 = reader.read(part1);
+  expect(n1).toBe(5);
+  expect(new TextDecoder().decode(part1)).toBe("hello");
+  expect(waitsPosted).toBe(1);
+  expect(waitCalls).toBe(3);
+  expect(Atomics.load(lenView, 0)).toBe(11);
+  const part2 = new Uint8Array(16);
+  const n2 = reader.read(part2);
+  expect(n2).toBe(6);
+  expect(new TextDecoder().decode(part2.subarray(0, n2))).toBe(" world");
+  expect(waitsPosted).toBe(1);
+  expect(Atomics.load(lenView, 0)).toBe(0);
+  expect(reader.hitEof()).toBe(false);
 });
