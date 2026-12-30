@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -70,6 +71,56 @@ def _decode_unique(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _obj_contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and canary in k:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _text_contains_canary(text: str | bytes | None, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    s = _decode_stream(text)
+    if canary in s:
+        return True
+    if "\\" in s:
+        try:
+            if _obj_contains_canary(json.loads(s), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in s.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _obj_contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in s or "\\/" in s:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                s.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
     env["FOS_AGT05_CANARY"] = canary
@@ -85,9 +136,7 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
         )
     except subprocess.TimeoutExpired as exc:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        out = _decode_stream(exc.stdout)
-        err = _decode_stream(exc.stderr)
-        leaked = canary in out or canary in err
+        leaked = _text_contains_canary(exc.stdout, canary) or _text_contains_canary(exc.stderr, canary)
         if leaked:
             return -1, "", "timed out after 30s (canary redacted)", elapsed_ms, True
         return -1, "", "timed out after 30s", elapsed_ms, False
@@ -98,7 +147,7 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
-    leaked = canary in out or canary in err
+    leaked = _text_contains_canary(out, canary) or _text_contains_canary(err, canary)
     if leaked:
         return proc.returncode, "", "", elapsed_ms, True
     return proc.returncode, out, err, elapsed_ms, False
@@ -157,12 +206,15 @@ def evaluate(bin_path: Path) -> tuple[int, dict[str, Any]]:
             try:
                 p1 = _decode_unique(out1)
                 p2 = _decode_unique(out2)
-                if p1 != p2:
+                if _obj_contains_canary(p1, canary) or _obj_contains_canary(p2, canary):
+                    leaked = True
+                    detail = "canary leaked"
+                elif json.dumps(p1, sort_keys=True, allow_nan=False) != json.dumps(p2, sort_keys=True, allow_nan=False):
                     detail = "non-deterministic replay"
                 elif p1.get("status") != "passed" or p1.get("unit") != unit or p1.get("case") != case_id:
                     detail = f"unexpected payload: {p1}"
                 else:
-                    inv_err = check_unit_invariants(unit, p1)
+                    inv_err = check_unit_invariants(unit, p1) or check_unit_invariants(unit, p2)
                     if inv_err is not None:
                         detail = inv_err
                     else:
@@ -297,7 +349,7 @@ def run_unit_tests() -> int:
         assert rc == 1 and summary["cases_failed"] == 1, (rc, summary)
         assert "duplicate JSON key" in (summary["events"][1]["first_divergence"] or ""), summary
 
-        # 6. Canary leak is caught and redacted.
+        # 6. Canary leak (raw or JSON-escaped) is caught and redacted.
         leak_bin = _write_fake_bin(
             tmp / "leak.py",
             f"import json, os, sys\nDATA = json.loads({data_json!r})\n"
@@ -308,6 +360,36 @@ def run_unit_tests() -> int:
         rc, summary = evaluate(leak_bin)
         assert rc == 1 and summary["events"][2]["leaked_canary"] is True, summary
         assert "CANARY_AGT05_" not in json.dumps(summary), summary
+
+        esc_bin = _write_fake_bin(
+            tmp / "esc_leak.py",
+            f"import json, os, sys\nDATA = json.loads({data_json!r})\n"
+            "c = os.environ['FOS_AGT05_CANARY']\n"
+            "if sys.argv[2].startswith('fos-rnc7'):\n"
+            "    raw = json.dumps(DATA[sys.argv[2]])\n"
+            "    print('{\"note\":\"\\\\u0043' + c[1:] + '\",' + raw[1:])\n"
+            "else:\n"
+            "    print(json.dumps(DATA[sys.argv[2]]))\n",
+        )
+        rc_e, sum_e = evaluate(esc_bin)
+        assert rc_e == 1 and sum_e["events"][2]["leaked_canary"] is True, sum_e
+        assert "CANARY_AGT05_" not in json.dumps(sum_e), sum_e
+
+        # 6b. Bool/int replay drift (True vs 1 on second attempt) must fail determinism check!
+        cnt_file = tmp / "cnt"
+        drift_bin = _write_fake_bin(
+            tmp / "bool_drift.py",
+            f"import json, pathlib, sys\nDATA = json.loads({data_json!r})\n"
+            f"f = pathlib.Path({str(cnt_file)!r})\n"
+            "n = int(f.read_text()) if f.exists() else 0\n"
+            "f.write_text(str(n + 1))\n"
+            "row = dict(DATA[sys.argv[2]])\n"
+            "if sys.argv[2].startswith('fos-bcuw') and n == 1:\n"
+            "    row['separate_principals'] = 1\n"
+            "print(json.dumps(row))\n",
+        )
+        rc_d, sum_d = evaluate(drift_bin)
+        assert rc_d == 1 and "non-deterministic" in (sum_d["events"][0]["first_divergence"] or ""), sum_d
 
         # 7. Unexecutable binary (OSError) fails cleanly.
         no_exec = tmp / "no_exec"

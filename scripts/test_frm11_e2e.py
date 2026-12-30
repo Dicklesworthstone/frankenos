@@ -127,6 +127,37 @@ def make_scratch_dir() -> Path:
     return path
 
 
+def _text_contains_canary(text: str | bytes | None, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    s = _decode_stream(text)
+    if canary in s:
+        return True
+    if "\\" in s:
+        try:
+            if _contains_canary(json.loads(s), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in s.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in s or "\\/" in s:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                s.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def run_cli(
     bin_path: Path, args: list[str], canary: str
 ) -> tuple[int | None, str, str, dict[str, Any] | None, bool]:
@@ -142,13 +173,11 @@ def run_cli(
             timeout=30,
         )
     except subprocess.TimeoutExpired as exc:
-        out_s = _decode_stream(exc.stdout)
-        err_s = _decode_stream(exc.stderr)
-        leaked = (canary in out_s) or (canary in err_s)
+        leaked = _text_contains_canary(exc.stdout, canary) or _text_contains_canary(exc.stderr, canary)
         return None, "", "subject timed out", None, leaked
     except OSError as exc:
         return None, "", f"exec_error:{type(exc).__name__}", None, False
-    leaked = (canary in proc.stdout) or (canary in proc.stderr)
+    leaked = _text_contains_canary(proc.stdout, canary) or _text_contains_canary(proc.stderr, canary)
     parsed: dict[str, Any] | None = None
     try:
         raw = _strict_json_loads(proc.stdout)
@@ -197,9 +226,7 @@ def run_miri_cmd(
             timeout=MIRI_TIMEOUT_S,
         )
     except subprocess.TimeoutExpired as exc:
-        out_s = _decode_stream(exc.stdout)
-        err_s = _decode_stream(exc.stderr)
-        if canary and (canary in out_s or canary in err_s):
+        if canary and (_text_contains_canary(exc.stdout, canary) or _text_contains_canary(exc.stderr, canary)):
             return None, canary, "timeout with canary leak"
         return None, "", f"did not finish within {MIRI_TIMEOUT_S}s"
     except OSError as exc:
@@ -499,6 +526,17 @@ def run_suite(
     skip_live_miri: bool,
     lane: str = "full",
 ) -> int:
+    if events_path is not None and events_path.is_symlink():
+        print(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "reason": "refusing symlink events path",
+                },
+                indent=2,
+            )
+        )
+        return 1
     if not bin_path.is_file() or not os.access(bin_path, os.X_OK):
         print(
             json.dumps(
@@ -1033,6 +1071,14 @@ class Frm11UnitTests(unittest.TestCase):
             leaker.chmod(0o755)
             _, _, _, _, leaked = run_cli(leaker, ["miri-surface"], "CANARY_FRM11_ESC")
             self.assertTrue(leaked)
+
+            # JSON-escaped canary in stderr/malformed output and symlink --events path fail closed.
+            self.assertTrue(_text_contains_canary("stderr: \\u0043ANARY_FRM11_ESC", "CANARY_FRM11_ESC"))
+            real_ev = base / "real.jsonl"
+            real_ev.write_text("", encoding="utf-8")
+            sym_ev = base / "sym.jsonl"
+            sym_ev.symlink_to(real_ev)
+            self.assertEqual(run_suite(leaker, sym_ev, skip_live_miri=True, lane="cli-controls"), 1)
 
 
 if __name__ == "__main__":

@@ -164,6 +164,37 @@ def _decode_stream(data: bytes | str | None) -> str:
 _LIBTEST_OK_RE = re.compile(r"^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;")
 
 
+def _text_contains_canary(text: str | bytes | None, canary: str | None) -> bool:
+    if not canary or not text:
+        return False
+    s = _decode_stream(text)
+    if canary in s:
+        return True
+    if "\\" in s:
+        try:
+            if _contains_canary(json.loads(s), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in s.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in s or "\\/" in s:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                s.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def run_rust_unit_test(
     bin_path: Path,
     test_name: str,
@@ -187,14 +218,14 @@ def run_rust_unit_test(
         )
     except subprocess.TimeoutExpired as exc:
         elapsed = int((time.monotonic() - t0) * 1000)
-        if canary and (canary in _decode_stream(exc.stdout) or canary in _decode_stream(exc.stderr)):
+        if _text_contains_canary(exc.stdout, canary) or _text_contains_canary(exc.stderr, canary):
             return False, "canary_leaked", elapsed
         return False, "exec_error:TimeoutExpired", elapsed
     except (OSError, subprocess.SubprocessError) as exc:
         elapsed = int((time.monotonic() - t0) * 1000)
         return False, f"exec_error:{type(exc).__name__}", elapsed
     elapsed = int((time.monotonic() - t0) * 1000)
-    if canary and (canary in proc.stdout or canary in proc.stderr):
+    if _text_contains_canary(proc.stdout, canary) or _text_contains_canary(proc.stderr, canary):
         return False, "canary_leaked", elapsed
     stdout_lines = [line.strip() for line in proc.stdout.splitlines()]
     has_test_ok = f"test {test_name} ... ok" in stdout_lines
@@ -264,6 +295,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.timeout < 1:
         parser.error("timeout must be positive")
+    if args.events is not None and args.events.is_symlink():
+        print(json.dumps({"schema": "fos.frm15.e2e.summary.v1", "status": "fail", "reason": "refusing symlink events path", "exit_code": 1}, sort_keys=True))
+        return 1
 
     run_id = f"frm15-{uuid.uuid4().hex[:8]}"
     tree = current_git_tree()
@@ -353,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
             check=False,
         )
         neg_rc = proc.returncode
-        neg_leaked = (canary in proc.stdout) or (canary in proc.stderr)
+        neg_leaked = _text_contains_canary(proc.stdout, canary) or _text_contains_canary(proc.stderr, canary)
         try:
             parsed = _strict_json_loads(proc.stdout)
             if isinstance(parsed, dict):
@@ -363,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, RecursionError):
             payload = {}
     except subprocess.TimeoutExpired as exc:
-        neg_leaked = (canary in _decode_stream(exc.stdout)) or (canary in _decode_stream(exc.stderr))
+        neg_leaked = _text_contains_canary(exc.stdout, canary) or _text_contains_canary(exc.stderr, canary)
         neg_reason = "canary_leaked" if neg_leaked else "timeout"
     except OSError as exc:
         neg_reason = f"exec_error:{type(exc).__name__}"
@@ -594,6 +628,10 @@ class Frm15UnitTests(unittest.TestCase):
             cleanup_work_dir(w_ext, ext_ev, 0)
             self.assertFalse(w_ext.exists())
             self.assertTrue(ext_ev.is_file())
+            self.assertTrue(_text_contains_canary('{"leak":"\\u0053ECRET"}', "SECRET"))
+            sym_ev = base / "sym.jsonl"
+            sym_ev.symlink_to(ext_ev)
+            self.assertEqual(main(["--events", str(sym_ev), "--test-bin", str(base / "missing")]), 1)
 
 
 if __name__ == "__main__":

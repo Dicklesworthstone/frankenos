@@ -77,6 +77,56 @@ def _decode_stream(data: bytes | str | None) -> str:
     return data
 
 
+def _obj_contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and canary in k:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _text_contains_canary(text: str | bytes | None, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    s = _decode_stream(text)
+    if canary in s:
+        return True
+    if "\\" in s:
+        try:
+            if _obj_contains_canary(json.loads(s), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in s.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _obj_contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in s or "\\/" in s:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                s.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, int, bool]:
     env = os.environ.copy()
     env["FOS_AGT06_CANARY"] = canary
@@ -92,9 +142,7 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
         )
     except subprocess.TimeoutExpired as exc:
         elapsed_ms = int((time.monotonic() - t0) * 1000)
-        out = _decode_stream(exc.stdout)
-        err = _decode_stream(exc.stderr)
-        leaked = canary in out or canary in err
+        leaked = _text_contains_canary(exc.stdout, canary) or _text_contains_canary(exc.stderr, canary)
         if leaked:
             return -1, "", "timed out after 30s (canary redacted)", elapsed_ms, True
         return -1, "", "timed out after 30s", elapsed_ms, False
@@ -105,7 +153,7 @@ def invoke(bin_path: Path, case_id: str, canary: str) -> tuple[int, str, str, in
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     out = proc.stdout.decode("utf-8", errors="replace")
     err = proc.stderr.decode("utf-8", errors="replace")
-    leaked = canary in out or canary in err
+    leaked = _text_contains_canary(out, canary) or _text_contains_canary(err, canary)
     if leaked:
         return proc.returncode, "", "", elapsed_ms, True
     return proc.returncode, out, err, elapsed_ms, False
@@ -433,6 +481,10 @@ class ProducerTests(unittest.TestCase):
                     reason = check_replay(unit, case, first, replay)
                     self.assertTrue(reason)
                     self.assertNotIn("private-fixture-data", reason)
+        # Escaped canary detection catches \uXXXX leaks in stdout/stderr and timeouts.
+        tok = "CANARY_AGT06_SECRET"
+        self.assertTrue(_text_contains_canary('{"msg":"\\u0043ANARY_AGT06_SECRET"}', tok))
+        self.assertFalse(_text_contains_canary('{"msg":"clean"}', tok))
 
     def test_transcript_api_requires_every_named_case_inside_one_harness(self) -> None:
         start = "running 3 tests"

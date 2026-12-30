@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -53,6 +54,56 @@ def _decode_unique(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _obj_contains_canary(obj: object, canary: str) -> bool:
+    if not canary:
+        return False
+    stack: list[object] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if canary in cur:
+                return True
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and canary in k:
+                    return True
+                stack.append(v)
+        elif isinstance(cur, (list, tuple)):
+            stack.extend(cur)
+    return False
+
+
+def _text_contains_canary(text: str | bytes | None, canary: str) -> bool:
+    if not canary or not text:
+        return False
+    s = _decode_stream(text)
+    if canary in s:
+        return True
+    if "\\" in s:
+        try:
+            if _obj_contains_canary(json.loads(s), canary):
+                return True
+        except (ValueError, RecursionError):
+            pass
+        for line in s.splitlines():
+            if "\\" not in line:
+                continue
+            try:
+                if _obj_contains_canary(json.loads(line), canary):
+                    return True
+            except (ValueError, RecursionError):
+                pass
+        if "\\u" in s or "\\/" in s:
+            unescaped = re.sub(
+                r"\\u([0-9a-fA-F]{4})",
+                lambda m: chr(int(m.group(1), 16)),
+                s.replace("\\/", "/"),
+            )
+            if canary in unescaped:
+                return True
+    return False
+
+
 def evaluate(bin_path: Path) -> tuple[int, dict[str, Any]]:
     if not bin_path.is_file():
         return 2, {"status": "did-not-run", "code": "MISSING_FFSD_BIN", "bin": str(bin_path)}
@@ -81,7 +132,7 @@ def evaluate(bin_path: Path) -> tuple[int, dict[str, Any]]:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             out_txt = proc.stdout.decode("utf-8", errors="replace")
             err_txt = proc.stderr.decode("utf-8", errors="replace")
-            leaked = canary in out_txt or canary in err_txt
+            leaked = _text_contains_canary(out_txt, canary) or _text_contains_canary(err_txt, canary)
             if leaked:
                 detail = "canary leaked"
             elif proc.returncode != 0:
@@ -91,33 +142,35 @@ def evaluate(bin_path: Path) -> tuple[int, dict[str, Any]]:
             else:
                 try:
                     parsed = _decode_unique(out_txt)
-                    digest = parsed.get("fixture_digest")
-                    head_digest = parsed.get("target_head_digest")
-                    if not (
-                        parsed.get("target") == "ffsd/agt07"
-                        and parsed.get("embedding") == "Simulated"
-                        and parsed.get("all_passed") is True
-                        and parsed.get("fos_nyqv") is True
-                        and parsed.get("fos_pth3") is True
-                        and parsed.get("fos_q3mj") is True
-                        and parsed.get("fos_fytb") is True
-                        and isinstance(digest, str)
-                        and bool(digest)
-                        and isinstance(head_digest, str)
-                        and bool(head_digest)
-                    ):
-                        detail = "one or more AGT.07 controls failed"
+                    if _obj_contains_canary(parsed, canary):
+                        leaked = True
+                        detail = "canary leaked"
                     else:
-                        payload = parsed
-                        digests.append((digest, head_digest))
-                        ok = True
+                        digest = parsed.get("fixture_digest")
+                        head_digest = parsed.get("target_head_digest")
+                        if not (
+                            parsed.get("target") == "ffsd/agt07"
+                            and parsed.get("embedding") == "Simulated"
+                            and parsed.get("all_passed") is True
+                            and parsed.get("fos_nyqv") is True
+                            and parsed.get("fos_pth3") is True
+                            and parsed.get("fos_q3mj") is True
+                            and parsed.get("fos_fytb") is True
+                            and isinstance(digest, str)
+                            and bool(digest)
+                            and isinstance(head_digest, str)
+                            and bool(head_digest)
+                        ):
+                            detail = "one or more AGT.07 controls failed"
+                        else:
+                            payload = parsed
+                            digests.append((digest, head_digest))
+                            ok = True
                 except ValueError as exc:
                     detail = f"invalid JSON: {exc}"
         except subprocess.TimeoutExpired as exc:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            out_txt = _decode_stream(exc.stdout)
-            err_txt = _decode_stream(exc.stderr)
-            leaked = canary in out_txt or canary in err_txt
+            leaked = _text_contains_canary(exc.stdout, canary) or _text_contains_canary(exc.stderr, canary)
             detail = "canary leaked" if leaked else "timed out after 30s"
         except OSError as exc:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -218,7 +271,7 @@ def run_unit_tests() -> int:
         rc, summary = evaluate(dup_bin)
         assert rc == 1 and "duplicate JSON key" in summary["events"][0]["detail"], summary
 
-        # 5. Canary leaked in fixture_digest is caught and redacted from event fields.
+        # 5. Canary leaked (raw or JSON-escaped) in fixture_digest is caught and redacted from event fields.
         leak_bin = _write_fake_bin(
             tmp / "leak.py",
             f"import json, os\nP = dict({valid_payload!r})\nP['fixture_digest'] = os.environ['FOS_AGT07_CANARY']\nprint(json.dumps(P))\n",
@@ -226,6 +279,18 @@ def run_unit_tests() -> int:
         rc, summary = evaluate(leak_bin)
         assert rc == 1 and summary["events"][0]["leaked_canary"] is True, summary
         assert "AGT07_CANARY_" not in json.dumps(summary), summary
+
+        esc_leak_bin = _write_fake_bin(
+            tmp / "esc_leak.py",
+            f"import json, os\nP = dict({valid_payload!r})\n"
+            "c = os.environ['FOS_AGT07_CANARY']\n"
+            "raw = json.dumps(P).replace('fix_def456', '\\\\u0041' + c[1:])\n"
+            "print(raw)\n",
+        )
+        rc_esc, sum_esc = evaluate(esc_leak_bin)
+        assert rc_esc == 1 and sum_esc["events"][0]["leaked_canary"] is True, sum_esc
+        assert sum_esc["events"][0]["fixture_digest"] is None, sum_esc
+        assert "AGT07_CANARY_" not in json.dumps(sum_esc), sum_esc
 
         # 6. Non-executable binary (OSError) fails cleanly.
         no_exec = tmp / "no_exec"
