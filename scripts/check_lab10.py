@@ -106,9 +106,64 @@ def upstream_rules(action: str) -> tuple[str, ...]:
 
 
 def _strip_tla_comments(text: str) -> str:
-    """Strip TLA+ block (* ... *) and line \\* ... comments before structural parsing."""
-    no_block = re.sub(r"\(\*.*?\*\)", " ", text, flags=re.DOTALL)
-    return re.sub(r"\\\*[^\n]*", "", no_block)
+    """Strip TLA+ nested block (* ... *) and line \\* ... comments while preserving strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "(" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == ")":
+                block_depth -= 1
+                if block_depth == 0:
+                    out.append(" ")
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if ch == "\\" and nxt == "*":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "(" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == '"':
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _has_symlink_component(root: Path, rel: Path) -> bool:
+    """Return True if any path component from `root` down through `rel` is a symlink."""
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
 
 
 def protocol_actions(model: Path) -> set[str]:
@@ -981,6 +1036,12 @@ def check_manifest(
     receipts: list[dict[str, object]],
     root: Path = ROOT,
 ) -> dict[str, object]:
+    if manifest_path.is_symlink():
+        return dict(unit="fos-wa8", evidence_class="Static", status="failed",
+                    error_code="SymlinkManifest", due_models_checked=[], manifest_sha256=None,
+                    mismatch_count=1,
+                    first_mismatch=dict(code="SymlinkManifest", model_id="*", expected="regular file", observed="symlink"),
+                    mismatches=[dict(code="SymlinkManifest", model_id="*", expected="regular file", observed="symlink")])
     try:
         data = manifest_path.read_bytes()
     except OSError:
@@ -991,6 +1052,7 @@ def check_manifest(
     except ValueError:
         raw = {}
     models = raw.get("models")
+    models_is_valid_list = isinstance(models, list) and all(isinstance(row, dict) for row in models)
     due_g0 = (
         [row for row in models if isinstance(row, dict) and row.get("due_gate") == "G0"]
         if isinstance(models, list)
@@ -1003,6 +1065,8 @@ def check_manifest(
 
     if type(raw.get("schema")) is not int or raw["schema"] != 1:
         mismatches.append(dict(code="InvalidSchema", model_id="*", expected=1, observed="invalid"))
+    if not models_is_valid_list:
+        mismatches.append(dict(code="ManifestInventory", model_id="*", expected="list of model tables", observed="malformed"))
     ids = [row.get("id") for row in due_g0 if isinstance(row, dict) and isinstance(row.get("id"), str)]
     if len(due_g0) != len(due_ids) or sorted(ids) != sorted(due_ids):
         mismatches.append(dict(code="ManifestInventory" if due_g0 else "EmptyManifest", model_id="*",
@@ -1112,14 +1176,20 @@ def check_manifest(
             continue
         input_rel = raw_input_rel
         resolved_root = root.resolve()
-        input_file = (resolved_root / input_rel).resolve()
-        if not input_file.is_relative_to(resolved_root) or not input_file.is_file():
+        rel_path = Path(input_rel)
+        input_file = (resolved_root / rel_path).resolve()
+        if (
+            ".." in rel_path.parts
+            or _has_symlink_component(resolved_root, rel_path)
+            or not input_file.is_relative_to(resolved_root)
+            or not input_file.is_file()
+        ):
             mismatches.append(
                 {
                     "code": "MissingInputFile",
                     "model_id": mid,
                     "expected": input_rel,
-                    "observed": "not found or outside root",
+                    "observed": "not found, symlinked, or outside root",
                 }
             )
             continue
@@ -1249,6 +1319,19 @@ def _parse_cfg_tokens(cfg_text: str) -> dict[str, set[str]]:
 
 def check_full_manifest(manifest_path: Path = PROOF_MANIFEST_PATH, root: Path = ROOT) -> dict[str, object]:
     """Verify all 22/22 proof_manifest.toml entries (G0-G5) and their on-disk model/cfg files."""
+    if manifest_path.is_symlink():
+        return {
+            "unit": "fos-lab10-manifest-22",
+            "evidence_class": "Static",
+            "status": "failed",
+            "error_code": "SymlinkManifest",
+            "models_checked": [],
+            "model_count": 0,
+            "manifest_sha256": None,
+            "mismatch_count": 1,
+            "first_mismatch": {"code": "SymlinkManifest", "model_id": "*", "expected": "regular file", "observed": "symlink"},
+            "mismatches": [{"code": "SymlinkManifest", "model_id": "*", "expected": "regular file", "observed": "symlink"}],
+        }
     try:
         data = manifest_path.read_bytes()
     except OSError:
@@ -1270,6 +1353,15 @@ def check_full_manifest(manifest_path: Path = PROOF_MANIFEST_PATH, root: Path = 
         mismatches.append({"code": "InvalidSchema", "model_id": "*", "expected": 1, "observed": "invalid"})
 
     models = raw.get("models")
+    if not isinstance(models, list) or not all(isinstance(r, dict) for r in models):
+        mismatches.append(
+            {
+                "code": "ManifestInventory",
+                "model_id": "*",
+                "expected": "list of model tables",
+                "observed": "malformed",
+            }
+        )
     rows = [r for r in models if isinstance(r, dict)] if isinstance(models, list) else []
     ids = [str(r.get("id", "")) for r in rows]
     expected_ids = sorted(FULL_MANIFEST_SUBJECTS)
@@ -1313,16 +1405,28 @@ def check_full_manifest(manifest_path: Path = PROOF_MANIFEST_PATH, root: Path = 
                 }
             )
 
-        src_file = (resolved_root / rel_src).resolve()
-        if not src_file.is_relative_to(resolved_root) or not src_file.is_file() or src_file.stat().st_size == 0:
-            mismatches.append({"code": "MissingModelFile", "model_id": mid, "expected": rel_src, "observed": "missing"})
+        src_rel = Path(rel_src)
+        src_file = (resolved_root / src_rel).resolve()
+        if (
+            _has_symlink_component(resolved_root, src_rel)
+            or not src_file.is_relative_to(resolved_root)
+            or not src_file.is_file()
+            or src_file.stat().st_size == 0
+        ):
+            mismatches.append({"code": "MissingModelFile", "model_id": mid, "expected": rel_src, "observed": "missing_or_symlink"})
             continue
         src_sha = sha256_file(src_file)
         cfg_sha: str | None = None
         if rel_cfg is not None:
-            cfg_file = (resolved_root / rel_cfg).resolve()
-            if not cfg_file.is_relative_to(resolved_root) or not cfg_file.is_file() or cfg_file.stat().st_size == 0:
-                mismatches.append({"code": "MissingCfgFile", "model_id": mid, "expected": rel_cfg, "observed": "missing"})
+            cfg_rel = Path(rel_cfg)
+            cfg_file = (resolved_root / cfg_rel).resolve()
+            if (
+                _has_symlink_component(resolved_root, cfg_rel)
+                or not cfg_file.is_relative_to(resolved_root)
+                or not cfg_file.is_file()
+                or cfg_file.stat().st_size == 0
+            ):
+                mismatches.append({"code": "MissingCfgFile", "model_id": mid, "expected": rel_cfg, "observed": "missing_or_symlink"})
                 continue
             cfg_sha = sha256_file(cfg_file)
             tokens = _parse_cfg_tokens(cfg_file.read_text(encoding="utf-8"))

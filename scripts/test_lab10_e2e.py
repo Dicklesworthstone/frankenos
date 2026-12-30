@@ -1299,12 +1299,17 @@ class Lab10UnitTests(unittest.TestCase):
             "---- MODULE Commented ----\n"
             "Protocol ==\n"
             "  \\/ RealAction(1)\n"
-            "  \\* \\/ LineCommentedAction(2)\n"
-            "  (* \\/ BlockCommentedAction(3) *)\n\n"
+            "  \\* \\/ LineCommentedAction(2) (* open in line comment must not eat next line\n"
+            "  \\/ RealAfterLine(2)\n"
+            "  (* \\/ OuterComment (* inner *) StillCommented(3) *)\n"
+            "  \\/ StrAction(\"(*\") /\\ AfterStrAction(4) (* close *) \n\n"
             "Idle == TRUE\n====\n",
             encoding="utf-8",
         )
-        self.assertEqual(lab10.protocol_actions(tla), {"RealAction"})
+        self.assertEqual(
+            lab10.protocol_actions(tla),
+            {"RealAction", "RealAfterLine", "StrAction", "AfterStrAction"},
+        )
 
         missing = scratch / "Missing.tla"
         missing.write_text("---- MODULE Missing ----\nNext == TRUE\n====\n", encoding="utf-8")
@@ -1380,6 +1385,20 @@ class Lab10UnitTests(unittest.TestCase):
         res_prop = lab10.check_full_manifest(lab10.PROOF_MANIFEST_PATH, fake_root)
         self.assertEqual(res_prop["status"], "failed")
         self.assertEqual(res_prop["first_mismatch"]["code"], "MissingTemporalProperty")
+
+        # 5. Symlinked manifest, model file, or cfg file must fail closed.
+        shutil.copyfile(ROOT / "models" / "M9_subscriptions.cfg", m9_cfg)
+        sym_manifest = scratch / "sym_manifest.toml"
+        sym_manifest.symlink_to(lab10.PROOF_MANIFEST_PATH)
+        self.assertEqual(lab10.check_full_manifest(sym_manifest, fake_root)["first_mismatch"]["code"], "SymlinkManifest")
+        base_rec = lab10.build_valid_g0_receipts(lab10.check_m1("none"), lab10.check_m2("none"))
+        self.assertEqual(lab10.check_manifest(sym_manifest, base_rec, fake_root)["first_mismatch"]["code"], "SymlinkManifest")
+
+        m1_sym = fake_root / "models" / "M1_regions.tla"
+        m1_sym.unlink()
+        m1_sym.symlink_to(ROOT / "models" / "M1_regions.tla")
+        self.assertEqual(lab10.check_full_manifest(lab10.PROOF_MANIFEST_PATH, fake_root)["first_mismatch"]["code"], "MissingModelFile")
+        self.assertEqual(lab10.check_manifest(lab10.PROOF_MANIFEST_PATH, base_rec, fake_root)["first_mismatch"]["code"], "MissingInputFile")
 
 
 def main(argv: list[str] | None = None) -> int:
