@@ -269,6 +269,7 @@ const R0_METHODS: &[&str] = &[
     "mail-inbox",
     "mail-events",
     "mail-search",
+    "mail-thread",
     "mail-contact-list",
     "oci-list",
     "op-status",

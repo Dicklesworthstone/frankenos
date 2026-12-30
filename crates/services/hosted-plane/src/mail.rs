@@ -50,7 +50,7 @@ const MAX_BODY_BYTES: usize = 512 * 1024;
 
 #[cfg(test)]
 thread_local! {
-    /// Deterministic count of mailbox entries inspected by `inbox` / `events` / `search`.
+    /// Deterministic count of mailbox entries inspected by `inbox` / `events` / `search` / `thread`.
     pub(crate) static MAIL_SCAN_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Deterministic count of raw body bytes read from disk by `mail.search`.
     pub(crate) static MAIL_SEARCH_BODY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -182,6 +182,17 @@ pub(crate) struct MailStore {
     mailboxes: BTreeMap<String, RecipientMailbox>,
     /// Keyed by `(principal, method, idempotency_key)` for cross-`op_id` retries.
     keyed_ops: KeyedOps,
+    /// The letters that hang together through `reply_to`, in the order of the log, under the ID of
+    /// the first one. A caller may see only some of them, and perhaps not the first.
+    threads: BTreeMap<String, Vec<LetterPlace>>,
+    thread_of: BTreeMap<String, String>,
+}
+
+/// Where a letter lies: in whose mailbox, and at which of its positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LetterPlace {
+    recipient: String,
+    event_seq: u64,
 }
 
 impl MailStore {
@@ -237,9 +248,20 @@ impl MailStore {
                         recipient: recipient.to_owned(),
                         subject: subject.to_owned(),
                         body_digest: body_digest.to_owned(),
-                        reply_to,
+                        reply_to: reply_to.clone(),
                     },
                 );
+                let thread = reply_to
+                    .and_then(|parent| self.thread_of.get(&parent).cloned())
+                    .unwrap_or_else(|| message_id.to_owned());
+                self.threads
+                    .entry(thread.clone())
+                    .or_default()
+                    .push(LetterPlace {
+                        recipient: recipient.to_owned(),
+                        event_seq,
+                    });
+                self.thread_of.insert(message_id.to_owned(), thread);
                 mb.state_hash = blake3_hex(
                     format!(
                         "fos-mb-deliver-v1\0{}\0{event_seq}\0{message_id}\0{body_digest}",
@@ -581,6 +603,132 @@ impl MailStore {
             ("truncated", JsonValue::Bool(truncated)),
             ("unreadable_count", JsonValue::from(unreadable)),
         ]))
+    }
+
+    /// The thread that `message_id` belongs to: the letters that `principal` received, and those
+    /// for which `sent` says that this caller sent them, in the order of the log. A letter that the
+    /// caller may not see is not counted. Reading moves no cursor. Each call goes through the whole
+    /// thread once, so `limit` bounds the reply and the bodies that are read.
+    pub(crate) fn thread(
+        &self,
+        jail: &ProfileJail,
+        principal: &str,
+        sent: &dyn Fn(&str) -> bool,
+        args: &JsonValue,
+    ) -> Result<JsonValue, WorkflowError> {
+        let message_id = required_message_id(args)?;
+        let limit = parse_limit(args)?;
+        let after_cursor = args
+            .get("after_cursor")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let include_bodies = args
+            .get("include_bodies")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(true);
+
+        let letters = self.visible_thread(principal, sent, message_id);
+        let first = letters.first().ok_or_else(message_not_found)?;
+        let latest_cursor = letters.len() as u64;
+
+        let mut messages = Vec::new();
+        let mut next_cursor = after_cursor;
+        let mut truncated = false;
+        let mut page_wire_bytes = 0usize;
+        let mut page_mcp_bytes = 0usize;
+        for (position, item) in (1_u64..).zip(&letters) {
+            if position <= after_cursor {
+                continue;
+            }
+            bump_scan_steps();
+            if messages.len() >= limit {
+                truncated = true;
+                break;
+            }
+            // What became of a letter in somebody else's mailbox is that agent's business.
+            let mailbox = self
+                .mailboxes
+                .get(principal)
+                .filter(|_| item.recipient == principal);
+            let state = |marked: fn(&RecipientMailbox) -> &BTreeSet<u64>| {
+                mailbox.map_or(JsonValue::Null, |mb| {
+                    JsonValue::Bool(marked(mb).contains(&item.event_seq))
+                })
+            };
+            let place = vec![
+                ("position", JsonValue::from(position)),
+                ("read", state(|mb| &mb.read)),
+                ("acked", state(|mb| &mb.acked)),
+            ];
+            let body = include_bodies.then(|| read_body_epistemic(jail, item));
+            let Some((row, row_wire, row_mcp)) = fit_mail_row(
+                item,
+                place,
+                body,
+                page_wire_bytes,
+                page_mcp_bytes,
+                !messages.is_empty(),
+            ) else {
+                truncated = true;
+                break;
+            };
+            messages.push(row);
+            page_wire_bytes = page_wire_bytes.saturating_add(row_wire);
+            page_mcp_bytes = page_mcp_bytes.saturating_add(row_mcp);
+            next_cursor = position;
+        }
+
+        let count = messages.len() as u64;
+        Ok(JsonValue::obj(vec![
+            ("first_message_id", JsonValue::str_val(&first.message_id)),
+            ("messages", JsonValue::Array(messages)),
+            ("count", JsonValue::from(count)),
+            ("latest_cursor", JsonValue::from(latest_cursor)),
+            ("next_cursor", JsonValue::from(next_cursor)),
+            ("truncated", JsonValue::Bool(truncated)),
+        ]))
+    }
+
+    /// The letters of one thread as this caller can put it together. Two letters belong together if
+    /// one answers the other, or if both answer the same one. A hidden letter between them would
+    /// link them too, but then the reply would tell what stands in it.
+    fn visible_thread(
+        &self,
+        principal: &str,
+        sent: &dyn Fn(&str) -> bool,
+        message_id: &str,
+    ) -> Vec<&MailItem> {
+        let places = self
+            .thread_of
+            .get(message_id)
+            .and_then(|thread| self.threads.get(thread));
+        // Under each letter the one at which the caller's knowledge of its thread begins.
+        let mut begins: BTreeMap<&str, &str> = BTreeMap::new();
+        let mut letters = Vec::new();
+        for place in places.into_iter().flatten() {
+            bump_scan_steps();
+            let Some(item) = self
+                .mailboxes
+                .get(&place.recipient)
+                .and_then(|mb| mb.events.get(&place.event_seq))
+                .filter(|item| item.recipient == principal || sent(&item.message_id))
+            else {
+                continue;
+            };
+            let begin = match item.reply_to.as_deref() {
+                Some(parent) => begins.get(parent).copied().unwrap_or(parent),
+                None => item.message_id.as_str(),
+            };
+            begins.insert(&item.message_id, begin);
+            letters.push((begin, item));
+        }
+        let Some(wanted) = begins.get(message_id).copied() else {
+            return Vec::new();
+        };
+        letters
+            .into_iter()
+            .filter_map(|(begin, item)| (begin == wanted).then_some(item))
+            .collect()
     }
 
     /// Poll recipient-scoped inbox delivery events strictly above
@@ -1045,10 +1193,34 @@ fn fit_mail_message_row(
     page_mcp_bytes: usize,
     has_prior_rows: bool,
 ) -> Option<(JsonValue, usize, usize)> {
-    let include_bodies = body_val.is_some();
-    let mut row_fields = vec![
-        ("message_id", JsonValue::str_val(&item.message_id)),
+    let place = vec![
         ("event_seq", JsonValue::from(item.event_seq)),
+        ("read", JsonValue::Bool(read)),
+        ("acked", JsonValue::Bool(acked)),
+    ];
+    fit_mail_row(
+        item,
+        place,
+        body_val,
+        page_wire_bytes,
+        page_mcp_bytes,
+        has_prior_rows,
+    )
+}
+
+/// One letter as a row of a page. `place` says where it stands and what its reader did with it.
+fn fit_mail_row(
+    item: &MailItem,
+    place: Vec<(&str, JsonValue)>,
+    body_val: Option<JsonValue>,
+    page_wire_bytes: usize,
+    page_mcp_bytes: usize,
+    has_prior_rows: bool,
+) -> Option<(JsonValue, usize, usize)> {
+    let include_bodies = body_val.is_some();
+    let mut row_fields = place;
+    row_fields.extend([
+        ("message_id", JsonValue::str_val(&item.message_id)),
         ("sender", JsonValue::str_val(&item.sender)),
         ("recipient", JsonValue::str_val(&item.recipient)),
         ("subject", reply::untrusted(&item.subject, &item.sender)),
@@ -1059,9 +1231,7 @@ fn fit_mail_message_row(
                 .as_deref()
                 .map_or(JsonValue::Null, JsonValue::str_val),
         ),
-        ("read", JsonValue::Bool(read)),
-        ("acked", JsonValue::Bool(acked)),
-    ];
+    ]);
     if let Some(body) = body_val {
         row_fields.push(("body", body));
     }
@@ -1889,6 +2059,27 @@ mod tests {
         );
         assert_eq!(inner.get("origin"), Some(&text(expected_origin)), "{val:?}");
         assert_eq!(inner.get("label"), Some(&text("Internal")), "{val:?}");
+    }
+
+    fn register_session(state: &mut HostedState, who: &str, op_id: &str, digest: &str) -> Caller {
+        let caller = Caller {
+            operator: false,
+            introduces: Some((digest.into(), None)),
+            ..Caller::local(who)
+        };
+        let reg = state.dispatch_method_for_test(
+            &caller,
+            op_id,
+            "session.register",
+            &JsonValue::obj(vec![]),
+        );
+        assert_eq!(err_code(&reg), "ok", "{reg:?}");
+        let sid = str_field(reg.get("data").unwrap(), "session_id").to_owned();
+        Caller {
+            session: Some(sid),
+            introduces: None,
+            ..caller
+        }
     }
 
     /// Two sessions exchange, poll, read, mark read, reply, and acknowledge mail
@@ -3315,28 +3506,6 @@ mod tests {
     /// `mail.mark_read` stay per principal.
     #[test]
     fn fos_59373_2_keyed_mail_reply_is_session_scoped_and_withholds_legacy_key() {
-        let register_session =
-            |state: &mut HostedState, who: &str, op_id: &str, digest: &str| -> Caller {
-                let caller = Caller {
-                    operator: false,
-                    introduces: Some((digest.into(), None)),
-                    ..Caller::local(who)
-                };
-                let reg = state.dispatch_method_for_test(
-                    &caller,
-                    op_id,
-                    "session.register",
-                    &JsonValue::obj(vec![]),
-                );
-                assert_eq!(err_code(&reg), "ok", "{reg:?}");
-                let sid = str_field(reg.get("data").unwrap(), "session_id").to_owned();
-                Caller {
-                    session: Some(sid),
-                    introduces: None,
-                    ..caller
-                }
-            };
-
         let profile = TestProfile::new("59373-reply-session-key");
         let mut state = HostedState::open(profile.jail.clone()).unwrap();
 
@@ -5629,5 +5798,445 @@ mod tests {
         assert_eq!(c2.get("truncated"), Some(&JsonValue::Bool(false)));
         let c2_msgs = c2.get("messages").unwrap().as_array().unwrap();
         assert_eq!(str_field(&c2_msgs[0], "message_id"), "cmsg_1");
+    }
+
+    /// One letter as the log holds it, for tests of the projection alone.
+    fn delivered(
+        seq: u64,
+        (sender, recipient, id, reply_to): (&str, &str, &str, Option<&str>),
+    ) -> WitnessRecord {
+        let mut fields = vec![
+            ("message_id", text(id)),
+            ("recipient", text(recipient)),
+            ("idempotency_key", text(id)),
+            ("subject", text(id)),
+            ("body_digest", text(&blake3_hex(b""))),
+        ];
+        fields.extend(reply_to.map(|parent| ("reply_to", text(parent))));
+        WitnessRecord {
+            seq,
+            prev_hash: String::new(),
+            op_id: format!("op-{id}"),
+            principal: sender.to_owned(),
+            kind: WitnessKind::MailDeliver,
+            payload: JsonValue::obj(fields),
+            record_hash: String::new(),
+        }
+    }
+
+    fn store_of(letters: &[(&str, &str, &str, Option<&str>)]) -> MailStore {
+        let records: Vec<_> = (1..)
+            .zip(letters)
+            .map(|(seq, letter)| delivered(seq, *letter))
+            .collect();
+        MailStore::from_records(&records)
+    }
+
+    fn letters_in(report: &JsonValue) -> Vec<&str> {
+        let rows = report.get("messages").and_then(JsonValue::as_array);
+        rows.unwrap_or_else(|| panic!("no letters in {report:?}"))
+            .iter()
+            .map(|row| str_field(row, "message_id"))
+            .collect()
+    }
+
+    /// What a caller may not see is not only left out of a thread: it changes no byte of the
+    /// reply. That holds for a letter that another session of the same agent sent, for the mail of
+    /// others and for imported mail, also where such a letter answers one of the thread.
+    #[test]
+    fn fos_du69l_1_a_thread_is_the_same_whatever_is_hidden_beside_it() {
+        let profile = TestProfile::new("thread-hidden");
+        let m1 = ("ann", "bob", "m1", None);
+        let m2 = ("bob", "ann", "m2", Some("m1"));
+        let m3 = ("ann", "bob", "m3", Some("m2"));
+        let m4 = ("bob", "ann", "m4", Some("m3"));
+        let m5 = ("bob", "ann", "m5", Some("m1"));
+        // Another session of ann, two strangers, and the archive.
+        let other = ("ann", "bob", "m6", Some("m2"));
+        let x1 = ("zed", "yan", "x1", None);
+        let x2 = ("yan", "zed", "x2", Some("x1"));
+        let imported_id = "imp_mail_0123456789abcdef0123456789abcdef";
+        let imported = ("system/archive-importer", "ann", imported_id, Some("m1"));
+
+        let bare = store_of(&[m1, m2, m3, m4, m5]);
+        let full = store_of(&[x1, m1, m2, other, imported, m3, x2, m4, m5]);
+        let ask = |store: &MailStore, who: &str, sent: &[&str], id: &str| {
+            let sent = |letter: &str| sent.contains(&letter);
+            let args = JsonValue::obj(vec![
+                ("message_id", text(id)),
+                ("include_bodies", JsonValue::Bool(false)),
+            ]);
+            store.thread(&profile.jail, who, &sent, &args)
+        };
+
+        // This session of ann sent the first and the third letter.
+        let own = ["m1", "m3"];
+        // A later one sent none, so what it got does not hang together over the third letter.
+        // Both answers to the first one do, because each of them names it.
+        for (sent, id, expected) in [
+            (&own[..], "m1", &["m1", "m2", "m3", "m4", "m5"][..]),
+            (&own[..], "m2", &["m1", "m2", "m3", "m4", "m5"][..]),
+            (&own[..], "m3", &["m1", "m2", "m3", "m4", "m5"][..]),
+            (&own[..], "m4", &["m1", "m2", "m3", "m4", "m5"][..]),
+            (&own[..], "m5", &["m1", "m2", "m3", "m4", "m5"][..]),
+            (&[][..], "m2", &["m2", "m5"][..]),
+            (&[][..], "m5", &["m2", "m5"][..]),
+            (&[][..], "m4", &["m4"][..]),
+        ] {
+            let report = ask(&full, "ann", sent, id).unwrap();
+            assert_eq!(letters_in(&report), expected, "{id} of {sent:?}");
+            assert_eq!(str_field(&report, "first_message_id"), expected[0]);
+            assert_eq!(u64_field(&report, "count"), expected.len() as u64);
+            assert_eq!(u64_field(&report, "latest_cursor"), expected.len() as u64);
+            assert_eq!(report.get("truncated"), Some(&JsonValue::Bool(false)));
+            assert_eq!(
+                report.to_canonical_string(),
+                ask(&bare, "ann", sent, id).unwrap().to_canonical_string(),
+                "{id} of {sent:?}"
+            );
+            let rows = report.get("messages").and_then(JsonValue::as_array);
+            for (position, row) in (1..).zip(rows.unwrap()) {
+                assert_eq!(u64_field(row, "position"), position);
+                assert_eq!(row.get("event_seq"), None, "{row:?}");
+                // Only the reader's own mailbox says what was read.
+                let state = match str_field(row, "recipient") {
+                    "ann" => JsonValue::Bool(false),
+                    _ => JsonValue::Null,
+                };
+                assert_eq!(row.get("read"), Some(&state), "{row:?}");
+                assert_eq!(row.get("acked"), Some(&state), "{row:?}");
+            }
+        }
+
+        // The other side sees the letters of both sessions, in the order of the log.
+        let bob = ask(&full, "bob", &["m2", "m4", "m5"], "m5").unwrap();
+        assert_eq!(letters_in(&bob), ["m1", "m2", "m6", "m3", "m4", "m5"]);
+
+        // A letter that one may not see gives the same answer as one that nobody sent.
+        let nobody = format!("{:?}", ask(&bare, "ann", &own, "no-such").unwrap_err());
+        assert!(nobody.contains("MESSAGE_NOT_FOUND"), "{nobody}");
+        for (who, sent, id) in [
+            ("ann", &[][..], "m1"),
+            ("ann", &[][..], "m3"),
+            ("ann", &own[..], "m6"),
+            ("ann", &own[..], "x1"),
+            ("ann", &own[..], imported_id),
+            ("cat", &[][..], "m1"),
+            ("cat", &[][..], "m2"),
+        ] {
+            let refused = ask(&full, who, sent, id).unwrap_err();
+            assert_eq!(format!("{refused:?}"), nobody, "{who} asks for {id}");
+        }
+
+        // A letter to oneself was received too, so each session sees it and what became of it.
+        let notes = store_of(&[("ann", "ann", "n1", None), ("ann", "ann", "n2", Some("n1"))]);
+        for sent in [&["n1", "n2"][..], &[][..]] {
+            let report = ask(&notes, "ann", sent, "n2").unwrap();
+            assert_eq!(letters_in(&report), ["n1", "n2"], "{sent:?}");
+            let rows = report.get("messages").and_then(JsonValue::as_array);
+            for row in rows.unwrap() {
+                assert_eq!(row.get("read"), Some(&JsonValue::Bool(false)), "{sent:?}");
+                assert_eq!(row.get("acked"), Some(&JsonValue::Bool(false)), "{sent:?}");
+            }
+        }
+    }
+
+    /// The pages of a thread have each letter once, and a call looks at no other thread.
+    #[test]
+    fn fos_du69l_1_a_thread_is_read_page_by_page() {
+        let profile = TestProfile::new("thread-pages");
+        let names: Vec<String> = (1..=7).map(|n| format!("m{n}")).collect();
+        let letters: Vec<_> = (0..names.len())
+            .map(|n| {
+                let (from, to) = if n % 2 == 0 {
+                    ("ann", "bob")
+                } else {
+                    ("bob", "ann")
+                };
+                let parent = n.checked_sub(1).map(|before| names[before].as_str());
+                (from, to, names[n].as_str(), parent)
+            })
+            .collect();
+        let beside: Vec<String> = (0..50).map(|n| format!("x{n}")).collect();
+        let mut all = letters;
+        all.extend(beside.iter().map(|id| ("ann", "bob", id.as_str(), None)));
+        let store = store_of(&all);
+        let everything = |_: &str| true;
+        let ask = |more: Vec<(&str, JsonValue)>| {
+            let mut args = vec![
+                ("message_id", text("m4")),
+                ("include_bodies", JsonValue::Bool(false)),
+            ];
+            args.extend(more);
+            store.thread(&profile.jail, "ann", &everything, &JsonValue::obj(args))
+        };
+        for limit in [1_u64, 2, 3, 6, 7, 8] {
+            let (mut cursor, mut seen, mut pages) = (0, Vec::new(), 0);
+            loop {
+                pages += 1;
+                assert!(pages <= 7, "limit {limit}: no end");
+                take_scan_steps();
+                let page = ask(vec![
+                    ("limit", JsonValue::from(limit)),
+                    ("after_cursor", JsonValue::from(cursor)),
+                ])
+                .unwrap();
+                let steps = take_scan_steps();
+                assert!(
+                    (7..=7 + limit + 1).contains(&steps),
+                    "limit {limit}: {steps}"
+                );
+                let rows = letters_in(&page);
+                assert_eq!(rows.len() as u64, limit.min(7 - cursor), "limit {limit}");
+                // Each page names the beginning and the end of the whole thread.
+                assert_eq!(str_field(&page, "first_message_id"), "m1");
+                assert_eq!(u64_field(&page, "latest_cursor"), 7);
+                cursor += rows.len() as u64;
+                assert_eq!(u64_field(&page, "next_cursor"), cursor);
+                seen.extend(rows.into_iter().map(str::to_owned));
+                let more = page.get("truncated") == Some(&JsonValue::Bool(true));
+                assert_eq!(more, cursor < 7, "limit {limit}: {page:?}");
+                if !more {
+                    break;
+                }
+            }
+            assert_eq!(seen, names, "limit {limit}");
+            assert_eq!(pages, 7_u64.div_ceil(limit), "limit {limit}");
+        }
+        // After the end there is nothing, and the cursor stays where the caller put it.
+        for after in [7_u64, 8, u64::MAX] {
+            let page = ask(vec![("after_cursor", JsonValue::from(after))]).unwrap();
+            assert_eq!(u64_field(&page, "count"), 0);
+            assert_eq!(u64_field(&page, "next_cursor"), after);
+            assert_eq!(page.get("truncated"), Some(&JsonValue::Bool(false)));
+        }
+        for limit in [0_u64, u64::from(MAX_PAGE_LIMIT) + 1] {
+            let refused = ask(vec![("limit", JsonValue::from(limit))]).unwrap_err();
+            assert_eq!(refused.code, "INVALID_ARGUMENT", "limit {limit}");
+        }
+    }
+
+    /// A thread belongs to the session that wrote in it. A later session of the same agent reads
+    /// what the agent received, and learns of the letters that the earlier one sent no more than
+    /// of letters that never were. Bodies are marked as the text of whoever wrote them, reading
+    /// writes nothing, and a restart changes nothing.
+    #[test]
+    fn fos_du69l_1_a_thread_belongs_to_the_session_that_wrote_in_it() {
+        let profile = TestProfile::new("thread-session");
+        let mut state = HostedState::open(profile.jail.clone()).unwrap();
+        let ann = register_session(&mut state, "ann", "op-reg-ann-first", "digest-ann-1");
+        let bob = register_session(&mut state, "bob", "op-reg-bob", "digest-bob");
+        let cat = register_session(&mut state, "cat", "op-reg-cat", "digest-cat");
+
+        let write = |state: &mut HostedState, who: &Caller, n: usize, method: &str, to: &str| {
+            let field = match method {
+                "mail.send" => "recipient",
+                _ => "message_id",
+            };
+            let args = JsonValue::obj(vec![
+                (field, text(to)),
+                ("idempotency_key", text(&format!("k-{n}"))),
+                ("subject", text(&format!("subject {n}"))),
+                ("body", text(&format!("body {n}"))),
+            ]);
+            let sent = state.dispatch_method_for_test(who, &format!("op-{n}"), method, &args);
+            assert_eq!(err_code(&sent), "ok", "{n}: {sent:?}");
+            str_field(sent.get("data").unwrap(), "message_id").to_owned()
+        };
+        let first = write(&mut state, &ann, 1, "mail.send", "bob");
+        let second = write(&mut state, &bob, 2, "mail.reply", &first);
+        let third = write(&mut state, &ann, 3, "mail.reply", &second);
+        let fourth = write(&mut state, &bob, 4, "mail.reply", &third);
+        let fifth = write(&mut state, &bob, 5, "mail.reply", &first);
+        let foreign = write(&mut state, &bob, 6, "mail.send", "cat");
+        let all = [&first, &second, &third, &fourth, &fifth];
+
+        // The same operation for each question, so that two refusals differ in nothing else.
+        let ask = |state: &mut HostedState, who: &Caller, letter: &str| {
+            let args = JsonValue::obj(vec![("message_id", text(letter))]);
+            state.dispatch_method_for_test(who, "op-look", "mail.thread", &args)
+        };
+        let before = state.witness_len_for_test();
+        let seen = ask(&mut state, &ann, &first);
+        assert_eq!(err_code(&seen), "ok", "{seen:?}");
+        let anns = seen.get("data").unwrap().clone();
+        assert_eq!(letters_in(&anns), all);
+        let rows = anns.get("messages").and_then(JsonValue::as_array).unwrap();
+        for (n, row) in (1..).zip(rows) {
+            let author = if n % 2 == 0 || n == 5 { "bob" } else { "ann" };
+            assert_eq!(str_field(row, "sender"), author);
+            let body = format!("body {n}");
+            assert_known_untrusted(row.get("body").unwrap(), &body, author);
+            let subject = format!("subject {n}");
+            assert_known_untrusted(row.get("subject").unwrap(), &subject, author);
+        }
+        for letter in all {
+            let again = ask(&mut state, &ann, letter);
+            assert_eq!(again.get("data"), Some(&anns), "{letter}");
+        }
+
+        // What bob does with a letter shows in bob's view alone.
+        let bobs = ask(&mut state, &bob, &first).get("data").unwrap().clone();
+        assert_eq!(state.witness_len_for_test(), before, "reading writes");
+        let mut now = bobs.clone();
+        for (method, letter, state_of_it) in [
+            ("mail.mark_read", &first, [true, false]),
+            ("mail.ack", &third, [true, true]),
+        ] {
+            let args = JsonValue::obj(vec![("message_id", text(letter))]);
+            let done = state.dispatch_method_for_test(&bob, method, method, &args);
+            assert_eq!(err_code(&done), "ok", "{done:?}");
+            now = ask(&mut state, &bob, &first).get("data").unwrap().clone();
+            assert_ne!(now, bobs);
+            let rows = now.get("messages").and_then(JsonValue::as_array).unwrap();
+            let row = rows
+                .iter()
+                .find(|row| str_field(row, "message_id") == letter.as_str());
+            let shown = ["read", "acked"].map(|name| row.unwrap().get(name).cloned());
+            let wanted = state_of_it.map(|is| Some(JsonValue::Bool(is)));
+            assert_eq!(shown, wanted, "{method}");
+        }
+        assert_eq!(ask(&mut state, &ann, &first).get("data"), Some(&anns));
+
+        // The next session of ann.
+        let none = JsonValue::obj(vec![]);
+        let ended = state.dispatch_method_for_test(&ann, "op-end", "session.end", &none);
+        assert_eq!(err_code(&ended), "ok", "{ended:?}");
+        let later = register_session(&mut state, "ann", "op-reg-ann-second", "digest-ann-2");
+        let view = |state: &mut HostedState, who: &Caller| {
+            let nobody = ask(state, who, "msg_no_such_letter").get("error").cloned();
+            assert!(nobody.is_some());
+            let mut views = Vec::new();
+            for letter in all.into_iter().chain([&foreign]) {
+                let reply = ask(state, who, letter);
+                views.push(
+                    match reply.get("data").filter(|_| err_code(&reply) == "ok") {
+                        Some(data) => Some(data.clone()),
+                        None => {
+                            assert_eq!(err_code(&reply), "MESSAGE_NOT_FOUND", "{reply:?}");
+                            assert_eq!(reply.get("error"), nobody.as_ref(), "{letter}");
+                            None
+                        }
+                    },
+                );
+            }
+            views
+        };
+        let found = |views: &[Option<JsonValue>]| -> Vec<Vec<String>> {
+            let mut found = Vec::new();
+            for view in views {
+                let letters = view.as_ref().map_or_else(Vec::new, letters_in);
+                found.push(letters.into_iter().map(str::to_owned).collect());
+            }
+            found
+        };
+        let laters = view(&mut state, &later);
+        let both = vec![second.clone(), fifth.clone()];
+        let nothing = Vec::new;
+        assert_eq!(
+            found(&laters),
+            [
+                nothing(),
+                both.clone(),
+                nothing(),
+                vec![fourth.clone()],
+                both,
+                nothing()
+            ]
+        );
+        let cats = view(&mut state, &cat);
+        assert_eq!(
+            found(&cats),
+            [
+                nothing(),
+                nothing(),
+                nothing(),
+                nothing(),
+                nothing(),
+                vec![foreign.clone()]
+            ]
+        );
+
+        drop(state);
+        let mut state = HostedState::open(profile.jail.clone()).unwrap();
+        assert_eq!(view(&mut state, &later), laters);
+        assert_eq!(view(&mut state, &cat), cats);
+        assert_eq!(ask(&mut state, &bob, &first).get("data"), Some(&now));
+    }
+
+    /// Bodies that do not fit into one reply come on the next page, and one that fits into none is
+    /// named, so a reader comes to the end of every thread.
+    #[test]
+    fn fos_du69l_1_a_thread_with_big_letters_has_an_end() {
+        let profile = TestProfile::new("thread-big");
+        let mut state = HostedState::open(profile.jail.clone()).unwrap();
+        let (ann, bob) = (Caller::local("ann"), Caller::local("bob"));
+        let half = "x".repeat(MAX_PAGE_BYTES * 2 / 3);
+        let control = "\x01".repeat(MAX_PAGE_BYTES / 2);
+        // Two of these fit into the bytes of a reply, but not into a frame for MCP, where the text
+        // of the reply stands inside a text once more.
+        let quotes = "\"".repeat(MAX_PAGE_MCP_BYTES / 12 + 100);
+        let bodies = ["small", &half, &half, &control, "last", &quotes, &quotes];
+        let mut letters: Vec<String> = Vec::new();
+        for (n, body) in bodies.iter().enumerate() {
+            let (who, method, to) = match letters.last() {
+                None => (&ann, "mail.send", ("recipient", text("bob"))),
+                Some(before) if n % 2 == 1 => (&bob, "mail.reply", ("message_id", text(before))),
+                Some(before) => (&ann, "mail.reply", ("message_id", text(before))),
+            };
+            let args = JsonValue::obj(vec![
+                to,
+                ("idempotency_key", text(&format!("k-{n}"))),
+                ("subject", text("s")),
+                ("body", text(body)),
+            ]);
+            let sent = state.dispatch_method_for_test(who, &format!("op-{n}"), method, &args);
+            assert_eq!(err_code(&sent), "ok", "{n}: {:?}", sent.get("error"));
+            letters.push(str_field(sent.get("data").unwrap(), "message_id").to_owned());
+        }
+        let (mut cursor, mut seen, mut pages) = (0, Vec::new(), 0);
+        loop {
+            pages += 1;
+            assert!(pages <= bodies.len(), "no end");
+            let args = JsonValue::obj(vec![
+                ("message_id", text(&letters[2])),
+                ("after_cursor", JsonValue::from(cursor)),
+            ]);
+            let page = state.dispatch_method_for_test(&ann, "op-look", "mail.thread", &args);
+            assert_eq!(err_code(&page), "ok");
+            assert!(page.to_canonical_string().len() <= MAX_REPLY_FRAME_BYTES);
+            let data = page.get("data").unwrap();
+            let rows = data.get("messages").and_then(JsonValue::as_array).unwrap();
+            let sizes = rows.iter().map(row_wire_and_mcp_bytes);
+            let (wire, mcp) = sizes.fold((0, 0), |all, row| (all.0 + row.0, all.1 + row.1));
+            assert!(
+                wire <= MAX_PAGE_BYTES && mcp <= MAX_PAGE_MCP_BYTES,
+                "{wire} {mcp}"
+            );
+            for row in rows {
+                let n = seen.len();
+                let body = row.get("body").unwrap();
+                if n == 3 {
+                    assert_eq!(str_field(body, "state"), "Unknown");
+                    let reason = str_field(body, "reason");
+                    assert!(
+                        reason.contains(&letters[n]) && reason.contains("budget"),
+                        "{reason}"
+                    );
+                } else {
+                    let author = ["ann", "bob"][n % 2];
+                    assert_known_untrusted(body, bodies[n], author);
+                }
+                seen.push(str_field(row, "message_id").to_owned());
+            }
+            assert!(!rows.is_empty(), "a page without a letter");
+            cursor = u64_field(data, "next_cursor");
+            assert_eq!(cursor, seen.len() as u64);
+            if data.get("truncated") != Some(&JsonValue::Bool(true)) {
+                break;
+            }
+        }
+        assert_eq!(seen, letters);
+        assert!(pages > 1, "everything fitted into one page");
     }
 }

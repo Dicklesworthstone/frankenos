@@ -325,9 +325,15 @@ as `text` (`application/json`):
   `data: {"uri": "<requested>"}`) as asking for a
   missing URI, without disclosing whether that principal exists. After
   `session.end` or expiry, all resource methods fail closed with `-32600`.
-* **Mail threads are intentionally omitted** from resources and templates: the
-  hosted plane keeps no readable mailbox yet (`fos-lvb12.1`, `fos-3a9uy`), so
-  no mail resource is listed or invented.
+* `fos://mail/threads/{message_id}` (template only): the first page of a mail
+  thread, routed through `mail.thread` with its defaults. The address names the
+  first letter of the thread that the session can see, so each thread has one.
+  The ID of a later letter, of a letter that the session may not see and of one
+  that nobody sent get the same not-found error as above. `mail.thread` itself
+  takes any letter of the thread, names the first one in `first_message_id` and
+  gives the further pages. `resources/list` names no thread: the mailbox can
+  hold any number of them. `mail.inbox` and `mail.search` find the letters that
+  the session received, and the receipt of `mail.send` names the one it sent.
 
 The Hosted control uses two simultaneous connections, attempts to call
 before initialization, tries a forged principal and a hidden mutator,

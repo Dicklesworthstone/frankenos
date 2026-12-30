@@ -38,6 +38,7 @@ const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 const SITUATION: &str = "fos_workspace_situation";
 const SITUATION_URI: &str = "fos://workspace/bound/situation";
 const SESSION_JOURNAL_TEMPLATE: &str = "fos://session/{principal}/journal";
+const MAIL_THREAD_TEMPLATE: &str = "fos://mail/threads/{message_id}";
 const JSON_MIME: &str = "application/json";
 /// In `_meta` of the handshake: the `principal` and the `secret` of a session.
 const SESSION_KEY: &str = "fos/session";
@@ -212,16 +213,41 @@ fn can_read_situation(host: &HostedState) -> bool {
     })
 }
 
-fn resource_method(uri: &str, who: Option<&Who>) -> Option<&'static str> {
+/// The method behind an address, and its arguments. Whether a letter is the first of its thread,
+/// and so has the address of the thread, only the answer of `mail.thread` shows.
+fn resource_call(uri: &str, who: Option<&Who>) -> Option<(&'static str, J)> {
     if uri == SITUATION_URI {
-        return Some("workspace.situation");
+        return Some(("workspace.situation", J::obj(vec![])));
+    }
+    let who = who?;
+    if let Some(encoded) = uri.strip_prefix("fos://mail/threads/") {
+        let letter = decode_canonical_uri_segment(encoded)?;
+        let args = J::obj(vec![("message_id", J::str_val(letter))]);
+        return Some(("mail.thread", args));
     }
     let encoded = uri
         .strip_prefix("fos://session/")
         .and_then(|rest| rest.strip_suffix("/journal"))?;
-    let target = decode_canonical_uri_segment(encoded)?;
-    who.is_some_and(|w| w.principal == target)
-        .then_some("session.replay")
+    let name = decode_canonical_uri_segment(encoded).filter(|name| *name == who.principal)?;
+    Some(("session.replay", J::obj(vec![("name", J::str_val(name))])))
+}
+
+/// Whether `reply` is the thread at this address: it begins with the letter that `args` names.
+/// A letter that nobody sent, one that the caller may not see and a later one of a thread look
+/// the same from outside.
+fn is_thread_at(reply: &J, args: &J) -> bool {
+    let first = reply
+        .get("data")
+        .and_then(|data| string(data, "first_message_id"));
+    match first {
+        Some(first) => string(args, "message_id") == Some(first),
+        None => {
+            let code = reply.get("error").and_then(|error| string(error, "code"));
+            // No letter has an ID that looks like a credential.
+            let none = ["MESSAGE_NOT_FOUND", "INVALID_ARGUMENT", "EXFIL_REFUSED"];
+            !code.is_some_and(|code| none.contains(&code))
+        }
+    }
 }
 
 fn situation_resource() -> J {
@@ -255,6 +281,20 @@ fn journal_template() -> J {
         (
             "description",
             J::str_val("Redacted event journal for the calling session's own principal."),
+        ),
+        ("mimeType", J::str_val(JSON_MIME)),
+    ])
+}
+
+fn thread_template() -> J {
+    J::obj(vec![
+        ("uriTemplate", J::str_val(MAIL_THREAD_TEMPLATE)),
+        ("name", J::str_val("mail_thread")),
+        (
+            "description",
+            J::str_val(
+                "The first page of a mail thread, under the ID of the first letter that this session can see. `fos_mail_thread` gives that ID for every letter of the thread, and the further pages.",
+            ),
         ),
         ("mimeType", J::str_val(JSON_MIME)),
     ])
@@ -1135,7 +1175,7 @@ fn choose_op(session: &Session, request: &J) -> Result<Option<CallOp>, DispatchO
             let Some(uri) = string(params, "uri") else {
                 return Ok(None);
             };
-            let Some(method) = resource_method(uri, Some(&who)) else {
+            let Some((method, _)) = resource_call(uri, Some(&who)) else {
                 return Ok(None);
             };
             (method, &empty)
@@ -1467,7 +1507,7 @@ fn dispatch(
             return Some(error(id, -32600, &why));
         }
         let templates = match &who {
-            Some(_) => vec![journal_template()],
+            Some(_) => vec![journal_template(), thread_template()],
             None => vec![],
         };
         let mut fields = vec![("resourceTemplates", J::Array(templates))];
@@ -1503,7 +1543,7 @@ fn dispatch(
                 ),
             ]))
         };
-        let Some(target_method) = resource_method(uri, who.as_ref()) else {
+        let Some((target_method, args)) = resource_call(uri, who.as_ref()) else {
             return Some(not_found());
         };
         if target_method == "workspace.situation" && !can_read_situation(host) {
@@ -1513,10 +1553,6 @@ fn dispatch(
             let Some(op_id) = call_op.map(|chosen| chosen.op_id.as_str()) else {
                 return Some(bad());
             };
-            let args = match target_method {
-                "session.replay" => J::obj(vec![("name", J::str_val(&who.principal))]),
-                _ => J::obj(vec![]),
-            };
             let request = J::obj(vec![
                 ("request_id", J::str_val(&key)),
                 ("principal", J::str_val(&who.principal)),
@@ -1524,7 +1560,7 @@ fn dispatch(
                 ("tool_participating", J::Bool(who.participating)),
                 ("op_id", J::str_val(op_id)),
                 ("method", J::str_val(target_method)),
-                ("args", args),
+                ("args", args.clone()),
             ]);
             host.answer("mcp", &request, false, from)
         } else {
@@ -1533,6 +1569,9 @@ fn dispatch(
         let DispatchOutcome::Reply(env) = outcome else {
             return Some(outcome);
         };
+        if target_method == "mail.thread" && !is_thread_at(&env, &args) {
+            return Some(not_found());
+        }
         if env.get("ok").and_then(J::as_bool) != Some(true) {
             let why = env
                 .get("error")
@@ -5623,10 +5662,13 @@ mod tests {
                 .and_then(|r| r.get("resourceTemplates"))
                 .and_then(J::as_array)
                 .unwrap_or_else(|| panic!("resources/templates/list on {ver}: {templates:?}"));
-            assert_eq!(tpl_list.len(), 1, "{tpl_list:?}");
+            let addresses: Vec<_> = tpl_list.iter().map(|t| string(t, "uriTemplate")).collect();
             assert_eq!(
-                string(&tpl_list[0], "uriTemplate"),
-                Some("fos://session/{principal}/journal")
+                addresses,
+                [
+                    Some("fos://session/{principal}/journal"),
+                    Some("fos://mail/threads/{message_id}"),
+                ]
             );
 
             // Every URI from `resources/list` must succeed in `resources/read` and equal
@@ -6156,6 +6198,198 @@ mod tests {
 
             assert!(srv2.shutdown().unwrap());
             fs::remove_dir_all(&root2).unwrap();
+        }
+
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// A thread is a resource under the ID of its first letter that the session can see, and the
+    /// resource is the reply of `mail.thread`. The ID of a later letter, of a letter between others
+    /// and of one that nobody sent all have the same answer, and so does every address for a
+    /// channel without a session. `resources/list` names no thread.
+    #[test]
+    fn fos_du69l_1_a_thread_resource_begins_with_the_letter_in_its_address() {
+        let (root, ws, server, secret) = start_workspace_plane("du69l-thread");
+        let mut guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(server),
+        };
+        let sock = guard.server.as_ref().unwrap().mcp_socket().to_path_buf();
+        let nerve = guard.server.as_ref().unwrap().nerve_socket().to_path_buf();
+        let mut fos = FosUnixClient::new(nerve);
+        let mut write = |who: &str, op: &str, method: &str, field: &str, value: &str| {
+            let args = J::obj(vec![
+                (field, text(value)),
+                ("idempotency_key", text(op)),
+                ("subject", text("plan")),
+                ("body", text(&format!("letter {op}"))),
+            ]);
+            let sent = fos.call(who, true, op, method, args).unwrap();
+            assert_eq!(sent.get("ok"), Some(&J::Bool(true)), "{op}: {sent:?}");
+            string(sent.get("data").unwrap(), "message_id")
+                .unwrap()
+                .to_owned()
+        };
+        let first = write("ann", "op-t1", "mail.send", "recipient", "bob");
+        let second = write("bob", "op-t2", "mail.reply", "message_id", &first);
+        let foreign = write("bob", "op-t3", "mail.send", "recipient", "cat");
+
+        let read = |peer: &mut BufReader<UnixStream>, uri: &str| {
+            mcp_rpc(
+                peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(2)),
+                    ("method", text("resources/read")),
+                    ("params", J::obj(vec![("uri", text(uri))])),
+                ]),
+            )
+        };
+        let thread_at = |peer: &mut BufReader<UnixStream>, letter: &str| {
+            let uri = format!("fos://mail/threads/{letter}");
+            let reply = read(peer, &uri);
+            let contents = reply.get("result").and_then(|r| r.get("contents"));
+            let contents = contents
+                .and_then(J::as_array)
+                .unwrap_or_else(|| panic!("{uri}: {reply:?}"));
+            assert_eq!(contents.len(), 1);
+            assert_eq!(string(&contents[0], "uri"), Some(uri.as_str()));
+            assert_eq!(string(&contents[0], "mimeType"), Some("application/json"));
+            parse_json(string(&contents[0], "text").unwrap()).unwrap()
+        };
+        let letters = |envelope: &J| -> Vec<String> {
+            let data = envelope.get("data").unwrap();
+            let rows = data.get("messages").and_then(J::as_array).unwrap();
+            let id = |row: &J| string(row, "message_id").unwrap().to_owned();
+            rows.iter().map(id).collect()
+        };
+        let refused = |peer: &mut BufReader<UnixStream>, uri: &str| {
+            assert_eq!(
+                read(peer, uri).get("error"),
+                Some(&J::obj(vec![
+                    ("code", J::Int(-32002)),
+                    ("message", text("resource not found")),
+                    ("data", J::obj(vec![("uri", text(uri))])),
+                ])),
+                "{uri}"
+            );
+        };
+
+        let (mut peer, _) = open_initialized(&sock, "2025-11-25", Some(("ann", &secret)));
+        let resource = thread_at(&mut peer, &first);
+        assert_eq!(letters(&resource), [first.as_str(), second.as_str()]);
+        let tool = mcp_rpc(
+            &mut peer,
+            &J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(3)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text("fos_catalogue_invoke")),
+                        (
+                            "arguments",
+                            J::obj(vec![
+                                ("name", text("fos_mail_thread")),
+                                ("arguments", J::obj(vec![("message_id", text(&first))])),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        let tool = tool
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .unwrap_or_else(|| panic!("{tool:?}"))
+            .clone();
+        assert_eq!(strip_request_id(resource), strip_request_id(tool));
+
+        let mut without = open_initialized(&sock, "2025-11-25", None).0;
+        for letter in [
+            second.as_str(),
+            &foreign,
+            "msg_no_such_letter",
+            "AWS_SECRET_ACCESS_KEY%3D",
+            "",
+            "a%2Fb",
+            "a%20b",
+            "%",
+        ] {
+            refused(&mut peer, &format!("fos://mail/threads/{letter}"));
+        }
+        for wrong in [
+            format!("fos://mail/threads/{first}/"),
+            format!("fos://mail/threads/{first}?limit=1"),
+            format!("fos://mail/thread/{first}"),
+            "fos://mail/threads".to_owned(),
+        ] {
+            refused(&mut peer, &wrong);
+        }
+        refused(&mut without, &format!("fos://mail/threads/{first}"));
+
+        // For the recipient the thread begins with the same letter.
+        let bob = FosUnixClient::new(guard.server.as_ref().unwrap().nerve_socket().to_owned());
+        bob.introduce("bob").unwrap();
+        let bobs = bob.secret_of("bob").unwrap();
+        let (mut bob, _) = open_initialized(&sock, "2025-11-25", Some(("bob", &bobs)));
+        let seen = thread_at(&mut bob, &first);
+        assert_eq!(letters(&seen), [first.as_str(), second.as_str()]);
+
+        // The newest protocol opens nothing beforehand, and has another number for "not found".
+        let mut newest = opened(&sock, &[]).unwrap();
+        let mut read_newest = |letter: &str| {
+            let meta = J::obj(vec![
+                (VERSION_KEY, text(MODERN)),
+                (CLIENT_CAPABILITIES_KEY, J::obj(vec![])),
+                (SESSION_KEY, session_of("ann", &secret, true)),
+            ]);
+            let uri = text(&format!("fos://mail/threads/{letter}"));
+            let request = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(4)),
+                ("method", text("resources/read")),
+                ("params", J::obj(vec![("uri", uri), ("_meta", meta)])),
+            ]);
+            mcp_rpc(&mut newest, &request)
+        };
+        let reply = read_newest(&first);
+        let contents = reply
+            .get("result")
+            .and_then(|r| r.get("contents")?.as_array());
+        let content = &contents.unwrap_or_else(|| panic!("{reply:?}"))[0];
+        let envelope = parse_json(string(content, "text").unwrap()).unwrap();
+        assert_eq!(letters(&envelope), [first.as_str(), second.as_str()]);
+        for letter in [second.as_str(), &foreign, "msg_no_such_letter"] {
+            let reply = read_newest(letter);
+            assert_eq!(jsonrpc_error_code(&reply), Some(-32602), "{reply:?}");
+            let message = string(reply.get("error").unwrap(), "message");
+            assert_eq!(message, Some("resource not found"), "{reply:?}");
+        }
+
+        // Trouble of the plane does not look like a thread that is not there.
+        let args = J::obj(vec![("message_id", text(&first))]);
+        for (code, there) in [
+            ("MESSAGE_NOT_FOUND", false),
+            ("INVALID_ARGUMENT", false),
+            ("EXFIL_REFUSED", false),
+            ("DEPOT_INTEGRITY_ERROR", true),
+            ("WITNESS_CHAIN_TAMPERED", true),
+        ] {
+            let error = J::obj(vec![("code", text(code))]);
+            let reply = J::obj(vec![("error", error)]);
+            assert_eq!(is_thread_at(&reply, &args), there, "{code}");
+        }
+
+        // With the end of the session, the thread is gone from both.
+        let mut fos = FosUnixClient::new(guard.server.as_ref().unwrap().nerve_socket().to_owned());
+        let end = fos.call("ann", true, "op-end", "session.end", J::obj(vec![]));
+        assert_eq!(end.unwrap().get("ok"), Some(&J::Bool(true)));
+        let old = read(&mut peer, &format!("fos://mail/threads/{first}"));
+        for reply in [old, read_newest(&first)] {
+            assert_eq!(jsonrpc_error_code(&reply), Some(-32600), "{reply:?}");
         }
 
         assert!(guard.server.take().unwrap().shutdown().unwrap());
@@ -8988,7 +9222,11 @@ mod tests {
                 .iter()
                 .map(|t| string(t, "uriTemplate").unwrap())
                 .collect();
-            assert_eq!(ann_tpl_uris, vec![SESSION_JOURNAL_TEMPLATE], "{ann_tpl:?}");
+            assert_eq!(
+                ann_tpl_uris,
+                [SESSION_JOURNAL_TEMPLATE, MAIL_THREAD_TEMPLATE],
+                "{ann_tpl:?}"
+            );
 
             let anon_tpl = mcp_rpc(
                 &mut peer,
@@ -9074,7 +9312,11 @@ mod tests {
                 .iter()
                 .map(|t| string(t, "uriTemplate").unwrap())
                 .collect();
-            assert_eq!(bob_tpl_uris, vec![SESSION_JOURNAL_TEMPLATE], "{bob_tpl:?}");
+            assert_eq!(
+                bob_tpl_uris,
+                vec![SESSION_JOURNAL_TEMPLATE, MAIL_THREAD_TEMPLATE],
+                "{bob_tpl:?}"
+            );
 
             let bob_read_own = mcp_rpc(
                 &mut peer,
@@ -10860,6 +11102,238 @@ mod tests {
             assert_eq!(refused(&reply), !reads, "{alias}: {reply:?}");
         }
         assert_eq!(read_log(&guard.root).len(), known);
+    }
+
+    /// Whoever loses a right loses it in the list, in the search and in every way to call a tool.
+    /// A channel that stays open has nothing left once its session has ended, also after the
+    /// same name came back with a session that only reads. That one is offered less, and a tool
+    /// that it does not get is refused by its own name, by the name of its method and by the one
+    /// that Agent Mail has for it, each also through the catalogue (`fos-jaz`). What to expect is
+    /// written out here. It does not come from the contracts.
+    #[test]
+    fn fos_jaz_what_a_session_may_not_do_is_gone_from_list_search_and_every_call() {
+        const READS: [&str; 10] = [
+            "fos_approval_list",
+            "fos_approval_status",
+            "fos_mail_events",
+            "fos_mail_inbox",
+            "fos_op_reconcile",
+            "fos_plane_doctor",
+            "fos_workspace_compare",
+            "fos_workspace_edit_status",
+            "fos_workspace_lease_list",
+            "fos_workspace_situation",
+        ];
+        const CHANGES: [&str; 14] = [
+            "fos_approval_challenge",
+            "fos_mail_ack",
+            "fos_mail_mark_read",
+            "fos_mail_reply",
+            "fos_mail_send",
+            "fos_workspace_discard",
+            "fos_workspace_edit",
+            "fos_workspace_fork",
+            "fos_workspace_fork_edit",
+            "fos_workspace_lease_acquire",
+            "fos_workspace_lease_release",
+            "fos_workspace_lease_renew",
+            "fos_workspace_promote",
+            "fos_workspace_undo",
+        ];
+        const MAIL_READS: [&str; 5] = [
+            "fos_mail_contact_list",
+            "fos_mail_events",
+            "fos_mail_inbox",
+            "fos_mail_search",
+            "fos_mail_thread",
+        ];
+        const MAIL_CHANGES: [&str; 7] = [
+            "fos_mail_ack",
+            "fos_mail_contact_policy",
+            "fos_mail_contact_request",
+            "fos_mail_contact_respond",
+            "fos_mail_mark_read",
+            "fos_mail_reply",
+            "fos_mail_send",
+        ];
+        const GONE: &str = "-32600 SESSION_ENDED";
+        const DENIED: &str = "PERMISSION_DENIED";
+        let names = |parts: &[&[&str]]| {
+            let mut all = parts.concat();
+            all.sort_unstable();
+            all.join(" ")
+        };
+        let (full, ended, reader) = (0, 1, 2);
+        let both = [SEARCH, INVOKE];
+        // The input, and what comes of it with every right, after the end and for a reader.
+        let changes = ["ok", GONE, DENIED].map(str::to_owned);
+        let reads = ["ok", GONE, "ok"].map(str::to_owned);
+        let expected = [
+            (
+                "list",
+                [
+                    names(&[&READS, &CHANGES, &both]),
+                    GONE.to_owned(),
+                    names(&[&READS, &both]),
+                ],
+            ),
+            (
+                "search",
+                [
+                    names(&[&MAIL_READS, &MAIL_CHANGES]),
+                    GONE.to_owned(),
+                    names(&[&MAIL_READS]),
+                ],
+            ),
+            ("change", changes.clone()),
+            ("change through the catalogue", changes.clone()),
+            ("change by alias", changes.clone()),
+            ("change by alias through the catalogue", changes.clone()),
+            ("change by its method", changes.clone()),
+            ("change by its method through the catalogue", changes),
+            ("read", reads.clone()),
+            ("read through the catalogue", reads.clone()),
+            ("read by alias", reads.clone()),
+            ("read by alias through the catalogue", reads.clone()),
+            ("read by its method", reads.clone()),
+            ("read by its method through the catalogue", reads),
+        ];
+        let first_difference = |column: usize, observed: &[String]| {
+            assert_eq!(observed.len(), expected.len());
+            let mut steps = expected.iter().zip(observed).enumerate();
+            steps.find_map(|(step, ((input, row), got))| {
+                let want = &row[column];
+                (got != want).then(|| format!("step {step}, {input}: expected {want}, got {got}"))
+            })
+        };
+
+        let (root, ws, server, secret) = start_workspace_plane("jaz-rights");
+        let mut guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(server),
+        };
+        let sock = guard.server.as_ref().unwrap().mcp_socket().to_path_buf();
+        let nerve = guard.server.as_ref().unwrap().nerve_socket().to_path_buf();
+        let outcome = |reply: &J| -> String {
+            if let Some(code) = jsonrpc_error_code(reply) {
+                let message = string(reply.get("error").unwrap(), "message").unwrap();
+                return format!("{code} {}", message.split(':').next().unwrap());
+            }
+            let result = reply.get("result").unwrap();
+            let envelope = result.get("structuredContent");
+            if let Some(error) = envelope.and_then(|e| e.get("error")?.get("code")) {
+                return error.as_str().unwrap().to_owned();
+            }
+            let found = envelope.and_then(|e| e.get("data")?.get("tools"));
+            let Some(tools) = result.get("tools").or(found).and_then(J::as_array) else {
+                let ok = envelope.and_then(|e| e.get("ok"));
+                assert_eq!(ok, Some(&J::Bool(true)), "{reply:?}");
+                return "ok".to_owned();
+            };
+            // The search says how many there are. It counts none that it does not show.
+            if let Some(total) = envelope.and_then(|e| e.get("data")?.get("total")) {
+                assert_eq!(total, &J::Int(tools.len() as i64), "{reply:?}");
+            }
+            let mut tools: Vec<_> = tools.iter().map(|t| string(t, "name").unwrap()).collect();
+            tools.sort_unstable();
+            tools.join(" ")
+        };
+        let observe = |peer: &mut BufReader<UnixStream>, round: &str| -> Vec<String> {
+            let through = |name: &str, arguments: J| {
+                J::obj(vec![("name", text(name)), ("arguments", arguments)])
+            };
+            let letter = |step: &str, to: (&str, J), body: &str| {
+                J::obj(vec![
+                    to,
+                    ("subject", text(round)),
+                    (body, text(step)),
+                    ("idempotency_key", text(&format!("k-{round}-{step}"))),
+                ])
+            };
+            let own = |step: &str| letter(step, ("recipient", text("bob")), "body");
+            let old = |step: &str| letter(step, ("to", J::Array(vec![text("bob")])), "body_md");
+            let none = || J::obj(vec![]);
+            let calls = [
+                (SEARCH, J::obj(vec![("query", text("fos_mail_"))])),
+                ("fos_mail_send", own("2")),
+                (INVOKE, through("fos_mail_send", own("3"))),
+                ("send_message", old("4")),
+                (INVOKE, through("send_message", old("5"))),
+                ("mail.send", own("6")),
+                (INVOKE, through("mail.send", own("7"))),
+                ("fos_mail_inbox", none()),
+                (INVOKE, through("fos_mail_inbox", none())),
+                ("fetch_inbox", none()),
+                (INVOKE, through("fetch_inbox", none())),
+                ("mail.inbox", none()),
+                (INVOKE, through("mail.inbox", none())),
+            ];
+            let mut ask = |method: &str, params: Vec<(&str, J)>| {
+                let request = J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(7)),
+                    ("method", text(method)),
+                    ("params", J::obj(params)),
+                ]);
+                outcome(&mcp_rpc(peer, &request))
+            };
+            let mut seen = vec![ask("tools/list", vec![])];
+            for (step, (name, arguments)) in calls.into_iter().enumerate() {
+                let op_id = text(&format!("op-{round}-{step}"));
+                let params = vec![
+                    ("name", text(name)),
+                    ("arguments", arguments),
+                    ("_meta", J::obj(vec![(OP_ID_KEY, op_id)])),
+                ];
+                seen.push(ask("tools/call", params));
+            }
+            seen
+        };
+
+        let (mut open, _) = open_initialized(&sock, "2025-11-25", Some(("ann", &secret)));
+        let with_all = observe(&mut open, "all");
+        assert_eq!(first_difference(full, &with_all), None);
+
+        let mut fos = FosUnixClient::new(nerve.clone());
+        let end = fos.call("ann", true, "op-end", "session.end", J::obj(vec![]));
+        assert_eq!(end.unwrap().get("ok"), Some(&J::Bool(true)));
+        let known = read_log(&guard.root).len();
+        assert_eq!(first_difference(ended, &observe(&mut open, "gone")), None);
+        assert_eq!(read_log(&guard.root).len(), known);
+
+        // The name comes back, and this session can only read.
+        let second = crate::session::new_secret().unwrap();
+        let frame = J::obj(vec![
+            ("request_id", text("again")),
+            ("surface", text("fos")),
+            ("principal", text("ann")),
+            ("tool_participating", J::Bool(true)),
+            ("session", text(&second)),
+            ("method", text("session.register")),
+            ("args", J::obj(vec![("read_only", J::Bool(true))])),
+        ]);
+        let again = roundtrip_unix(&nerve, &frame).unwrap();
+        assert_eq!(again.get("ok"), Some(&J::Bool(true)), "{again:?}");
+        let known = read_log(&guard.root).len();
+        let (mut narrow, _) = open_initialized(&sock, "2025-11-25", Some(("ann", &second)));
+        let with_less = observe(&mut narrow, "less");
+        assert_eq!(first_difference(reader, &with_less), None);
+        assert_eq!(first_difference(ended, &observe(&mut open, "back")), None);
+        assert_eq!(read_log(&guard.root).len(), known);
+
+        // A wrong result in any one step is found, and the step is named.
+        for (step, (_, row)) in expected.iter().enumerate() {
+            let mut wrong = with_less.clone();
+            wrong[step].clone_from(&row[ended]);
+            let said = first_difference(reader, &wrong).unwrap();
+            assert!(said.starts_with(&format!("step {step}, ")), "{said}");
+        }
+        // With a right too many, the list is the first step that differs.
+        let said = first_difference(reader, &with_all).unwrap();
+        assert!(said.starts_with("step 0, list: "), "{said}");
+
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
     }
 
     /// `fos-lvb12.1`: swapping `acknowledge_message` and `mark_message_read` in

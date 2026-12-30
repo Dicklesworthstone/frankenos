@@ -3977,6 +3977,15 @@ impl HostedState {
                 }
                 Err(e) => Self::refusal(request_id, posture, surface, &e),
             },
+            Method::MailThread => {
+                let sent = |message_id: &str| self.atlas.sent_by(caller, message_id);
+                match self.mail.thread(&self.jail, principal, &sent, args) {
+                    Ok(report) => DispatchOutcome::Reply(Self::ok_envelope(
+                        request_id, posture, surface, report,
+                    )),
+                    Err(e) => Self::refusal(request_id, posture, surface, &e),
+                }
+            }
             Method::MailReply => self
                 .handle_mail_reply(request_id, posture, surface, op_id, caller, args)
                 .map_or(DispatchOutcome::DropConnection, DispatchOutcome::Reply),
@@ -24571,7 +24580,7 @@ while True:
         }
         assert!(previewed.contains(&"workspace.edit"));
         assert!(previewed.contains(&"workspace.budget.carve"));
-        assert_eq!((previewed.len(), refused_count), (27, 83), "{previewed:?}");
+        assert_eq!((previewed.len(), refused_count), (27, 84), "{previewed:?}");
 
         // Non-boolean `dry_run` fails closed with INVALID_ARGUMENT (exit 2, wrote: none).
         let bad_type = plane.call(
@@ -28145,6 +28154,13 @@ while True:
             "bob",
             "mail.search",
             words(&[("query", "s")]),
+            "ok",
+        );
+        run(
+            &mut plane,
+            "bob",
+            "mail.thread",
+            words(&[("message_id", &mail_id)]),
             "ok",
         );
         run(
@@ -43848,6 +43864,12 @@ mod supervised_exit_tests {
             ),
             (
                 &ann,
+                "mail.thread",
+                JsonValue::obj(vec![("message_id", JsonValue::str_val(&msg_id))]),
+                "ok",
+            ),
+            (
+                &ann,
                 "mail.mark_read",
                 JsonValue::obj(vec![("message_id", JsonValue::str_val(&msg_id))]),
                 "CHANGES_REFUSED",
@@ -44101,6 +44123,24 @@ mod supervised_exit_tests {
                 "settled {method} must resume m1_ anchor: {mail_back:?}"
             );
         }
+        // A thread has letters that this session sent, and the anchor of a mailbox says nothing
+        // of those.
+        let letter = JsonValue::obj(vec![("message_id", JsonValue::str_val(&msg_id))]);
+        let thread_back = plane.call_as(&ann, "mail.thread", &letter);
+        assert_eq!(
+            super::lease_tests::code(&thread_back),
+            "ok",
+            "{thread_back:?}"
+        );
+        assert_eq!(
+            thread_back
+                .get("meta")
+                .and_then(|m| m.get("anchor"))
+                .and_then(|a| a.get("reason"))
+                .and_then(JsonValue::as_str),
+            Some("scoped view"),
+            "{thread_back:?}"
+        );
         let ann_send_back = plane.call_as(
             &ann,
             "mail.send",

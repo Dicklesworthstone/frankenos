@@ -201,6 +201,29 @@ record MailSearchReport {
   unreadable_count: u64,
 }
 
+/// A letter in its thread. `read` and `acked` are null for a letter that went to somebody else.
+record MailThreadMessage {
+  position: u64,
+  message_id: Name,
+  sender: PrincipalRef,
+  recipient: PrincipalRef,
+  subject: Epistemic<Untrusted<Text>>,
+  body: Option<Epistemic<Untrusted<Text>>>,
+  body_digest: Hash,
+  reply_to: Option<Name>,
+  read: Option<bool>,
+  acked: Option<bool>,
+}
+
+record MailThreadReport {
+  first_message_id: Name,
+  messages: [MailThreadMessage],
+  count: u64,
+  latest_cursor: u64,
+  next_cursor: u64,
+  truncated: bool,
+}
+
 record MailEventRow {
   event_seq: u64,
   kind: Name,
@@ -1201,6 +1224,18 @@ service Mail {
   ) -> MailSearchReport {
     effect R0;
     errors InvalidArgument;
+    tier extended;
+  }
+
+  /// Read a thread in the order in which its letters were delivered: those that the calling session received or sent and that hang together through replies. `message_id` names any of them. Moves no cursor and acknowledges nothing. Pass `next_cursor` as `after_cursor` to continue.
+  method thread(
+    message_id: Name,
+    after_cursor: Option<u64>,
+    limit: u32 = 50,
+    include_bodies: bool = true
+  ) -> MailThreadReport {
+    effect R0;
+    errors NotFound, InvalidArgument;
     tier extended;
   }
 }

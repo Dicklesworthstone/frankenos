@@ -2415,6 +2415,8 @@ def every_method(binary, root, seed, steps, form=Plane):
         first_for_bob = inbox_bob["messages"][0]["message_id"]
         both("bob", "mail.events", {"limit": 0})
         both("bob", "mail.search", {"limit": 0}, query="s")
+        both("bob", "mail.thread", {"message_id": "no-such"}, message_id=first_for_bob)
+        both("ann", "mail.thread", {"message_id": "no-such"}, message_id=first_for_bob)  # Here `read` is null.
         both("bob", "mail.mark_read", {"message_id": "no-such"}, message_id=first_for_bob)
         both("ann", "mail.reply", {"message_id": "no-such", "body": "r"}, message_id=sent_to_ann, subject="re", body="r")
         both("bob", "mail.ack", {"message_id": "no-such"}, message_id=first_for_bob)

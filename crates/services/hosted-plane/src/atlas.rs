@@ -1921,6 +1921,12 @@ impl HostedAtlas {
         }
     }
 
+    /// Whether this caller sent the letter: this session, not another one with the same name.
+    pub(crate) fn sent_by(&self, caller: &Caller, message_id: &str) -> bool {
+        self.admission_for_message(message_id)
+            .is_some_and(|admission| admission.owned_by(caller))
+    }
+
     fn admission_for_message(&self, id: &str) -> Option<&MailAdmission> {
         let op = self.mail_index.allocated.get(id)?;
         self.mail_index.by_operation.get(op)

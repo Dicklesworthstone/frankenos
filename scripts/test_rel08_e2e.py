@@ -205,7 +205,7 @@ class Rel08UnitTests(unittest.TestCase):
         _cleanup_scratch_dirs(stale)
 
     def test_fos_i8poc_full_shipped_inventory_and_negative_controls(self) -> None:
-        # Discover and independently parse ALL shipped Nerve definitions (lease + workspace + plane = 114 methods).
+        # Discover and independently parse ALL shipped Nerve definitions (lease + workspace + plane = 115 methods).
         files = rel08.discover_shipped_nerve_files(NERVE_DIR)
         names = {p.name for p in files}
         self.assertTrue(rel08.SHIPPED_NERVE_MINIMUM.issubset(names))
@@ -213,8 +213,8 @@ class Rel08UnitTests(unittest.TestCase):
         by_iface = {p["interface_version"]: p for p in parsed}
         self.assertEqual(len(by_iface["fos.lease@1"]["methods"]), 4)
         self.assertEqual(len(by_iface["fos.workspace@3"]["methods"]), 39)
-        self.assertEqual(len(by_iface["fos.plane@1"]["methods"]), 71)
-        self.assertGreaterEqual(sum(len(p["methods"]) for p in parsed), 114)
+        self.assertEqual(len(by_iface["fos.plane@1"]["methods"]), 72)
+        self.assertGreaterEqual(sum(len(p["methods"]) for p in parsed), 115)
 
         # Clean full installed reference outside source checkout + broad/narrow toon/json/human discovery.
         clean = rel08.reconcile_installed_reference(self.binary, NERVE_DIR, mutate="none")
@@ -222,7 +222,7 @@ class Rel08UnitTests(unittest.TestCase):
         self.assertEqual(clean["code"], "InstalledReferenceVerified")
         self.assertEqual(clean["offline_check"], "InstalledBundleOfflineClean")
         self.assertGreaterEqual(clean["interfaces_verified"], 3)
-        self.assertGreaterEqual(clean["methods_verified"], 114)
+        self.assertGreaterEqual(clean["methods_verified"], 115)
         self.assertIs(clean["qualifies_g3_release"], False)
 
         # Planted negative controls required by fos-i8poc acceptance criteria.
@@ -715,7 +715,7 @@ def run_installed_e2e(binary: Path, tree: str | None) -> int:
                 type(payload.get("interfaces_verified")) is not int
                 or payload["interfaces_verified"] < 3
                 or type(payload.get("methods_verified")) is not int
-                or payload["methods_verified"] < 114
+                or payload["methods_verified"] < 115
             ):
                 divergence = "incomplete installed interface or method coverage"
             elif exp_code == "FullManualVerified" and (
