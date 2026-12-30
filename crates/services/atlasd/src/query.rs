@@ -148,6 +148,11 @@ impl Limits {
                 Self::MAX_BYTES
             )));
         }
+        if self.time.is_zero() {
+            return Err(QueryError::Usage(
+                "--seconds must be greater than 0".to_owned(),
+            ));
+        }
         if self.time > Self::MAX_TIME {
             return Err(QueryError::Usage(format!(
                 "--seconds {} exceeds the maximum of {}",
@@ -606,7 +611,7 @@ pub(crate) fn answer_with_params(
         Err(error) => return Err(QueryError::Store(error)),
     };
     let left = remaining();
-    if left.is_zero() && !limits.time.is_zero() {
+    if left.is_zero() {
         return Err(QueryError::Late(limits.time));
     }
     let (mut rows, mut bytes, mut cut_by) = (Vec::new(), 0_usize, None);
@@ -832,15 +837,15 @@ fn load_scoped_store(
 
 pub(crate) fn project_records(records: &[WitnessRecord]) -> Result<Store, QueryError> {
     let mut store = Store::new(&hosted::SCHEMA).map_err(QueryError::Store)?;
-    let mut from = hosted::SCHEMA.start();
+    let mut projector = hosted::Projector::new();
     for batch in records.chunks(BATCH) {
-        let steps = hosted::project(&from, batch).map_err(QueryError::Log)?;
+        let from = projector.cut().clone();
+        let steps = projector.project(batch).map_err(QueryError::Log)?;
         store
             .apply(&from, &steps, |_, _| {})
             .map_err(QueryError::Store)?;
-        from = steps.last().map_or(from, |step| step.cut.clone());
     }
-    store.verify(&from).map_err(QueryError::Store)?;
+    store.verify(projector.cut()).map_err(QueryError::Store)?;
     Ok(store)
 }
 
@@ -905,11 +910,14 @@ impl Question {
             mut at,
             mut min_anchor,
             mut wait,
+            mut rows,
+            mut seconds,
             mut params,
             mut verifiable,
             mut sql,
-        ) = (None, None, None, None, None, None, None, false, None);
-        let mut limits = Limits::default();
+        ) = (
+            None, None, None, None, None, None, None, None, None, false, None,
+        );
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let Some(flag) = arg.strip_prefix("--") else {
@@ -932,7 +940,11 @@ impl Question {
                 number.ok_or_else(|| usage(format!("--{flag} {value} is no number")))
             };
             match flag {
-                "profile" => profile = Some(PathBuf::from(value)),
+                "profile" => {
+                    if profile.replace(PathBuf::from(value)).is_some() {
+                        return Err(usage("--profile may only be given once".to_owned()));
+                    }
+                }
                 "as" => {
                     if !verify::valid_scope_text(value) {
                         return Err(usage("--as is invalid".to_owned()));
@@ -949,7 +961,11 @@ impl Question {
                         return Err(usage("--session may only be given once".to_owned()));
                     }
                 }
-                "at" => at = Some(number()? as usize),
+                "at" => {
+                    if at.replace(number()? as usize).is_some() {
+                        return Err(usage("--at may only be given once".to_owned()));
+                    }
+                }
                 "min-anchor" => {
                     let parsed = MinAnchor::parse(value)?;
                     if min_anchor.replace(parsed).is_some() {
@@ -969,8 +985,17 @@ impl Question {
                         return Err(usage("--wait may only be given once".to_owned()));
                     }
                 }
-                "rows" => limits.rows = number()? as usize,
-                "seconds" => limits.time = Duration::from_secs(number()?.into()),
+                "rows" => {
+                    if rows.replace(number()? as usize).is_some() {
+                        return Err(usage("--rows may only be given once".to_owned()));
+                    }
+                }
+                "seconds" => {
+                    let secs = Duration::from_secs(number()?.into());
+                    if seconds.replace(secs).is_some() {
+                        return Err(usage("--seconds may only be given once".to_owned()));
+                    }
+                }
                 "params" => {
                     let parsed = verify::parse_params_json(value)?;
                     if params.replace(parsed).is_some() {
@@ -997,6 +1022,11 @@ impl Question {
         }
         let profile = profile.ok_or_else(|| usage("no --profile".to_owned()))?;
         let sql = sql.ok_or_else(|| usage("no SQL".to_owned()))?;
+        let limits = Limits {
+            rows: rows.unwrap_or(Limits::MAX_ROWS),
+            bytes: Limits::MAX_BYTES,
+            time: seconds.unwrap_or(Limits::MAX_TIME),
+        };
         limits.validate()?;
         Ok(Self {
             profile,
@@ -1397,11 +1427,60 @@ mod tests {
             &["--profile", "p", "SELECT 1", "--write", "yes"],
             &["--profile", "p", "--rows", "1001", "SELECT 1"],
             &["--profile", "p", "--rows", "4294967295", "SELECT 1"],
+            &["--profile", "p", "--seconds", "0", "SELECT 1"],
             &["--profile", "p", "--seconds", "11", "SELECT 1"],
             &["--profile", "p", "--seconds", "4294967295", "SELECT 1"],
+            &["--profile", "p", "--profile", "q", "SELECT 1"],
+            &["--profile", "p", "--at", "1", "--at", "2", "SELECT 1"],
+            &["--profile", "p", "--rows", "1", "--rows", "2", "SELECT 1"],
+            &[
+                "--profile",
+                "p",
+                "--seconds",
+                "1",
+                "--seconds",
+                "2",
+                "SELECT 1",
+            ],
         ] {
             let error = read(args).expect_err("a usage error");
             assert!(matches!(error, QueryError::Usage(_)), "{args:?}: {error}");
+        }
+        for (args, expected) in [
+            (
+                &["--profile", "p", "--profile", "q", "SELECT 1"][..],
+                "--profile may only be given once",
+            ),
+            (
+                &["--profile", "p", "--at", "1", "--at", "2", "SELECT 1"],
+                "--at may only be given once",
+            ),
+            (
+                &["--profile", "p", "--rows", "1", "--rows", "2", "SELECT 1"],
+                "--rows may only be given once",
+            ),
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--seconds",
+                    "1",
+                    "--seconds",
+                    "2",
+                    "SELECT 1",
+                ],
+                "--seconds may only be given once",
+            ),
+            (
+                &["--profile", "p", "--seconds", "0", "SELECT 1"],
+                "--seconds",
+            ),
+        ] {
+            let error = read(args).expect_err("repeated or zero option must be refused");
+            assert!(
+                matches!(error, QueryError::Usage(_)) && error.to_string().contains(expected),
+                "{args:?}: expected `{expected}`, got `{error}`"
+            );
         }
         let max = read(&[
             "--profile",
@@ -1416,7 +1495,7 @@ mod tests {
         assert_eq!(max.limits.rows, Limits::MAX_ROWS);
         assert_eq!(max.limits.time, Limits::MAX_TIME);
 
-        // Programmatic callers cannot bypass the row, byte, or time ceilings either.
+        // Programmatic callers cannot bypass the row, byte, or time limits either.
         let mut s = Store::new(&hosted::SCHEMA).unwrap();
         for bad in [
             Limits {
@@ -1428,11 +1507,15 @@ mod tests {
                 ..Limits::default()
             },
             Limits {
+                time: Duration::ZERO,
+                ..Limits::default()
+            },
+            Limits {
                 time: Limits::MAX_TIME + Duration::from_millis(1),
                 ..Limits::default()
             },
         ] {
-            let err = answer(&mut s, "SELECT 1", bad).expect_err("over-limit query refused");
+            let err = answer(&mut s, "SELECT 1", bad).expect_err("invalid limit refused");
             assert!(matches!(err, QueryError::Usage(_)), "{bad:?}: {err}");
         }
     }
@@ -2311,13 +2394,32 @@ mod tests {
     fn scoped_tables_match_hosted_plane_query_for_oracle_across_generated_logs() {
         use hosted_plane::atlas::HostedAtlas;
         use hosted_plane::session::Caller;
+        use hosted_plane::slots::{
+            SLOT_ACQUIRE_METHOD, SLOT_EXPIRE_EVENT, SLOT_RELEASE_METHOD, SLOT_RENEW_METHOD,
+        };
+        use hosted_plane::witness::WitnessKind;
 
+        let (mut slot_acq, mut slot_ren, mut slot_rel, mut slot_exp, mut active_slots) =
+            (0usize, 0, 0, 0, 0);
         for seed in 1..=3 {
             let log = generated(seed, 160);
             let mut swarm_principals = std::collections::BTreeSet::new();
             let mut unlisted_principals = std::collections::BTreeSet::new();
             let mut has_vote = false;
             for rec in &log.records {
+                if rec.kind == WitnessKind::OpCommit {
+                    match rec.payload.get("method").and_then(JsonValue::as_str) {
+                        Some(SLOT_ACQUIRE_METHOD) => slot_acq += 1,
+                        Some(SLOT_RENEW_METHOD) => slot_ren += 1,
+                        Some(SLOT_RELEASE_METHOD) => slot_rel += 1,
+                        _ => {}
+                    }
+                } else if rec.kind == WitnessKind::SessionEvent
+                    && rec.payload.get("event").and_then(JsonValue::as_str)
+                        == Some(SLOT_EXPIRE_EVENT)
+                {
+                    slot_exp += 1;
+                }
                 match rec.payload.get("method").and_then(JsonValue::as_str) {
                     Some("workspace.swarm.run") => {
                         swarm_principals.insert(rec.principal.clone());
@@ -2344,6 +2446,7 @@ mod tests {
 
             let dir = write_log_profile(&format!("oracle-{seed}"), &log.records);
             let atlas = HostedAtlas::rebuild_from_records(&log.records).unwrap();
+            active_slots += atlas.slots.all().count();
 
             let mut session_ids: Vec<Option<String>> = vec![None];
             for sid in atlas.sessions.keys() {
@@ -2444,6 +2547,32 @@ mod tests {
                         "leases seed {seed} {principal} {sid:?}"
                     );
 
+                    // Slots match oracle.
+                    let got_slots = ask(
+                        "SELECT slot_id, pool, holder, session_id, fence_token, expires_at_ms \
+                         FROM slots WHERE valid_to_seq IS NULL ORDER BY slot_id",
+                    );
+                    let want_slots: Vec<Vec<JsonValue>> = want
+                        .get("slots")
+                        .and_then(JsonValue::as_array)
+                        .unwrap()
+                        .iter()
+                        .map(|s| {
+                            vec![
+                                s.get("slot_id").unwrap().clone(),
+                                s.get("pool").unwrap().clone(),
+                                s.get("holder").unwrap().clone(),
+                                s.get("session_id").unwrap().clone(),
+                                s.get("fence_token").unwrap().clone(),
+                                s.get("expires_at_ms").unwrap().clone(),
+                            ]
+                        })
+                        .collect();
+                    assert_eq!(
+                        got_slots, want_slots,
+                        "slots seed {seed} {principal} {sid:?}"
+                    );
+
                     // Mail matches oracle.
                     let got_mail = ask(
                         "SELECT message_id, sender, recipient, idempotency_key, subject, body_digest, deliveries, acked \
@@ -2524,6 +2653,11 @@ mod tests {
             }
             drop(fs::remove_dir_all(&dir));
         }
+        assert!(
+            slot_acq > 0 && slot_ren > 0 && slot_rel > 0 && slot_exp > 0 && active_slots > 0,
+            "generated logs across seeds 1..=3 must cover all slot transitions and live slots: \
+             acq={slot_acq} ren={slot_ren} rel={slot_rel} exp={slot_exp} active={active_slots}"
+        );
     }
 
     #[test]
@@ -3095,6 +3229,46 @@ mod tests {
                 "{bad:?}: {rep:?}"
             );
         }
+
+        // Negative control: a headless process without a
+        // controlling terminal is refused with `PERMISSION_DENIED` on `oper.sock` for `atlas.query`.
+        let headless_probe = r#"
+import json, os, socket, sys
+os.setsid()
+sock = sys.argv[1]
+sec = "fos-session-" + os.urandom(32).hex()
+def ask(frame):
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(30)
+        conn.connect(sock)
+        conn.sendall((json.dumps(frame) + "\n").encode())
+        with conn.makefile("rb") as stream:
+            return stream.readline().decode()
+reg = json.loads(ask({"request_id": "r1", "surface": "fos", "principal": "headless", "tool_participating": True, "session": sec, "method": "session.register"}))
+assert reg.get("ok") is True, reg
+raw = ask({"request_id": "r2", "surface": "fos", "principal": "headless", "tool_participating": True, "op_id": "op-ma-headless", "session": sec, "method": "atlas.query", "args": {}})
+rep = json.loads(raw)
+assert rep.get("ok") is False, rep
+assert rep.get("error", {}).get("code") == "PERMISSION_DENIED", rep
+assert "w1_" not in raw, raw
+print(raw, end="")
+"#;
+        let out = std::process::Command::new("python3")
+            .args(["-IB", "-c", headless_probe])
+            .arg(server.operator_socket())
+            .output()
+            .expect("run headless oper.sock negative control");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "headless oper.sock probe failed: status={:?} stdout={stdout:?} stderr={stderr:?}",
+            out.status
+        );
+        assert!(
+            stdout.contains("\"PERMISSION_DENIED\"") && !stdout.contains("w1_"),
+            "unexpected headless oper.sock reply: {stdout:?}"
+        );
 
         assert!(server.shutdown().unwrap());
         drop(fs::remove_dir_all(&dir));
@@ -4854,6 +5028,552 @@ mod tests {
                     "operator must see imported letter with NULL event_seq and origin"
                 );
             }
+        }
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn scoped_query_strips_foreign_request_keys_and_agrees_for_peer_readers() {
+        use crate::hosted::tests::Log;
+        use hosted_plane::slots::SLOT_ACQUIRE_METHOD;
+        use hosted_plane::witness::WitnessKind;
+
+        let mut log = Log::new();
+        for (who, op, sid, alias) in [
+            ("agent:ada", "op-reg-ada", "s-ada", "ada"),
+            ("agent:cy", "op-reg-cy", "s-cy", "cy"),
+            ("agent:dan", "op-reg-dan", "s-dan", "dan"),
+        ] {
+            log.add(
+                who,
+                op,
+                WitnessKind::SessionRegister,
+                JsonValue::obj(vec![
+                    ("session_id", JsonValue::str_val(sid)),
+                    ("alias", JsonValue::str_val(alias)),
+                    ("zone_id", JsonValue::str_val("zone:0")),
+                    ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                ]),
+            );
+        }
+
+        let req_digest = "blake3:1111111111111111111111111111111111111111111111111111111111111111";
+        let req_digest_v1 =
+            "blake3:2222222222222222222222222222222222222222222222222222222222222222";
+        log.add(
+            "agent:ada",
+            "op-slot-ada-q1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("idempotency_key", JsonValue::str_val("ada-query-slot-key")),
+                ("request_digest", JsonValue::str_val(req_digest)),
+                ("request_digest_v1", JsonValue::str_val(req_digest_v1)),
+            ]),
+        );
+        let slot_receipt = JsonValue::obj(vec![
+            ("slot_id", JsonValue::str_val("slot-1")),
+            ("pool", JsonValue::str_val("build")),
+            ("holder", JsonValue::str_val("agent:ada")),
+            ("fence_token", JsonValue::from(1_u64)),
+            ("expires_at_ms", JsonValue::from(9_000_u64)),
+            ("capacity", JsonValue::from(4_u64)),
+            ("in_use", JsonValue::from(1_u64)),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("budget_charged", JsonValue::Bool(false)),
+        ]);
+        log.add(
+            "agent:ada",
+            "op-slot-ada-q1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-1")),
+                ("fence_token", JsonValue::from(1_u64)),
+                ("session_id", JsonValue::str_val("s-ada")),
+                ("expires_at_ms", JsonValue::from(9_000_u64)),
+                ("capacity", JsonValue::from(4_u64)),
+                ("idempotency_key", JsonValue::str_val("ada-query-slot-key")),
+                ("request_digest", JsonValue::str_val(req_digest)),
+                ("receipt", slot_receipt),
+            ]),
+        );
+
+        let of_req_digest =
+            "blake3:3333333333333333333333333333333333333333333333333333333333333333";
+        log.add(
+            "agent:ada",
+            "op-fork-sub-q1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "of_request",
+                    JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val("ada-req-q1")),
+                        ("principal", JsonValue::str_val("agent:ada")),
+                        ("method", JsonValue::str_val("workspace.fork")),
+                        ("digest", JsonValue::str_val(of_req_digest)),
+                    ]),
+                ),
+            ]),
+        );
+        let receipt_req_digest =
+            "blake3:4444444444444444444444444444444444444444444444444444444444444444";
+        let receipt_rdv1 =
+            "blake3:5555555555555555555555555555555555555555555555555555555555555555";
+        let receipt_of_req_digest =
+            "blake3:6666666666666666666666666666666666666666666666666666666666666666";
+        let hidden_top_of_req_digest =
+            "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hidden_receipt_of_req_digest =
+            "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let edit_key_v1 = "blake3:7777777777777777777777777777777777777777777777777777777777777777";
+        let edit_args_digest =
+            "blake3:8888888888888888888888888888888888888888888888888888888888888888";
+        let edit_args_only =
+            "blake3:9999999999999999999999999999999999999999999999999999999999999999";
+
+        log.add(
+            "agent:ada",
+            "op-fork-sub-q1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b1")),
+                        (
+                            "idempotency_key",
+                            JsonValue::str_val("ada-query-receipt-key"),
+                        ),
+                        ("request_digest", JsonValue::str_val(receipt_req_digest)),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-fork-rdv1-q1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b2")),
+                        ("request_digest_v1", JsonValue::str_val(receipt_rdv1)),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-fork-ofreq-q1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b3")),
+                        (
+                            "of_request",
+                            JsonValue::obj(vec![
+                                ("op_id", JsonValue::str_val("ada-req-rec-q1")),
+                                ("principal", JsonValue::str_val("agent:ada")),
+                                ("method", JsonValue::str_val("workspace.fork")),
+                                ("digest", JsonValue::str_val(receipt_of_req_digest)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-fork-top-hidden-q1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "of_request",
+                    JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val("ada-hidden-top-req-q1")),
+                        ("principal", JsonValue::str_val("agent:ada")),
+                        ("method", JsonValue::str_val("workspace.swarm.run")),
+                        ("digest", JsonValue::str_val(hidden_top_of_req_digest)),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-fork-hidden-ofreq-q1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b4")),
+                        (
+                            "of_request",
+                            JsonValue::obj(vec![
+                                ("op_id", JsonValue::str_val("ada-hidden-rec-req-q1")),
+                                ("principal", JsonValue::str_val("agent:ada")),
+                                ("method", JsonValue::str_val("workspace.swarm.run")),
+                                ("digest", JsonValue::str_val(hidden_receipt_of_req_digest)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-edit-ada-q1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.edit")),
+                ("path", JsonValue::str_val("src/a.rs")),
+                ("edit_key_v1", JsonValue::str_val(edit_key_v1)),
+                ("edit_args_digest", JsonValue::str_val(edit_args_digest)),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-edit-ada-q1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.edit")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("workspace.edit")),
+                        ("path", JsonValue::str_val("src/a.rs")),
+                        ("edit_key_v1", JsonValue::str_val(edit_key_v1)),
+                        ("edit_args_digest", JsonValue::str_val(edit_args_digest)),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-edit-args-only-q1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.edit")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("workspace.edit")),
+                        ("path", JsonValue::str_val("src/b.rs")),
+                        ("edit_args_digest", JsonValue::str_val(edit_args_only)),
+                    ]),
+                ),
+            ]),
+        );
+
+        let dir = write_log_profile("foreign-req-keys", &log.records);
+        let dir_str = dir.to_str().unwrap();
+
+        // Scoped copies opened for equal-rights peers have identical store digests.
+        let cy_store = open_scoped(
+            &dir,
+            &Scope {
+                principal: "agent:cy".into(),
+                session: Some("s-cy".into()),
+            },
+            None,
+        )
+        .unwrap();
+        let dan_store = open_scoped(
+            &dir,
+            &Scope {
+                principal: "agent:dan".into(),
+                session: Some("s-dan".into()),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(cy_store.digest().unwrap(), dan_store.digest().unwrap());
+
+        let run_as = |who: Option<(&str, &str)>, sql: &str, verifiable: bool| -> JsonValue {
+            let mut args = vec!["--profile".to_owned(), dir_str.to_owned()];
+            if let Some((principal, session)) = who {
+                args.push("--as".to_owned());
+                args.push(principal.to_owned());
+                args.push("--session".to_owned());
+                args.push(session.to_owned());
+            }
+            if verifiable {
+                args.push("--verifiable".to_owned());
+            }
+            args.push(sql.to_owned());
+            command(&args)
+        };
+
+        let forbidden = [
+            "idempotency_key",
+            "request_digest",
+            "request_digest_v1",
+            "edit_key_v1",
+            "edit_args_digest",
+            "ada-query-slot-key",
+            "ada-query-receipt-key",
+            "ada-hidden-top-req-q1",
+            "ada-hidden-rec-req-q1",
+            req_digest,
+            req_digest_v1,
+            of_req_digest,
+            receipt_req_digest,
+            receipt_rdv1,
+            receipt_of_req_digest,
+            hidden_top_of_req_digest,
+            hidden_receipt_of_req_digest,
+            edit_key_v1,
+            edit_args_digest,
+            edit_args_only,
+        ];
+
+        let ev_sql = "SELECT seq, op_id, payload FROM events ORDER BY seq, op_id, payload";
+        let op_sql = "SELECT op_id, receipt FROM operations WHERE valid_to_seq IS NULL ORDER BY op_id, receipt";
+
+        let cy_ev = run_as(Some(("agent:cy", "s-cy")), ev_sql, true);
+        let dan_ev = run_as(Some(("agent:dan", "s-dan")), ev_sql, false);
+        let ada_ev = run_as(Some(("agent:ada", "s-ada")), ev_sql, false);
+        let oper_ev = run_as(None, ev_sql, false);
+        for rep in [&cy_ev, &dan_ev, &ada_ev, &oper_ev] {
+            assert_eq!(exit_code(rep), 0, "{rep:?}");
+        }
+        assert_eq!(cy_ev.get("data"), dan_ev.get("data"));
+        let cy_ev_wire = cy_ev.to_canonical_string();
+        for op_id in [
+            "op-slot-ada-q1",
+            "op-fork-sub-q1",
+            "op-fork-rdv1-q1",
+            "op-fork-ofreq-q1",
+            "op-fork-top-hidden-q1",
+            "op-fork-hidden-ofreq-q1",
+            "op-edit-ada-q1",
+            "op-edit-args-only-q1",
+        ] {
+            assert!(
+                cy_ev_wire.contains(op_id),
+                "scoped events query must keep `{op_id}`"
+            );
+        }
+        for secret in forbidden {
+            assert!(
+                !cy_ev_wire.contains(secret),
+                "scoped events query leaked `{secret}`: {cy_ev_wire}"
+            );
+        }
+        let cy_ev_rows = cy_ev
+            .get("data")
+            .and_then(|d| d.get("untrusted_rows"))
+            .and_then(JsonValue::as_array)
+            .expect("cy events untrusted_rows");
+        let mut saw_ev_visible_top = false;
+        let mut saw_ev_visible_nested = false;
+        let mut saw_ev_hidden_top = false;
+        let mut saw_ev_hidden_nested = false;
+        for row in cy_ev_rows {
+            let cols = row.as_array().expect("event row array");
+            let op_id = cols[1].as_str().expect("events.op_id");
+            let payload = hosted_plane::json::parse_json(cols[2].as_str().expect("events.payload"))
+                .expect("parse events.payload");
+            if op_id == "op-fork-sub-q1" && payload.get("receipt").is_none() {
+                assert_eq!(
+                    payload.get("of_request"),
+                    Some(&JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val("ada-req-q1")),
+                        ("principal", JsonValue::str_val("agent:ada")),
+                        ("method", JsonValue::str_val("workspace.fork")),
+                    ])),
+                    "visible foreign top-level of_request must keep exactly op_id, principal, method without digest"
+                );
+                saw_ev_visible_top = true;
+            }
+            if op_id == "op-fork-ofreq-q1" {
+                assert_eq!(
+                    payload.get("receipt").and_then(|r| r.get("of_request")),
+                    Some(&JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val("ada-req-rec-q1")),
+                        ("principal", JsonValue::str_val("agent:ada")),
+                        ("method", JsonValue::str_val("workspace.fork")),
+                    ])),
+                    "visible foreign nested of_request must keep exactly op_id, principal, method without digest"
+                );
+                saw_ev_visible_nested = true;
+            }
+            if op_id == "op-fork-top-hidden-q1" {
+                assert!(
+                    payload.get("of_request").is_none(),
+                    "hidden foreign top-level of_request must be stripped whole: {payload:?}"
+                );
+                saw_ev_hidden_top = true;
+            }
+            if op_id == "op-fork-hidden-ofreq-q1" {
+                assert!(
+                    payload
+                        .get("receipt")
+                        .and_then(|r| r.get("of_request"))
+                        .is_none(),
+                    "hidden foreign nested of_request must be stripped whole: {payload:?}"
+                );
+                saw_ev_hidden_nested = true;
+            }
+        }
+        assert!(
+            saw_ev_visible_top
+                && saw_ev_visible_nested
+                && saw_ev_hidden_top
+                && saw_ev_hidden_nested
+        );
+        for (who, rep) in [("ada", &ada_ev), ("operator", &oper_ev)] {
+            let wire = rep.to_canonical_string();
+            for expected in forbidden {
+                assert!(
+                    wire.contains(expected),
+                    "{who} events must keep `{expected}`"
+                );
+            }
+            assert!(
+                wire.contains("of_request"),
+                "{who} events must keep `of_request`"
+            );
+        }
+
+        let cy_ops = run_as(Some(("agent:cy", "s-cy")), op_sql, true);
+        let dan_ops = run_as(Some(("agent:dan", "s-dan")), op_sql, false);
+        let ada_ops = run_as(Some(("agent:ada", "s-ada")), op_sql, false);
+        let oper_ops = run_as(None, op_sql, false);
+        for rep in [&cy_ops, &dan_ops, &ada_ops, &oper_ops] {
+            assert_eq!(exit_code(rep), 0, "{rep:?}");
+        }
+        assert_eq!(cy_ops.get("data"), dan_ops.get("data"));
+        let cy_ops_wire = cy_ops.to_canonical_string();
+        for op_id in [
+            "op-slot-ada-q1",
+            "op-fork-sub-q1",
+            "op-fork-rdv1-q1",
+            "op-fork-ofreq-q1",
+            "op-fork-top-hidden-q1",
+            "op-fork-hidden-ofreq-q1",
+            "op-edit-ada-q1",
+            "op-edit-args-only-q1",
+        ] {
+            assert!(
+                cy_ops_wire.contains(op_id),
+                "scoped operations query must keep `{op_id}`"
+            );
+        }
+        for secret in forbidden {
+            assert!(
+                !cy_ops_wire.contains(secret),
+                "scoped operations query leaked `{secret}`: {cy_ops_wire}"
+            );
+        }
+        let cy_op_rows = cy_ops
+            .get("data")
+            .and_then(|d| d.get("untrusted_rows"))
+            .and_then(JsonValue::as_array)
+            .expect("cy operations untrusted_rows");
+        let mut saw_op_visible_nested = false;
+        let mut saw_op_hidden_nested = false;
+        for row in cy_op_rows {
+            let cols = row.as_array().expect("operation row array");
+            let op_id = cols[0].as_str().expect("operations.op_id");
+            if let Some(receipt_str) = cols[1].as_str() {
+                let receipt =
+                    hosted_plane::json::parse_json(receipt_str).expect("parse operations.receipt");
+                if op_id == "op-fork-ofreq-q1" {
+                    assert_eq!(
+                        receipt.get("of_request"),
+                        Some(&JsonValue::obj(vec![
+                            ("op_id", JsonValue::str_val("ada-req-rec-q1")),
+                            ("principal", JsonValue::str_val("agent:ada")),
+                            ("method", JsonValue::str_val("workspace.fork")),
+                        ])),
+                        "visible foreign operations.receipt of_request must keep exactly op_id, principal, method without digest"
+                    );
+                    saw_op_visible_nested = true;
+                }
+                if op_id == "op-fork-hidden-ofreq-q1" {
+                    assert!(
+                        receipt.get("of_request").is_none(),
+                        "hidden foreign operations.receipt of_request must be stripped whole: {receipt:?}"
+                    );
+                    saw_op_hidden_nested = true;
+                }
+            }
+        }
+        assert!(saw_op_visible_nested && saw_op_hidden_nested);
+        for (who, rep) in [("ada", &ada_ops), ("operator", &oper_ops)] {
+            let wire = rep.to_canonical_string();
+            for expected in [
+                "idempotency_key",
+                "request_digest",
+                "request_digest_v1",
+                "of_request",
+                "edit_key_v1",
+                "edit_args_digest",
+                "ada-query-receipt-key",
+                "ada-req-rec-q1",
+                "ada-hidden-rec-req-q1",
+                receipt_req_digest,
+                receipt_rdv1,
+                receipt_of_req_digest,
+                hidden_receipt_of_req_digest,
+                edit_key_v1,
+                edit_args_digest,
+                edit_args_only,
+            ] {
+                assert!(
+                    wire.contains(expected),
+                    "{who} operations receipts must keep `{expected}`"
+                );
+            }
+        }
+
+        // Verifiable scoped receipts over stripped foreign records verify cleanly
+        // for both `events` and `operations` queries.
+        for (tag, sql, reply) in [("events", ev_sql, &cy_ev), ("operations", op_sql, &cy_ops)] {
+            let receipt = reply
+                .get("meta")
+                .and_then(|m| m.get("receipt"))
+                .unwrap_or_else(|| {
+                    panic!("verifiable scoped `{tag}` query must emit meta.receipt")
+                });
+            let receipt_path = dir.join(format!("cy-{tag}-receipt.json"));
+            fs::write(&receipt_path, receipt.to_canonical_string()).unwrap();
+            let verify_reply = crate::verify::command(&[
+                "--profile".to_owned(),
+                dir_str.to_owned(),
+                "--receipt".to_owned(),
+                receipt_path.to_str().unwrap().to_owned(),
+                "--sql".to_owned(),
+                sql.to_owned(),
+                "--as".to_owned(),
+                "agent:cy".to_owned(),
+                "--session".to_owned(),
+                "s-cy".to_owned(),
+            ]);
+            assert_eq!(exit_code(&verify_reply), 0, "{tag}: {verify_reply:?}");
+            assert_eq!(
+                verify_reply
+                    .get("data")
+                    .and_then(|d| d.get("verdict"))
+                    .and_then(JsonValue::as_str),
+                Some("matches"),
+                "{tag}: {verify_reply:?}"
+            );
         }
 
         drop(fs::remove_dir_all(&dir));

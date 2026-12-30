@@ -22,6 +22,8 @@ use atlasd::replicas::{Replicas, Watch};
 use atlasd::store::{Store, StoreError};
 use atlasd::verify;
 use fsqlite::SqliteValue;
+use fsqlite_ast::Statement;
+use fsqlite_parser::Parser;
 use fsqlite_types::cx::CancelReason;
 use hosted_plane::json::JsonValue;
 use hosted_plane::reply::{Class, exit_code, to_wire};
@@ -315,7 +317,7 @@ fn write_profile(tag: &str, records: &[WitnessRecord]) -> TempDir {
 fn project_all(records: &[WitnessRecord]) -> Result<Store, String> {
     let mut store = Store::new(&hosted::SCHEMA).map_err(|e| e.to_string())?;
     let from = hosted::SCHEMA.start();
-    let steps = hosted::project(&from, records).map_err(|e| e.to_string())?;
+    let steps = hosted::project(records).map_err(|e| e.to_string())?;
     store
         .apply(&from, &steps, |_, _| {})
         .map_err(|e| e.to_string())?;
@@ -684,7 +686,7 @@ fn part1_transcript_import_chaining_and_unknown_session_event_refused_by_name() 
         WitnessKind::SessionEvent,
         obj(&[("event", "disk.format")]),
     );
-    let err = hosted::project(&hosted::SCHEMA.start(), &unknown_ev).unwrap_err();
+    let err = hosted::project(&unknown_ev).unwrap_err();
     assert!(
         matches!(err, ProjectError::Unknown { seq: 1, ref kind } if kind == "session_event:disk.format"),
         "expected refusal naming unknown SessionEvent, got: {err:?}"
@@ -1594,6 +1596,209 @@ fn part3_verifiable_tie_order_rules_refuse_every_ambiguous_form_and_accept_ident
             "SELECT k FROM (SELECT DISTINCT kind COLLATE NOCASE AS k FROM events) ORDER BY 1",
             "collate",
         ),
+        // Outer-query columns referenced inside subqueries beside an aggregate or GROUP BY.
+        (
+            "subquery_outer_column_beside_count",
+            "SELECT COUNT(*), (SELECT seq) FROM events",
+            "seq",
+        ),
+        (
+            "subquery_outer_column_beside_group_by",
+            "SELECT kind, (SELECT seq) FROM events GROUP BY kind ORDER BY 1, 2",
+            "seq",
+        ),
+        (
+            "exists_outer_column_beside_count",
+            "SELECT COUNT(*), EXISTS(SELECT 1 WHERE seq = 1) FROM events",
+            "seq",
+        ),
+        (
+            "in_subquery_outer_column_beside_count",
+            "SELECT COUNT(*), 1 IN (SELECT 1 WHERE seq = 1) FROM events",
+            "seq",
+        ),
+        (
+            "having_exists_outer_column_beside_group_by",
+            "SELECT kind, COUNT(*) FROM events GROUP BY kind HAVING EXISTS(SELECT 1 WHERE seq = 1) ORDER BY 1, 2",
+            "seq",
+        ),
+        (
+            "order_by_subquery_outer_column_beside_group_by",
+            "SELECT kind, COUNT(*) FROM events GROUP BY kind ORDER BY (SELECT seq), 1, 2",
+            "seq",
+        ),
+        (
+            "subquery_qualified_outer_column_past_aliased_inner",
+            "SELECT COUNT(*), (SELECT COUNT(*) FROM events e WHERE e.kind = events.kind) FROM events",
+            "events.kind",
+        ),
+        (
+            "subquery_in_subquery_outer_column",
+            "SELECT COUNT(*), (SELECT (SELECT seq) FROM sessions ORDER BY 1 LIMIT 1) FROM events",
+            "seq",
+        ),
+        (
+            "subquery_outer_column_missing_from_inner_table",
+            "SELECT COUNT(*), (SELECT kind FROM sessions ORDER BY 1 LIMIT 1) FROM events",
+            "kind",
+        ),
+        (
+            "subquery_derived_star_column_unknown",
+            "SELECT COUNT(*), (SELECT seq FROM (SELECT * FROM events) ORDER BY seq LIMIT 1) FROM events",
+            "seq",
+        ),
+        (
+            "subquery_derived_unnamed_expr_column_unknown",
+            "SELECT COUNT(*), (SELECT x FROM (SELECT seq + 1 FROM events) ORDER BY 1 LIMIT 1) FROM events",
+            "x",
+        ),
+        (
+            "subquery_derived_correlated_outer_column",
+            "SELECT COUNT(*), (SELECT x FROM (SELECT seq AS x) ORDER BY 1 LIMIT 1) FROM events",
+            "x",
+        ),
+        (
+            "subquery_named_derived_correlated_outer_column",
+            "SELECT COUNT(*), (SELECT d.x FROM (SELECT seq AS x) d ORDER BY 1 LIMIT 1) FROM events",
+            "seq",
+        ),
+        (
+            "subquery_cte_correlated_outer_column",
+            "SELECT COUNT(*), (WITH c(x) AS (SELECT seq) SELECT x FROM c ORDER BY 1 LIMIT 1) FROM events",
+            "seq",
+        ),
+        (
+            "subquery_qualified_cte_correlated_outer_column",
+            "SELECT COUNT(*), (WITH c(x) AS (SELECT seq) SELECT c.x FROM c ORDER BY 1 LIMIT 1) FROM events",
+            "seq",
+        ),
+        (
+            "subquery_cte_hides_base_table_column",
+            "WITH events(x) AS (SELECT 1) SELECT COUNT(*), (SELECT seq FROM events ORDER BY 1 LIMIT 1) FROM sessions",
+            "seq",
+        ),
+        (
+            "subquery_rowid_refused",
+            "SELECT COUNT(*), (SELECT rowid FROM events ORDER BY 1 LIMIT 1) FROM events",
+            "rowid",
+        ),
+        (
+            "outer_owned_subquery_agg_makes_sibling_column_bare",
+            "SELECT seq, (SELECT COUNT(events.seq)) FROM events ORDER BY 1, 2",
+            "events.seq",
+        ),
+        (
+            "outer_owned_subquery_agg_beside_inner_outer_col",
+            "SELECT (SELECT COUNT(events.seq) + seq) FROM events ORDER BY 1",
+            "events.seq",
+        ),
+        (
+            "outer_owned_subquery_agg_does_not_bound_inner_from",
+            "SELECT (SELECT COUNT(events.seq) FROM sessions) FROM events",
+            "events.seq",
+        ),
+        (
+            "outer_owned_subquery_aggregate_alone",
+            "SELECT (SELECT COUNT(events.seq)) FROM events",
+            "events.seq",
+        ),
+        (
+            "subquery_compound_second_arm_outer_column",
+            "SELECT COUNT(*), (SELECT 1 UNION ALL SELECT seq ORDER BY 1 LIMIT 1) FROM events",
+            "seq",
+        ),
+        (
+            "subquery_agg_mixed_inner_and_outer_col",
+            "SELECT COUNT(*), (SELECT COUNT(m.valid_from_seq + events.seq) FROM mail m) FROM events",
+            "events.seq",
+        ),
+        // Previously unqualified or outer-qualified forms now refused by the small rule;
+        // each has an aliased inner-name counterpart in `accepted_cases` below.
+        (
+            "agg_plus_bounded_scalar_subquery_unqualified",
+            "SELECT COUNT(*), (SELECT seq FROM events ORDER BY seq LIMIT 1) FROM events",
+            "seq",
+        ),
+        (
+            "agg_plus_bounded_scalar_subquery_equal_from_name",
+            "SELECT COUNT(*), (SELECT events.seq FROM events ORDER BY events.seq LIMIT 1) FROM events",
+            "events",
+        ),
+        (
+            "group_by_correlated_subquery_mismatched_qualifier",
+            "SELECT kind, (SELECT COUNT(*) FROM events e WHERE e.kind = events.kind) FROM events GROUP BY kind ORDER BY 1, 2",
+            "events.kind",
+        ),
+        (
+            "subquery_inner_column_unqualified",
+            "SELECT COUNT(*), (SELECT principal FROM sessions ORDER BY principal LIMIT 1) FROM events",
+            "principal",
+        ),
+        (
+            "subquery_in_subquery_middle_column_unqualified",
+            "SELECT COUNT(*), (SELECT (SELECT session_id) FROM sessions ORDER BY 1 LIMIT 1) FROM events",
+            "session_id",
+        ),
+        (
+            "subquery_from_unnamed_derived_table_unqualified",
+            "SELECT COUNT(*), (SELECT s FROM (SELECT seq AS s FROM events) ORDER BY s LIMIT 1) FROM events",
+            "s",
+        ),
+        (
+            "subquery_from_with_cte_unqualified",
+            "WITH events(x) AS (SELECT 1) SELECT COUNT(*), (SELECT x FROM events ORDER BY x LIMIT 1) FROM sessions",
+            "x",
+        ),
+        (
+            "subquery_order_by_inner_alias_unqualified_col",
+            "SELECT COUNT(*), (SELECT seq AS s FROM events ORDER BY s LIMIT 1) FROM events",
+            "seq",
+        ),
+        // Rule 2: equal FROM name in outer and inner queries when the inner source lacks the column.
+        (
+            "equal_from_name_inner_lacks_col_real_tables",
+            "SELECT COUNT(*), (SELECT e.kind FROM sessions e ORDER BY e.kind LIMIT 1) FROM events e",
+            "give the inner table a name of its own",
+        ),
+        (
+            "equal_from_name_inner_lacks_col_ctes",
+            "WITH outer_t(x, y) AS (SELECT 1, 10 UNION ALL SELECT 2, 20), inner_t(x) AS (SELECT 1) \
+             SELECT COUNT(*), (SELECT e.y FROM inner_t e ORDER BY e.y LIMIT 1) FROM outer_t e",
+            "inner from name `e`",
+        ),
+        (
+            "equal_from_name_inner_lacks_col_derived",
+            "SELECT COUNT(*), (SELECT e.kind FROM (SELECT 1 AS x) e ORDER BY e.kind LIMIT 1) FROM events e",
+            "inner from name `e`",
+        ),
+        (
+            "equal_from_name_subquery_agg_no_outer_agg",
+            "SELECT e.seq, (SELECT COUNT(e.kind) FROM sessions e) FROM events e ORDER BY 1, 2",
+            "e.kind",
+        ),
+        // Rule 3: aggregate in a subquery whose FILTER, ORDER BY, or bare argument binds outer.
+        (
+            "subquery_agg_filter_outer_col_no_outer_agg",
+            "SELECT seq, (SELECT COUNT(*) FILTER (WHERE events.kind = 'SessionRegister') FROM sessions s) FROM events ORDER BY 1, 2",
+            "events.kind",
+        ),
+        (
+            "subquery_agg_order_by_outer_col_no_outer_agg",
+            "SELECT seq, (SELECT group_concat(events.kind ORDER BY events.kind) FROM sessions s) FROM events ORDER BY 1, 2",
+            "events.kind",
+        ),
+        (
+            "subquery_agg_bare_col_no_outer_agg",
+            "SELECT seq, (SELECT COUNT(kind) FROM sessions) FROM events ORDER BY 1, 2",
+            "kind",
+        ),
+        // Compound GROUP BY expression with unqualified columns must not split across inner/outer.
+        (
+            "subquery_split_group_by_compound_expr",
+            "WITH outer_t(a, b) AS (SELECT 1, 10 UNION ALL SELECT 10, 1), inner_t(a) AS (SELECT 5) \
+             SELECT a + b, (SELECT a + b FROM inner_t i ORDER BY 1 LIMIT 1) FROM outer_t GROUP BY a + b ORDER BY 1, 2",
+            "a",
+        ),
     ];
 
     for (label, sql, expected_substr) in refused_cases {
@@ -1660,7 +1865,7 @@ fn part3_verifiable_tie_order_rules_refuse_every_ambiguous_form_and_accept_ident
         ),
         (
             "agg_plus_bounded_scalar_subquery",
-            "SELECT COUNT(*), (SELECT seq FROM events ORDER BY seq LIMIT 1) FROM events",
+            "SELECT COUNT(*), (SELECT e.seq FROM events e ORDER BY e.seq LIMIT 1) FROM events",
             None,
         ),
         (
@@ -1676,6 +1881,57 @@ fn part3_verifiable_tie_order_rules_refuse_every_ambiguous_form_and_accept_ident
         (
             "group_by_number",
             "SELECT substr(op_id, 1, 5) AS head, COUNT(*) AS n FROM events GROUP BY 1 ORDER BY head, n",
+            None,
+        ),
+        (
+            "group_by_correlated_subquery_referencing_grouped_col",
+            "SELECT events.kind, (SELECT COUNT(*) FROM events e WHERE e.kind = events.kind) FROM events GROUP BY events.kind ORDER BY 1, 2",
+            None,
+        ),
+        (
+            "plain_query_correlated_subquery_referencing_outer_col",
+            "SELECT seq, (SELECT COUNT(*) FROM mail m WHERE m.valid_from_seq < events.seq) FROM events ORDER BY 1, 2",
+            None,
+        ),
+        (
+            "subquery_inner_column_shadows_outer_column",
+            "SELECT COUNT(*), (SELECT s.principal FROM sessions s ORDER BY s.principal LIMIT 1) FROM events",
+            None,
+        ),
+        (
+            "subquery_in_subquery_referencing_middle_table",
+            "SELECT COUNT(*), (SELECT (SELECT s.session_id) FROM sessions s ORDER BY 1 LIMIT 1) FROM events",
+            None,
+        ),
+        (
+            "aggregate_own_argument_scalar_subquery",
+            "SELECT COUNT((SELECT seq)) FROM events",
+            None,
+        ),
+        (
+            "subquery_from_named_derived_table",
+            "SELECT COUNT(*), (SELECT d.s FROM (SELECT e.seq AS s FROM events e) d ORDER BY d.s LIMIT 1) FROM events",
+            None,
+        ),
+        (
+            "subquery_from_with_cte_hiding_table",
+            "WITH events(x) AS (SELECT 1) SELECT COUNT(*), (SELECT events.x FROM events ORDER BY events.x LIMIT 1) FROM sessions",
+            None,
+        ),
+        (
+            "subquery_order_by_inner_alias",
+            "SELECT COUNT(*), (SELECT e.seq AS s FROM events e ORDER BY s LIMIT 1) FROM events",
+            None,
+        ),
+        (
+            "subquery_inner_agg_over_inner_col",
+            "SELECT COUNT(*), (SELECT COUNT(s.session_id) FROM sessions s) FROM events",
+            None,
+        ),
+        (
+            "equal_from_name_fixed_with_own_alias",
+            "WITH outer_t(x, y) AS (SELECT 1, 10 UNION ALL SELECT 2, 20), inner_t(x) AS (SELECT 1) \
+             SELECT COUNT(*), (SELECT i.x FROM inner_t i ORDER BY i.x LIMIT 1) FROM outer_t e",
             None,
         ),
     ];
@@ -1715,6 +1971,157 @@ fn part3_verifiable_tie_order_rules_refuse_every_ambiguous_form_and_accept_ident
         let v = run_verify(profile.path(), &v_args);
         assert_eq!(verdict_of(&v), Some("matches"), "{label}: {v:?}");
         assert_eq!(exit_code(&v), 0);
+    }
+
+    // Without parsing schemas, qualifying the inner table with its own distinct name protects
+    // both unscoped and scoped queries: the unqualified and equal-name forms are refused before
+    // execution, while `e.record_hash` passes unscoped and fails as a missing column when scoped
+    // (never falling through to `outer_t.record_hash`).
+    let scoped_shadow_unqual = "WITH outer_t(record_hash) AS (SELECT 'a' UNION ALL SELECT 'b') \
+         SELECT COUNT(*), (SELECT record_hash FROM events ORDER BY 1 LIMIT 1) FROM outer_t";
+    let scoped_shadow_same_name = "WITH outer_t(record_hash) AS (SELECT 'a' UNION ALL SELECT 'b') \
+         SELECT COUNT(*), (SELECT outer_t.record_hash FROM events outer_t ORDER BY outer_t.record_hash LIMIT 1) FROM outer_t";
+    // The outer query groups by the same bare name, which makes the inner one no clearer.
+    let grouped_count = "WITH outer_t(record_hash) AS (SELECT 'a' UNION ALL SELECT 'b') \
+         SELECT record_hash, (SELECT COUNT(*) FROM events AS e WHERE record_hash = 'a') AS c \
+         FROM outer_t GROUP BY record_hash ORDER BY 1, 2";
+    let grouped_value = "WITH outer_t(record_hash) AS (SELECT 'a' UNION ALL SELECT 'b') \
+         SELECT record_hash, (SELECT record_hash FROM events AS e ORDER BY 1 LIMIT 1) AS c \
+         FROM outer_t GROUP BY record_hash ORDER BY 1, 2";
+    let grouped_chain = "WITH outer_t(chain_hash) AS (SELECT 'a' UNION ALL SELECT 'b') \
+         SELECT chain_hash, (SELECT COUNT(*) FROM witness_meta AS w WHERE chain_hash = 'a') AS c \
+         FROM outer_t GROUP BY chain_hash ORDER BY 1, 2";
+    for (sql, expected) in [
+        (scoped_shadow_unqual, "record_hash"),
+        (scoped_shadow_same_name, "outer_t"),
+        (grouped_count, "record_hash"),
+        (grouped_value, "record_hash"),
+        (grouped_chain, "chain_hash"),
+    ] {
+        for mut args in [vec![], vec!["--as", "agent:ada"]] {
+            args.push("--verifiable");
+            args.push(sql);
+            let q = run_query(profile.path(), &args);
+            assert_eq!(exit_code(&q), 2, "must refuse `{sql}`: {q:?}");
+            let msg = q
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            assert!(
+                msg.to_ascii_lowercase().contains(expected),
+                "refusal for `{sql}` must name `{expected}`, got: `{msg}`"
+            );
+        }
+    }
+    // With its table in front the outer column is allowed, and means the same for every caller.
+    let grouped_named = "WITH outer_t(record_hash) AS (SELECT 'a' UNION ALL SELECT 'b') \
+         SELECT outer_t.record_hash, \
+         (SELECT COUNT(*) FROM events AS e WHERE outer_t.record_hash = 'a' AND e.seq = 1) AS c \
+         FROM outer_t GROUP BY outer_t.record_hash ORDER BY 1, 2";
+    for mut args in [vec![], vec!["--as", "agent:ada"]] {
+        args.push("--verifiable");
+        args.push(grouped_named);
+        let q = run_query(profile.path(), &args);
+        assert_eq!(exit_code(&q), 0, "`{grouped_named}` {args:?}: {q:?}");
+    }
+    let scoped_shadow_named = "WITH outer_t(record_hash) AS (SELECT 'a' UNION ALL SELECT 'b') \
+         SELECT COUNT(*), (SELECT e.record_hash FROM events e ORDER BY e.record_hash LIMIT 1) FROM outer_t";
+    let q_unscoped = run_query(profile.path(), &["--verifiable", scoped_shadow_named]);
+    assert_eq!(
+        exit_code(&q_unscoped),
+        0,
+        "unscoped query with named inner e.record_hash must pass: {q_unscoped:?}"
+    );
+    let rcpt_unscoped = q_unscoped.get("meta").unwrap().get("receipt").unwrap();
+    let rp_unscoped = work.path().join("scoped_shadow_unscoped.json");
+    fs::write(&rp_unscoped, rcpt_unscoped.to_canonical_string()).unwrap();
+    let v_unscoped = run_verify(
+        profile.path(),
+        &[
+            "--receipt",
+            rp_unscoped.to_str().unwrap(),
+            "--sql",
+            scoped_shadow_named,
+        ],
+    );
+    assert_eq!(verdict_of(&v_unscoped), Some("matches"), "{v_unscoped:?}");
+    let q_scoped = run_query(
+        profile.path(),
+        &["--as", "agent:ada", "--verifiable", scoped_shadow_named],
+    );
+    assert_ne!(
+        exit_code(&q_scoped),
+        0,
+        "scoped query with missing e.record_hash must fail rather than read outer_t: {q_scoped:?}"
+    );
+}
+
+#[test]
+fn part3_verifiable_subquery_outer_column_harm_depends_on_insertion_order() {
+    // Two stores with identical logical rows (`store_a.digest() == store_b.digest()`), inserted
+    // in opposite orders into `sessions` (whose composite TEXT/INT primary key leaves the table
+    // B-tree ordered by implicit rowid / insertion order).
+    let mut store_a = Store::new(&hosted::SCHEMA).unwrap();
+    let mut store_b = Store::new(&hosted::SCHEMA).unwrap();
+    let row1 = "INSERT INTO sessions \
+         (session_id, principal, alias, zone_id, posture, valid_from_seq, valid_to_seq) \
+         VALUES ('s-1', 'agent:ada', 'a1', 'zone:0', 'COOPERATIVE_GATE', 1, NULL)";
+    let row2 = "INSERT INTO sessions \
+         (session_id, principal, alias, zone_id, posture, valid_from_seq, valid_to_seq) \
+         VALUES ('s-2', 'agent:ada', 'a2', 'zone:0', 'COOPERATIVE_GATE', 2, NULL)";
+    store_a.query(row1).unwrap();
+    store_a.query(row2).unwrap();
+    store_b.query(row2).unwrap();
+    store_b.query(row1).unwrap();
+    assert_eq!(
+        store_a.digest().unwrap(),
+        store_b.digest().unwrap(),
+        "both stores must hold the exact same logical rows"
+    );
+
+    let harm_cases: &[(&str, &str)] = &[
+        ("SELECT COUNT(*), (SELECT alias) FROM sessions", "alias"),
+        (
+            "SELECT principal, (SELECT session_id) FROM sessions GROUP BY principal ORDER BY 1, 2",
+            "session_id",
+        ),
+        (
+            "SELECT COUNT(*), EXISTS(SELECT 1 WHERE alias = 'a1') FROM sessions",
+            "alias",
+        ),
+        (
+            "SELECT principal, COUNT(*) FROM sessions GROUP BY principal HAVING EXISTS(SELECT 1 WHERE alias = 'a1') ORDER BY 1, 2",
+            "alias",
+        ),
+        (
+            "SELECT alias, (SELECT COUNT(sessions.alias)) FROM sessions ORDER BY 1, 2",
+            "alias",
+        ),
+    ];
+
+    for &(sql, col) in harm_cases {
+        let ans_a = query::answer(&mut store_a, sql, Limits::default()).unwrap();
+        let ans_b = query::answer(&mut store_b, sql, Limits::default()).unwrap();
+        assert_ne!(
+            ans_a.rows, ans_b.rows,
+            "same logical rows in opposite insertion order must yield different answers for `{sql}`: \
+             a={:?} b={:?}",
+            ans_a.rows, ans_b.rows
+        );
+
+        let (stmts, errs) = Parser::from_sql(sql).parse_all();
+        assert!(errs.is_empty(), "parse failed for `{sql}`: {errs:?}");
+        let [Statement::Select(select)] = stmts.as_slice() else {
+            panic!("expected single SELECT for `{sql}`");
+        };
+        let err = verify::check_verifiable(select)
+            .expect_err("order-dependent query must be refused by --verifiable");
+        assert!(
+            matches!(err, verify::VerifiabilityError::Unordered(_))
+                && err.to_string().contains(col),
+            "refusal for `{sql}` must be Unordered and name `{col}`, got: `{err}`"
+        );
     }
 }
 

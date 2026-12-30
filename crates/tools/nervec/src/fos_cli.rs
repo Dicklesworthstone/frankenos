@@ -5,11 +5,15 @@
 //! dry-run/idempotency routing, and output-stream verifier (`§23.4`, `§D.1–D.9`).
 #![forbid(unsafe_code)]
 
-use crate::ast::{EffectClass, InterfaceDef, MethodDef, ServiceDef, TypeExpr};
-use crate::codegen::{cli_commands, is_valid_duration_str};
+use crate::ast::{EffectClass, InterfaceDef, MethodDef, RecordDef, ServiceDef, TypeExpr};
+use crate::codegen::{
+    MAX_SCALAR_ABS, WireTypeCatalog, cli_commands, has_replay_wrapper, is_non_empty_clean_str,
+    is_valid_duration_str, is_valid_nerve_name, is_valid_scalar_int, record_declares_field,
+    validate_replay_fields, validate_wire_type_value,
+};
 use crate::contract_kit::{
-    class_exit, exit_class, is_warning, reply_exit, unknown_field, valid_disposition,
-    validate_agent_envelope,
+    EpistemicValue, class_exit, exit_class, is_foreign_text_wrapper, is_warning, reply_exit,
+    unknown_field, valid_disposition, validate_agent_envelope,
 };
 use crate::hosted::{
     LabFault, LabTransport, SAMPLE_PRINCIPAL, exchange_lease, request_digest, start_lease_sample,
@@ -17,7 +21,10 @@ use crate::hosted::{
 };
 use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::parser::{BUILTIN_TYPES, parse_and_validate};
-use crate::plane_session::{Deadline, Next, PlaneSession, check_unix_socket_path, unique};
+use crate::plane_session::{
+    Deadline, Next, PlaneSession, SESSION_STORE_REFUSED_CODE, check_unix_socket_path,
+    refuse_operator_socket, session_store_refused, socket_path_too_long, unique,
+};
 use crate::secret_input;
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,8 +158,6 @@ pub struct FosRuntime {
     lab: LabTransport,
     dynamic_iface: Option<InterfaceDef>,
     next_plane_req: u64,
-    /// Between an introduction and the request that made it necessary.
-    plane_session: Option<PlaneSession>,
     pub principal: String,
     pub session: String,
     pub zone: String,
@@ -161,7 +166,7 @@ pub struct FosRuntime {
     pub projection_gen: u64,
     pub projection_seq: u64,
     /// The cut that the peer named in its last reply.
-    peer_anchor: Option<String>,
+    peer_anchor: Option<JsonValue>,
     commands: Vec<CommandSpec>,
     pub leases: Vec<LeaseItem>,
     pub mutations: usize,
@@ -341,11 +346,144 @@ fn jstr(s: &str) -> JsonValue {
 /// D.3 foreign-text isolation wrapper: never interpolates raw untrusted bytes into system text.
 pub fn wrap_foreign_text(origin: &str, raw: &str) -> JsonValue {
     jobj(vec![
+        ("label", jstr("foreign-text")),
         ("origin", jstr(origin)),
-        ("label", jstr("untrusted+external-text")),
-        ("wrapped", JsonValue::Bool(true)),
-        ("text", jstr(raw)),
+        ("untrusted", jstr(raw)),
     ])
+}
+
+fn unknown_anchor(reason: &str) -> JsonValue {
+    jobj(vec![("state", jstr("Unknown")), ("reason", jstr(reason))])
+}
+
+/// Accept a valid string cut or an Appendix D.4 `Unknown` anchor from a peer;
+/// never invent a cut when the peer omitted or mangled `meta.anchor`.
+fn peer_anchor_from_meta(meta: Option<&JsonValue>) -> JsonValue {
+    if let Some(anchor) = meta.and_then(|m| m.get("anchor")) {
+        match anchor {
+            JsonValue::Str(cut) if valid_identifier(cut) => return jstr(cut),
+            other => {
+                if matches!(
+                    EpistemicValue::from_json(other),
+                    Ok(EpistemicValue::Unknown { ref reason })
+                        if !reason.trim().is_empty() && !reason.chars().any(char::is_control)
+                ) {
+                    return other.clone();
+                }
+            }
+        }
+    }
+    unknown_anchor("peer_anchor_missing")
+}
+
+fn type_has_checked_wrapper(
+    ty: &TypeExpr,
+    records: &BTreeMap<&str, &RecordDef>,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    match ty {
+        TypeExpr::Untrusted(_) | TypeExpr::Epistemic(_) => true,
+        TypeExpr::Option(inner)
+        | TypeExpr::Page(inner)
+        | TypeExpr::List(inner)
+        | TypeExpr::Map(inner) => type_has_checked_wrapper(inner, records, seen),
+        TypeExpr::Named(name) => {
+            if !seen.insert(name.clone()) {
+                return false;
+            }
+            let has = records.get(name.as_str()).is_some_and(|rec| {
+                rec.fields
+                    .iter()
+                    .any(|f| type_has_checked_wrapper(&f.ty, records, seen))
+            });
+            seen.remove(name);
+            has
+        }
+    }
+}
+
+/// Verify that every present field whose interface type carries `Untrusted<...>` or
+/// `Epistemic<...>` obeys the Appendix D.3/D.4 wire forms (never bare text for foreign text
+/// or `Epistemic<...>`, and never `Stale { value: null, .. }` for a non-optional inner type).
+fn check_reply_checked_fields(
+    val: &JsonValue,
+    ty: &TypeExpr,
+    records: &BTreeMap<&str, &RecordDef>,
+    catalog: &WireTypeCatalog,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    if !type_has_checked_wrapper(ty, records, seen) {
+        return true;
+    }
+    match ty {
+        TypeExpr::Untrusted(_) => is_foreign_text_wrapper(val),
+        TypeExpr::Epistemic(inner) => match EpistemicValue::from_json(val) {
+            Ok(EpistemicValue::Known(v) | EpistemicValue::Stale { value: v, .. }) => {
+                if matches!(v, JsonValue::Null) && !inner.is_optional() {
+                    return false;
+                }
+                if type_has_checked_wrapper(inner, records, seen) {
+                    check_reply_checked_fields(&v, inner, records, catalog, seen)
+                } else {
+                    validate_wire_type_value("value", inner, inner.is_optional(), &v, catalog)
+                        .is_ok()
+                }
+            }
+            Ok(
+                EpistemicValue::Pending { .. }
+                | EpistemicValue::Unknown { .. }
+                | EpistemicValue::Withheld { .. }
+                | EpistemicValue::Absent,
+            ) => true,
+            Err(_) => false,
+        },
+        TypeExpr::Option(inner) => {
+            matches!(val, JsonValue::Null)
+                || check_reply_checked_fields(val, inner, records, catalog, seen)
+        }
+        TypeExpr::List(inner) => match val {
+            JsonValue::Array(items) => items
+                .iter()
+                .all(|item| check_reply_checked_fields(item, inner, records, catalog, seen)),
+            _ => false,
+        },
+        TypeExpr::Page(inner) => match val {
+            JsonValue::Array(items) => items
+                .iter()
+                .all(|item| check_reply_checked_fields(item, inner, records, catalog, seen)),
+            JsonValue::Object(map) => match map.get("items").or_else(|| map.get("leases")) {
+                Some(JsonValue::Array(items)) => items
+                    .iter()
+                    .all(|item| check_reply_checked_fields(item, inner, records, catalog, seen)),
+                Some(_) => false,
+                None => true,
+            },
+            _ => false,
+        },
+        TypeExpr::Map(inner) => match val {
+            JsonValue::Object(map) => map
+                .values()
+                .all(|v| check_reply_checked_fields(v, inner, records, catalog, seen)),
+            _ => false,
+        },
+        TypeExpr::Named(name) => {
+            let Some(rec) = records.get(name.as_str()) else {
+                return true;
+            };
+            let Some(map) = val.as_object() else {
+                return false;
+            };
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            let ok = rec.fields.iter().all(|field| match map.get(&field.name) {
+                Some(fval) => check_reply_checked_fields(fval, &field.ty, records, catalog, seen),
+                None => true,
+            });
+            seen.remove(name);
+            ok
+        }
+    }
 }
 
 /// Parse signed causal anchor `a_<gen>_<seq>`.
@@ -376,6 +514,8 @@ pub fn option_takes_value(flag: &str) -> bool {
             | "--epoch"
             | "--session-mac-file"
             | "--socket"
+            | "--plane-socket"
+            | "--principal"
             | "--deadline"
             | "--embedding"
             | "--limit"
@@ -807,10 +947,38 @@ fn is_dir_handle_type(ty: &TypeExpr) -> bool {
     }
 }
 
-fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
+/// Types that the command line parses as JSON rather than plain text.
+fn cli_takes_json(catalog: &WireTypeCatalog, ty: &TypeExpr) -> bool {
     match ty {
-        TypeExpr::Option(inner) | TypeExpr::Epistemic(inner) | TypeExpr::Untrusted(inner) => {
-            decode_typed_cli_arg(inner, raw)
+        TypeExpr::Option(inner) => cli_takes_json(catalog, inner),
+        TypeExpr::Map(_) | TypeExpr::Untrusted(_) | TypeExpr::Epistemic(_) | TypeExpr::Page(_) => {
+            true
+        }
+        TypeExpr::List(inner) => !is_plain_text(inner),
+        TypeExpr::Named(n) => {
+            matches!(n.as_str(), "Scalar" | "WitnessPayload")
+                || catalog.records.contains_key(n.as_str())
+        }
+    }
+}
+
+fn decode_typed_cli_arg(
+    catalog: &WireTypeCatalog,
+    ty: &TypeExpr,
+    raw: &str,
+) -> Result<JsonValue, String> {
+    match ty {
+        TypeExpr::Option(inner) => {
+            if raw == "null" && cli_takes_json(catalog, inner) {
+                Ok(JsonValue::Null)
+            } else {
+                decode_typed_cli_arg(catalog, inner, raw)
+            }
+        }
+        TypeExpr::Untrusted(_) | TypeExpr::Epistemic(_) => {
+            let parsed = parse_json(raw).map_err(|e| format!("expected JSON object: {e}"))?;
+            validate_wire_type_value("value", ty, false, &parsed, catalog)?;
+            Ok(parsed)
         }
         TypeExpr::Named(n) => match n.as_str() {
             "bool" => match raw {
@@ -848,20 +1016,43 @@ fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
                 }
                 Ok(JsonValue::Int(v as i64))
             }
-            "i64" | "i32" => {
+            "u128" => {
+                if raw.is_empty()
+                    || !raw.bytes().all(|b| b.is_ascii_digit())
+                    || (raw.len() > 1 && raw.starts_with('0'))
+                {
+                    return Err("expected canonical unsigned u128 integer".into());
+                }
+                let v = raw
+                    .parse::<u128>()
+                    .map_err(|_| "integer exceeds u128 range".to_string())?;
+                Ok(jstr(&v.to_string()))
+            }
+            "i64" | "i32" | "i128" => {
                 if raw.starts_with('+')
                     || (raw.starts_with('0') && raw.len() > 1)
                     || raw.starts_with("-0")
                 {
                     return Err("non-canonical signed integer".into());
                 }
+                if n == "i128" {
+                    let v = raw
+                        .parse::<i128>()
+                        .map_err(|_| "expected canonical signed i128 integer".to_string())?;
+                    return Ok(jstr(&v.to_string()));
+                }
                 let v = raw
                     .parse::<i64>()
                     .map_err(|_| "expected canonical signed integer".to_string())?;
-                if n == "i32" && i32::try_from(v).is_err() {
-                    return Err("integer exceeds i32 range".into());
+                if n == "i32" {
+                    if i32::try_from(v).is_err() {
+                        return Err("integer exceeds i32 range".into());
+                    }
+                    Ok(JsonValue::Int(v))
+                } else {
+                    // As text: a peer may read a number as binary64 (plan, Appendix D).
+                    Ok(jstr(&v.to_string()))
                 }
-                Ok(JsonValue::Int(v))
             }
             "Duration" => {
                 if !is_valid_duration_str(raw) {
@@ -869,43 +1060,107 @@ fn decode_typed_cli_arg(ty: &TypeExpr, raw: &str) -> Result<JsonValue, String> {
                 }
                 Ok(jstr(raw))
             }
-            "Hash" => {
-                if raw.trim().is_empty() || raw.chars().any(char::is_control) {
-                    return Err("invalid hash value".into());
+            "Text" => Ok(jstr(raw)),
+            "SecretText" => {
+                if raw.is_empty() {
+                    Err("secret must not be empty".into())
+                } else {
+                    Ok(jstr(raw))
+                }
+            }
+            "Name" | "Hash" | "PrincipalRef" | "LeaseId" | "FieldSet" => {
+                if !is_valid_nerve_name(raw) {
+                    return Err(format!(
+                        "expected non-empty {n} of 1..=256 visible ASCII chars without spaces"
+                    ));
                 }
                 Ok(jstr(raw))
             }
-            // Whether the workspace has room for this path, the peer decides and says.
-            "RelPath" => {
-                if raw.trim().is_empty() || raw.chars().any(char::is_control) {
-                    return Err("expected a relative path".into());
+            "RelPath" | "DirHandle" => {
+                if raw.is_empty() {
+                    return Err(format!("expected non-empty {n}"));
                 }
                 Ok(jstr(raw))
             }
-            _ => {
-                if raw.chars().any(char::is_control) && n != "Text" {
-                    return Err("control character in non-Text parameter".into());
+            "Scalar" => match parse_json(raw) {
+                Ok(val @ (JsonValue::Bool(_) | JsonValue::Str(_))) => Ok(val),
+                Ok(val @ JsonValue::Int(n)) if is_valid_scalar_int(n) => Ok(val),
+                Ok(JsonValue::Int(_)) => Err(format!(
+                    "expected Scalar integer in -{MAX_SCALAR_ABS}..={MAX_SCALAR_ABS}"
+                )),
+                _ => Err("expected JSON boolean, integer, or string scalar".into()),
+            },
+            "WitnessPayload" => match parse_json(raw) {
+                Ok(val @ JsonValue::Object(_)) => Ok(val),
+                _ => Err("expected a JSON object".into()),
+            },
+            "Timestamp" | "ObjectAlias" | "LeaseAdminHandle" => {
+                if !is_non_empty_clean_str(raw) {
+                    return Err(format!("expected non-empty {n} without control characters"));
                 }
                 Ok(jstr(raw))
+            }
+            other => {
+                if let Some(variants) = catalog.enums.get(other) {
+                    if variants.iter().any(|v| v == raw) {
+                        Ok(jstr(raw))
+                    } else {
+                        Err(format!(
+                            "expected one of [{}] for enum `{other}`",
+                            variants.join(", ")
+                        ))
+                    }
+                } else if catalog.records.contains_key(other) {
+                    let parsed =
+                        parse_json(raw).map_err(|e| format!("expected JSON object: {e}"))?;
+                    validate_wire_type_value("value", ty, false, &parsed, catalog)?;
+                    Ok(parsed)
+                } else if other.ends_with("Handle")
+                    || other.ends_with("Id")
+                    || other.ends_with("Alias")
+                    || other.ends_with("Ref")
+                {
+                    if !is_non_empty_clean_str(raw) {
+                        return Err(format!(
+                            "expected non-empty {other} without control characters"
+                        ));
+                    }
+                    Ok(jstr(raw))
+                } else {
+                    Err(format!("unrecognized parameter type `{other}`"))
+                }
             }
         },
         TypeExpr::List(inner) if is_plain_text(inner) => {
-            let items = if raw.is_empty() {
-                Vec::new()
-            } else {
-                raw.split(',').map(jstr).collect()
-            };
+            if raw.is_empty() {
+                return Ok(JsonValue::Array(Vec::new()));
+            }
+            if raw.starts_with('[') {
+                let parsed = parse_json(raw).map_err(|e| format!("expected a JSON array: {e}"))?;
+                validate_wire_type_value("value", ty, false, &parsed, catalog)?;
+                return Ok(parsed);
+            }
+            let items = raw
+                .split(',')
+                .map(|item| decode_typed_cli_arg(catalog, inner, item))
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(JsonValue::Array(items))
         }
-        TypeExpr::List(_) => match parse_json(raw) {
-            Ok(items @ JsonValue::Array(_)) => Ok(items),
-            _ => Err("expected a JSON array".into()),
-        },
-        TypeExpr::Map(_) => match parse_json(raw) {
-            Ok(named @ JsonValue::Object(_)) => Ok(named),
-            _ => Err("expected a JSON object".into()),
-        },
-        TypeExpr::Page(_) => Ok(jstr(raw)),
+        TypeExpr::List(_) => {
+            let parsed = parse_json(raw).map_err(|e| format!("expected a JSON array: {e}"))?;
+            validate_wire_type_value("value", ty, false, &parsed, catalog)?;
+            Ok(parsed)
+        }
+        TypeExpr::Map(_) => {
+            let parsed = parse_json(raw).map_err(|e| format!("expected a JSON object: {e}"))?;
+            validate_wire_type_value("value", ty, false, &parsed, catalog)?;
+            Ok(parsed)
+        }
+        TypeExpr::Page(_) => {
+            let parsed = parse_json(raw).map_err(|e| format!("expected a JSON page: {e}"))?;
+            validate_wire_type_value("value", ty, false, &parsed, catalog)?;
+            Ok(parsed)
+        }
     }
 }
 
@@ -971,8 +1226,15 @@ fn warnings_of(reply: &JsonValue) -> Vec<JsonValue> {
     good
 }
 
+const MAX_DYNAMIC_REPLY_BYTES: u64 = 1_048_576;
+
 /// Tell the plane whose secret this is.
-fn introduce(sock: &str, principal: &str, secret: &str) -> io::Result<JsonValue> {
+fn introduce(
+    sock: &Path,
+    principal: &str,
+    secret: &str,
+    deadline: Deadline,
+) -> io::Result<JsonValue> {
     let id = format!("nervec-fos-session-{:016x}", unique());
     let frame = jobj(vec![
         ("request_id", jstr(&id)),
@@ -984,15 +1246,28 @@ fn introduce(sock: &str, principal: &str, secret: &str) -> io::Result<JsonValue>
         ("session", jstr(secret)),
         ("args", jobj(vec![])),
     ]);
-    check_unix_socket_path(Path::new(sock))
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     let mut stream = UnixStream::connect(sock)?;
-    stream.set_read_timeout(Some(Deadline::default().patience()))?;
+    stream.set_read_timeout(Some(deadline.patience()))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(format!("{}\n", frame.to_canonical_string()).as_bytes())?;
     let mut line = String::new();
-    BufReader::new(stream.take(1 << 20)).read_line(&mut line)?;
-    parse_json(line.trim()).map_err(|_| io::Error::other("the reply is not JSON"))
+    let n = BufReader::new(stream.take(MAX_DYNAMIC_REPLY_BYTES + 1)).read_line(&mut line)?;
+    if n == 0 || (n as u64) > MAX_DYNAMIC_REPLY_BYTES || !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "incomplete or oversized session reply",
+        ));
+    }
+    let reply = parse_json(line.trim()).map_err(|_| io::Error::other("the reply is not JSON"))?;
+    let answers = reply
+        .get("meta")
+        .and_then(|m| m.get("request_id")?.as_str());
+    if answers != Some(id.as_str()) {
+        return Err(io::Error::other(
+            "session reply request_id did not match transmitted request",
+        ));
+    }
+    Ok(reply)
 }
 
 /// The command that asks what became of a change of this service whose reply was
@@ -1002,7 +1277,12 @@ fn status_query(service: &ServiceDef, method: &str) -> String {
     let of_method = [format!("{method}_status"), format!("{short}_status")];
     let general = ["status", "atlas"].map(String::from);
     let mut names = of_method.into_iter().chain(general);
-    let question = names.find_map(|name| service.methods.iter().find(|m| m.name == name));
+    let question = names.find_map(|name| {
+        service
+            .methods
+            .iter()
+            .find(|m| m.name == name && m.effect == Some(EffectClass::R0))
+    });
     let Some(question) = question else {
         return "fos capabilities".into();
     };
@@ -1052,7 +1332,6 @@ impl FosRuntime {
             lab: LabTransport::new(),
             dynamic_iface,
             next_plane_req: 1,
-            plane_session: None,
             principal: SAMPLE_PRINCIPAL.to_string(),
             session: "ses_g1_01".to_string(),
             zone: "zone_dev_01".to_string(),
@@ -1070,6 +1349,7 @@ impl FosRuntime {
     pub fn execute(&mut self, args: &[String], foreign_stdin: Option<&str>) -> FosReply {
         // Only an actual transport exchange can upgrade this operation's origin.
         self.embedding = "Simulated";
+        self.peer_anchor = None;
         // Parse standard flags without ever reading a TTY/prompt in robot mode.
         // Even an early usage error must respect a trailing --format json.
         let mut format = args
@@ -1994,10 +2274,7 @@ impl FosRuntime {
                         return self.invalid_options(format, meta_full);
                     }
                     j += 1;
-                    let Some(v) = args
-                        .get(j)
-                        .filter(|v| !v.trim().is_empty() && !v.starts_with("--"))
-                    else {
+                    let Some(v) = args.get(j).filter(|v| !v.starts_with("--")) else {
                         return self.invalid_options(format, meta_full);
                     };
                     idempotency_key = Some(v.clone());
@@ -2139,6 +2416,7 @@ impl FosRuntime {
         };
 
         // Validate every declared parameter strictly against the Nerve AST schema!
+        let catalog = WireTypeCatalog::from_interface(&iface);
         let mut wire_args: Vec<(&str, JsonValue)> = Vec::new();
         for p in &method_def.params {
             if p.name == "idempotency_key" {
@@ -2163,8 +2441,22 @@ impl FosRuntime {
             }
             if is_dir_handle_type(&p.ty) {
                 if let Some(raw) = raw_params.get(&p.name) {
-                    if raw.trim().is_empty() {
-                        return self.invalid_options(format, meta_full);
+                    if raw.is_empty() {
+                        return self.err_reply(
+                            2,
+                            "INVALID_ARGUMENT",
+                            "usage",
+                            &format!(
+                                "invalid value for --{}: expected non-empty handle",
+                                p.name.replace('_', "-")
+                            ),
+                            "cli.flags",
+                            "none",
+                            false,
+                            "Run `fos robot-docs guide` to inspect parameter types",
+                            format,
+                            meta_full,
+                        );
                     }
                     wire_args.push((p.name.as_str(), jstr(raw)));
                 }
@@ -2194,7 +2486,7 @@ impl FosRuntime {
                 continue;
             }
             if let Some(raw) = raw_params.get(&p.name) {
-                match decode_typed_cli_arg(&p.ty, raw) {
+                match decode_typed_cli_arg(&catalog, &p.ty, raw) {
                     Ok(val) => wire_args.push((p.name.as_str(), val)),
                     Err(msg) => {
                         return self.err_reply(
@@ -2296,27 +2588,48 @@ impl FosRuntime {
             );
         }
 
-        let req_id = format!("nervec-fos-req-{}", self.next_plane_req);
-        self.next_plane_req = self.next_plane_req.saturating_add(1);
         let eff_principal = principal_override.unwrap_or_else(|| self.principal.clone());
         let eff_principal = eff_principal.as_str();
         let wire_method = method_def.wire_name(&svc_def.name);
-        // A command that is sent again with its key is the same operation (fos-zckc7.18).
-        let op_id = match &idempotency_key {
-            Some(key) => {
-                let own = format!("fos-operation-v1\n{eff_principal}\n{wire_method}\n{key}");
-                format!("nervec-fos-op-{}", &sha256_hex(own.as_bytes())[..32])
-            }
-            None => format!("nervec-fos-op-{:016x}", unique()),
+        let sock_path = Path::new(&sock);
+        let session_setup = match &session_arg {
+            Some(_) => refuse_operator_socket(sock_path).map(|resolved| (None, resolved)),
+            None => PlaneSession::of(sock_path, eff_principal).map(|own| {
+                let resolved = own.socket().map(Path::to_path_buf);
+                (Some(own), resolved)
+            }),
         };
-        let own_session = match (&session_arg, self.plane_session.take()) {
-            (Some(_), _) => Ok(None),
-            (None, Some(own)) => Ok(Some(own)),
-            (None, None) => PlaneSession::of(Path::new(&sock), eff_principal).map(Some),
-        };
-        let mut own_session = match own_session {
-            Ok(own) => own,
+        let (mut own_session, resolved_sock) = match session_setup {
+            Ok(pair) => pair,
             Err(e) => {
+                if let Some(too_long) = socket_path_too_long(&e) {
+                    return self.err_reply(
+                        2,
+                        "SOCKET_PATH_TOO_LONG",
+                        "usage",
+                        &too_long.to_string(),
+                        &spec.interface,
+                        "none",
+                        false,
+                        "fos robot-docs guide",
+                        format,
+                        meta_full,
+                    );
+                }
+                if let Some(refused) = session_store_refused(&e) {
+                    return self.err_reply_with_command(
+                        5,
+                        SESSION_STORE_REFUSED_CODE,
+                        "denied",
+                        &refused.message,
+                        &spec.interface,
+                        "none",
+                        false,
+                        &refused.fix,
+                        format,
+                        meta_full,
+                    );
+                }
                 return self.err_reply(
                     7,
                     "TRANSPORT_UNAVAILABLE",
@@ -2331,105 +2644,128 @@ impl FosRuntime {
                 );
             }
         };
-        let own_secret = own_session.as_ref().and_then(PlaneSession::secret);
-
-        let mut req_fields = vec![
-            ("request_id", jstr(&req_id)),
-            ("surface", jstr("fos")),
-            ("interface", jstr(&spec.interface)),
-            ("principal", jstr(eff_principal)),
-            ("tool_participating", JsonValue::Bool(true)),
-            ("op_id", jstr(&op_id)),
-            ("method", jstr(&wire_method)),
-            ("deadline_ms", JsonValue::Int(deadline.ms().into())),
-            ("args", jobj(wire_args)),
-        ];
-        if let Some(s) = session_arg.as_deref().or(own_secret) {
-            req_fields.push(("session", jstr(s)));
-        }
-        if let Some(ep) = epoch_arg {
-            req_fields.push(("epoch", jstr(&ep.to_string())));
-        }
-        if let Some(ref mac) = session_mac {
-            req_fields.push(("session_mac", jstr(mac)));
-        }
-        let req_json = jobj(req_fields);
-        let mut wire_line = req_json.to_canonical_string();
-        wire_line.push('\n');
-
-        // Without a time limit a peer that never answers would hold this command for ever.
-        let connected = UnixStream::connect(&sock).and_then(|s| {
-            s.set_read_timeout(Some(deadline.patience()))?;
-            s.set_write_timeout(Some(Duration::from_secs(5)))?;
-            Ok(s)
-        });
-        let mut stream = match connected {
-            Ok(s) => s,
-            Err(e) => {
-                return self.err_reply(
-                    7,
-                    "TRANSPORT_UNAVAILABLE",
-                    "unavailable",
-                    &format!("failed to connect to {sock}: {e}"),
-                    &spec.interface,
-                    "none",
-                    true,
-                    "Ensure the target Nerve Unix socket daemon is running",
-                    format,
-                    meta_full,
-                );
-            }
-        };
-        let is_live_mutation = spec.effect != "R0" && !dry_run;
-        let ask = status_query(svc_def, &method_def.name);
-        if let Err(e) = stream
-            .write_all(wire_line.as_bytes())
-            .and_then(|()| stream.flush())
-        {
-            if is_live_mutation {
-                return self.err_reply(
-                    11,
-                    "OUTCOME_UNKNOWN",
-                    "unknown_outcome",
-                    &format!(
-                        "write interrupted while transmitting live mutation ({e}); reconcile by saved key"
-                    ),
-                    &spec.interface,
-                    "unknown",
-                    false,
-                    &ask,
-                    format,
-                    meta_full,
-                );
-            }
+        let connect_sock = resolved_sock.as_deref().unwrap_or(sock_path);
+        if let Err(err) = check_unix_socket_path(connect_sock) {
             return self.err_reply(
-                7,
-                "TRANSPORT_WRITE_FAILED",
-                "unavailable",
-                &format!("failed to send request frame: {e}"),
+                2,
+                "SOCKET_PATH_TOO_LONG",
+                "usage",
+                &err.to_string(),
                 &spec.interface,
                 "none",
-                true,
-                "Retry once the Unix socket peer is healthy",
+                false,
+                "fos robot-docs guide",
                 format,
                 meta_full,
             );
         }
 
-        let mut reader = BufReader::new(stream);
-        let mut reply_line = String::new();
-        const MAX_DYNAMIC_REPLY_BYTES: u64 = 1_048_576;
-        let read_res = reader
-            .by_ref()
-            .take(MAX_DYNAMIC_REPLY_BYTES + 1)
-            .read_line(&mut reply_line);
-        let n = match read_res {
-            Ok(n)
-                if n > 0 && (n as u64) <= MAX_DYNAMIC_REPLY_BYTES && reply_line.ends_with('\n') =>
-            {
-                n
+        let is_live_mutation = spec.effect != "R0" && !dry_run;
+        let ask = status_query(svc_def, &method_def.name);
+        let parsed = loop {
+            let req_id = format!("nervec-fos-req-{}", self.next_plane_req);
+            self.next_plane_req = self.next_plane_req.saturating_add(1);
+            // A command that is sent again with its key is the same operation (fos-zckc7.18).
+            let op_id = match &idempotency_key {
+                Some(key) if !key.is_empty() => {
+                    let own = format!("fos-operation-v1\n{eff_principal}\n{wire_method}\n{key}");
+                    format!("nervec-fos-op-{}", &sha256_hex(own.as_bytes())[..32])
+                }
+                _ => format!("nervec-fos-op-{:016x}", unique()),
+            };
+            let own_secret = own_session.as_ref().and_then(PlaneSession::secret);
+
+            let mut req_fields = vec![
+                ("request_id", jstr(&req_id)),
+                ("surface", jstr("fos")),
+                ("interface", jstr(&spec.interface)),
+                ("principal", jstr(eff_principal)),
+                ("tool_participating", JsonValue::Bool(true)),
+                ("op_id", jstr(&op_id)),
+                ("method", jstr(&wire_method)),
+                ("deadline_ms", JsonValue::Int(deadline.ms().into())),
+                ("args", jobj(wire_args.clone())),
+            ];
+            if let Some(s) = session_arg.as_deref().or(own_secret) {
+                req_fields.push(("session", jstr(s)));
             }
-            _ => {
+            if let Some(ep) = epoch_arg {
+                req_fields.push(("epoch", jstr(&ep.to_string())));
+            }
+            if let Some(ref mac) = session_mac {
+                req_fields.push(("session_mac", jstr(mac)));
+            }
+            let req_json = jobj(req_fields);
+            let mut wire_line = req_json.to_canonical_string();
+            wire_line.push('\n');
+
+            // Without a time limit a peer that never answers would hold this command for ever.
+            let connected = UnixStream::connect(connect_sock).and_then(|s| {
+                s.set_read_timeout(Some(deadline.patience()))?;
+                s.set_write_timeout(Some(Duration::from_secs(5)))?;
+                Ok(s)
+            });
+            let mut stream = match connected {
+                Ok(s) => s,
+                Err(e) => {
+                    return self.err_reply(
+                        7,
+                        "TRANSPORT_UNAVAILABLE",
+                        "unavailable",
+                        &format!("failed to connect to {sock}: {e}"),
+                        &spec.interface,
+                        "none",
+                        true,
+                        "Ensure the target Nerve Unix socket daemon is running",
+                        format,
+                        meta_full,
+                    );
+                }
+            };
+            if let Err(e) = stream
+                .write_all(wire_line.as_bytes())
+                .and_then(|()| stream.flush())
+            {
+                if is_live_mutation {
+                    return self.err_reply(
+                        11,
+                        "OUTCOME_UNKNOWN",
+                        "unknown_outcome",
+                        &format!(
+                            "write interrupted while transmitting live mutation ({e}); reconcile by saved key"
+                        ),
+                        &spec.interface,
+                        "unknown",
+                        false,
+                        &ask,
+                        format,
+                        meta_full,
+                    );
+                }
+                return self.err_reply(
+                    7,
+                    "TRANSPORT_WRITE_FAILED",
+                    "unavailable",
+                    &format!("failed to send request frame: {e}"),
+                    &spec.interface,
+                    "none",
+                    true,
+                    "Retry once the Unix socket peer is healthy",
+                    format,
+                    meta_full,
+                );
+            }
+
+            let mut reader = BufReader::new(stream);
+            let mut reply_line = String::new();
+            let read_res = reader
+                .by_ref()
+                .take(MAX_DYNAMIC_REPLY_BYTES + 1)
+                .read_line(&mut reply_line);
+            if !matches!(
+                read_res,
+                Ok(n) if n > 0 && (n as u64) <= MAX_DYNAMIC_REPLY_BYTES && reply_line.ends_with('\n')
+            ) {
                 if is_live_mutation {
                     return self.err_reply(
                         11,
@@ -2457,106 +2793,123 @@ impl FosRuntime {
                     meta_full,
                 );
             }
-        };
-        let _ = n;
-        let Ok(mut parsed) = parse_json(reply_line.trim()) else {
-            if is_live_mutation {
+            let Ok(parsed) = parse_json(reply_line.trim()) else {
+                self.peer_anchor = Some(unknown_anchor("peer_reply_malformed"));
+                if is_live_mutation {
+                    return self.err_reply(
+                        11,
+                        "OUTCOME_UNKNOWN",
+                        "unknown_outcome",
+                        "peer returned malformed or duplicate-key JSON reply after mutation dispatch",
+                        &spec.interface,
+                        "unknown",
+                        false,
+                        &ask,
+                        format,
+                        meta_full,
+                    );
+                }
                 return self.err_reply(
-                    11,
-                    "OUTCOME_UNKNOWN",
-                    "unknown_outcome",
-                    "peer returned malformed or duplicate-key JSON reply after mutation dispatch",
-                    &spec.interface,
-                    "unknown",
-                    false,
-                    &ask,
-                    format,
-                    meta_full,
-                );
-            }
-            return self.err_reply(
-                16,
-                "MALFORMED_PEER_REPLY",
-                "internal",
-                "peer returned malformed or duplicate-key JSON reply",
-                &spec.interface,
-                "none",
-                false,
-                "Inspect peer diagnostics before retrying",
-                format,
-                meta_full,
-            );
-        };
-        let answers = parsed
-            .get("meta")
-            .and_then(|m| m.get("request_id")?.as_str());
-        if answers != Some(req_id.as_str()) {
-            if is_live_mutation {
-                return self.err_reply(
-                    11,
-                    "OUTCOME_UNKNOWN",
-                    "unknown_outcome",
-                    "peer reply request_id did not match transmitted mutation request",
-                    &spec.interface,
-                    "unknown",
-                    false,
-                    &ask,
-                    format,
-                    meta_full,
-                );
-            }
-            return self.err_reply(
-                16,
-                "MISMATCHED_REQUEST_ID",
-                "internal",
-                "peer reply request_id did not match transmitted request",
-                &spec.interface,
-                "none",
-                false,
-                "Inspect transport framing before retrying",
-                format,
-                meta_full,
-            );
-        }
-
-        // Such a refusal comes before the plane looks at the request.
-        let refusal = parsed.get("error").and_then(|e| e.get("code")?.as_str());
-        let introduced = match own_session.as_mut().map(|own| (own.after(refusal), own)) {
-            Some((Ok(Next::Introduce), own)) => {
-                introduce(&sock, eff_principal, own.secret().unwrap_or_default()).map(Some)
-            }
-            Some((Err(e), _)) => Err(e),
-            Some((Ok(Next::Answer), _)) | None => Ok(None),
-        };
-        match introduced {
-            Ok(Some(reply)) if reply.get("ok") == Some(&JsonValue::Bool(true)) => {
-                self.plane_session = own_session;
-                return self.execute_dynamic(args, None);
-            }
-            Ok(Some(refused)) => parsed = refused,
-            Ok(None) => {}
-            Err(e) => {
-                return self.err_reply(
-                    7,
-                    "TRANSPORT_INTERRUPTED",
-                    "unavailable",
-                    &format!("no session with {sock}: {e}"),
+                    16,
+                    "MALFORMED_PEER_REPLY",
+                    "internal",
+                    "peer returned malformed or duplicate-key JSON reply",
                     &spec.interface,
                     "none",
-                    true,
-                    "Run the same command again",
+                    false,
+                    "Inspect peer diagnostics before retrying",
+                    format,
+                    meta_full,
+                );
+            };
+            let answers = parsed
+                .get("meta")
+                .and_then(|m| m.get("request_id")?.as_str());
+            if answers != Some(req_id.as_str()) {
+                self.peer_anchor = Some(unknown_anchor("peer_reply_unverified"));
+                if is_live_mutation {
+                    return self.err_reply(
+                        11,
+                        "OUTCOME_UNKNOWN",
+                        "unknown_outcome",
+                        "peer reply request_id did not match transmitted mutation request",
+                        &spec.interface,
+                        "unknown",
+                        false,
+                        &ask,
+                        format,
+                        meta_full,
+                    );
+                }
+                return self.err_reply(
+                    16,
+                    "MISMATCHED_REQUEST_ID",
+                    "internal",
+                    "peer reply request_id did not match transmitted request",
+                    &spec.interface,
+                    "none",
+                    false,
+                    "Inspect transport framing before retrying",
                     format,
                     meta_full,
                 );
             }
-        }
+
+            // Such a refusal comes before the plane looks at the request.
+            let refusal = if parsed.get("ok") == Some(&JsonValue::Bool(false)) {
+                parsed.get("error").and_then(|e| e.get("code")?.as_str())
+            } else {
+                None
+            };
+            let introduced = match own_session.as_mut().map(|own| (own.after(refusal), own)) {
+                Some((Ok(Next::Introduce), own)) => introduce(
+                    connect_sock,
+                    eff_principal,
+                    own.secret().unwrap_or_default(),
+                    deadline,
+                )
+                .map(Some),
+                Some((Err(e), _)) => Err(e),
+                Some((Ok(Next::Answer), _)) | None => Ok(None),
+            };
+            match introduced {
+                Ok(Some(reply)) if reply.get("ok") == Some(&JsonValue::Bool(true)) => continue,
+                Ok(Some(refused)) => break refused,
+                Ok(None) => break parsed,
+                Err(e) => {
+                    if let Some(refused) = session_store_refused(&e) {
+                        return self.err_reply_with_command(
+                            5,
+                            SESSION_STORE_REFUSED_CODE,
+                            "denied",
+                            &refused.message,
+                            &spec.interface,
+                            "none",
+                            false,
+                            &refused.fix,
+                            format,
+                            meta_full,
+                        );
+                    }
+                    return self.err_reply(
+                        7,
+                        "TRANSPORT_INTERRUPTED",
+                        "unavailable",
+                        &format!("no session with {sock}: {e}"),
+                        &spec.interface,
+                        "none",
+                        true,
+                        "Run the same command again",
+                        format,
+                        meta_full,
+                    );
+                }
+            }
+        };
 
         self.embedding = "Hosted";
-        self.peer_anchor = parsed
-            .get("meta")
-            .and_then(|m| m.get("anchor")?.as_str())
-            .filter(|anchor| valid_identifier(anchor))
-            .map(String::from);
+        let peer_anchor = peer_anchor_from_meta(parsed.get("meta"));
+        self.peer_anchor = Some(peer_anchor.clone());
         let mut ok = parsed.get("ok").and_then(JsonValue::as_bool);
         let warned = warnings_of(&parsed);
         let schema = method_def.schema_name(&svc_def.name, iface.major);
@@ -2572,12 +2925,8 @@ impl FosRuntime {
         match ok {
             Some(true) => {
                 let raw_data = parsed.get("data").cloned().unwrap_or(JsonValue::Null);
-                let data = match raw_data {
-                    JsonValue::Object(_) | JsonValue::Null => raw_data,
-                    other => jobj(vec![("value", other)]),
-                };
                 // A peer that ignores the field makes the change and says ok.
-                if dry_run && data.get("dry_run") != Some(&JsonValue::Bool(true)) {
+                if dry_run && raw_data.get("dry_run") != Some(&JsonValue::Bool(true)) {
                     let unsure = self.err_reply(
                         11,
                         "OUTCOME_UNKNOWN",
@@ -2592,19 +2941,105 @@ impl FosRuntime {
                     );
                     return unsure.with_warnings(warned);
                 }
-                let seq = data
-                    .get("witness_head_seq")
-                    .or_else(|| data.get("witness_seq"))
-                    .and_then(|seq| crate::json::decode_strict_u64(seq, "witness_seq").ok())
-                    .unwrap_or(self.projection_seq);
-                let anchor = self.peer_anchor.clone();
-                let anchor = anchor.unwrap_or_else(|| format_anchor(self.projection_gen, seq));
+                let records: BTreeMap<&str, &RecordDef> =
+                    iface.records.iter().map(|r| (r.name.as_str(), r)).collect();
+                let catalog = WireTypeCatalog::from_interface(&iface);
+                let reply_error: Option<String> = if dry_run
+                    && catalog.records.contains_key("PreviewReport")
+                    && (raw_data.get("effect").is_some()
+                        || !record_declares_field(&method_def.ret, "dry_run", &catalog))
+                {
+                    validate_wire_type_value(
+                        "data",
+                        &TypeExpr::Named("PreviewReport".to_string()),
+                        false,
+                        &raw_data,
+                        &catalog,
+                    )
+                    .err()
+                    .map(|why| format!("peer preview reply violated PreviewReport: {why}"))
+                } else if has_replay_wrapper(&raw_data, &method_def.ret, &catalog) {
+                    let map = raw_data.as_object().expect("replay wrapper is object");
+                    if let Err(why) = validate_replay_fields(map, &catalog) {
+                        Some(format!("peer replay reply violated ReplayFields: {why}"))
+                    } else if let Some(receipt) = map.get("receipt")
+                        && (!check_reply_checked_fields(
+                            receipt,
+                            &method_def.ret,
+                            &records,
+                            &catalog,
+                            &mut BTreeSet::new(),
+                        ) || !check_reply_checked_fields(
+                            &raw_data,
+                            &method_def.ret,
+                            &records,
+                            &catalog,
+                            &mut BTreeSet::new(),
+                        ))
+                    {
+                        Some(
+                            "peer replay reply contained invalid epistemic or unwrapped foreign text"
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    }
+                } else if !check_reply_checked_fields(
+                    &raw_data,
+                    &method_def.ret,
+                    &records,
+                    &catalog,
+                    &mut BTreeSet::new(),
+                ) {
+                    Some(
+                        "peer reply contained invalid epistemic or unwrapped foreign text"
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                if let Some(why) = reply_error {
+                    if is_live_mutation {
+                        return self
+                            .err_reply(
+                                11,
+                                "OUTCOME_UNKNOWN",
+                                "unknown_outcome",
+                                &format!("{why} after mutation dispatch"),
+                                &spec.interface,
+                                "unknown",
+                                false,
+                                &ask,
+                                format,
+                                meta_full,
+                            )
+                            .with_warnings(warned);
+                    }
+                    return self
+                        .err_reply(
+                            16,
+                            "MALFORMED_PEER_REPLY",
+                            "internal",
+                            &why,
+                            &spec.interface,
+                            "none",
+                            false,
+                            "Inspect peer diagnostics before retrying",
+                            format,
+                            meta_full,
+                        )
+                        .with_warnings(warned);
+                }
+                let data = match raw_data {
+                    JsonValue::Object(_) | JsonValue::Null => raw_data,
+                    other => jobj(vec![("value", other)]),
+                };
                 if is_live_mutation {
                     self.mutations += 1;
                 }
                 self.ok_reply(
                     &schema,
-                    &anchor,
+                    peer_anchor,
                     data,
                     None,
                     Some(true),
@@ -2701,7 +3136,7 @@ impl FosRuntime {
     fn build_meta(
         &self,
         schema: &str,
-        anchor: &str,
+        anchor: JsonValue,
         page: Option<JsonValue>,
         causal_covered: Option<bool>,
         meta_full: bool,
@@ -2716,7 +3151,7 @@ impl FosRuntime {
         let mut entries = vec![
             ("schema", jstr(schema)),
             ("request_id", jstr("rq_g1_01")),
-            ("anchor", jstr(anchor)),
+            ("anchor", anchor),
             ("embedding", jstr(self.embedding)),
             (
                 "mediation",
@@ -2754,7 +3189,7 @@ impl FosRuntime {
     fn ok_reply(
         &self,
         schema: &str,
-        anchor: &str,
+        anchor: JsonValue,
         data: JsonValue,
         page: Option<JsonValue>,
         causal_covered: Option<bool>,
@@ -2816,12 +3251,6 @@ impl FosRuntime {
         format: OutputFormat,
         meta_full: bool,
     ) -> FosReply {
-        let data = JsonValue::Null;
-        let anchor = self
-            .peer_anchor
-            .clone()
-            .unwrap_or_else(|| format_anchor(self.projection_gen, self.projection_seq));
-        let meta = self.build_meta("fos.error.v1", &anchor, None, None, meta_full, &data);
         // `fix` holds commands. Advice that says more belongs in the message.
         let (message, commands) = if fix.starts_with("fos ") {
             (what.to_string(), vec![fix])
@@ -2836,10 +3265,55 @@ impl FosRuntime {
             (true, _) => vec!["fos capabilities"],
         };
         let commands = commands.into_iter().map(|c| self.repair(c)).collect();
+        self.err_reply_inner(
+            exit_code, code, class, &message, where_, wrote, retryable, commands, format, meta_full,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn err_reply_with_command(
+        &self,
+        exit_code: u8,
+        code: &str,
+        class: &str,
+        message: &str,
+        where_: &str,
+        wrote: &str,
+        retryable: bool,
+        command: &str,
+        format: OutputFormat,
+        meta_full: bool,
+    ) -> FosReply {
+        let commands = vec![self.repair(command)];
+        self.err_reply_inner(
+            exit_code, code, class, message, where_, wrote, retryable, commands, format, meta_full,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn err_reply_inner(
+        &self,
+        exit_code: u8,
+        code: &str,
+        class: &str,
+        message: &str,
+        where_: &str,
+        wrote: &str,
+        retryable: bool,
+        commands: Vec<JsonValue>,
+        format: OutputFormat,
+        meta_full: bool,
+    ) -> FosReply {
+        let data = JsonValue::Null;
+        let anchor = self
+            .peer_anchor
+            .clone()
+            .unwrap_or_else(|| jstr(&format_anchor(self.projection_gen, self.projection_seq)));
+        let meta = self.build_meta("fos.error.v1", anchor, None, None, meta_full, &data);
         let err_obj = jobj(vec![
             ("code", jstr(code)),
             ("class", jstr(class)),
-            ("message", jstr(&message)),
+            ("message", jstr(message)),
             ("where", jstr(where_)),
             ("wrote", jstr(wrote)),
             ("retryable", JsonValue::Bool(retryable)),
@@ -2932,7 +3406,7 @@ impl FosRuntime {
             ]);
             let meta = self.build_meta(
                 "fos.causal.lag.v1",
-                &anchor,
+                jstr(&anchor),
                 None,
                 Some(false),
                 meta_full,
@@ -3027,7 +3501,7 @@ impl FosRuntime {
         let anchor = format_anchor(self.projection_gen, self.projection_seq);
         self.ok_reply(
             "fos.capabilities.v1",
-            &anchor,
+            jstr(&anchor),
             data,
             None,
             None,
@@ -3106,7 +3580,7 @@ impl FosRuntime {
         let anchor = format_anchor(self.projection_gen, self.projection_seq);
         self.ok_reply(
             "fos.robot_docs.guide.v1",
-            &anchor,
+            jstr(&anchor),
             data,
             None,
             None,
@@ -3146,7 +3620,7 @@ impl FosRuntime {
         ]);
         self.ok_reply(
             "fos.situation.show.v1",
-            &anchor,
+            jstr(&anchor),
             data,
             None,
             Some(covered),
@@ -3176,7 +3650,7 @@ impl FosRuntime {
         ]);
         self.ok_reply(
             "fos.memory.proof.show.v1",
-            &anchor,
+            jstr(&anchor),
             data,
             None,
             None,
@@ -3200,7 +3674,7 @@ impl FosRuntime {
         auth: &AuthOverlay<'_>,
         format: OutputFormat,
         meta_full: bool,
-    ) -> Result<(JsonValue, String), FosReply> {
+    ) -> Result<(JsonValue, String, Vec<JsonValue>), FosReply> {
         let grants = match method {
             "revoke" => vec![jstr("lease(revoke)")],
             _ if sample && !self.narrow_clearance => vec![jstr("lease(foreign_text)")],
@@ -3273,6 +3747,10 @@ impl FosRuntime {
         {
             return Err(lost());
         }
+        self.peer_anchor = Some(peer_anchor_from_meta(Some(meta)));
+        // From here on a refusal names the anchor of the peer.
+        let lost = || self.unverified_read(method, format, meta_full);
+        let peer_warnings = warnings_of(&reply);
         if let Some(error) = reply.get("error") {
             let (code, name, message) = match (
                 reply_exit(&reply),
@@ -3300,18 +3778,20 @@ impl FosRuntime {
             {
                 return Err(lost());
             }
-            let mut refusal = self.err_reply(
-                code,
-                name,
-                exit_class(i64::from(code)).ok_or_else(lost)?,
-                message,
-                method,
-                "none",
-                false,
-                "fos capabilities",
-                format,
-                meta_full,
-            );
+            let mut refusal = self
+                .err_reply(
+                    code,
+                    name,
+                    exit_class(i64::from(code)).ok_or_else(lost)?,
+                    message,
+                    method,
+                    "none",
+                    false,
+                    "fos capabilities",
+                    format,
+                    meta_full,
+                )
+                .with_warnings(peer_warnings);
             refusal.dispatched = true;
             return Err(refusal);
         }
@@ -3323,7 +3803,7 @@ impl FosRuntime {
         {
             return Err(lost());
         }
-        Ok((data.clone(), digest))
+        Ok((data.clone(), digest, peer_warnings))
     }
 
     fn unverified_read(&self, method: &str, format: OutputFormat, meta_full: bool) -> FosReply {
@@ -3414,7 +3894,7 @@ impl FosRuntime {
             epoch: query.epoch,
             session_mac: query.session_mac.as_deref(),
         };
-        let (data, digest) = match self.query_lease(
+        let (data, digest, peer_warnings) = match self.query_lease(
             method,
             args.clone(),
             query.socket.as_deref(),
@@ -3433,11 +3913,11 @@ impl FosRuntime {
             }
             return self.ok_reply(
                 "fos.lease.show.v1",
-                &anchor,
+                jstr(&anchor),
                 data,
                 None,
                 covered,
-                vec![],
+                peer_warnings,
                 vec![],
                 format,
                 meta_full,
@@ -3543,14 +4023,14 @@ impl FosRuntime {
         }
         self.ok_reply(
             "fos.lease.list.v1",
-            &anchor,
+            jstr(&anchor),
             jobj(vec![(
                 "leases",
                 JsonValue::Array(items[start..end].to_vec()),
             )]),
             Some(page),
             covered,
-            vec![],
+            peer_warnings,
             commands,
             format,
             meta_full,
@@ -3571,7 +4051,7 @@ impl FosRuntime {
         ]);
         self.ok_reply(
             "fos.lease.inspect_foreign.v1",
-            &anchor,
+            jstr(&anchor),
             data,
             None,
             None,
@@ -3755,6 +4235,9 @@ impl FosRuntime {
         {
             return lost(self);
         }
+        let peer_anchor = peer_anchor_from_meta(Some(meta));
+        self.peer_anchor = Some(peer_anchor.clone());
+        let peer_warnings = warnings_of(&reply);
         if let Some(error) = reply.get("error") {
             let Some(code) = reply_exit(&reply) else {
                 return lost(self);
@@ -3804,27 +4287,29 @@ impl FosRuntime {
             if held && !names_the_holder(error) {
                 return lost(self);
             }
-            let mut result = self.err_reply(
-                code,
-                name,
-                error
-                    .get("class")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("internal"),
-                message,
-                method,
-                error
-                    .get("wrote")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("none"),
-                error
-                    .get("retryable")
-                    .and_then(JsonValue::as_bool)
-                    .unwrap_or(false),
-                "fos capabilities",
-                format,
-                meta_full,
-            );
+            let mut result = self
+                .err_reply(
+                    code,
+                    name,
+                    error
+                        .get("class")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("internal"),
+                    message,
+                    method,
+                    error
+                        .get("wrote")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("none"),
+                    error
+                        .get("retryable")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false),
+                    "fos capabilities",
+                    format,
+                    meta_full,
+                )
+                .with_warnings(peer_warnings);
             if held {
                 result = result.with_details(Some(error));
             }
@@ -3873,11 +4358,11 @@ impl FosRuntime {
             ]);
             return self.ok_reply(
                 &schema,
-                field("anchor").unwrap_or_default(),
+                peer_anchor,
                 result,
                 None,
                 None,
-                vec![],
+                peer_warnings,
                 vec![],
                 format,
                 meta_full,
@@ -3932,11 +4417,11 @@ impl FosRuntime {
             ]);
             return self.ok_reply(
                 &schema,
-                field("anchor").unwrap_or_default(),
+                peer_anchor,
                 result,
                 None,
                 None,
-                vec![],
+                peer_warnings,
                 vec![],
                 format,
                 meta_full,
@@ -4005,11 +4490,11 @@ impl FosRuntime {
             } else {
                 &schema
             },
-            field("anchor").unwrap_or_default(),
+            peer_anchor,
             result,
             None,
             None,
-            vec![],
+            peer_warnings,
             vec![],
             format,
             meta_full,
@@ -4071,7 +4556,7 @@ impl FosRuntime {
                 ("reason", jstr(reason)),
                 ("dry_run", JsonValue::Bool(true)),
             ]);
-            let (mut data, _) =
+            let (mut data, _, peer_warnings) =
                 match self.query_lease("revoke", args, socket, false, &auth, format, meta_full) {
                     Ok(response) => response,
                     Err(err) => return err,
@@ -4097,11 +4582,11 @@ impl FosRuntime {
             };
             return self.ok_reply(
                 "fos.lease.revoke.dry_run.v1",
-                &anchor,
+                jstr(&anchor),
                 data,
                 None,
                 None,
-                vec![],
+                peer_warnings,
                 vec![],
                 format,
                 meta_full,
@@ -4228,6 +4713,9 @@ impl FosRuntime {
         {
             return lost(self);
         }
+        let peer_anchor = peer_anchor_from_meta(Some(meta));
+        self.peer_anchor = Some(peer_anchor.clone());
+        let peer_warnings = warnings_of(&reply);
         if let Some(error) = reply.get("error") {
             let Some(code) = reply_exit(&reply) else {
                 return lost(self);
@@ -4275,25 +4763,27 @@ impl FosRuntime {
                 ),
                 _ => return lost(self),
             };
-            let mut result = self.err_reply(
-                code,
-                name,
-                error
-                    .get("class")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("internal"),
-                message,
-                "lease.revoke",
-                "none",
-                false,
-                if code == 91 {
-                    "Approve challenge via warden and retry continuation with --approval-id and --approval-token-file"
-                } else {
-                    "fos capabilities"
-                },
-                format,
-                meta_full,
-            );
+            let mut result = self
+                .err_reply(
+                    code,
+                    name,
+                    error
+                        .get("class")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("internal"),
+                    message,
+                    "lease.revoke",
+                    "none",
+                    false,
+                    if code == 91 {
+                        "Approve challenge via warden and retry continuation with --approval-id and --approval-token-file"
+                    } else {
+                        "fos capabilities"
+                    },
+                    format,
+                    meta_full,
+                )
+                .with_warnings(peer_warnings);
             // Attach non-secret challenge metadata on real exit 91 challenge.
             if code == 91
                 && let JsonValue::Object(ref mut root) = result.envelope
@@ -4337,11 +4827,11 @@ impl FosRuntime {
         ]);
         self.ok_reply(
             "fos.lease.revoke.v1",
-            field("anchor").unwrap_or_default(),
+            peer_anchor,
             result,
             None,
             None,
-            vec![],
+            peer_warnings,
             vec![],
             format,
             meta_full,
@@ -4838,14 +5328,31 @@ pub fn verify_cli_stream_with_options(
                 let Some(start) = lines.iter().position(|s| *s == "error:") else {
                     return Err("MISSING_ERROR".into());
                 };
+                enum ErrorSection {
+                    None,
+                    Fix,
+                    Evidence,
+                }
                 let mut fields = BTreeMap::new();
                 let (mut repair, mut announced) = (Vec::new(), None);
+                let mut section = ErrorSection::None;
                 for line in &lines[start + 1..] {
                     let Some(field) = line.strip_prefix("  ") else {
                         return Err("INVALID_ENVELOPE: duplicate or interleaved error".into());
                     };
                     if let Some(row) = field.strip_prefix("  ") {
-                        repair.push(row);
+                        match section {
+                            ErrorSection::Fix => repair.push(row),
+                            ErrorSection::Evidence => {}
+                            ErrorSection::None => {
+                                return Err("INVALID_ENVELOPE: malformed error field".into());
+                            }
+                        }
+                        continue;
+                    }
+                    section = ErrorSection::None;
+                    if field == "fix[0]:" && announced.is_none() && repair.is_empty() {
+                        announced = Some("0");
                         continue;
                     }
                     if let Some(count) = field
@@ -4853,8 +5360,19 @@ pub fn verify_cli_stream_with_options(
                         .and_then(|f| f.strip_suffix("]{command,rationale,effect,destructive}:"))
                         && announced.is_none()
                         && repair.is_empty()
+                        && count != "0"
                     {
                         announced = Some(count);
+                        section = ErrorSection::Fix;
+                        continue;
+                    }
+                    if field == "evidence:" {
+                        if fields.insert("evidence", "").is_some() {
+                            return Err(
+                                "INVALID_ENVELOPE: malformed or duplicate error field".into()
+                            );
+                        }
+                        section = ErrorSection::Evidence;
                         continue;
                     }
                     let Some((key, value)) = field.split_once(": ") else {

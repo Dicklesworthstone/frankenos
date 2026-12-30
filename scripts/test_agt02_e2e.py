@@ -1472,7 +1472,12 @@ def run_suite(run: Cases) -> None:
             capture_output=True, text=True, timeout=20, check=False,
         )
         env_ch = json.loads(p_ch.stdout)
-        if p_ch.returncode != 0 or env_ch["data"]["exited"] != 91 or env_ch["data"]["foreign_stdout"]["wrapped"] is not True:
+        ch_wrapped = env_ch["data"]["foreign_stdout"]
+        if (
+            p_ch.returncode != 0
+            or env_ch["data"]["exited"] != 91
+            or ch_wrapped != {"label": "foreign-text", "origin": "child.process.stdout", "untrusted": child_secret}
+        ):
             raise ValueError(f"wait-child for child 91 must exit 0 with wrapped stdout: rc={p_ch.returncode}")
         # Check that NONE of the accumulated event records contain any secret key, MAC, approval token, or raw child secret!
         events_blob = json.dumps(run.events, sort_keys=True)

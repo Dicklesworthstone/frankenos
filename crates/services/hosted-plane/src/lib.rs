@@ -15,6 +15,7 @@ pub mod audit;
 pub mod bus;
 pub mod config;
 pub mod confinement;
+pub mod contacts;
 pub mod crash;
 pub mod doctor;
 mod durable;
@@ -28,6 +29,7 @@ pub mod reply;
 pub mod secrets;
 pub mod session;
 pub mod shadow;
+pub mod slots;
 pub mod witness;
 pub mod workflow;
 

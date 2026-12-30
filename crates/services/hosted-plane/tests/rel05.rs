@@ -503,7 +503,7 @@ fn fos_rel05_symlinked_depot_objects_dir_must_not_pass() {
             "op-1",
             "system/init",
             WitnessKind::OpCommit,
-            JsonValue::obj(vec![("method", JsonValue::str_val("config.commit"))]),
+            JsonValue::obj(vec![("method", JsonValue::str_val("profile.init"))]),
         )
         .expect("append");
     let records = HostedWitness::verify_and_read_all(&jail, "witness.log").expect("read");
@@ -692,11 +692,14 @@ fn fos_rel05_plane_doctor_reports_crashed_service_regardless_of_reap_order() {
             Some("passed"),
             "explicitly stopped service must stay passed: {ds:?}"
         );
+        let stopped_liv = liveness_of(&doc_stopped);
         assert_eq!(
-            liveness_of(&doc_stopped)
-                .get("status")
-                .and_then(JsonValue::as_str),
-            Some("passed")
+            stopped_liv.get("status").and_then(JsonValue::as_str),
+            Some("did-not-run")
+        );
+        assert_eq!(
+            stopped_liv.get("severity").and_then(JsonValue::as_str),
+            Some("info")
         );
 
         // Start `example` and kill its OS process from outside.

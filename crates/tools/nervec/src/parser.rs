@@ -1222,6 +1222,8 @@ pub fn validate_interface(iface: &InterfaceDef) -> Vec<Diagnostic> {
         }
     }
 
+    validate_rust_codegen_safety(iface, &record_map, &mut diags);
+
     diags
 }
 
@@ -1321,4 +1323,281 @@ fn type_contains_capability_handle<'a>(
         }
     }
     false
+}
+
+const RUST_RESERVED_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "gen", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+    "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "try", "typeof", "unsized", "virtual", "yield",
+];
+
+const RESERVED_GENERATED_NAMES: &[&str] = &[
+    "Epistemic",
+    "Untrusted",
+    "ScalarInt",
+    "IpcCallContext",
+    "IpcTransportOutcome",
+    "String",
+    "Option",
+    "Vec",
+    "Result",
+    "Box",
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "PartialEq",
+    "Eq",
+    "Send",
+    "Sync",
+    "Sized",
+    "Drop",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "ToString",
+    "BufRead",
+    "BufReader",
+    "Read",
+    "Write",
+    "UnixStream",
+    "Path",
+    "INTERFACE_NAME",
+    "INTERFACE_MAJOR",
+    "SOURCE_SHA256",
+    "IPC_WIRE_SCHEMA_JSON",
+    "WIRE_PROTOCOL",
+    "generated_ipc_client",
+    "is_single_json_object",
+];
+
+fn check_rust_keyword(
+    role: &str,
+    name: &str,
+    span: Span,
+    method: Option<&str>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    if RUST_RESERVED_KEYWORDS.contains(&name) {
+        diags.push(Diagnostic {
+            code: "ReservedRustKeyword",
+            span,
+            method: method.map(ToOwned::to_owned),
+            message: format!(
+                "{role} `{name}` is a reserved Rust keyword and cannot be compiled into Rust bindings"
+            ),
+        });
+    }
+}
+
+fn leaf_type_name(mut ty: &TypeExpr) -> &str {
+    loop {
+        match ty {
+            TypeExpr::Named(n) => return n.as_str(),
+            TypeExpr::Option(inner)
+            | TypeExpr::Page(inner)
+            | TypeExpr::List(inner)
+            | TypeExpr::Epistemic(inner)
+            | TypeExpr::Untrusted(inner)
+            | TypeExpr::Map(inner) => ty = inner,
+        }
+    }
+}
+
+fn pascal_case_stem(name: &str) -> String {
+    let mut out = String::new();
+    for part in name.split('_') {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            out.push(first.to_ascii_uppercase());
+            out.extend(chars);
+        }
+    }
+    out
+}
+
+fn validate_rust_codegen_safety(
+    iface: &InterfaceDef,
+    record_map: &BTreeMap<&str, &RecordDef>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut user_type_spans: BTreeMap<&str, (&str, Span)> = BTreeMap::new();
+    for r in &iface.records {
+        check_rust_keyword("record", &r.name, r.span, None, diags);
+        if RESERVED_GENERATED_NAMES.contains(&r.name.as_str()) {
+            diags.push(Diagnostic {
+                code: "GeneratedNameCollision",
+                span: r.span,
+                method: None,
+                message: format!(
+                    "record `{}` collides with a generated or prelude Rust name",
+                    r.name
+                ),
+            });
+        }
+        user_type_spans
+            .entry(r.name.as_str())
+            .or_insert(("record", r.span));
+        for f in &r.fields {
+            check_rust_keyword("field", &f.name, f.span, None, diags);
+        }
+    }
+    for e in &iface.enums {
+        check_rust_keyword("enum", &e.name, e.span, None, diags);
+        if RESERVED_GENERATED_NAMES.contains(&e.name.as_str()) {
+            diags.push(Diagnostic {
+                code: "GeneratedNameCollision",
+                span: e.span,
+                method: None,
+                message: format!(
+                    "enum `{}` collides with a generated or prelude Rust name",
+                    e.name
+                ),
+            });
+        }
+        user_type_spans
+            .entry(e.name.as_str())
+            .or_insert(("enum", e.span));
+        for v in &e.variants {
+            check_rust_keyword("enum variant", v, e.span, None, diags);
+        }
+    }
+
+    // Refuse the exact same record cycles that `method_table` refuses, iteratively so deep
+    // acyclic record chains never overflow the stack.
+    let mut state: BTreeMap<&str, u8> = BTreeMap::new();
+    let mut reported_cycles: BTreeSet<&str> = BTreeSet::new();
+    for root in &iface.records {
+        if state.get(root.name.as_str()).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        let mut stack: Vec<(&RecordDef, usize)> = vec![(root, 0)];
+        state.insert(root.name.as_str(), 1);
+        while let Some(&(rec, field_idx)) = stack.last() {
+            if field_idx < rec.fields.len() {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = field_idx + 1;
+                }
+                let target_name = leaf_type_name(&rec.fields[field_idx].ty);
+                if let Some(&target_rec) = record_map.get(target_name) {
+                    match state.get(target_rec.name.as_str()).copied().unwrap_or(0) {
+                        1 => {
+                            if reported_cycles.insert(target_rec.name.as_str()) {
+                                diags.push(Diagnostic {
+                                    code: "RecursiveRecord",
+                                    span: target_rec.span,
+                                    method: None,
+                                    message: format!(
+                                        "the record `{}` contains itself",
+                                        target_rec.name
+                                    ),
+                                });
+                            }
+                        }
+                        0 => {
+                            state.insert(target_rec.name.as_str(), 1);
+                            stack.push((target_rec, 0));
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                state.insert(rec.name.as_str(), 2);
+                stack.pop();
+            }
+        }
+    }
+
+    let multi_service = iface.services.len() > 1;
+    let has_status_method = !multi_service
+        && iface
+            .services
+            .iter()
+            .flat_map(|svc| &svc.methods)
+            .any(|m| m.name == "status");
+    let mut seen_stems: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_wire_args: BTreeMap<String, String> = BTreeMap::new();
+
+    for svc in &iface.services {
+        check_rust_keyword("service", &svc.name, svc.span, None, diags);
+        let trait_name = format!("{}Service", svc.name);
+        if let Some(&(role, _)) = user_type_spans.get(trait_name.as_str()) {
+            diags.push(Diagnostic {
+                code: "GeneratedNameCollision",
+                span: svc.span,
+                method: None,
+                message: format!(
+                    "service `{}` generates trait `{trait_name}` which collides with {role} `{trait_name}`",
+                    svc.name
+                ),
+            });
+        } else if RESERVED_GENERATED_NAMES.contains(&trait_name.as_str())
+            || BUILTIN_TYPES.contains(&trait_name.as_str())
+        {
+            diags.push(Diagnostic {
+                code: "GeneratedNameCollision",
+                span: svc.span,
+                method: None,
+                message: format!(
+                    "service `{}` generates trait `{trait_name}` which collides with a generated or builtin name",
+                    svc.name
+                ),
+            });
+        }
+        for m in &svc.methods {
+            check_rust_keyword("method", &m.name, m.span, Some(&m.name), diags);
+            for p in &m.params {
+                check_rust_keyword("parameter", &p.name, p.span, Some(&m.name), diags);
+            }
+            let stem_snake = if multi_service {
+                m.wire_name(&svc.name).replace(['.', '-'], "_")
+            } else {
+                m.name.clone()
+            };
+            let label = format!("{}.{}", svc.name, m.name);
+            if let Some(first) = seen_stems.insert(stem_snake.clone(), label.clone()) {
+                diags.push(Diagnostic {
+                    code: "GeneratedNameCollision",
+                    span: m.span,
+                    method: Some(m.name.clone()),
+                    message: format!(
+                        "method `{label}` generates IPC encoder stem `{stem_snake}` which collides with `{first}`"
+                    ),
+                });
+            } else if !has_status_method && stem_snake == "status" {
+                diags.push(Diagnostic {
+                    code: "GeneratedNameCollision",
+                    span: m.span,
+                    method: Some(m.name.clone()),
+                    message: format!(
+                        "method `{label}` generates IPC encoder `encode_status_ipc_frame` which collides with the built-in status helper"
+                    ),
+                });
+            }
+            let wire_args_name = format!("{}WireArgs", pascal_case_stem(&stem_snake));
+            if let Some(first) = seen_wire_args.insert(wire_args_name.clone(), label.clone()) {
+                diags.push(Diagnostic {
+                    code: "GeneratedNameCollision",
+                    span: m.span,
+                    method: Some(m.name.clone()),
+                    message: format!(
+                        "method `{label}` generates `{wire_args_name}` which collides with `{first}`"
+                    ),
+                });
+            }
+            if let Some(&(role, _)) = user_type_spans.get(wire_args_name.as_str()) {
+                diags.push(Diagnostic {
+                    code: "GeneratedNameCollision",
+                    span: m.span,
+                    method: Some(m.name.clone()),
+                    message: format!(
+                        "method `{label}` generates `{wire_args_name}` which collides with {role} `{wire_args_name}`"
+                    ),
+                });
+            }
+        }
+    }
 }

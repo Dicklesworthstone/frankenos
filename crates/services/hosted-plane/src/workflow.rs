@@ -16,8 +16,10 @@
 #![forbid(unsafe_code)]
 
 use crate::agent_plane::{BudgetError, BudgetLedger, EpistemicValue};
-use crate::approvals::Effect;
-use crate::atlas::{HostedAtlas, Lease, LeaseTable, VisibleSeqMap, lease_end, workspace_path};
+use crate::approvals::{ApprovalBroker, Effect};
+use crate::atlas::{
+    HostedAtlas, Lease, LeaseTable, RevokedLease, VisibleSeqMap, lease_end, workspace_path,
+};
 use crate::bus::{HostedState, host_os_name};
 use crate::config::trial_op_id;
 use crate::confinement::{ConfinementReport, WorkerTargets, probe_live_host_confinement};
@@ -46,6 +48,7 @@ use std::time::{Duration, Instant};
 const WITNESS_FILE: &str = "witness.log";
 const ATLAS_FILE: &str = "atlas.view";
 const SNAPSHOT_DOMAIN: &str = "workspace_snapshots";
+const PRE_BYTES_CREDENTIAL_MSG: &str = "the file on disk holds a credential and the plane cannot keep a copy of it for an undo; clean or remove the file outside the plane first";
 const MAX_EDIT_BYTES: usize = 8 * 1024 * 1024;
 
 const FORBIDDEN_WORKSPACE_PREFIXES: &[&str] = &[
@@ -897,6 +900,7 @@ pub struct WorkspaceProjection {
     pub child_budgets: BTreeMap<String, BudgetLedger>,
     pub registered_agents: BTreeSet<String>,
     pub active_leases: LeaseTable,
+    revoke_approvals: ApprovalBroker,
     pub lease_conflicts: u64,
     pub edits: Vec<CommittedEdit>,
     edit_decisions: BTreeMap<String, EditDecision>,
@@ -936,6 +940,7 @@ impl WorkspaceProjection {
             child_budgets: BTreeMap::new(),
             registered_agents: BTreeSet::new(),
             active_leases: LeaseTable::default(),
+            revoke_approvals: ApprovalBroker::for_hosted(),
             lease_conflicts: 0,
             edits: Vec::new(),
             edit_decisions: BTreeMap::new(),
@@ -983,6 +988,16 @@ impl WorkspaceProjection {
     pub(crate) fn apply(&mut self, rec: &WitnessRecord) -> Result<(), WorkflowError> {
         #[cfg(test)]
         crate::witness::settle_tests::record_workspace_replay();
+        let is_lease_revoke = rec.kind == WitnessKind::SessionEvent
+            && rec.payload.get("event").and_then(JsonValue::as_str) == Some("lease.revoke");
+        if is_lease_revoke {
+            self.active_leases
+                .validate_revoke(rec)
+                .map_err(WorkflowError::from_plane)?;
+            self.revoke_approvals
+                .check_lease_revoke_record(rec)
+                .map_err(WorkflowError::from_plane)?;
+        }
         let leases = self.active_leases.apply(rec);
         leases.map_err(WorkflowError::from_plane)?;
         match rec.kind {
@@ -1325,6 +1340,9 @@ impl WorkspaceProjection {
             }
             _ => {}
         }
+        self.revoke_approvals
+            .apply_for_revoke_check(rec)
+            .map_err(WorkflowError::from_plane)?;
         self.applied_count += 1;
         self.applied_head_hash = rec.record_hash.clone();
         Ok(())
@@ -1454,6 +1472,9 @@ impl WorkspaceProjection {
             }
         };
         if !self.active_leases.is_holder(agent, path, now) {
+            if let Some(revoked) = self.active_leases.revoked_covering(agent, path) {
+                return Err(lease_revoked(path, agent, revoked));
+            }
             return Err(WorkflowError::new(
                 "LEASE_REQUIRED",
                 "a current lease is required to disclose this edit",
@@ -1780,7 +1801,7 @@ pub(crate) fn is_protected(vault: Option<&SecretsVault>, bytes: &[u8]) -> bool {
 }
 
 /// The names that the server gives to its own operations, without their number.
-const SERVER_OPERATIONS: [&str; 19] = [
+const SERVER_OPERATIONS: [&str; 20] = [
     "op-carve",
     "op-discard",
     "op-edit",
@@ -1795,6 +1816,7 @@ const SERVER_OPERATIONS: [&str; 19] = [
     "op-log-gap",
     "op-promote",
     "op-reg",
+    "op-slot-end",
     "op-swarm",
     "op-undo",
     "op-ws-init",
@@ -2561,6 +2583,34 @@ pub(crate) fn lease_conflict(path: &str, author: &str, lease: &Lease) -> Workflo
     WorkflowError::new("LEASE_CONFLICT", message, JsonValue::obj(evidence))
 }
 
+/// Refusal returned only to the former holder of a revoked lease (`fos-lvb12`, `fos-rf41`).
+/// States that the lease was revoked, by whom, and what to do next, and never includes any
+/// lease's `reason`.
+pub(crate) fn lease_revoked(path: &str, author: &str, revoked: &RevokedLease) -> WorkflowError {
+    let message = format!(
+        "your lease `{}` (fence token {}) was revoked by `{}`. Check `lease.check` or `fos lease list`, and acquire a new lease if the path is free",
+        revoked.lease_id, revoked.fence_token, revoked.revoked_by
+    );
+    let evidence = vec![
+        ("path", reply::untrusted(path, author)),
+        (
+            "leased_path",
+            reply::untrusted(&revoked.path, &revoked.holder),
+        ),
+        ("lease_id", JsonValue::str_val(&revoked.lease_id)),
+        ("fence_token", JsonValue::from(revoked.fence_token)),
+        ("holder", JsonValue::str_val(&revoked.holder)),
+        ("revoked_by", JsonValue::str_val(&revoked.revoked_by)),
+        (
+            "next",
+            JsonValue::str_val(
+                "check `lease.check` or `fos lease list`, then acquire a new lease if the path is free",
+            ),
+        ),
+    ];
+    WorkflowError::new("LEASE_REVOKED", message, JsonValue::obj(evidence))
+}
+
 /// What exists of a path, by device and inode from the root of the workspace down, and the
 /// names after that. `more_links` says that it is a file with another hard link.
 struct Place {
@@ -2741,6 +2791,85 @@ pub(crate) struct PreparedLeaseRelease {
     pub(crate) event: JsonValue,
 }
 
+/// Prepared revocation shared by `effect_of(Method::LeaseRevoke)` and `Method::LeaseRevoke`.
+pub(crate) struct PreparedLeaseRevoke {
+    pub(crate) lease: Lease,
+    pub(crate) event: JsonValue,
+}
+
+/// Look up the exact live lease `(norm_path, lease_id)` to revoke at `now`.
+/// Refuses if no live lease stands on `norm_path` or a different lease stands there.
+/// Never reveals a lease's `reason` (`fos-rf41`).
+pub(crate) fn target_lease_for_revoke<'l>(
+    leases: &'l LeaseTable,
+    caller: &str,
+    norm_path: &str,
+    lease_id: &str,
+    now: u64,
+) -> Result<&'l Lease, WorkflowError> {
+    let last = leases.on(norm_path);
+    if let Some(existing) = last.filter(|lease| lease.is_live(now)) {
+        if existing.lease_id == lease_id {
+            return Ok(existing);
+        }
+        if let Some(revoked) = leases
+            .revoked_exact(caller, norm_path)
+            .filter(|rev| rev.lease_id == lease_id)
+        {
+            return Err(lease_revoked(norm_path, caller, revoked));
+        }
+        return Err(WorkflowError::new(
+            "LEASE_NOT_HELD",
+            format!(
+                "lease `{lease_id}` is not the active lease on `{norm_path}` (current lease is `{}`)",
+                existing.lease_id
+            ),
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(norm_path)),
+                ("lease_id", JsonValue::str_val(lease_id)),
+                ("current_lease_id", JsonValue::str_val(&existing.lease_id)),
+                (
+                    "holder",
+                    JsonValue::str_val(visible_conflict_holder(existing)),
+                ),
+                ("fence_token", JsonValue::from(existing.fence_token)),
+            ]),
+        ));
+    }
+    if let Some(revoked) = leases
+        .revoked_exact(caller, norm_path)
+        .filter(|rev| rev.lease_id == lease_id)
+    {
+        return Err(lease_revoked(norm_path, caller, revoked));
+    }
+    Err(WorkflowError::new(
+        "LEASE_NOT_HELD",
+        match last {
+            Some(_) => format!("the lease on `{norm_path}` ended by itself"),
+            None => format!("no active lease on `{norm_path}`"),
+        },
+        JsonValue::obj(vec![
+            ("path", JsonValue::str_val(norm_path)),
+            ("lease_id", JsonValue::str_val(lease_id)),
+            ("ended_at_ms", last.map_or(JsonValue::Null, Lease::end_json)),
+        ]),
+    ))
+}
+
+/// Prepare a `lease.revoke` event against the exact live lease `(norm_path, lease_id)`.
+pub(crate) fn prepare_lease_revoke(
+    leases: &LeaseTable,
+    revoker: &str,
+    norm_path: &str,
+    lease_id: &str,
+    now: u64,
+    approval_op_id: Option<&str>,
+) -> Result<PreparedLeaseRevoke, WorkflowError> {
+    let lease = target_lease_for_revoke(leases, revoker, norm_path, lease_id, now)?.clone();
+    let event = lease.revoke_event(revoker, approval_op_id);
+    Ok(PreparedLeaseRevoke { lease, event })
+}
+
 /// Shared lease renewal logic for both `lease.renew` and `workspace.lease.renew`:
 /// validates TTL, checks `own_lease` (`LEASE_NOT_HELD` / `LEASE_HOLDER_MISMATCH`),
 /// and builds the monotonic `lease.renew` event and updated lease snapshot.
@@ -2836,6 +2965,12 @@ fn own_lease<'l>(
     now: u64,
 ) -> Result<&'l Lease, WorkflowError> {
     let last = leases.on(path);
+    if let Some(existing) = last.filter(|lease| lease.is_live(now) && lease.holder == agent) {
+        return Ok(existing);
+    }
+    if let Some(revoked) = leases.revoked_exact(agent, path) {
+        return Err(lease_revoked(path, agent, revoked));
+    }
     let Some(existing) = last.filter(|lease| lease.is_live(now)) else {
         return Err(WorkflowError::new(
             "LEASE_NOT_HELD",
@@ -2849,21 +2984,18 @@ fn own_lease<'l>(
             ]),
         ));
     };
-    if existing.holder != agent {
-        return Err(WorkflowError::new(
-            "LEASE_HOLDER_MISMATCH",
-            format!(
-                "agent `{agent}` cannot release or renew lease `{}` held by `{}`",
-                existing.lease_id, existing.holder
-            ),
-            JsonValue::obj(vec![
-                ("path", JsonValue::str_val(path)),
-                ("holder", JsonValue::str_val(&existing.holder)),
-                ("lease_id", JsonValue::str_val(&existing.lease_id)),
-            ]),
-        ));
-    }
-    Ok(existing)
+    Err(WorkflowError::new(
+        "LEASE_HOLDER_MISMATCH",
+        format!(
+            "agent `{agent}` cannot release or renew lease `{}` held by `{}`",
+            existing.lease_id, existing.holder
+        ),
+        JsonValue::obj(vec![
+            ("path", JsonValue::str_val(path)),
+            ("holder", JsonValue::str_val(&existing.holder)),
+            ("lease_id", JsonValue::str_val(&existing.lease_id)),
+        ]),
+    ))
 }
 
 fn acquire_in(
@@ -3175,13 +3307,21 @@ fn workspace_lease_list_inner(
                 Some(m) => m.position(l.acquired_seq)?,
                 None => l.acquired_seq,
             };
+            // An empty text would say that the holder gave no reason.
+            let reason = match caller {
+                Some(c) if !c.operator && c.principal != l.holder => EpistemicValue::Withheld {
+                    how: "only the holder of a lease reads its reason".into(),
+                }
+                .to_json(),
+                _ => reply::untrusted(&l.reason, &l.holder),
+            };
             Some(JsonValue::obj(vec![
                 ("path", reply::untrusted(&l.path, &l.holder)),
                 ("lease_id", JsonValue::str_val(&l.lease_id)),
                 ("holder", JsonValue::str_val(&l.holder)),
                 ("fence_token", JsonValue::Int(l.fence_token as i64)),
                 ("expires_at_ms", l.end_json()),
-                ("reason", reply::untrusted(&l.reason, &l.holder)),
+                ("reason", reason),
                 ("acquired_seq", JsonValue::Int(acquired_seq as i64)),
             ]))
         })
@@ -3550,9 +3690,36 @@ pub fn workspace_edit_scoped(
         cost,
         idempotency_key,
         scope,
+        None,
     )
 }
 
+/// Scoped `workspace.edit` with optional caller-presented `fence_token` enforcement (`fos-lvb12`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn workspace_edit_scoped_with_fence(
+    profile: WorkspaceProfile<'_>,
+    workspace_root: &Path,
+    agent: &str,
+    rel_path: &str,
+    new_bytes: &[u8],
+    cost: u64,
+    idempotency_key: Option<&str>,
+    scope: EditKeyScope<'_>,
+    fence_token: Option<u64>,
+) -> Result<JsonValue, WorkflowError> {
+    edit_in_scoped(
+        &mut WorkspaceWriter::new(profile, workspace_root),
+        agent,
+        rel_path,
+        new_bytes,
+        cost,
+        idempotency_key,
+        scope,
+        fence_token,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn edit_in_scoped(
     writer: &mut WorkspaceWriter<'_, '_>,
     agent: &str,
@@ -3561,6 +3728,7 @@ fn edit_in_scoped(
     cost: u64,
     idempotency_key: Option<&str>,
     scope: EditKeyScope<'_>,
+    presented_fence_token: Option<u64>,
 ) -> Result<JsonValue, WorkflowError> {
     validate_agent_name(agent)?;
     if let Some(key) = idempotency_key {
@@ -3613,6 +3781,9 @@ fn edit_in_scoped(
             && let Some((op_id, path)) = proj.unresolved_edit(k)
         {
             if !proj.active_leases.is_holder(agent, path, profile.now()) {
+                if let Some(revoked) = proj.active_leases.revoked_covering(agent, path) {
+                    return Err(lease_revoked(path, agent, revoked));
+                }
                 return Err(WorkflowError::new(
                     "LEASE_REQUIRED",
                     "a current lease is required to disclose this edit",
@@ -3637,10 +3808,42 @@ fn edit_in_scoped(
     }
 
     // 2. Lease check: caller MUST hold an active advisory lease on the target path. Whatever would
-    // keep the caller from taking one is named instead of asking for it.
-    let leases = LeaseView::new(&proj.active_leases, Some(&ws), profile.now());
-    let lease = proj.active_leases.covering(&norm_path, profile.now());
+    // keep the caller from taking one is named instead of asking for it. A revoked fence token is
+    // refused even after taking a newer lease, and a former holder learns who revoked its lease.
+    if let Some(presented) = presented_fence_token
+        && let Some(revoked) = proj
+            .active_leases
+            .revoked_token_covering(agent, &norm_path, presented)
+    {
+        return Err(lease_revoked(&norm_path, agent, revoked));
+    }
+    let now = profile.now();
+    let leases = LeaseView::new(&proj.active_leases, Some(&ws), now);
+    let lease = proj.active_leases.covering(&norm_path, now);
     let lease = lease.filter(|lease| lease.holder == agent).cloned();
+    if let Some(ref active) = lease
+        && let Some(presented) = presented_fence_token
+        && active.fence_token != presented
+    {
+        return Err(WorkflowError::new(
+            "STALE_FENCE",
+            format!(
+                "fence token {presented} does not match the current lease `{}` (fence token {}) on `{norm_path}`",
+                active.lease_id, active.fence_token
+            ),
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&norm_path)),
+                ("lease_id", JsonValue::str_val(&active.lease_id)),
+                ("presented_fence_token", JsonValue::from(presented)),
+                ("current_fence_token", JsonValue::from(active.fence_token)),
+            ]),
+        ));
+    }
+    if lease.is_none()
+        && let Some(revoked) = proj.active_leases.revoked_covering(agent, &norm_path)
+    {
+        return Err(lease_revoked(&norm_path, agent, revoked));
+    }
     let other = match lease {
         Some(_) => leases
             .by_other_names(agent, &norm_path, false)?
@@ -3682,7 +3885,6 @@ fn edit_in_scoped(
                         ("event", JsonValue::str_val("edit.refused")),
                         ("reason", JsonValue::str_val("EXFIL_REFUSED")),
                         ("path", JsonValue::str_val(&norm_path)),
-                        ("payload_digest", JsonValue::str_val(&post_digest)),
                     ]),
                 )
                 .map_err(WorkflowError::from_plane)?;
@@ -3691,10 +3893,7 @@ fn edit_in_scoped(
         return Err(WorkflowError::new(
             "EXFIL_REFUSED",
             format!("refused writing protected material into `{norm_path}`"),
-            JsonValue::obj(vec![
-                ("path", JsonValue::str_val(&norm_path)),
-                ("payload_digest", JsonValue::str_val(&post_digest)),
-            ]),
+            JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
         ));
     }
 
@@ -3713,41 +3912,8 @@ fn edit_in_scoped(
     // Validate target path is either absent (with non-file ancestors rejected) or a regular file
     // BEFORE dry-run reporting, Depot snapshotting, or OpIntent publication.
     let target_existed = validate_editable_target_path(&phys_path, &norm_path)?;
-
-    // Dry-run mode performs ZERO Witness appends, ZERO disk writes, ZERO budget debits,
-    // and never occupies the live idempotency key namespace.
-    if scope.dry_run {
-        return Ok(ok_envelope(
-            "COOPERATIVE_GATE",
-            JsonValue::obj(vec![
-                ("dry_run", JsonValue::Bool(true)),
-                ("replayed", JsonValue::Bool(false)),
-                ("path", JsonValue::str_val(&norm_path)),
-                ("agent", JsonValue::str_val(agent)),
-                ("cost", JsonValue::Int(cost as i64)),
-                ("charged", JsonValue::Int(0)),
-                ("would_spend", JsonValue::Int(cost as i64)),
-                (
-                    "budget_available_after",
-                    JsonValue::Int(remaining_after as i64),
-                ),
-                ("post_digest", JsonValue::str_val(&post_digest)),
-                ("edit_args_digest", JsonValue::str_val(&args_digest)),
-                ("idempotency_epoch", JsonValue::Int(scope.epoch as i64)),
-                (
-                    "session",
-                    scope.session.map_or(JsonValue::Null, JsonValue::str_val),
-                ),
-                ("witness_seq", JsonValue::Int(witness.head_seq() as i64)),
-            ]),
-        ));
-    }
-
-    // 5. Capture real pre-edit content into BLAKE3-verified `depotd` BEFORE touching workspace.
-    let op_id = next_server_op_id("op-edit-").map_err(WorkflowError::from_plane)?;
-    let op_tag = server_op_tag(&op_id).to_owned();
-    let (pre_existed, pre_digest) = if target_existed {
-        let pre_bytes = match read_regular_file(&phys_path) {
+    let pre_bytes = if target_existed {
+        let bytes = match read_regular_file(&phys_path) {
             Ok(bytes) => bytes,
             Err(RegularReadError::NotRegular(_)) => {
                 return Err(WorkflowError::new(
@@ -3764,6 +3930,73 @@ fn edit_in_scoped(
                 ));
             }
         };
+        if profile.protected(&bytes) {
+            if !scope.dry_run {
+                let ref_op =
+                    next_server_op_id("op-edit-refused-").map_err(WorkflowError::from_plane)?;
+                witness
+                    .append(
+                        &ref_op,
+                        agent,
+                        WitnessKind::SessionEvent,
+                        JsonValue::obj(vec![
+                            ("event", JsonValue::str_val("edit.refused")),
+                            ("reason", JsonValue::str_val("EXFIL_REFUSED")),
+                            ("path", JsonValue::str_val(&norm_path)),
+                        ]),
+                    )
+                    .map_err(WorkflowError::from_plane)?;
+                writer.cut_digest()?;
+            }
+            return Err(WorkflowError::new(
+                "EXFIL_REFUSED",
+                format!("refused editing `{norm_path}`: {PRE_BYTES_CREDENTIAL_MSG}"),
+                JsonValue::obj(vec![("path", JsonValue::str_val(&norm_path))]),
+            ));
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    // Dry-run mode performs ZERO Witness appends, ZERO disk writes, ZERO budget debits,
+    // and never occupies the live idempotency key namespace.
+    if scope.dry_run {
+        let details = JsonValue::obj(vec![
+            ("path", JsonValue::str_val(&norm_path)),
+            ("agent", JsonValue::str_val(agent)),
+            ("cost", JsonValue::from(cost)),
+            ("charged", JsonValue::from(0_u64)),
+            ("would_spend", JsonValue::from(cost)),
+            ("budget_available_after", JsonValue::from(remaining_after)),
+            ("post_digest", JsonValue::str_val(&post_digest)),
+            ("edit_args_digest", JsonValue::str_val(&args_digest)),
+            ("idempotency_epoch", JsonValue::from(scope.epoch)),
+            (
+                "session",
+                scope.session.map_or(JsonValue::Null, JsonValue::str_val),
+            ),
+            ("witness_seq", JsonValue::from(witness.head_seq())),
+        ]);
+        let effect = Effect {
+            method: "workspace.edit".into(),
+            target: norm_path.clone(),
+            details,
+        };
+        return Ok(ok_envelope(
+            "COOPERATIVE_GATE",
+            JsonValue::obj(vec![
+                ("dry_run", JsonValue::Bool(true)),
+                ("effect", reply::mark_texts(effect.to_json(), agent)),
+                ("needs_approval", JsonValue::Bool(false)),
+            ]),
+        ));
+    }
+
+    // 5. Capture real pre-edit content into BLAKE3-verified `depotd` BEFORE touching workspace.
+    let op_id = next_server_op_id("op-edit-").map_err(WorkflowError::from_plane)?;
+    let op_tag = server_op_tag(&op_id).to_owned();
+    let (pre_existed, pre_digest) = if let Some(pre_bytes) = pre_bytes {
         let pre_root = format!("snap-{op_tag}-pre");
         let (digest, _gen) = seal_snapshot_in_depot(
             depot,
@@ -3787,6 +4020,24 @@ fn edit_in_scoped(
         &post_root,
         new_bytes,
     )?;
+
+    // Recheck lease liveness against the live clock after pre-edit reads and Depot sealing,
+    // before recording `OpIntent`, so a lease that ended during preparation leaves no intent
+    // and writes nothing (`fos-fz7l`).
+    let lease_expired = || {
+        WorkflowError::new(
+            "LEASE_REQUIRED",
+            format!("the lease on `{norm_path}` ended before writing"),
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val(&norm_path)),
+                ("lease_id", JsonValue::str_val(&lease.lease_id)),
+                ("ended_at_ms", lease.end_json()),
+            ]),
+        )
+    };
+    if !lease.is_live(profile.now()) {
+        return Err(lease_expired());
+    }
 
     // 6. Durable `OpIntent` BEFORE disk mutation (`FOS-INV-16`).
     let commitment = key.map_or(JsonValue::Null, JsonValue::Str);
@@ -3821,6 +4072,12 @@ fn edit_in_scoped(
             JsonValue::obj(intent_fields),
         )
         .map_err(WorkflowError::from_plane)?;
+
+    // Recheck lease liveness after syncing `OpIntent`, before touching the workspace or
+    // writing the first byte (`fos-fz7l`).
+    if !lease.is_live(profile.now()) {
+        return Err(lease_expired());
+    }
 
     // 7. Atomic write + fsync + rename into real workspace file.
     profile.touch(&phys_path);
@@ -4528,6 +4785,40 @@ pub(crate) fn live_swarm(
             ));
         }
     }
+    // Screen every pre-existing swarm target file for protected material before
+    // recording OpIntent so a refusal leaves zero side effects (`fos-cn2z0`).
+    for path in &files {
+        let (_, target) = ws.resolve_rel(path)?;
+        match read_regular_file(&target) {
+            Ok(bytes) => {
+                if profile.protected(&bytes) {
+                    return Err(WorkflowError::new(
+                        "EXFIL_REFUSED",
+                        format!("refused swarm edit of `{path}`: {PRE_BYTES_CREDENTIAL_MSG}"),
+                        JsonValue::obj(vec![
+                            ("path", JsonValue::str_val(path.as_str())),
+                            ("recorded", JsonValue::Bool(false)),
+                        ]),
+                    ));
+                }
+            }
+            Err(RegularReadError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(RegularReadError::NotRegular(_)) => {
+                return Err(WorkflowError::new(
+                    "LEASE_CONFLICT",
+                    "swarm path unavailable",
+                    JsonValue::str_val(path.as_str()),
+                ));
+            }
+            Err(RegularReadError::Io(e)) => {
+                return Err(WorkflowError::new(
+                    "IO_ERROR",
+                    e.to_string(),
+                    JsonValue::Null,
+                ));
+            }
+        }
+    }
     let epoch = proj.idempotency_epoch;
     drop(proj);
     drop(records);
@@ -4607,6 +4898,11 @@ fn swarm_steps(
     )?)?;
     if !matches!(acquire_in(writer, &agents[1], shared, "swarm-contend", None), Err(e) if e.code == "LEASE_CONFLICT")
     {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "returning the primary invariant failure after giving back the temporary lease"
+        )]
+        let _ = release_in(writer, &agents[0], shared);
         return Err(WorkflowError::new(
             "INVARIANT_VIOLATION",
             "expected lease conflict",
@@ -4618,8 +4914,10 @@ fn swarm_steps(
             epoch,
             ..EditKeyScope::default_live()
         };
-        edit_in_scoped(writer, name, path, content.as_bytes(), 1, None, scope)?;
-        release_in(writer, name, path)
+        let edited = edit_in_scoped(writer, name, path, content.as_bytes(), 1, None, scope, None);
+        let released = release_in(writer, name, path);
+        edited?;
+        released
     };
     edit(
         writer,
@@ -4635,6 +4933,11 @@ fn swarm_steps(
         None,
     )?)?;
     if second <= first {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "returning the primary invariant failure after giving back the temporary lease"
+        )]
+        let _ = release_in(writer, &agents[1], shared);
         return Err(WorkflowError::new(
             "INVARIANT_VIOLATION",
             "fence did not advance",
@@ -4850,7 +5153,8 @@ pub(crate) fn query_workspace_records<'a>(
         .filter_map(|rec| {
             let row = if scoped {
                 let dense_seq = seq_map.position(rec.seq)?;
-                let (op_id, payload) = HostedState::scoped_record(rec, dense_seq, &seq_map);
+                let (op_id, payload) =
+                    HostedState::scoped_record(rec, dense_seq, &seq_map, &caller.principal);
                 JsonValue::obj(vec![
                     ("seq", JsonValue::Int(dense_seq as i64)),
                     ("op_id", JsonValue::str_val(op_id)),
@@ -5216,9 +5520,21 @@ pub fn workspace_fork_edit(
     let fork_jail = WorkspaceJail::open(&fork_dir)?;
     let (norm_path, phys_path) = fork_jail.resolve_rel(rel_path)?;
     let _ = validate_editable_target_path(&phys_path, &norm_path)?;
-    let post_digest = blake3_hex(new_bytes);
 
     profile.require_custody(&jail)?;
+    if profile.protected(norm_path.as_bytes()) {
+        return Err(WorkflowError::new(
+            "EXFIL_REFUSED",
+            format!(
+                "refused editing fork `{branch}`: 1 file name holds protected material; choose another path"
+            ),
+            JsonValue::obj(vec![
+                ("branch", JsonValue::str_val(branch)),
+                ("protected_names", JsonValue::Int(1)),
+                ("recorded", JsonValue::Bool(false)),
+            ]),
+        ));
+    }
     if profile.protected(new_bytes) {
         let ref_op = next_server_op_id("op-fork-refused-").map_err(WorkflowError::from_plane)?;
         witness
@@ -5231,7 +5547,6 @@ pub fn workspace_fork_edit(
                     ("reason", JsonValue::str_val("EXFIL_REFUSED")),
                     ("branch", JsonValue::str_val(branch)),
                     ("path", JsonValue::str_val(&norm_path)),
-                    ("payload_digest", JsonValue::str_val(&post_digest)),
                 ]),
             )
             .map_err(WorkflowError::from_plane)?;
@@ -5720,6 +6035,7 @@ fn plan_promotion(
             ]),
         ));
     }
+    profile.require_custody(jail)?;
 
     let primary_map = profile.tree_map(ws)?;
     let primary_tree_digest = digest_of_tree(&primary_map);
@@ -5747,6 +6063,41 @@ fn plan_promotion(
     let fork_dir = fork_dir_in_profile(jail, branch)?;
     let fork_jail = WorkspaceJail::open(&fork_dir)?;
     let branch_map = profile.tree_map(&fork_jail)?;
+
+    // Changed file names go into Witness and approval effects just like file bytes go
+    // into Depot. Screen every changed path before per-file checks so no protected path
+    // is ever written to the log or echoed in `evidence.path` (`fos-zckc7.15`).
+    let protected_names = primary_map
+        .keys()
+        .filter(|rel| !branch_map.contains_key(*rel))
+        .chain(
+            branch_map
+                .iter()
+                .filter(|(rel, b_digest)| primary_map.get(*rel) != Some(*b_digest))
+                .map(|(rel, _)| rel),
+        )
+        .filter(|rel| is_protected(profile.vault, rel.as_bytes()))
+        .count();
+    if protected_names > 0 {
+        let message = if protected_names == 1 {
+            format!(
+                "refused promoting `{branch}`: 1 changed file name holds protected material; rename or remove it outside the plane first"
+            )
+        } else {
+            format!(
+                "refused promoting `{branch}`: {protected_names} changed file names hold protected material; rename or remove them outside the plane first"
+            )
+        };
+        return Err(WorkflowError::new(
+            "EXFIL_REFUSED",
+            message,
+            JsonValue::obj(vec![
+                ("branch", JsonValue::str_val(branch)),
+                ("protected_names", JsonValue::Int(protected_names as i64)),
+                ("recorded", JsonValue::Bool(false)),
+            ]),
+        ));
+    }
 
     // The author of the branch chose the paths. They have no place in the words
     // that the one who promotes it reads (FOS-INV-38).
@@ -5798,6 +6149,13 @@ fn plan_promotion(
                 }
             };
             unmoved(rel, &pre_bytes)?;
+            if is_protected(profile.vault, &pre_bytes) {
+                return Err(refused(
+                    "EXFIL_REFUSED",
+                    PRE_BYTES_CREDENTIAL_MSG.into(),
+                    rel,
+                ));
+            }
             removed_paths.insert(rel.clone());
             changes.push(PromoteChange::Remove {
                 rel: rel.clone(),
@@ -5865,6 +6223,13 @@ fn plan_promotion(
                     refused("IO_ERROR", format!("reading a target failed: {e}"), rel)
                 })?;
                 unmoved(rel, &b)?;
+                if is_protected(profile.vault, &b) {
+                    return Err(refused(
+                        "EXFIL_REFUSED",
+                        PRE_BYTES_CREDENTIAL_MSG.into(),
+                        rel,
+                    ));
+                }
                 (true, Some(b))
             }
             Err(RegularReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -5926,9 +6291,21 @@ fn plan_promotion(
             new_bytes,
         });
     }
-    let paths = changes.iter().map(|change| match change {
-        PromoteChange::Write { rel, .. } | PromoteChange::Remove { rel, .. } => rel.as_str(),
-    });
+    let paths: Vec<&str> = changes
+        .iter()
+        .map(|change| match change {
+            PromoteChange::Write { rel, .. } | PromoteChange::Remove { rel, .. } => rel.as_str(),
+        })
+        .collect();
+    if !force {
+        for &rel in &paths {
+            if !proj.active_leases.is_holder(actor, rel, profile.now())
+                && let Some(revoked) = proj.active_leases.revoked_covering(actor, rel)
+            {
+                return Err(lease_revoked(rel, &br.agent, revoked));
+            }
+        }
+    }
     let leases = LeaseView::new(&proj.active_leases, Some(ws), profile.now());
     let overridden = overridden_leases(&leases, actor, &br.agent, paths, force)?;
     Ok(Promotion {
@@ -5987,7 +6364,6 @@ pub fn workspace_promote(
             ));
         }
     }
-    profile.require_custody(&jail)?;
     let Promotion {
         author,
         changes,
@@ -6667,6 +7043,144 @@ mod tests {
             restored[0].get("path"),
             Some(&reply::untrusted("src/from-alice.txt", "alice")),
             "workspace.undo data.restored[].path must carry the untrusted-text mark: {undone:?}"
+        );
+
+        fs::remove_dir_all(&ws).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// If a target file turns protected or a disk step fails after preflight, `swarm_steps`
+    /// and `live_swarm` still fail closed and release every temporary lease (`fos-cn2z0`).
+    #[test]
+    fn fos_cn2z0_swarm_steps_releases_lease_when_step_edit_fails() {
+        use crate::witness::DiskStep::{Rename, View};
+        use crate::witness::settle_tests::{all_failed, fail, fail_after};
+
+        let (root, _) = profile("swarm-step-rel");
+        let (ws, _) = profile("swarm-step-ws");
+        fs::write(ws.join("seed.txt"), "seed\n").unwrap();
+        workspace_init(&root, &ws, 100, 10, 5).unwrap();
+
+        let run_dir = ws.join("swarm/sw-late");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::write(
+            run_dir.join("agent-2.txt"),
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADAN\n",
+        )
+        .unwrap();
+
+        let files = swarm_files("sw-late", 2);
+        let names = vec!["sw-late-agent-1".to_string(), "sw-late-agent-2".to_string()];
+        let mut writer = WorkspaceWriter::new(WorkspaceProfile::offline(&root), &ws);
+        let err = swarm_steps(&mut writer, "sw-late", &names, &files, 10, 0)
+            .expect_err("protected agent-2 file must refuse edit");
+        assert_eq!(err.code, "EXFIL_REFUSED");
+        let records = writer.stores().unwrap().1.records().to_vec();
+        drop(writer);
+        let proj = WorkspaceProjection::replay(&records).unwrap();
+        assert_eq!(
+            proj.active_leases.live(now_ms()).count(),
+            0,
+            "failing swarm step must release the lease it took"
+        );
+
+        // If the contention check on `shared.txt` fails with a non-conflict error after
+        // `agents[0]` acquired the lease (carve x2 + acquire #1 = 3 View saves; fail the 4th
+        // View save on LeaseConflict), `swarm_steps` must release `agents[0]`'s lease and
+        // return `INVARIANT_VIOLATION` (works identically for root and non-root).
+        let inv_names = vec!["sw-inv-agent-1".to_string(), "sw-inv-agent-2".to_string()];
+        let inv_files = swarm_files("sw-inv", 2);
+        let mut w_inv = WorkspaceWriter::new(WorkspaceProfile::offline(&root), &ws);
+        fail_after(3, &[View]);
+        let inv_err = swarm_steps(&mut w_inv, "sw-inv", &inv_names, &inv_files, 10, 0)
+            .expect_err("non-conflict error during contention check must trip invariant guard");
+        let inv_hit = all_failed();
+        fail(&[]);
+        assert!(inv_hit, "expected injected View failure on LeaseConflict");
+        assert_eq!(inv_err.code, "INVARIANT_VIOLATION");
+        let inv_recs = w_inv.stores().unwrap().1.records().to_vec();
+        drop(w_inv);
+        assert!(
+            inv_recs
+                .iter()
+                .any(|r| r.kind == WitnessKind::LeaseAcquire && r.principal == "sw-inv-agent-1"),
+            "agent-1 must have acquired the lease before the invariant failure"
+        );
+        assert_eq!(
+            WorkspaceProjection::replay(&inv_recs)
+                .unwrap()
+                .active_leases
+                .live(now_ms())
+                .count(),
+            0,
+            "invariant failure after lease acquisition must release agent-1's lease"
+        );
+
+        // End-to-end `live_swarm` failing inside `swarm_steps` after preflight and `OpIntent`
+        // (carve x2 + acquire + conflict = 4 atlas.view renames; fail the 5th Rename on the
+        // workspace file replacement in `edit_in_scoped`) must return `OUTCOME_UNKNOWN` and
+        // leave zero live leases for every user, including root.
+        let fail_args = JsonValue::obj(vec![
+            ("run_id", JsonValue::str_val("sw-fail")),
+            ("agents", JsonValue::Int(2)),
+            ("per_agent_budget", JsonValue::Int(10)),
+        ]);
+        fail_after(4, &[Rename]);
+        let live_err = live_swarm(
+            WorkspaceProfile::offline(&root),
+            &ws,
+            "ann",
+            &fail_args,
+            false,
+        )
+        .expect_err("rename failure inside swarm_steps must fail after OpIntent");
+        let live_hit = all_failed();
+        fail(&[]);
+        assert!(
+            live_hit,
+            "expected injected Rename failure during shared.txt edit"
+        );
+        assert_eq!(live_err.code, "OUTCOME_UNKNOWN");
+        let jail = ProfileJail::open_existing(&root).unwrap();
+        let after_fail = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).unwrap();
+        assert!(
+            after_fail
+                .iter()
+                .any(|r| r.kind == WitnessKind::LeaseAcquire && r.principal == "sw-fail-agent-1"),
+            "live_swarm must have entered swarm_steps and acquired agent-1's lease"
+        );
+        assert_eq!(
+            WorkspaceProjection::replay(&after_fail)
+                .unwrap()
+                .active_leases
+                .live(now_ms())
+                .count(),
+            0,
+            "live_swarm failure inside swarm_steps must leave zero live leases"
+        );
+
+        // Positive control: a clean swarm run finishes with all leases released.
+        let ok_args = JsonValue::obj(vec![
+            ("run_id", JsonValue::str_val("sw-clean")),
+            ("agents", JsonValue::Int(2)),
+            ("per_agent_budget", JsonValue::Int(10)),
+        ]);
+        live_swarm(
+            WorkspaceProfile::offline(&root),
+            &ws,
+            "ann",
+            &ok_args,
+            false,
+        )
+        .unwrap();
+        let after = HostedWitness::verify_and_read_all(&jail, WITNESS_FILE).unwrap();
+        assert_eq!(
+            WorkspaceProjection::replay(&after)
+                .unwrap()
+                .active_leases
+                .live(now_ms())
+                .count(),
+            0
         );
 
         fs::remove_dir_all(&ws).unwrap();

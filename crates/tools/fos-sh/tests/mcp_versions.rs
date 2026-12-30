@@ -204,7 +204,6 @@ impl LivePlane {
         let sessions = root.join("s");
         fs::create_dir_all(&profile).expect("mkdir profile");
         fs::create_dir_all(&workspace).expect("mkdir workspace");
-        fs::create_dir_all(&sessions).expect("mkdir sessions");
         fs::write(workspace.join("a.txt"), "initial\n").expect("write a.txt");
 
         let init = Command::new(&hosted_bin)

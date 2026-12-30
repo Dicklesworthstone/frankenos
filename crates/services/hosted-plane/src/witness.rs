@@ -1393,12 +1393,82 @@ fn settle_end(log_path: &Path, end: u64, last_line: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn read_log(log_path: &Path) -> Result<Vec<u8>, PlaneError> {
-    match fs::read(log_path) {
-        Ok(raw) => Ok(raw),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+fn inspect_witness_regular_path(jail: &ProfileJail, path: &Path) -> Result<bool, PlaneError> {
+    let rel = path.strip_prefix(jail.root()).map_err(|_| {
+        PlaneError::LivePathForbidden(format!(
+            "witness path outside profile jail: {}",
+            path.display()
+        ))
+    })?;
+    let mut cur = jail.root().to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(PlaneError::LivePathForbidden(format!(
+                            "witness symlink refused: {}",
+                            cur.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(e) => return Err(PlaneError::Io(e.to_string())),
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PlaneError::LivePathForbidden(format!(
+                    "witness jail escape component refused: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    match fs::symlink_metadata(&cur) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(PlaneError::LivePathForbidden(format!(
+            "witness symlink refused: {}",
+            cur.display()
+        ))),
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(PlaneError::InvalidInput(format!(
+            "witness path is not a regular file: {}",
+            cur.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(PlaneError::Io(e.to_string())),
     }
+}
+
+fn read_witness_regular(path: &Path, missing_ok: bool) -> Result<Vec<u8>, PlaneError> {
+    match crate::workflow::read_regular_file(path) {
+        Ok(raw) => Ok(raw),
+        Err(crate::workflow::RegularReadError::NotRegular(e))
+            if crate::workflow::is_symlink_error(&e) =>
+        {
+            Err(PlaneError::LivePathForbidden(format!(
+                "witness symlink refused: {}",
+                path.display()
+            )))
+        }
+        Err(crate::workflow::RegularReadError::NotRegular(e)) => {
+            Err(PlaneError::InvalidInput(format!(
+                "witness path is not a regular file ({}): {e}",
+                path.display()
+            )))
+        }
+        Err(crate::workflow::RegularReadError::Io(e))
+            if missing_ok && e.kind() == io::ErrorKind::NotFound =>
+        {
+            Ok(Vec::new())
+        }
+        Err(crate::workflow::RegularReadError::Io(e)) => Err(PlaneError::Io(e.to_string())),
+    }
+}
+
+fn read_log(log_path: &Path) -> Result<Vec<u8>, PlaneError> {
+    read_witness_regular(log_path, true)
 }
 
 /// Where the first record of an operation keeps the digest of its request. A few
@@ -1441,10 +1511,31 @@ fn is_operation(kind: WitnessKind) -> bool {
     matches!(kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
 }
 
+pub(crate) fn session_op_method(kind: WitnessKind, payload: &JsonValue) -> Option<&'static str> {
+    if kind != WitnessKind::SessionEvent {
+        return None;
+    }
+    match payload.get("event").and_then(JsonValue::as_str) {
+        Some("session.end") => Some("session.end"),
+        Some("session.renew") => Some("session.renew"),
+        _ => None,
+    }
+}
+
 fn operations_of(records: &[WitnessRecord]) -> BTreeMap<String, usize> {
     let mut places = BTreeMap::new();
     for (place, rec) in records.iter().enumerate() {
         if is_operation(rec.kind) {
+            places.entry(rec.op_id.clone()).or_insert(place);
+        }
+    }
+    places
+}
+
+fn session_ops_of(records: &[WitnessRecord]) -> BTreeMap<String, usize> {
+    let mut places = BTreeMap::new();
+    for (place, rec) in records.iter().enumerate() {
+        if session_op_method(rec.kind, &rec.payload).is_some() {
             places.entry(rec.op_id.clone()).or_insert(place);
         }
     }
@@ -1628,6 +1719,8 @@ pub struct HostedWitness {
     records: Vec<WitnessRecord>,
     // Where in `records` each operation begins.
     operations: BTreeMap<String, usize>,
+    // And each recorded `session.end` / `session.renew` event.
+    session_ops: BTreeMap<String, usize>,
     // And each request whose operations have names of their own.
     requests: BTreeMap<String, usize>,
     serving: Option<Request>,
@@ -1653,6 +1746,213 @@ pub struct HostedWitness {
 enum WitnessAccess {
     Inspect,
     Append(Option<u64>),
+}
+
+/// Raw bytes of a Witness log's `.mmr.*` sidecar files for side-effect-free verification.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MmrSidecarBytes<'a> {
+    pub frontier: Option<&'a [u8]>,
+    pub slot0: Option<&'a [u8]>,
+    pub slot1: Option<&'a [u8]>,
+    pub has_recovery: bool,
+}
+
+impl MmrSidecarBytes<'_> {
+    fn any_present(&self) -> bool {
+        self.frontier.is_some() || self.slot0.is_some() || self.slot1.is_some() || self.has_recovery
+    }
+}
+
+/// Verified MMR sidecar state produced by [`verify_witness_bytes`].
+pub(crate) struct VerifiedMmrState {
+    pub frontier: HostedMmrFrontier,
+    pub best: HostedCommitSlot,
+    pub peer: Option<HostedCommitSlot>,
+    pub current_slot: usize,
+    pub pending: bool,
+    pub next_gen: u64,
+}
+
+/// Verified Witness log records, head, byte boundaries, and optional MMR state.
+pub(crate) struct VerifiedWitnessLog {
+    pub records: Vec<WitnessRecord>,
+    pub head_seq: u64,
+    pub head_hash: String,
+    pub log_bytes: u64,
+    pub torn_tail_bytes: u64,
+    pub mmr: Option<VerifiedMmrState>,
+}
+
+/// Verify a Witness log and any `.mmr.*` sidecars from raw bytes without filesystem I/O.
+pub(crate) fn verify_witness_bytes(
+    raw: &[u8],
+    sidecars: MmrSidecarBytes<'_>,
+    requested_stream: Option<u64>,
+) -> Result<VerifiedWitnessLog, PlaneError> {
+    if !sidecars.any_present() {
+        let whole = whole_lines(raw);
+        let records = HostedWitness::verify_lines(whole)?;
+        let (head_seq, head_hash) = match records.last() {
+            Some(last) => (last.seq, last.record_hash.clone()),
+            None => (0, GENESIS_HASH.to_string()),
+        };
+        return Ok(VerifiedWitnessLog {
+            records,
+            head_seq,
+            head_hash,
+            log_bytes: whole.len() as u64,
+            torn_tail_bytes: (raw.len() - whole.len()) as u64,
+            mmr: None,
+        });
+    }
+
+    // MMR sidecars exist: BOTH alternating commitment slots AND the frontier sidecar MUST exist.
+    // Removing one whole slot file or the frontier sidecar is detected fail-closed (`fos-gmu0o.5`).
+    let Some(frontier_raw) = sidecars.frontier else {
+        return Err(PlaneError::ChainTampered(
+            "missing MMR frontier sidecar while commit slot exists".into(),
+        ));
+    };
+    let (Some(slot0_raw), Some(slot1_raw)) = (sidecars.slot0, sidecars.slot1) else {
+        return Err(PlaneError::ChainTampered(
+            "missing alternating MMR commitment slot".into(),
+        ));
+    };
+
+    let (disk_frontier, publication) = HostedMmrFrontier::from_bytes(frontier_raw)?;
+    if let Some(req_sid) = requested_stream
+        && disk_frontier.stream_id != req_sid
+    {
+        return Err(PlaneError::ChainTampered(format!(
+            "MMR frontier stream_id mismatch: expected {req_sid}, got {}",
+            disk_frontier.stream_id
+        )));
+    }
+
+    // Decode both alternating commitment slots.
+    let mut decoded_slots: [Option<HostedCommitSlot>; 2] = [None, None];
+    for (idx, slot_raw) in [slot0_raw, slot1_raw].iter().enumerate() {
+        if let Ok(slot) = HostedCommitSlot::decode(slot_raw) {
+            decoded_slots[idx] = Some(slot);
+        }
+    }
+    // Prefer slot zero only for the two equal generation-zero copies.
+    let current_slot =
+        usize::from(decoded_slots[1].map(|s| s.slot_gen) > decoded_slots[0].map(|s| s.slot_gen));
+    let best = decoded_slots[current_slot].ok_or_else(|| {
+        PlaneError::ChainTampered("no intact MMR commitment slot available".into())
+    })?;
+    let peer = decoded_slots[1 - current_slot];
+    if let Some(previous) = peer
+        && !(best.slot_gen == 0 && previous == best)
+        && (!matches!(best.slot_gen.checked_sub(previous.slot_gen), Some(1 | 2))
+            || previous.leaf_count >= best.leaf_count)
+    {
+        return Err(PlaneError::ChainTampered(
+            "conflicting MMR commitment slot lineage".into(),
+        ));
+    }
+
+    // Do not truncate any bytes until both slots and the boundary of the
+    // last submitted group are known. A malformed whole line is damage.
+    let whole = whole_lines(raw);
+    let mut records = HostedWitness::verify_lines(whole)?;
+    let covered = disk_frontier.leaf_count;
+    if covered < best.leaf_count || covered > records.len() as u64 {
+        return Err(PlaneError::ChainTampered(
+            "MMR frontier outside the available committed history".into(),
+        ));
+    }
+    let pending = covered > best.leaf_count;
+    if peer.is_none() && !pending {
+        return Err(PlaneError::ChainTampered(
+            "damaged peer MMR commitment slot without eligible successor group".into(),
+        ));
+    }
+    let end = if covered == records.len() as u64 {
+        whole.len()
+    } else {
+        whole
+            .split_inclusive(|b| *b == b'\n')
+            .take(covered as usize)
+            .map(<[u8]>::len)
+            .sum()
+    };
+    if pending && end != raw.len() {
+        return Err(PlaneError::ChainTampered(
+            "additional data follows an unsettled MMR publication".into(),
+        ));
+    }
+    records.truncate(covered as usize);
+    let log_bytes = end as u64;
+    let torn_tail_bytes = (raw.len() - end) as u64;
+    let (head_seq, head_hash) = match records.last() {
+        Some(last) => (last.seq, last.record_hash.clone()),
+        None => (0, GENESIS_HASH.to_string()),
+    };
+
+    // Recompute count, frontier, and MMR root from scratch BEFORE trusting recovered sidecars.
+    let mut rec_hashes = Vec::with_capacity(records.len());
+    for rec in &records {
+        rec_hashes.push(parse_blake3_hex(&rec.record_hash)?);
+    }
+    let recomputed_full = compute_hosted_mmr_frontier(disk_frontier.stream_id, &rec_hashes)?;
+    if disk_frontier != recomputed_full {
+        return Err(PlaneError::ChainTampered(
+            "recovered MMR frontier disagrees with recomputed witness records".into(),
+        ));
+    }
+    for slot in decoded_slots.iter().flatten() {
+        slot.verify_prefix(disk_frontier.stream_id, &rec_hashes)?;
+    }
+    let last_hash = rec_hashes.last().copied().unwrap_or_default();
+    if pending || publication.is_some() {
+        let prior = if pending {
+            best
+        } else {
+            peer.ok_or_else(|| PlaneError::ChainTampered("missing MMR predecessor".into()))?
+        };
+        let proposed = HostedCommitSlot::new(
+            prior.stream_id,
+            prior
+                .slot_gen
+                .checked_add(1)
+                .ok_or_else(|| PlaneError::ChainTampered("slot generation overflow".into()))?,
+            head_seq,
+            last_hash,
+            &recomputed_full,
+        );
+        if head_seq <= prior.committed_seq || publication != Some(prior.publication(&proposed)) {
+            return Err(PlaneError::ChainTampered(
+                "no unique MMR publication linked to the preceding slot".into(),
+            ));
+        }
+    }
+
+    let next_gen = if pending {
+        let step = if peer.is_none() { 2 } else { 1 };
+        best.slot_gen
+            .checked_add(step)
+            .ok_or_else(|| PlaneError::ChainTampered("slot generation overflow".into()))?
+    } else {
+        best.slot_gen
+    };
+
+    Ok(VerifiedWitnessLog {
+        records,
+        head_seq,
+        head_hash,
+        log_bytes,
+        torn_tail_bytes,
+        mmr: Some(VerifiedMmrState {
+            frontier: recomputed_full,
+            best,
+            peer,
+            current_slot,
+            pending,
+            next_gen,
+        }),
+    })
 }
 
 impl HostedWitness {
@@ -1689,29 +1989,34 @@ impl HostedWitness {
             WitnessAccess::Append(stream) => (true, stream),
         };
         let log_path = jail.resolve_rel(filename)?;
-        let frontier_path =
-            jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.frontier"))?;
-        let slot0_path = jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.commit.0"))?;
-        let slot1_path = jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.commit.1"))?;
-        let recovery_path =
-            jail.validate_candidate_path(&sidecar_path(&log_path, ".mmr.recovery"))?;
+        let raw_frontier = sidecar_path(&log_path, ".mmr.frontier");
+        let raw_slot0 = sidecar_path(&log_path, ".mmr.commit.0");
+        let raw_slot1 = sidecar_path(&log_path, ".mmr.commit.1");
+        let raw_recovery = sidecar_path(&log_path, ".mmr.recovery");
 
-        let present = |path: &Path| path.try_exists().map_err(|e| PlaneError::Io(e.to_string()));
-        let has_frontier = present(&frontier_path)?;
-        let has_slot0 = present(&slot0_path)?;
-        let has_slot1 = present(&slot1_path)?;
-        let has_recovery = present(&recovery_path)?;
+        // Refuse symlinks (including in-profile links) and non-regular files on
+        // the log and all four `.mmr.*` sidecars without reading `.mmr.recovery`.
+        let has_log = inspect_witness_regular_path(jail, &log_path)?;
+        let has_frontier = inspect_witness_regular_path(jail, &raw_frontier)?;
+        let has_slot0 = inspect_witness_regular_path(jail, &raw_slot0)?;
+        let has_slot1 = inspect_witness_regular_path(jail, &raw_slot1)?;
+        let has_recovery = inspect_witness_regular_path(jail, &raw_recovery)?;
+
+        let frontier_path = jail.validate_candidate_path(&raw_frontier)?;
+        let slot0_path = jail.validate_candidate_path(&raw_slot0)?;
+        let slot1_path = jail.validate_candidate_path(&raw_slot1)?;
+        let recovery_path = jail.validate_candidate_path(&raw_recovery)?;
         let any_sidecar = has_frontier || has_slot0 || has_slot1 || has_recovery;
 
         if !any_sidecar {
             // Damage is refused before anything is written.
             let raw = read_log(&log_path)?;
-            let whole = whole_lines(&raw);
-            let records = Self::verify_lines(whole)?;
-            let (head_seq, head_hash) = match records.last() {
-                Some(last) => (last.seq, last.record_hash.clone()),
-                None => (0, GENESIS_HASH.to_string()),
-            };
+            let verified =
+                verify_witness_bytes(&raw, MmrSidecarBytes::default(), requested_stream)?;
+            let records = verified.records;
+            let head_seq = verified.head_seq;
+            let head_hash = verified.head_hash;
+            let whole_len = verified.log_bytes as usize;
             // A new empty stream with MMR requested enables MMR cleanly. A legacy pre-MMR
             // log (or an ordinary `open` on an empty log) gets no fabricated root.
             let new_stream = requested_stream.filter(|_| records.is_empty());
@@ -1720,13 +2025,14 @@ impl HostedWitness {
                 head_seq,
                 head_hash,
                 operations: operations_of(&records),
+                session_ops: session_ops_of(&records),
                 requests: requests_of(&records),
                 serving: None,
                 records,
-                log_bytes: whole.len() as u64,
+                log_bytes: verified.log_bytes,
                 unsettled: Some("not settled yet".into()),
-                cut: (writable && whole.len() < raw.len())
-                    .then(|| CutLine::copy(jail, filename, whole.len(), &raw[whole.len()..])),
+                cut: (writable && verified.torn_tail_bytes > 0)
+                    .then(|| CutLine::copy(jail, filename, whole_len, &raw[whole_len..])),
                 stream_id: requested_stream.unwrap_or(DEFAULT_HOSTED_STREAM_ID),
                 mmr_enabled: new_stream.is_some(),
                 mmr_frontier: new_stream.map(HostedMmrFrontier::empty),
@@ -1771,12 +2077,11 @@ impl HostedWitness {
         // 0-byte log with no recovery log, recover cleanly on writable `open_with_mmr`
         // provided no existing sidecar claims committed records or a different stream_id.
         if writable && let Some(req_sid) = requested_stream {
-            let raw_empty = !log_path.exists() || read_log(&log_path)?.is_empty();
+            let raw_empty = !has_log || read_log(&log_path)?.is_empty();
             let all_three = has_frontier && has_slot0 && has_slot1;
             if raw_empty && !has_recovery {
                 let frontier_ok = if has_frontier {
-                    let bytes =
-                        fs::read(&frontier_path).map_err(|e| PlaneError::Io(e.to_string()))?;
+                    let bytes = read_witness_regular(&frontier_path, false)?;
                     if bytes.is_empty() {
                         !has_slot0 && !has_slot1
                     } else {
@@ -1796,7 +2101,7 @@ impl HostedWitness {
                     if !exists {
                         return Ok(true);
                     }
-                    let bytes = fs::read(path).map_err(|e| PlaneError::Io(e.to_string()))?;
+                    let bytes = read_witness_regular(path, false)?;
                     match HostedCommitSlot::decode(&bytes) {
                         Ok(slot) => Ok(slot.slot_gen == 0
                             && slot.leaf_count == 0
@@ -1807,10 +2112,8 @@ impl HostedWitness {
                 let slot0_ok = slot_ok(&slot0_path, has_slot0, !has_slot1)?;
                 let slot1_ok = slot_ok(&slot1_path, has_slot1, true)?;
                 let slot1_torn = has_slot1
-                    && HostedCommitSlot::decode(
-                        &fs::read(&slot1_path).map_err(|e| PlaneError::Io(e.to_string()))?,
-                    )
-                    .is_err();
+                    && HostedCommitSlot::decode(&read_witness_regular(&slot1_path, false)?)
+                        .is_err();
                 if (!all_three || slot1_torn) && frontier_ok && slot0_ok && slot1_ok {
                     let frontier = HostedMmrFrontier::empty(req_sid);
                     let genesis = HostedCommitSlot::new(req_sid, 0, 0, [0; 32], &frontier);
@@ -1829,6 +2132,7 @@ impl HostedWitness {
                         head_seq: 0,
                         head_hash: GENESIS_HASH.to_string(),
                         operations: BTreeMap::new(),
+                        session_ops: BTreeMap::new(),
                         requests: BTreeMap::new(),
                         serving: None,
                         records: Vec::new(),
@@ -1852,134 +2156,51 @@ impl HostedWitness {
             }
         }
 
-        // MMR sidecars exist: BOTH alternating commitment slots AND the frontier sidecar MUST exist.
-        // Removing one whole slot file or the frontier sidecar is detected fail-closed (`fos-gmu0o.5`).
-        if !has_frontier {
-            return Err(PlaneError::ChainTampered(
-                "missing MMR frontier sidecar while commit slot exists".into(),
-            ));
-        }
-        if !has_slot0 || !has_slot1 {
-            return Err(PlaneError::ChainTampered(
-                "missing alternating MMR commitment slot".into(),
-            ));
-        }
-
-        let frontier_raw = fs::read(&frontier_path).map_err(|e| PlaneError::Io(e.to_string()))?;
-        let (disk_frontier, publication) = HostedMmrFrontier::from_bytes(&frontier_raw)?;
-        if let Some(req_sid) = requested_stream
-            && disk_frontier.stream_id != req_sid
-        {
-            return Err(PlaneError::ChainTampered(format!(
-                "MMR frontier stream_id mismatch: expected {req_sid}, got {}",
-                disk_frontier.stream_id
-            )));
-        }
-
-        // Decode both alternating commitment slots.
-        let slot_paths = [&slot0_path, &slot1_path];
-        let mut decoded_slots: [Option<HostedCommitSlot>; 2] = [None, None];
-        for (idx, sp) in slot_paths.iter().enumerate() {
-            let raw = fs::read(sp).map_err(|e| PlaneError::Io(e.to_string()))?;
-            if let Ok(slot) = HostedCommitSlot::decode(&raw) {
-                decoded_slots[idx] = Some(slot);
-            }
-        }
-        // Prefer slot zero only for the two equal generation-zero copies.
-        let mut current_slot = usize::from(
-            decoded_slots[1].map(|s| s.slot_gen) > decoded_slots[0].map(|s| s.slot_gen),
-        );
-        let best = decoded_slots[current_slot].ok_or_else(|| {
-            PlaneError::ChainTampered("no intact MMR commitment slot available".into())
-        })?;
-        let peer = decoded_slots[1 - current_slot];
-        if let Some(previous) = peer
-            && !(best.slot_gen == 0 && previous == best)
-            && (!matches!(best.slot_gen.checked_sub(previous.slot_gen), Some(1 | 2))
-                || previous.leaf_count >= best.leaf_count)
-        {
-            return Err(PlaneError::ChainTampered(
-                "conflicting MMR commitment slot lineage".into(),
-            ));
-        }
-
-        // Do not truncate any bytes until both slots and the boundary of the
-        // last submitted group are known. A malformed whole line is damage.
-        let raw = read_log(&log_path)?;
-        let whole = whole_lines(&raw);
-        let mut records = Self::verify_lines(whole)?;
-        let covered = disk_frontier.leaf_count;
-        if covered < best.leaf_count || covered > records.len() as u64 {
-            return Err(PlaneError::ChainTampered(
-                "MMR frontier outside the available committed history".into(),
-            ));
-        }
-        let pending = covered > best.leaf_count;
-        if peer.is_none() && !pending {
-            return Err(PlaneError::ChainTampered(
-                "damaged peer MMR commitment slot without eligible successor group".into(),
-            ));
-        }
-        let end = if covered == records.len() as u64 {
-            whole.len()
+        let (frontier_raw, slot0_raw, slot1_raw, raw) = if has_frontier && has_slot0 && has_slot1 {
+            (
+                Some(read_witness_regular(&frontier_path, false)?),
+                Some(read_witness_regular(&slot0_path, false)?),
+                Some(read_witness_regular(&slot1_path, false)?),
+                read_log(&log_path)?,
+            )
         } else {
-            whole
-                .split_inclusive(|b| *b == b'\n')
-                .take(covered as usize)
-                .map(<[u8]>::len)
-                .sum()
+            (
+                has_frontier.then(Vec::new),
+                has_slot0.then(Vec::new),
+                has_slot1.then(Vec::new),
+                Vec::new(),
+            )
         };
-        if pending && end != raw.len() {
-            return Err(PlaneError::ChainTampered(
-                "additional data follows an unsettled MMR publication".into(),
-            ));
-        }
-        records.truncate(covered as usize);
-        let log_bytes = end as u64;
-        let torn_tail_bytes = (raw.len() - end) as u64;
-        let (head_seq, head_hash) = match records.last() {
-            Some(last) => (last.seq, last.record_hash.clone()),
-            None => (0, GENESIS_HASH.to_string()),
-        };
-
-        // Recompute count, frontier, and MMR root from scratch BEFORE trusting recovered sidecars.
-        let mut rec_hashes = Vec::with_capacity(records.len());
-        for rec in &records {
-            rec_hashes.push(parse_blake3_hex(&rec.record_hash)?);
-        }
-        let recomputed_full = compute_hosted_mmr_frontier(disk_frontier.stream_id, &rec_hashes)?;
-        if disk_frontier != recomputed_full {
-            return Err(PlaneError::ChainTampered(
-                "recovered MMR frontier disagrees with recomputed witness records".into(),
-            ));
-        }
-        for slot in decoded_slots.iter().flatten() {
-            slot.verify_prefix(disk_frontier.stream_id, &rec_hashes)?;
-        }
-        let last_hash = rec_hashes.last().copied().unwrap_or_default();
-        if pending || publication.is_some() {
-            let prior = if pending {
-                best
-            } else {
-                peer.ok_or_else(|| PlaneError::ChainTampered("missing MMR predecessor".into()))?
-            };
-            let proposed = HostedCommitSlot::new(
-                prior.stream_id,
-                prior
-                    .slot_gen
-                    .checked_add(1)
-                    .ok_or_else(|| PlaneError::ChainTampered("slot generation overflow".into()))?,
-                head_seq,
-                last_hash,
-                &recomputed_full,
-            );
-            if head_seq <= prior.committed_seq || publication != Some(prior.publication(&proposed))
-            {
-                return Err(PlaneError::ChainTampered(
-                    "no unique MMR publication linked to the preceding slot".into(),
-                ));
-            }
-        }
+        let verified = verify_witness_bytes(
+            &raw,
+            MmrSidecarBytes {
+                frontier: frontier_raw.as_deref(),
+                slot0: slot0_raw.as_deref(),
+                slot1: slot1_raw.as_deref(),
+                has_recovery,
+            },
+            requested_stream,
+        )?;
+        let mmr = verified
+            .mmr
+            .ok_or_else(|| PlaneError::ChainTampered("missing MMR verification state".into()))?;
+        let slot_paths = [&slot0_path, &slot1_path];
+        let records = verified.records;
+        let head_seq = verified.head_seq;
+        let head_hash = verified.head_hash;
+        let log_bytes = verified.log_bytes;
+        let end = log_bytes as usize;
+        let torn_tail_bytes = verified.torn_tail_bytes;
+        let recomputed_full = mmr.frontier;
+        let best = mmr.best;
+        let peer = mmr.peer;
+        let mut current_slot = mmr.current_slot;
+        let pending = mmr.pending;
+        let last_hash = records
+            .last()
+            .map(|r| parse_blake3_hex(&r.record_hash))
+            .transpose()?
+            .unwrap_or_default();
 
         let mut recovery_events = Vec::new();
         let mut highest_gen = best.slot_gen;
@@ -1992,15 +2213,12 @@ impl HostedWitness {
             }
             // A submitted group must survive a second cut during recovery.
             // Reflush it and its proof before replacing the other slot.
-            let (step, kind) = if peer.is_none() {
-                (2, "torn_slot_repaired")
+            let kind = if peer.is_none() {
+                "torn_slot_repaired"
             } else {
-                (1, "commit_rolled_forward")
+                "commit_rolled_forward"
             };
-            highest_gen = best
-                .slot_gen
-                .checked_add(step)
-                .ok_or_else(|| PlaneError::ChainTampered("slot generation overflow".into()))?;
+            highest_gen = mmr.next_gen;
             for path in [&log_path, &frontier_path] {
                 let file = OpenOptions::new()
                     .write(true)
@@ -2033,7 +2251,7 @@ impl HostedWitness {
                         "cannot preserve unfinished MMR group".into(),
                     ));
                 }
-                settle_end(&log_path, log_bytes, last_line(&whole[..end]))
+                settle_end(&log_path, log_bytes, last_line(&raw[..end]))
                     .map_err(Failure::Unsettled)?;
                 let ev = HostedRecoveryEvent {
                     kind: String::from("torn_tail_discarded"),
@@ -2050,7 +2268,7 @@ impl HostedWitness {
                 // Even when no torn tail remains (e.g. a prior reopen failed between
                 // `cut_back` and rewriting `last_line`), rewrite and re-sync the last
                 // committed line so its block is certain before any new write.
-                settle_end(&log_path, log_bytes, last_line(&whole[..end]))
+                settle_end(&log_path, log_bytes, last_line(&raw[..end]))
                     .map_err(Failure::Unsettled)?;
             }
             // Re-persist and re-sync the active commit slot atomically so a prior failed
@@ -2065,13 +2283,14 @@ impl HostedWitness {
             head_seq,
             head_hash,
             operations: operations_of(&records),
+            session_ops: session_ops_of(&records),
             requests: requests_of(&records),
             serving: None,
             records,
             log_bytes,
             unsettled: None,
             cut,
-            stream_id: disk_frontier.stream_id,
+            stream_id: recomputed_full.stream_id,
             mmr_enabled: true,
             mmr_frontier: Some(recomputed_full),
             commit_slot_gen: highest_gen,
@@ -2337,6 +2556,17 @@ impl HostedWitness {
         self.requests.keys()
     }
 
+    /// A recorded `session.end` or `session.renew` event with this operation id.
+    pub(crate) fn session_op(&self, op_id: &str) -> Option<&WitnessRecord> {
+        let place = *self.session_ops.get(op_id)?;
+        self.records.get(place)
+    }
+
+    /// All operation ids belonging to recorded `session.end` or `session.renew` events.
+    pub(crate) fn session_op_ids(&self) -> impl Iterator<Item = &String> {
+        self.session_ops.keys()
+    }
+
     /// A request whose operations have names of their own, and where it begins.
     pub(crate) fn begun(&self, op_id: &str) -> Option<(Request, u64)> {
         let first = &self.records[*self.requests.get(op_id)?];
@@ -2522,17 +2752,18 @@ impl HostedWitness {
             }
             let payload = self.with_request(op_id, *kind, payload.clone());
             self.require_own_operation(op_id, principal, *kind, &payload)?;
-            if is_operation(*kind) || is_request_done(*kind, &payload) {
+            let sess_method = session_op_method(*kind, &payload);
+            if is_operation(*kind) || is_request_done(*kind, &payload) || sess_method.is_some() {
                 let owner = (
                     principal.as_str(),
-                    payload
-                        .get("method")
-                        .and_then(JsonValue::as_str)
+                    sess_method
+                        .or_else(|| payload.get("method").and_then(JsonValue::as_str))
                         .map(str::to_owned),
+                    sess_method.is_some(),
                 );
                 if owners
                     .insert(op_id.as_str(), owner.clone())
-                    .is_some_and(|prior| prior != owner)
+                    .is_some_and(|prior| prior != owner || sess_method.is_some())
                 {
                     return Err(PlaneError::OperationTaken(
                         "conflicting operation owners in witness batch".into(),
@@ -2613,6 +2844,9 @@ impl HostedWitness {
         if is_operation(rec.kind) {
             self.operations.entry(rec.op_id.clone()).or_insert(place);
         }
+        if session_op_method(rec.kind, &rec.payload).is_some() {
+            self.session_ops.entry(rec.op_id.clone()).or_insert(place);
+        }
         if let Some(request) = request_in(&rec) {
             self.requests.entry(request.op_id).or_insert(place);
         }
@@ -2629,10 +2863,11 @@ impl HostedWitness {
         kind: WitnessKind,
         payload: &JsonValue,
     ) -> Result<(), PlaneError> {
-        if !is_operation(kind) && !is_request_done(kind, payload) {
+        let sess_method = session_op_method(kind, payload);
+        if !is_operation(kind) && !is_request_done(kind, payload) && sess_method.is_none() {
             return Ok(());
         }
-        let method = payload.get("method").and_then(JsonValue::as_str);
+        let method = sess_method.or_else(|| payload.get("method").and_then(JsonValue::as_str));
         let first = self.operations.get(op_id).map(|at| &self.records[*at]);
         let other = first.is_some_and(|first| {
             let known = first.payload.get("method").and_then(JsonValue::as_str);
@@ -2643,7 +2878,10 @@ impl HostedWitness {
         let another = request.is_some_and(|(request, _)| {
             request.principal != principal || Some(request.method.as_str()) != method
         });
-        if other || another {
+        // A recorded `session.end` or `session.renew` is a single-record operation, so no
+        // later operation or session event may reuse its `op_id`.
+        let taken_by_session = self.session_ops.contains_key(op_id);
+        if other || another || taken_by_session {
             return Err(PlaneError::OperationTaken(format!(
                 "op_id `{op_id}` already bound to a different principal or method"
             )));
@@ -2701,11 +2939,16 @@ impl HostedWitness {
                 ));
             }
             self.require_own_operation(op_id, principal, *kind, payload)?;
-            if is_operation(*kind) || is_request_done(*kind, payload) {
-                let owner = (principal, payload.get("method").and_then(JsonValue::as_str));
+            let sess_method = session_op_method(*kind, payload);
+            if is_operation(*kind) || is_request_done(*kind, payload) || sess_method.is_some() {
+                let owner = (
+                    principal,
+                    sess_method.or_else(|| payload.get("method").and_then(JsonValue::as_str)),
+                    sess_method.is_some(),
+                );
                 if owners
                     .insert(op_id, owner)
-                    .is_some_and(|prior| prior != owner)
+                    .is_some_and(|prior| prior != owner || sess_method.is_some())
                 {
                     return Err(PlaneError::OperationTaken(
                         "conflicting operation owners in witness batch".into(),
@@ -3128,7 +3371,10 @@ pub(crate) mod settle_tests {
     }
 
     pub(crate) fn add(log: &mut HostedWitness, op_id: &str) -> Result<u64, PlaneError> {
-        let note = JsonValue::obj(vec![("note", JsonValue::str_val("žluťoučký kůň"))]);
+        let note = JsonValue::obj(vec![
+            ("event", JsonValue::str_val("situation.read")),
+            ("note", JsonValue::str_val("žluťoučký kůň")),
+        ]);
         log.append(op_id, "a", WitnessKind::SessionEvent, note)
             .map(|rec| rec.seq)
     }
@@ -3835,5 +4081,223 @@ pub(crate) mod settle_tests {
             matches!(&err, PlaneError::ChangesRefused(msg) if msg.contains("no_randomness")),
             "expected ChangesRefused on RNG failure, got {err:?}"
         );
+    }
+
+    #[test]
+    fn fos_s37n_session_op_ids_are_single_use_while_legacy_duplicates_remain_readable() {
+        let (root, jail) = profile("sess-op-id");
+        let renew_payload = |sid: &str, exp: u64| {
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("session.renew")),
+                ("session_id", JsonValue::str_val(sid)),
+                ("issued_at_ms", JsonValue::from(10_000_u64)),
+                ("expires_ms", JsonValue::from(exp)),
+            ])
+        };
+        let end_payload = |sid: &str| {
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("session.end")),
+                ("session_id", JsonValue::str_val(sid)),
+            ])
+        };
+        let lease_intent = JsonValue::obj(vec![
+            ("method", JsonValue::str_val("lease.acquire")),
+            ("path", JsonValue::str_val("src/a")),
+        ]);
+
+        let mut log = HostedWitness::open(&jail, "w.log").unwrap();
+        let r1 = log
+            .append(
+                "op-ren-1",
+                "ann",
+                WitnessKind::SessionEvent,
+                renew_payload("sess_1", 90_000),
+            )
+            .unwrap();
+        let e1 = log
+            .append(
+                "op-end-1",
+                "ann",
+                WitnessKind::SessionEvent,
+                end_payload("sess_2"),
+            )
+            .unwrap();
+        log.append(
+            "op-lease-1",
+            "ann",
+            WitnessKind::OpIntent,
+            lease_intent.clone(),
+        )
+        .unwrap();
+        assert_eq!(log.session_op("op-ren-1").map(|r| r.seq), Some(r1.seq));
+        assert_eq!(log.session_op("op-end-1").map(|r| r.seq), Some(e1.seq));
+        assert!(log.session_op("op-lease-1").is_none());
+
+        let before = log.head_seq();
+        // Reusing a recorded `session.renew` or `session.end` op_id for any principal or
+        // method (including repeating it in the log) fails closed with OperationTaken.
+        for (op_id, who, kind, payload) in [
+            (
+                "op-ren-1",
+                "bob",
+                WitnessKind::SessionEvent,
+                renew_payload("sess_3", 95_000),
+            ),
+            (
+                "op-ren-1",
+                "ann",
+                WitnessKind::SessionEvent,
+                renew_payload("sess_1", 95_000),
+            ),
+            (
+                "op-ren-1",
+                "ann",
+                WitnessKind::SessionEvent,
+                end_payload("sess_1"),
+            ),
+            (
+                "op-ren-1",
+                "ann",
+                WitnessKind::OpIntent,
+                lease_intent.clone(),
+            ),
+            (
+                "op-end-1",
+                "bob",
+                WitnessKind::SessionEvent,
+                end_payload("sess_3"),
+            ),
+            (
+                "op-end-1",
+                "ann",
+                WitnessKind::OpIntent,
+                lease_intent.clone(),
+            ),
+            (
+                "op-lease-1",
+                "ann",
+                WitnessKind::SessionEvent,
+                renew_payload("sess_1", 95_000),
+            ),
+            (
+                "op-lease-1",
+                "ann",
+                WitnessKind::SessionEvent,
+                end_payload("sess_1"),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    log.append(op_id, who, kind, payload),
+                    Err(PlaneError::OperationTaken(_))
+                ),
+                "reuse of `{op_id}` by `{who}` ({kind:?}) must fail with OperationTaken"
+            );
+        }
+        assert_eq!(log.head_seq(), before);
+
+        // Same-batch reuse is refused on both plain and MMR-enabled logs.
+        let mut mmr_log = HostedWitness::open_with_mmr(&jail, "mmr.log", 91).unwrap();
+        for target in [&mut log, &mut mmr_log] {
+            let head = target.head_seq();
+            assert!(matches!(
+                target.append_batch(&[
+                    (
+                        "op-batch-1".into(),
+                        "ann".into(),
+                        WitnessKind::SessionEvent,
+                        renew_payload("sess_1", 95_000),
+                    ),
+                    (
+                        "op-batch-1".into(),
+                        "ann".into(),
+                        WitnessKind::SessionEvent,
+                        renew_payload("sess_1", 99_000),
+                    ),
+                ]),
+                Err(PlaneError::OperationTaken(_))
+            ));
+            assert!(matches!(
+                target.append_batch(&[
+                    (
+                        "op-batch-2".into(),
+                        "ann".into(),
+                        WitnessKind::SessionEvent,
+                        end_payload("sess_1"),
+                    ),
+                    (
+                        "op-batch-2".into(),
+                        "ann".into(),
+                        WitnessKind::OpIntent,
+                        lease_intent.clone(),
+                    ),
+                ]),
+                Err(PlaneError::OperationTaken(_))
+            ));
+            assert_eq!(target.head_seq(), head);
+        }
+
+        // Legacy logs that already contain a duplicated `session.renew`/`session.end` op_id
+        // remain readable on open, while new appends reusing that op_id are still refused.
+        let legacy_path = jail.resolve_rel("legacy-dup.log").unwrap();
+        let mut prev = GENESIS_HASH.to_string();
+        let mut raw = String::new();
+        for (idx, (op_id, who, kind, payload)) in [
+            (
+                "op-dup",
+                "ann",
+                WitnessKind::SessionEvent,
+                renew_payload("sess_1", 90_000),
+            ),
+            (
+                "op-dup",
+                "bob",
+                WitnessKind::SessionEvent,
+                renew_payload("sess_2", 91_000),
+            ),
+            (
+                "op-dup-end",
+                "ann",
+                WitnessKind::SessionEvent,
+                end_payload("sess_1"),
+            ),
+            (
+                "op-dup-end",
+                "bob",
+                WitnessKind::OpIntent,
+                lease_intent.clone(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = (idx + 1) as u64;
+            let hash = WitnessRecord::compute_hash(seq, &prev, op_id, who, kind, &payload);
+            let rec = WitnessRecord {
+                seq,
+                prev_hash: prev,
+                op_id: op_id.into(),
+                principal: who.into(),
+                kind,
+                payload,
+                record_hash: hash.clone(),
+            };
+            raw.push_str(&rec.to_json().to_canonical_string());
+            raw.push('\n');
+            prev = hash;
+        }
+        fs::write(&legacy_path, raw).unwrap();
+
+        let mut legacy = HostedWitness::open(&jail, "legacy-dup.log")
+            .expect("legacy log with duplicate session op_ids must remain readable");
+        assert_eq!(legacy.records().len(), 4);
+        assert_eq!(legacy.session_op("op-dup").map(|r| r.seq), Some(1));
+        assert_eq!(legacy.session_op("op-dup-end").map(|r| r.seq), Some(3));
+        assert!(matches!(
+            legacy.append("op-dup", "carol", WitnessKind::OpIntent, lease_intent),
+            Err(PlaneError::OperationTaken(_))
+        ));
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

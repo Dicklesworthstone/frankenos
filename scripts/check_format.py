@@ -85,7 +85,6 @@ crates/tools/fos-utils/tests/run02.rs
 crates/tools/nervec/src/check.rs
 crates/tools/nervec/src/parser.rs
 crates/tools/nervec/src/validator.rs
-crates/tools/nervec/tests/agt01.rs
 """.split())
 
 

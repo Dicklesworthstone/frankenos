@@ -4,7 +4,10 @@
 use crate::completion::{
     DryRunSupport, FosLookup, FosOptKind, fos_parent_usage, lookup_fos_command, shell_quote_arg,
 };
-use crate::ext4_volume::{DEFAULT_VOLUME_BLOCKS, EntryKind, Ext4Volume};
+use crate::ext4_volume::{
+    CreateFileError, DEFAULT_VOLUME_BLOCKS, EXT4_FT_BLKDEV, EXT4_FT_CHRDEV, EXT4_FT_FIFO,
+    EXT4_FT_SOCK, EXT4_FT_SYMLINK, EntryKind, Ext4ImageSession, Ext4Volume, ext4_error_exit_code,
+};
 use crate::ffsd_client::{Ext4Backend, FfsdClient, FfsdWatchDelivery};
 use crate::job_region::{JobBudget, JobRegion, ReversibilityClass, SIGINT_EXIT_CODE, StageSpec};
 use crate::parser::{AndOrOp, Command, CondExpr, RedirectKind, Word, WordPart, parse_script};
@@ -21,6 +24,7 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ZONES_STATE_PATH: &str = "/var/lib/fos/zones.state";
@@ -159,20 +163,115 @@ fn secret_as_word(command: &str, stderr: &mut String) -> i32 {
     2
 }
 
+/// Moves the cursor, hides a part of a text or changes its order.
+fn hides_terminal_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}')
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        )
+        || c >= '\u{e0000}'
+}
+
 /// Others wrote some of what a person decides about. Nothing in it moves the cursor,
 /// hides a part or changes the order.
-fn visible(json: &str) -> String {
-    let hides = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}')
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}')
-            || c >= '\u{e0000}'
-    };
-    let shown = json.chars().map(|c| match hides(c) {
+pub fn visible(json: &str) -> String {
+    let shown = json.chars().map(|c| match hides_terminal_char(c) {
         true => c.escape_unicode().to_string(),
         false => c.to_string(),
     });
     shown.collect()
+}
+
+/// Escape any remaining terminal control or invisible/bidi characters inside already-serialized
+/// JSON string literals using standard RFC 8259 `\uXXXX` (and UTF-16 surrogate pairs for
+/// non-BMP scalars), so `--json` carries zero terminal control characters while decoding back
+/// to the exact JSON value (escaped once). Control whitespace outside string literals is
+/// normalized to ASCII space so valid JSON stays valid JSON.
+fn escape_json_controls(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    for c in json.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+                if hides_terminal_char(c) {
+                    let mut buf = [0u16; 2];
+                    for unit in c.encode_utf16(&mut buf) {
+                        out.push_str(&format!("\\u{unit:04x}"));
+                    }
+                } else {
+                    out.push(c);
+                }
+            } else if c == '\\' {
+                escaped = true;
+                out.push(c);
+            } else if c == '"' {
+                in_str = false;
+                out.push(c);
+            } else if hides_terminal_char(c) {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            } else {
+                out.push(c);
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if hides_terminal_char(c) {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Central emitter for every `--json` line written to `stdout`. Escapes terminal control,
+/// bidi, and invisible characters inside JSON string values as RFC 8259 `\uXXXX` sequences so
+/// every command keeps its exact parsed JSON value while emitting no raw terminal controls.
+fn emit_json_line(stdout: &mut String, json: &str) {
+    stdout.push_str(&escape_json_controls(json));
+    stdout.push('\n');
+}
+
+const SITUATION_FOREIGN_MAX_BYTES: usize = 160;
+const SITUATION_REASON_MAX_BYTES: usize = 256;
+const SITUATION_ERR_MAX_BYTES: usize = 512;
+const SITUATION_TRUNCATED_MARK: &str = "...[truncated]";
+
+/// Render text for `fos situation` text output: escape terminal control / bidi characters,
+/// optionally escape `\` and `"` for quoted attributes (`reason="..."`, `next="..."`), and cut
+/// at `max_bytes` of rendered text with a visible mark without splitting a scalar or escape.
+fn situation_render_str(text: &str, max_bytes: usize, quoted: bool) -> String {
+    let mut out = String::with_capacity(text.len().min(max_bytes));
+    let mut piece = String::new();
+    let mut truncated = false;
+    for c in text.chars() {
+        piece.clear();
+        if hides_terminal_char(c) {
+            piece.extend(c.escape_unicode());
+        } else if quoted && c == '\\' {
+            piece.push_str(r"\\");
+        } else if quoted && c == '"' {
+            piece.push_str(r#"\""#);
+        } else {
+            piece.push(c);
+        }
+        if out.len() + piece.len() > max_bytes {
+            truncated = true;
+            break;
+        }
+        out.push_str(&piece);
+    }
+    if truncated {
+        out.push_str(SITUATION_TRUNCATED_MARK);
+    }
+    out
 }
 
 /// The same data with each text and each name fit for a terminal.
@@ -527,6 +626,7 @@ pub struct ShellState {
     pub job_regions_closed: usize,
     pub last_region_quiescent: bool,
     ext4_root_path: Option<PathBuf>,
+    ext4_root_session: Option<Arc<Ext4ImageSession>>,
     ffsd_client: Option<FfsdClient>,
     cwd: String,
     zone_jail_root: Option<String>,
@@ -547,7 +647,13 @@ pub struct ShellState {
     given: Option<String>,
     /// Optional override for `io::stdin().is_terminal()` (used in deterministic tests).
     stdin_is_terminal: Option<bool>,
+    /// Whether a pipe, output redirection, or `$(...)` captures the running command's stdout.
+    stdout_captured: bool,
+    /// Optional override for `io::stdout().is_terminal()` (used in deterministic tests).
+    stdout_is_terminal: Option<bool>,
     commands_on_stdin: bool,
+    #[cfg(test)]
+    host_zone_cleanup_fail: bool,
 }
 
 impl Default for ShellState {
@@ -555,6 +661,36 @@ impl Default for ShellState {
         Self::new()
     }
 }
+
+fn ext4_entry_kind_char(kind: EntryKind) -> char {
+    match kind {
+        EntryKind::Directory => 'd',
+        EntryKind::File => '-',
+        EntryKind::Special(EXT4_FT_CHRDEV) => 'c',
+        EntryKind::Special(EXT4_FT_BLKDEV) => 'b',
+        EntryKind::Special(EXT4_FT_FIFO) => 'p',
+        EntryKind::Special(EXT4_FT_SOCK) => 's',
+        EntryKind::Special(EXT4_FT_SYMLINK) => 'l',
+        EntryKind::Special(_) => '?',
+    }
+}
+
+fn ext4_special_kind_label(ft: u8) -> &'static str {
+    match ft {
+        EXT4_FT_CHRDEV => "chr",
+        EXT4_FT_BLKDEV => "blk",
+        EXT4_FT_FIFO => "fifo",
+        EXT4_FT_SOCK => "sock",
+        EXT4_FT_SYMLINK => "symlink",
+        _ => "unknown",
+    }
+}
+
+/// What a test does at a bootstrap step (`0` after `create_new`, `1` after `/etc`, `2` after
+/// `/home/agent`, `3` after `/var/lib/fos`, `4` after `/etc/os-release`).
+#[cfg(test)]
+type BootstrapStepHook<'a> =
+    &'a mut dyn FnMut(usize, &Arc<Ext4ImageSession>, &mut Ext4Volume) -> Result<(), String>;
 
 impl ShellState {
     pub fn new() -> Self {
@@ -578,6 +714,7 @@ impl ShellState {
             job_regions_closed: 0,
             last_region_quiescent: true,
             ext4_root_path: None,
+            ext4_root_session: None,
             ffsd_client: None,
             cwd: "/".to_string(),
             zone_jail_root: None,
@@ -592,7 +729,11 @@ impl ShellState {
             piped: false,
             given: None,
             stdin_is_terminal: None,
+            stdout_captured: false,
+            stdout_is_terminal: None,
             commands_on_stdin: false,
+            #[cfg(test)]
+            host_zone_cleanup_fail: false,
         }
     }
 
@@ -604,6 +745,20 @@ impl ShellState {
     /// Override terminal detection for standard input (used by tests to exercise terminal refusals).
     pub fn set_stdin_is_terminal(&mut self, tty: bool) {
         self.stdin_is_terminal = Some(tty);
+    }
+
+    /// Override terminal detection for standard output (used by tests to exercise `ls` escaping).
+    pub fn set_stdout_is_terminal(&mut self, tty: bool) {
+        self.stdout_is_terminal = Some(tty);
+    }
+
+    /// True only when standard output of the running command goes directly to a terminal
+    /// (not a pipeline stage, file redirection, or `$(...)` command substitution).
+    fn stdout_goes_to_terminal(&self) -> bool {
+        !self.stdout_captured
+            && self
+                .stdout_is_terminal
+                .unwrap_or_else(|| io::stdout().is_terminal())
     }
 
     /// The standard input of this process has the commands, so no command can read it.
@@ -643,11 +798,9 @@ impl ShellState {
                 } else {
                     "MISSING_SECRET"
                 };
-                stdout.push_str(&refusal(code, "usage", &msg, "none", false, None));
-                stdout.push('\n');
+                emit_json_line(stdout, &refusal(code, "usage", &msg, "none", false, None));
             } else {
-                stderr.push_str(&msg);
-                stderr.push('\n');
+                stderr.push_str(&format!("{}\n", visible(&msg)));
             }
             exit
         })
@@ -663,27 +816,134 @@ impl ShellState {
     /// Open an existing standard ext4 root image or format & bootstrap a fresh FrankenOS root
     /// (`/etc/os-release`, `/home/agent`, `/var/lib/fos`) if the file does not exist.
     pub fn init_or_open_ext4_root(path: PathBuf) -> Result<Self, String> {
-        if !path.is_file() {
-            let mut vol = Ext4Volume::create_file(&path, DEFAULT_VOLUME_BLOCKS, "FrankenOS")
-                .map_err(|e| format!("format ext4 root {}: {e}", path.display()))?;
-            vol.mkdir_p("/etc")
-                .map_err(|e| format!("mkdir /etc: {e}"))?;
-            vol.mkdir_p("/home/agent")
-                .map_err(|e| format!("mkdir /home/agent: {e}"))?;
-            vol.mkdir_p("/var/lib/fos")
-                .map_err(|e| format!("mkdir /var/lib/fos: {e}"))?;
-            vol.write_file(
-                "/etc/os-release",
-                b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\nID=frankenos\n",
-            )
-            .map_err(|e| format!("write /etc/os-release: {e}"))?;
-        }
-        Self::with_ext4_root(path)
+        Self::init_or_open_ext4_root_impl(
+            path,
+            #[cfg(test)]
+            None,
+        )
     }
 
-    pub fn mount_ext4_root(&mut self, path: PathBuf) -> Result<(), String> {
-        let vol = Ext4Volume::open_file(&path)
-            .map_err(|e| format!("mount ext4 root {}: {e}", path.display()))?;
+    fn bootstrap_ext4_root(
+        vol: &mut Ext4Volume,
+        #[cfg(test)] session: &Arc<Ext4ImageSession>,
+        #[cfg(test)] mut step_hook: Option<BootstrapStepHook<'_>>,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(hook) = step_hook.as_mut() {
+            (*hook)(0, session, vol)?;
+        }
+        vol.mkdir_p("/etc")
+            .map_err(|e| format!("mkdir /etc: {e}"))?;
+        #[cfg(test)]
+        if let Some(hook) = step_hook.as_mut() {
+            (*hook)(1, session, vol)?;
+        }
+        vol.mkdir_p("/home/agent")
+            .map_err(|e| format!("mkdir /home/agent: {e}"))?;
+        #[cfg(test)]
+        if let Some(hook) = step_hook.as_mut() {
+            (*hook)(2, session, vol)?;
+        }
+        vol.mkdir_p("/var/lib/fos")
+            .map_err(|e| format!("mkdir /var/lib/fos: {e}"))?;
+        #[cfg(test)]
+        if let Some(hook) = step_hook.as_mut() {
+            (*hook)(3, session, vol)?;
+        }
+        match vol.stat("/etc/os-release") {
+            Ok(_) => {}
+            Err(e) if is_ext4_not_found(&e) => {
+                vol.write_file(
+                    "/etc/os-release",
+                    b"NAME=\"FrankenOS\"\nVERSION=\"0.1-g1\"\nID=frankenos\n",
+                )
+                .map_err(|e| format!("write /etc/os-release: {e}"))?;
+            }
+            Err(e) => return Err(format!("stat /etc/os-release: {e}")),
+        }
+        #[cfg(test)]
+        if let Some(hook) = step_hook.as_mut() {
+            (*hook)(4, session, vol)?;
+        }
+        Ok(())
+    }
+
+    fn init_or_open_ext4_root_impl(
+        path: PathBuf,
+        #[cfg(test)] step_hook: Option<BootstrapStepHook<'_>>,
+    ) -> Result<Self, String> {
+        match Ext4ImageSession::create_new(&path, DEFAULT_VOLUME_BLOCKS, "FrankenOS") {
+            Ok((session, mut vol)) => {
+                let setup = (|| -> Result<Self, String> {
+                    Self::bootstrap_ext4_root(
+                        &mut vol,
+                        #[cfg(test)]
+                        &session,
+                        #[cfg(test)]
+                        step_hook,
+                    )?;
+                    let mut sh = Self::new();
+                    sh.finish_mount_ext4(path, Arc::clone(&session), vol)?;
+                    Ok(sh)
+                })();
+                match setup {
+                    Ok(sh) => Ok(sh),
+                    Err(e) => {
+                        session.mark_failed();
+                        Err(e)
+                    }
+                }
+            }
+            Err(CreateFileError::AlreadyExists(_)) => {
+                let (session, mut vol) = Ext4ImageSession::open(&path).map_err(|e| {
+                    if ext4_error_exit_code(&e).is_some() {
+                        e
+                    } else {
+                        format!("mount ext4 root {}: {e}", path.display())
+                    }
+                })?;
+                if vol.is_marked_clean() {
+                    let mut sh = Self::new();
+                    sh.finish_mount_ext4(path, session, vol)?;
+                    Ok(sh)
+                } else {
+                    let setup = (|| -> Result<Self, String> {
+                        Self::bootstrap_ext4_root(
+                            &mut vol,
+                            #[cfg(test)]
+                            &session,
+                            #[cfg(test)]
+                            step_hook,
+                        )?;
+                        let mut sh = Self::new();
+                        sh.finish_mount_ext4(path, Arc::clone(&session), vol)?;
+                        Ok(sh)
+                    })();
+                    match setup {
+                        Ok(sh) => Ok(sh),
+                        Err(e) => {
+                            session.mark_failed();
+                            Err(e)
+                        }
+                    }
+                }
+            }
+            Err(CreateFileError::Other(e)) => {
+                if ext4_error_exit_code(&e).is_some() {
+                    Err(e)
+                } else {
+                    Err(format!("format ext4 root {}: {e}", path.display()))
+                }
+            }
+        }
+    }
+
+    fn finish_mount_ext4(
+        &mut self,
+        path: PathBuf,
+        session: Arc<Ext4ImageSession>,
+        vol: Ext4Volume,
+    ) -> Result<(), String> {
         match vol.read_file(ZONES_STATE_PATH) {
             Ok(raw) => {
                 let text = std::str::from_utf8(&raw)
@@ -696,11 +956,37 @@ impl ShellState {
             }
             Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
         }
+        drop(vol);
+        session.set_path(path.clone());
+        self.ext4_root_session = Some(session);
         self.ext4_root_path = Some(path);
         self.ffsd_client = None;
         self.cwd = "/".to_string();
         self.set_var("PWD", "/".to_string());
         Ok(())
+    }
+
+    pub fn mount_ext4_root(&mut self, path: PathBuf) -> Result<(), String> {
+        if let Some(existing) = self.ext4_root_session.clone() {
+            let reopened = existing.reopen_if_same_file(&path).map_err(|e| {
+                if ext4_error_exit_code(&e).is_some() {
+                    e
+                } else {
+                    format!("mount ext4 root {}: {e}", path.display())
+                }
+            })?;
+            if let Some(vol) = reopened {
+                return self.finish_mount_ext4(path, existing, vol);
+            }
+        }
+        let (session, vol) = Ext4ImageSession::open(&path).map_err(|e| {
+            if ext4_error_exit_code(&e).is_some() {
+                e
+            } else {
+                format!("mount ext4 root {}: {e}", path.display())
+            }
+        })?;
+        self.finish_mount_ext4(path, session, vol)
     }
 
     /// Connect this shell session to a live process-isolated `ffsd serve` ext4 daemon over
@@ -735,6 +1021,7 @@ impl ShellState {
             Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
         }
         self.ffsd_client = Some(client);
+        self.ext4_root_session = None;
         self.ext4_root_path = None;
         self.cwd = "/".to_string();
         self.set_var("PWD", "/".to_string());
@@ -943,17 +1230,22 @@ impl ShellState {
         Ok(cur)
     }
 
-    fn open_ext4(&self) -> Result<Ext4Backend, String> {
-        if let Some(client) = &self.ffsd_client {
-            return Ok(Ext4Backend::FfsdSocket(client.clone()));
+    fn open_ext4_image(&self) -> Result<Ext4Volume, String> {
+        if let Some(session) = &self.ext4_root_session {
+            return Ext4Volume::open_with_session(Arc::clone(session));
         }
         let path = self
             .ext4_root_path
             .as_deref()
             .ok_or_else(|| "no ext4 root mounted".to_string())?;
         Ext4Volume::open_file(path)
-            .map(Ext4Backend::ImageFile)
-            .map_err(|e| e.to_string())
+    }
+
+    fn open_ext4(&self) -> Result<Ext4Backend, String> {
+        if let Some(client) = &self.ffsd_client {
+            return Ok(Ext4Backend::FfsdSocket(client.clone()));
+        }
+        self.open_ext4_image().map(Ext4Backend::ImageFile)
     }
 
     fn check_host_fs_allowed(&self) -> Result<(), String> {
@@ -1142,7 +1434,13 @@ impl ShellState {
                 Err(e) if is_ext4_not_found(&e) => {
                     self.zones = ZoneRegistryState::empty();
                 }
-                Err(e) => return Err(format!("read {ZONES_STATE_PATH}: {e}")),
+                Err(e) => {
+                    return Err(if ext4_error_exit_code(&e).is_some() {
+                        e
+                    } else {
+                        format!("read {ZONES_STATE_PATH}: {e}")
+                    });
+                }
             }
         }
         Ok(())
@@ -1292,13 +1590,16 @@ impl ShellState {
                     let is_last = idx + 1 == stages.len();
                     let mut stage_out = String::new();
                     let piped = self.piped;
+                    let prev_stdout_captured = self.stdout_captured;
                     self.piped |= idx > 0;
+                    self.stdout_captured |= !is_last;
                     let code = if is_last {
                         self.eval_command(stage, &cur_in, stdout, stderr)
                     } else {
                         self.eval_command(stage, &cur_in, &mut stage_out, stderr)
                     };
                     self.piped = piped;
+                    self.stdout_captured = prev_stdout_captured;
                     if code == SIGINT_EXIT_CODE {
                         interrupted = true;
                     }
@@ -1465,9 +1766,10 @@ impl ShellState {
                             RedirectKind::StderrToStdout => Ok(()),
                         };
                         if let Err(e) = res {
-                            stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
-                            self.last_status = 1;
-                            return 1;
+                            stderr.push_str(&format!("fos-sh: {target}: {}\n", visible(&e)));
+                            let code = ext4_error_exit_code(&e).unwrap_or(1);
+                            self.last_status = code;
+                            return code;
                         }
                     }
                     return self.last_status;
@@ -1503,10 +1805,11 @@ impl ShellState {
                         RedirectKind::StdinRead => match self.fs_read_string(&target) {
                             Ok(s) => local_in = s,
                             Err(e) => {
-                                stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
+                                stderr.push_str(&format!("fos-sh: {target}: {}\n", visible(&e)));
                                 restore_vars(&mut self.vars, saved_vars);
-                                self.last_status = 1;
-                                return 1;
+                                let code = ext4_error_exit_code(&e).unwrap_or(1);
+                                self.last_status = code;
+                                return code;
                             }
                         },
                         RedirectKind::StdoutTrunc | RedirectKind::StdoutAppend => {
@@ -1517,19 +1820,25 @@ impl ShellState {
                             match res {
                                 Ok(dest) => fd1 = dest,
                                 Err(e) => {
-                                    stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
+                                    stderr
+                                        .push_str(&format!("fos-sh: {target}: {}\n", visible(&e)));
                                     restore_vars(&mut self.vars, saved_vars);
-                                    self.last_status = 1;
-                                    return 1;
+                                    let code = ext4_error_exit_code(&e).unwrap_or(1);
+                                    self.last_status = code;
+                                    return code;
                                 }
                             }
                         }
                         RedirectKind::StderrToStdout => {
                             if let Err(e) = self.flush_superseded_redir(&fd2, &fd1) {
-                                stderr.push_str(&format!("fos-sh: redirect failed: {e}\n"));
+                                stderr.push_str(&format!(
+                                    "fos-sh: redirect failed: {}\n",
+                                    visible(&e)
+                                ));
                                 restore_vars(&mut self.vars, saved_vars);
-                                self.last_status = 1;
-                                return 1;
+                                let code = ext4_error_exit_code(&e).unwrap_or(1);
+                                self.last_status = code;
+                                return code;
                             }
                             fd2 = fd1.clone();
                         }
@@ -1541,10 +1850,12 @@ impl ShellState {
                             match res {
                                 Ok(dest) => fd2 = dest,
                                 Err(e) => {
-                                    stderr.push_str(&format!("fos-sh: {target}: {e}\n"));
+                                    stderr
+                                        .push_str(&format!("fos-sh: {target}: {}\n", visible(&e)));
                                     restore_vars(&mut self.vars, saved_vars);
-                                    self.last_status = 1;
-                                    return 1;
+                                    let code = ext4_error_exit_code(&e).unwrap_or(1);
+                                    self.last_status = code;
+                                    return code;
                                 }
                             }
                         }
@@ -1554,8 +1865,10 @@ impl ShellState {
                 let cmd_name = expanded_argv[0].as_str();
                 let args = &expanded_argv[1..];
                 let piped = self.piped;
+                let prev_stdout_captured = self.stdout_captured;
                 let mut kinds = redirects.iter().map(|r| &r.kind);
                 self.piped |= kinds.any(|kind| matches!(kind, RedirectKind::StdinRead));
+                self.stdout_captured |= !matches!(fd1, RedirDest::ParentOut);
                 let mut status = self.dispatch_command(
                     cmd_name,
                     args,
@@ -1564,6 +1877,7 @@ impl ShellState {
                     &mut local_err,
                 );
                 self.piped = piped;
+                self.stdout_captured = prev_stdout_captured;
 
                 restore_vars(&mut self.vars, saved_vars);
 
@@ -1578,17 +1892,20 @@ impl ShellState {
                 {
                     local_out.push_str(&local_err);
                     if let Err(e) = self.commit_redir_file(t1, *a1, local_out.as_bytes()) {
-                        stderr.push_str(&format!("fos-sh: redirect write failed: {e}\n"));
-                        status = 1;
+                        stderr
+                            .push_str(&format!("fos-sh: redirect write failed: {}\n", visible(&e)));
+                        status = ext4_error_exit_code(&e).unwrap_or(1);
                     }
                 } else {
                     if let Err(e) = self.write_redir_dest(&fd1, &local_out, stdout, stderr) {
-                        stderr.push_str(&format!("fos-sh: redirect write failed: {e}\n"));
-                        status = 1;
+                        stderr
+                            .push_str(&format!("fos-sh: redirect write failed: {}\n", visible(&e)));
+                        status = ext4_error_exit_code(&e).unwrap_or(1);
                     }
                     if let Err(e) = self.write_redir_dest(&fd2, &local_err, stdout, stderr) {
-                        stderr.push_str(&format!("fos-sh: redirect write failed: {e}\n"));
-                        status = 1;
+                        stderr
+                            .push_str(&format!("fos-sh: redirect write failed: {}\n", visible(&e)));
+                        status = ext4_error_exit_code(&e).unwrap_or(1);
                     }
                 }
                 self.last_status = status;
@@ -1803,7 +2120,7 @@ impl ShellState {
                             0
                         }
                         Err(e) => {
-                            stderr.push_str(&format!("pwd: {e}\n"));
+                            stderr.push_str(&format!("pwd: {}\n", visible(&e.to_string())));
                             1
                         }
                     }
@@ -1833,8 +2150,8 @@ impl ShellState {
                         match self.fs_read_string(p) {
                             Ok(s) => stdout.push_str(&s),
                             Err(e) => {
-                                stderr.push_str(&format!("cat: {p}: {e}\n"));
-                                return 1;
+                                stderr.push_str(&format!("cat: {}: {}\n", visible(p), visible(&e)));
+                                return ext4_error_exit_code(&e).unwrap_or(1);
                             }
                         }
                     }
@@ -2097,6 +2414,7 @@ impl ShellState {
                 sub.job_regions_closed = 0;
                 sub.exit_requested = None;
                 sub.return_requested = None;
+                sub.stdout_captured = true;
                 match sub.eval_script(script) {
                     Ok(res) => {
                         stderr.push_str(&res.stderr);
@@ -2287,7 +2605,7 @@ impl ShellState {
             let (logical, resolved) = match self.resolve_logical_and_physical(&target) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    stderr.push_str(&format!("cd: {target}: {e}\n"));
+                    stderr.push_str(&format!("cd: {}: {}\n", visible(&target), visible(&e)));
                     return 1;
                 }
             };
@@ -2301,26 +2619,26 @@ impl ShellState {
                     0
                 }
                 Ok(_) => {
-                    stderr.push_str(&format!("cd: {target}: not a directory\n"));
+                    stderr.push_str(&format!("cd: {}: not a directory\n", visible(&target)));
                     1
                 }
                 Err(e) => {
-                    stderr.push_str(&format!("cd: {target}: {e}\n"));
-                    1
+                    stderr.push_str(&format!("cd: {}: {}\n", visible(&target), visible(&e)));
+                    ext4_error_exit_code(&e).unwrap_or(1)
                 }
             }
         } else if self.zone_host_root.is_some() {
             let (logical, _) = match self.resolve_logical_and_physical(&target) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    stderr.push_str(&format!("cd: {target}: {e}\n"));
+                    stderr.push_str(&format!("cd: {}: {}\n", visible(&target), visible(&e)));
                     return 1;
                 }
             };
             let phys = match self.resolve_host_zone_path(&target) {
                 Ok(p) => p,
                 Err(e) => {
-                    stderr.push_str(&format!("cd: {target}: {e}\n"));
+                    stderr.push_str(&format!("cd: {}: {}\n", visible(&target), visible(&e)));
                     return 1;
                 }
             };
@@ -2329,14 +2647,18 @@ impl ShellState {
                 self.set_var("PWD", logical);
                 0
             } else {
-                stderr.push_str(&format!("cd: {target}: not a directory\n"));
+                stderr.push_str(&format!("cd: {}: not a directory\n", visible(&target)));
                 1
             }
         } else if let Err(e) = self.check_host_fs_allowed() {
-            stderr.push_str(&format!("cd: {target}: {e}\n"));
+            stderr.push_str(&format!("cd: {}: {}\n", visible(&target), visible(&e)));
             1
         } else if let Err(e) = std::env::set_current_dir(&target) {
-            stderr.push_str(&format!("cd: {target}: {e}\n"));
+            stderr.push_str(&format!(
+                "cd: {}: {}\n",
+                visible(&target),
+                visible(&e.to_string())
+            ));
             1
         } else {
             if let Ok(p) = std::env::current_dir() {
@@ -2375,13 +2697,21 @@ impl ShellState {
         } else {
             targets
         };
+        let to_tty = self.stdout_goes_to_terminal();
+        let display_name = |name: &str| {
+            if to_tty {
+                visible(name)
+            } else {
+                name.to_string()
+            }
+        };
         let mut status = 0;
         for p in paths {
             if self.has_ext4_root() {
                 let resolved = match self.resolve_ext4_path_checked(p) {
                     Ok(r) => r,
                     Err(e) => {
-                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        stderr.push_str(&format!("ls: {}: {}\n", visible(p), visible(&e)));
                         status = 1;
                         continue;
                     }
@@ -2389,24 +2719,25 @@ impl ShellState {
                 let vol = match self.open_ext4() {
                     Ok(v) => v,
                     Err(e) => {
-                        stderr.push_str(&format!("ls: {p}: {e}\n"));
-                        status = 1;
+                        stderr.push_str(&format!("ls: {}: {}\n", visible(p), visible(&e)));
+                        status = ext4_error_exit_code(&e).unwrap_or(1);
                         continue;
                     }
                 };
                 let st = match vol.stat(&resolved) {
                     Ok(s) => s,
                     Err(e) => {
-                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        stderr.push_str(&format!("ls: {}: {}\n", visible(p), visible(&e)));
                         status = 1;
                         continue;
                     }
                 };
-                if st.kind == EntryKind::File {
+                if st.kind != EntryKind::Directory {
                     if long {
-                        stdout.push_str(&format!("- {:>6} {}\n", st.size, p));
+                        let kind_ch = ext4_entry_kind_char(st.kind);
+                        stdout.push_str(&format!("{kind_ch} {:>6} {}\n", st.size, display_name(p)));
                     } else {
-                        stdout.push_str(&format!("{p}\n"));
+                        stdout.push_str(&format!("{}\n", display_name(p)));
                     }
                     continue;
                 }
@@ -2422,24 +2753,28 @@ impl ShellState {
                                 let cst = match vol.stat(&child_path) {
                                     Ok(s) => s,
                                     Err(err) => {
-                                        stderr.push_str(&format!("ls: {child_path}: {err}\n"));
+                                        stderr.push_str(&format!(
+                                            "ls: {}: {}\n",
+                                            visible(&child_path),
+                                            visible(&err)
+                                        ));
                                         status = 1;
                                         continue;
                                     }
                                 };
-                                let kind_ch = if e.kind == EntryKind::Directory {
-                                    'd'
-                                } else {
-                                    '-'
-                                };
-                                stdout.push_str(&format!("{kind_ch} {:>6} {}\n", cst.size, e.name));
+                                let kind_ch = ext4_entry_kind_char(e.kind);
+                                stdout.push_str(&format!(
+                                    "{kind_ch} {:>6} {}\n",
+                                    cst.size,
+                                    display_name(&e.name)
+                                ));
                             } else {
-                                stdout.push_str(&format!("{}\n", e.name));
+                                stdout.push_str(&format!("{}\n", display_name(&e.name)));
                             }
                         }
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        stderr.push_str(&format!("ls: {}: {}\n", visible(p), visible(&e)));
                         status = 1;
                     }
                 }
@@ -2448,14 +2783,14 @@ impl ShellState {
                     match self.resolve_host_zone_path(p) {
                         Ok(hp) => hp,
                         Err(e) => {
-                            stderr.push_str(&format!("ls: {p}: {e}\n"));
+                            stderr.push_str(&format!("ls: {}: {}\n", visible(p), visible(&e)));
                             status = 1;
                             continue;
                         }
                     }
                 } else {
                     if let Err(e) = self.check_host_fs_allowed() {
-                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        stderr.push_str(&format!("ls: {}: {}\n", visible(p), visible(&e)));
                         status = 1;
                         continue;
                     }
@@ -2464,9 +2799,9 @@ impl ShellState {
                 match fs::metadata(&target_path) {
                     Ok(m) if m.is_file() => {
                         if long {
-                            stdout.push_str(&format!("- {:>6} {p}\n", m.len()));
+                            stdout.push_str(&format!("- {:>6} {}\n", m.len(), display_name(p)));
                         } else {
-                            stdout.push_str(&format!("{p}\n"));
+                            stdout.push_str(&format!("{}\n", display_name(p)));
                         }
                     }
                     Ok(_) => match fs::read_dir(&target_path) {
@@ -2476,7 +2811,11 @@ impl ShellState {
                                 let e = match entry_res {
                                     Ok(e) => e,
                                     Err(err) => {
-                                        stderr.push_str(&format!("ls: {p}: {err}\n"));
+                                        stderr.push_str(&format!(
+                                            "ls: {}: {}\n",
+                                            visible(p),
+                                            visible(&err.to_string())
+                                        ));
                                         status = 1;
                                         continue;
                                     }
@@ -2490,7 +2829,11 @@ impl ShellState {
                                     let sym = match fs::symlink_metadata(e.path()) {
                                         Ok(m) => m,
                                         Err(err) => {
-                                            stderr.push_str(&format!("ls: {name}: {err}\n"));
+                                            stderr.push_str(&format!(
+                                                "ls: {}: {}\n",
+                                                visible(&name),
+                                                visible(&err.to_string())
+                                            ));
                                             status = 1;
                                             continue;
                                         }
@@ -2514,7 +2857,11 @@ impl ShellState {
                                     match e.metadata() {
                                         Ok(m) => m,
                                         Err(err) => {
-                                            stderr.push_str(&format!("ls: {name}: {err}\n"));
+                                            stderr.push_str(&format!(
+                                                "ls: {}: {}\n",
+                                                visible(&name),
+                                                visible(&err.to_string())
+                                            ));
                                             status = 1;
                                             continue;
                                         }
@@ -2526,19 +2873,31 @@ impl ShellState {
                             for (name, is_dir, len) in entries {
                                 if long {
                                     let kind_ch = if is_dir { 'd' } else { '-' };
-                                    stdout.push_str(&format!("{kind_ch} {:>6} {name}\n", len));
+                                    stdout.push_str(&format!(
+                                        "{kind_ch} {:>6} {}\n",
+                                        len,
+                                        display_name(&name)
+                                    ));
                                 } else {
-                                    stdout.push_str(&format!("{name}\n"));
+                                    stdout.push_str(&format!("{}\n", display_name(&name)));
                                 }
                             }
                         }
                         Err(e) => {
-                            stderr.push_str(&format!("ls: {p}: {e}\n"));
+                            stderr.push_str(&format!(
+                                "ls: {}: {}\n",
+                                visible(p),
+                                visible(&e.to_string())
+                            ));
                             status = 1;
                         }
                     },
                     Err(e) => {
-                        stderr.push_str(&format!("ls: {p}: {e}\n"));
+                        stderr.push_str(&format!(
+                            "ls: {}: {}\n",
+                            visible(p),
+                            visible(&e.to_string())
+                        ));
                         status = 1;
                     }
                 }
@@ -2598,8 +2957,8 @@ impl ShellState {
                 }
             });
             if let Err(e) = res {
-                stderr.push_str(&format!("mkdir: {d}: {e}\n"));
-                return 1;
+                stderr.push_str(&format!("mkdir: {}: {}\n", visible(d), visible(&e)));
+                return ext4_error_exit_code(&e).unwrap_or(1);
             }
         }
         0
@@ -2637,20 +2996,21 @@ impl ShellState {
         }
         for f in files {
             if let Err(e) = self.check_zone_writable() {
-                stderr.push_str(&format!("rm: {f}: {e}\n"));
+                stderr.push_str(&format!("rm: {}: {}\n", visible(f), visible(&e)));
                 return 1;
             }
             let res: Result<(), (bool, String)> = if self.has_ext4_root() {
                 let (logical, resolved) = match self.resolve_logical_and_physical(f) {
                     Ok(pair) => pair,
                     Err(e) => {
-                        stderr.push_str(&format!("rm: {f}: {e}\n"));
+                        stderr.push_str(&format!("rm: {}: {}\n", visible(f), visible(&e)));
                         return 1;
                     }
                 };
                 if self.zone_jail_root.is_some() && logical == "/" {
                     stderr.push_str(&format!(
-                        "rm: {f}: PERMISSION_DENIED: refusing to modify zone root `/`\n"
+                        "rm: {}: PERMISSION_DENIED: refusing to modify zone root `/`\n",
+                        visible(f)
                     ));
                     return 1;
                 }
@@ -2661,7 +3021,7 @@ impl ShellState {
                 let hp = match self.resolve_host_zone_entry_path(f, false) {
                     Ok(p) => p,
                     Err(e) => {
-                        stderr.push_str(&format!("rm: {f}: {e}\n"));
+                        stderr.push_str(&format!("rm: {}: {}\n", visible(f), visible(&e)));
                         return 1;
                     }
                 };
@@ -2669,7 +3029,7 @@ impl ShellState {
                     .map_err(|e| (e.kind() == std::io::ErrorKind::NotFound, e.to_string()))
             } else {
                 if let Err(e) = self.check_host_fs_allowed() {
-                    stderr.push_str(&format!("rm: {f}: {e}\n"));
+                    stderr.push_str(&format!("rm: {}: {}\n", visible(f), visible(&e)));
                     return 1;
                 }
                 fs::remove_file(f)
@@ -2678,8 +3038,8 @@ impl ShellState {
             if let Err((is_missing, e)) = res
                 && !(force && is_missing)
             {
-                stderr.push_str(&format!("rm: {f}: {e}\n"));
-                return 1;
+                stderr.push_str(&format!("rm: {}: {}\n", visible(f), visible(&e)));
+                return ext4_error_exit_code(&e).unwrap_or(1);
             }
         }
         0
@@ -2707,8 +3067,8 @@ impl ShellState {
                 }
             });
             if let Err(e) = res {
-                stderr.push_str(&format!("rmdir: {d}: {e}\n"));
-                return 1;
+                stderr.push_str(&format!("rmdir: {}: {}\n", visible(d), visible(&e)));
+                return ext4_error_exit_code(&e).unwrap_or(1);
             }
         }
         0
@@ -2721,21 +3081,22 @@ impl ShellState {
         }
         for f in args {
             if let Err(e) = self.check_zone_writable() {
-                stderr.push_str(&format!("touch: {f}: {e}\n"));
+                stderr.push_str(&format!("touch: {}: {}\n", visible(f), visible(&e)));
                 return 1;
             }
             if let Some(client) = &self.ffsd_client {
                 let p = match self.resolve_ext4_path_checked(f) {
                     Ok(p) => p,
                     Err(e) => {
-                        stderr.push_str(&format!("touch: {f}: {e}\n"));
+                        stderr.push_str(&format!("touch: {}: {}\n", visible(f), visible(&e)));
                         return 1;
                     }
                 };
                 match client.stat(&p) {
                     Ok(_) => {
                         stderr.push_str(&format!(
-                            "touch: {f}: UNSUPPORTED: ffsd does not support updating file timestamps\n"
+                            "touch: {}: UNSUPPORTED: ffsd does not support updating file timestamps\n",
+                            visible(f)
                         ));
                         return UNSUPPORTED;
                     }
@@ -2743,20 +3104,20 @@ impl ShellState {
                         // Another client can create the file after this question. A write would
                         // empty it, and nothing appended leaves its bytes as they are.
                         if let Err(w) = client.append_file(&p, b"") {
-                            stderr.push_str(&format!("touch: {f}: {w}\n"));
+                            stderr.push_str(&format!("touch: {}: {}\n", visible(f), visible(&w)));
                             return 1;
                         }
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("touch: {f}: {e}\n"));
+                        stderr.push_str(&format!("touch: {}: {}\n", visible(f), visible(&e)));
                         return 1;
                     }
                 }
                 continue;
             }
-            let res = if let Some(img_path) = self.ext4_root_path.as_deref() {
+            let res = if self.ext4_root_path.is_some() {
                 self.resolve_ext4_path_checked(f).and_then(|p| {
-                    let mut vol = Ext4Volume::open_file(img_path)?;
+                    let mut vol = self.open_ext4_image()?;
                     match vol.stat(&p) {
                         Ok(_) => {
                             let now = SystemTime::now()
@@ -2777,8 +3138,8 @@ impl ShellState {
                     .and_then(|()| touch_host_path(Path::new(f)))
             };
             if let Err(e) = res {
-                stderr.push_str(&format!("touch: {f}: {e}\n"));
-                return 1;
+                stderr.push_str(&format!("touch: {}: {}\n", visible(f), visible(&e)));
+                return ext4_error_exit_code(&e).unwrap_or(1);
             }
         }
         0
@@ -2792,8 +3153,8 @@ impl ShellState {
         let data = match self.fs_read_bytes(&args[0]) {
             Ok(b) => b,
             Err(e) => {
-                stderr.push_str(&format!("cp: {}: {e}\n", args[0]));
-                return 1;
+                stderr.push_str(&format!("cp: {}: {}\n", visible(&args[0]), visible(&e)));
+                return ext4_error_exit_code(&e).unwrap_or(1);
             }
         };
         let mut dst = args[1].clone();
@@ -2801,14 +3162,14 @@ impl ShellState {
             let (src_log, _) = match self.resolve_logical_and_physical(&args[0]) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    stderr.push_str(&format!("cp: {}: {e}\n", args[0]));
+                    stderr.push_str(&format!("cp: {}: {}\n", visible(&args[0]), visible(&e)));
                     return 1;
                 }
             };
             let (dst_log, dst_phys) = match self.resolve_logical_and_physical(&dst) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    stderr.push_str(&format!("cp: {dst}: {e}\n"));
+                    stderr.push_str(&format!("cp: {}: {}\n", visible(&dst), visible(&e)));
                     return 1;
                 }
             };
@@ -2828,21 +3189,21 @@ impl ShellState {
             let (src_log, _) = match self.resolve_logical_and_physical(&args[0]) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    stderr.push_str(&format!("cp: {}: {e}\n", args[0]));
+                    stderr.push_str(&format!("cp: {}: {}\n", visible(&args[0]), visible(&e)));
                     return 1;
                 }
             };
             let (dst_log, _) = match self.resolve_logical_and_physical(&dst) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    stderr.push_str(&format!("cp: {dst}: {e}\n"));
+                    stderr.push_str(&format!("cp: {}: {}\n", visible(&dst), visible(&e)));
                     return 1;
                 }
             };
             let dst_host = match self.resolve_host_zone_path(&dst) {
                 Ok(p) => p,
                 Err(e) => {
-                    stderr.push_str(&format!("cp: {dst}: {e}\n"));
+                    stderr.push_str(&format!("cp: {}: {}\n", visible(&dst), visible(&e)));
                     return 1;
                 }
             };
@@ -2856,7 +3217,7 @@ impl ShellState {
                 };
             }
         } else if let Err(e) = self.check_host_fs_allowed() {
-            stderr.push_str(&format!("cp: {dst}: {e}\n"));
+            stderr.push_str(&format!("cp: {}: {}\n", visible(&dst), visible(&e)));
             return 1;
         } else if Path::new(&dst).is_dir()
             && let Some(base) = Path::new(&args[0]).file_name()
@@ -2864,8 +3225,8 @@ impl ShellState {
             dst = Path::new(&dst).join(base).display().to_string();
         }
         if let Err(e) = self.fs_write_bytes(&dst, &data) {
-            stderr.push_str(&format!("cp: {dst}: {e}\n"));
-            return 1;
+            stderr.push_str(&format!("cp: {}: {}\n", visible(&dst), visible(&e)));
+            return ext4_error_exit_code(&e).unwrap_or(1);
         }
         0
     }
@@ -2931,8 +3292,8 @@ impl ShellState {
             }
         });
         if let Err(e) = res {
-            stderr.push_str(&format!("mv: {e}\n"));
-            return 1;
+            stderr.push_str(&format!("mv: {}\n", visible(&e)));
+            return ext4_error_exit_code(&e).unwrap_or(1);
         }
         0
     }
@@ -3015,12 +3376,20 @@ impl ShellState {
             stderr.push_str("stat: missing operand\n");
             return 1;
         }
+        let to_tty = self.stdout_goes_to_terminal();
+        let display_name = |name: &str| {
+            if to_tty {
+                visible(name)
+            } else {
+                name.to_string()
+            }
+        };
         for p in args {
             if self.has_ext4_root() {
                 let (logical, resolved) = match self.resolve_logical_and_physical(p) {
                     Ok(pair) => pair,
                     Err(e) => {
-                        stderr.push_str(&format!("stat: {p}: {e}\n"));
+                        stderr.push_str(&format!("stat: {}: {}\n", visible(p), visible(&e)));
                         return 1;
                     }
                 };
@@ -3032,15 +3401,21 @@ impl ShellState {
                         let kind = match st.kind {
                             EntryKind::Directory => "dir",
                             EntryKind::File => "file",
+                            EntryKind::Special(ft) => ext4_special_kind_label(ft),
                         };
                         stdout.push_str(&format!(
-                            "path={logical} ino={} kind={kind} size={} links={} blocks_512={} extents={}\n",
-                            st.ino, st.size, st.links, st.blocks_512, st.extent_count
+                            "path={} ino={} kind={kind} size={} links={} blocks_512={} extents={}\n",
+                            display_name(&logical),
+                            st.ino,
+                            st.size,
+                            st.links,
+                            st.blocks_512,
+                            st.extent_count
                         ));
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("stat: {p}: {e}\n"));
-                        return 1;
+                        stderr.push_str(&format!("stat: {}: {}\n", visible(p), visible(&e)));
+                        return ext4_error_exit_code(&e).unwrap_or(1);
                     }
                 }
             } else {
@@ -3048,13 +3423,13 @@ impl ShellState {
                     match self.resolve_host_zone_path(p) {
                         Ok(hp) => hp,
                         Err(e) => {
-                            stderr.push_str(&format!("stat: {p}: {e}\n"));
+                            stderr.push_str(&format!("stat: {}: {}\n", visible(p), visible(&e)));
                             return 1;
                         }
                     }
                 } else {
                     if let Err(e) = self.check_host_fs_allowed() {
-                        stderr.push_str(&format!("stat: {p}: {e}\n"));
+                        stderr.push_str(&format!("stat: {}: {}\n", visible(p), visible(&e)));
                         return 1;
                     }
                     PathBuf::from(p)
@@ -3062,10 +3437,18 @@ impl ShellState {
                 match fs::metadata(&target_path) {
                     Ok(m) => {
                         let kind = if m.is_dir() { "dir" } else { "file" };
-                        stdout.push_str(&format!("path={p} kind={kind} size={}\n", m.len()));
+                        stdout.push_str(&format!(
+                            "path={} kind={kind} size={}\n",
+                            display_name(p),
+                            m.len()
+                        ));
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("stat: {p}: {e}\n"));
+                        stderr.push_str(&format!(
+                            "stat: {}: {}\n",
+                            visible(p),
+                            visible(&e.to_string())
+                        ));
                         return 1;
                     }
                 }
@@ -3102,10 +3485,6 @@ impl ShellState {
                 }
             };
         }
-        if let Err(e) = self.reload_zones_if_mounted() {
-            stderr.push_str(&format!("fos: state reload failed: {e}\n"));
-            return INTERNAL;
-        }
         let validated =
             match validate_fos_command(args, self.plane_client.is_some(), stdout, stderr) {
                 Ok(v) => v,
@@ -3122,18 +3501,35 @@ impl ShellState {
             stderr.push('\n');
             return 2;
         };
+        if !matches!(sub.as_str(), "fsck" | "sync")
+            && let Err(e) = self.reload_zones_if_mounted()
+        {
+            let msg = format!("fos: state reload failed: {e}");
+            let (code, class) = match ext4_error_exit_code(&e) {
+                Some(14) => ("IMAGE_UNCLEAN", "integrity"),
+                Some(4) => ("IMAGE_BUSY", "conflict"),
+                _ => ("STATE_RELOAD_FAILED", "internal"),
+            };
+            if want_json {
+                emit_json_line(stdout, &refusal(code, class, &msg, "none", false, None));
+            } else {
+                stderr.push_str(&format!("{}\n", visible(&msg)));
+            }
+            return ext4_error_exit_code(&e).unwrap_or(INTERNAL);
+        }
         match sub.as_str() {
             "situation" => self.builtin_fos_situation(rest, want_json, stdout, stderr),
             "fsck" => {
                 if let Some(client) = &self.ffsd_client {
                     match client.fsck_validate() {
                         Ok((rep, durable_seq)) => {
+                            let label = visible(&rep.volume_name);
                             if !rep.valid {
                                 stderr.push_str(&format!(
                                     "ext4_fsck=failed backend=ffsd mount_gen={} durable_seq={} label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
                                     client.mount_gen(),
                                     durable_seq,
-                                    rep.volume_name,
+                                    label,
                                     rep.block_count,
                                     rep.free_blocks,
                                     rep.inode_count,
@@ -3147,7 +3543,7 @@ impl ShellState {
                                 "ext4_fsck=valid backend=ffsd mount_gen={} durable_seq={} label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
                                 client.mount_gen(),
                                 durable_seq,
-                                rep.volume_name,
+                                label,
                                 rep.block_count,
                                 rep.free_blocks,
                                 rep.inode_count,
@@ -3158,17 +3554,18 @@ impl ShellState {
                             0
                         }
                         Err(e) => {
-                            stderr.push_str(&format!("fos fsck: failed: {e}\n"));
+                            stderr.push_str(&format!("fos fsck: failed: {}\n", visible(&e)));
                             ffsd_exit(&e)
                         }
                     }
-                } else if let Some(p) = self.ext4_root_path.as_deref() {
-                    match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
+                } else if self.ext4_root_path.is_some() {
+                    match self.open_ext4_image().and_then(|v| v.fsck_validate()) {
                         Ok(rep) => {
+                            let label = visible(&rep.volume_name);
                             if !rep.valid {
                                 stderr.push_str(&format!(
                                     "ext4_fsck=failed label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
-                                    rep.volume_name,
+                                    label,
                                     rep.block_count,
                                     rep.free_blocks,
                                     rep.inode_count,
@@ -3180,7 +3577,7 @@ impl ShellState {
                             }
                             stdout.push_str(&format!(
                                 "ext4_fsck=valid label={} blocks={} free_blocks={} inodes={} free_inodes={} files={} dirs={}\n",
-                                rep.volume_name,
+                                label,
                                 rep.block_count,
                                 rep.free_blocks,
                                 rep.inode_count,
@@ -3191,8 +3588,8 @@ impl ShellState {
                             0
                         }
                         Err(e) => {
-                            stderr.push_str(&format!("fos fsck: failed: {e}\n"));
-                            INTEGRITY
+                            stderr.push_str(&format!("fos fsck: failed: {}\n", visible(&e)));
+                            ext4_error_exit_code(&e).unwrap_or(INTEGRITY)
                         }
                     }
                 } else {
@@ -3229,17 +3626,19 @@ impl ShellState {
                             0
                         }
                         Err(e) => {
-                            stderr.push_str(&format!("fos sync: failed: {e}\n"));
+                            stderr.push_str(&format!("fos sync: failed: {}\n", visible(&e)));
                             ffsd_exit(&e)
                         }
                     }
-                } else if let Some(p) = self.ext4_root_path.as_deref() {
-                    let sync_res = File::open(p)
-                        .and_then(|f| f.sync_all())
-                        .map_err(|e| format!("sync {}: {e}", p.display()));
-                    match sync_res
-                        .and_then(|()| Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()))
-                    {
+                } else if self.ext4_root_path.is_some() {
+                    let vol_res = if let Some(session) = &self.ext4_root_session {
+                        session.sync_and_read_volume()
+                    } else if let Some(p) = self.ext4_root_path.as_deref() {
+                        Ext4ImageSession::open(p).and_then(|(s, _)| s.sync_and_read_volume())
+                    } else {
+                        Err("no ext4 root mounted".to_string())
+                    };
+                    match vol_res.and_then(|v| v.fsck_validate()) {
                         Ok(rep) => {
                             if !rep.valid {
                                 stderr.push_str(&format!(
@@ -3262,8 +3661,8 @@ impl ShellState {
                             0
                         }
                         Err(e) => {
-                            stderr.push_str(&format!("fos sync: failed: {e}\n"));
-                            INTEGRITY
+                            stderr.push_str(&format!("fos sync: failed: {}\n", visible(&e)));
+                            ext4_error_exit_code(&e).unwrap_or(INTEGRITY)
                         }
                     }
                 } else {
@@ -3397,7 +3796,7 @@ impl ShellState {
                 let (logical, physical) = match self.resolve_logical_and_physical(&raw_path) {
                     Ok(pair) => pair,
                     Err(e) => {
-                        stderr.push_str(&format!("fos watch register: {e}\n"));
+                        stderr.push_str(&format!("fos watch register: {}\n", visible(&e)));
                         return ffsd_exit(&e);
                     }
                 };
@@ -3420,13 +3819,12 @@ impl ShellState {
                                 ("capacity", JsonVal::Int(reg.capacity as i64)),
                                 ("head_seq", JsonVal::Int(reg.head_seq as i64)),
                             ]);
-                            stdout.push_str(&payload.to_json_string());
-                            stdout.push('\n');
+                            emit_json_line(stdout, &payload.to_json_string());
                         } else {
                             stdout.push_str(&format!(
                                 "watch_id={} path={} recursive={} capacity={} head_seq={} mount_gen={}\n",
                                 reg.watch_id,
-                                display_path,
+                                visible(&display_path),
                                 reg.recursive,
                                 reg.capacity,
                                 reg.head_seq,
@@ -3436,7 +3834,7 @@ impl ShellState {
                         0
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("fos watch register: {e}\n"));
+                        stderr.push_str(&format!("fos watch register: {}\n", visible(&e)));
                         ffsd_exit(&e)
                     }
                 }
@@ -3497,7 +3895,10 @@ impl ShellState {
                                     match self.map_physical_to_zone_logical(p) {
                                         Ok(mapped) => *p = mapped,
                                         Err(e) => {
-                                            stderr.push_str(&format!("fos watch poll: {e}\n"));
+                                            stderr.push_str(&format!(
+                                                "fos watch poll: {}\n",
+                                                visible(&e)
+                                            ));
                                             return INTERNAL;
                                         }
                                     }
@@ -3506,7 +3907,10 @@ impl ShellState {
                                     match self.map_physical_to_zone_logical(op) {
                                         Ok(mapped) => *op = mapped,
                                         Err(e) => {
-                                            stderr.push_str(&format!("fos watch poll: {e}\n"));
+                                            stderr.push_str(&format!(
+                                                "fos watch poll: {}\n",
+                                                visible(&e)
+                                            ));
                                             return INTERNAL;
                                         }
                                     }
@@ -3515,7 +3919,10 @@ impl ShellState {
                                     match self.map_physical_to_zone_logical(np) {
                                         Ok(mapped) => *np = mapped,
                                         Err(e) => {
-                                            stderr.push_str(&format!("fos watch poll: {e}\n"));
+                                            stderr.push_str(&format!(
+                                                "fos watch poll: {}\n",
+                                                visible(&e)
+                                            ));
                                             return INTERNAL;
                                         }
                                     }
@@ -3582,8 +3989,7 @@ impl ShellState {
                                     ])
                                 }
                             };
-                            stdout.push_str(&payload.to_json_string());
-                            stdout.push('\n');
+                            emit_json_line(stdout, &payload.to_json_string());
                         } else {
                             match poll.delivery {
                                 FfsdWatchDelivery::RescanRequired {
@@ -3614,22 +4020,25 @@ impl ShellState {
                                         {
                                             stdout.push_str(&format!(
                                                 "seq={} kind={} old={} new={}\n",
-                                                ev.seq, ev.kind, old_p, new_p
+                                                ev.seq,
+                                                visible(&ev.kind),
+                                                visible(old_p),
+                                                visible(new_p)
                                             ));
                                         } else if let Some(d) = &ev.content_digest {
                                             stdout.push_str(&format!(
                                                 "seq={} kind={} path={} digest={}\n",
                                                 ev.seq,
-                                                ev.kind,
-                                                ev.path.as_deref().unwrap_or(""),
-                                                d
+                                                visible(&ev.kind),
+                                                visible(ev.path.as_deref().unwrap_or("")),
+                                                visible(d)
                                             ));
                                         } else {
                                             stdout.push_str(&format!(
                                                 "seq={} kind={} path={}\n",
                                                 ev.seq,
-                                                ev.kind,
-                                                ev.path.as_deref().unwrap_or("")
+                                                visible(&ev.kind),
+                                                visible(ev.path.as_deref().unwrap_or(""))
                                             ));
                                         }
                                     }
@@ -3639,7 +4048,7 @@ impl ShellState {
                         0
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("fos watch poll: {e}\n"));
+                        stderr.push_str(&format!("fos watch poll: {}\n", visible(&e)));
                         ffsd_exit(&e)
                     }
                 }
@@ -3672,15 +4081,14 @@ impl ShellState {
                                 ("watch_id", JsonVal::Int(wid as i64)),
                                 ("closed", JsonVal::Bool(true)),
                             ]);
-                            stdout.push_str(&payload.to_json_string());
-                            stdout.push('\n');
+                            emit_json_line(stdout, &payload.to_json_string());
                         } else {
                             stdout.push_str(&format!("watch_id={wid} closed=true\n"));
                         }
                         0
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("fos watch close: {e}\n"));
+                        stderr.push_str(&format!("fos watch close: {}\n", visible(&e)));
                         ffsd_exit(&e)
                     }
                 }
@@ -3752,13 +4160,13 @@ impl ShellState {
                     return 2;
                 };
                 if let Err(e) = self.check_zone_writable() {
-                    stderr.push_str(&format!("fos fs-lease acquire: {e}\n"));
+                    stderr.push_str(&format!("fos fs-lease acquire: {}\n", visible(&e)));
                     return ffsd_exit(&e);
                 }
                 let (logical, physical) = match self.resolve_logical_and_physical(&raw_path) {
                     Ok(pair) => pair,
                     Err(e) => {
-                        stderr.push_str(&format!("fos fs-lease acquire: {e}\n"));
+                        stderr.push_str(&format!("fos fs-lease acquire: {}\n", visible(&e)));
                         return ffsd_exit(&e);
                     }
                 };
@@ -3781,22 +4189,21 @@ impl ShellState {
                                 ("path", JsonVal::s(&display_path)),
                                 ("reason", JsonVal::s(&lease.reason)),
                             ]);
-                            stdout.push_str(&payload.to_json_string());
-                            stdout.push('\n');
+                            emit_json_line(stdout, &payload.to_json_string());
                         } else {
                             stdout.push_str(&format!(
                                 "lease_id={} token={} holder={} path={} mount_gen={}\n",
                                 lease.lease_id,
-                                lease.token,
-                                lease.holder,
-                                display_path,
+                                visible(&lease.token),
+                                visible(&lease.holder),
+                                visible(&display_path),
                                 lease.mount_gen
                             ));
                         }
                         0
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("fos fs-lease acquire: {e}\n"));
+                        stderr.push_str(&format!("fos fs-lease acquire: {}\n", visible(&e)));
                         ffsd_exit(&e)
                     }
                 }
@@ -3832,15 +4239,14 @@ impl ShellState {
                                 ("lease_id", JsonVal::Int(lid as i64)),
                                 ("released", JsonVal::Bool(true)),
                             ]);
-                            stdout.push_str(&payload.to_json_string());
-                            stdout.push('\n');
+                            emit_json_line(stdout, &payload.to_json_string());
                         } else {
                             stdout.push_str(&format!("lease_id={lid} released=true\n"));
                         }
                         0
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("fos fs-lease release: {e}\n"));
+                        stderr.push_str(&format!("fos fs-lease release: {}\n", visible(&e)));
                         ffsd_exit(&e)
                     }
                 }
@@ -3859,7 +4265,7 @@ impl ShellState {
                     match self.resolve_logical_and_physical(&raw) {
                         Ok((_, phys)) => Some(phys),
                         Err(e) => {
-                            stderr.push_str(&format!("fos fs-lease list: {e}\n"));
+                            stderr.push_str(&format!("fos fs-lease list: {}\n", visible(&e)));
                             return ffsd_exit(&e);
                         }
                     }
@@ -3897,21 +4303,23 @@ impl ShellState {
                                 ("op", JsonVal::s("lease_list")),
                                 ("leases", JsonVal::Arr(items)),
                             ]);
-                            stdout.push_str(&payload.to_json_string());
-                            stdout.push('\n');
+                            emit_json_line(stdout, &payload.to_json_string());
                         } else {
                             stdout.push_str(&format!("leases={}\n", scoped.len()));
                             for l in scoped {
                                 stdout.push_str(&format!(
                                     "lease_id={} token={} holder={} path={}\n",
-                                    l.lease_id, l.token, l.holder, l.path
+                                    l.lease_id,
+                                    visible(&l.token),
+                                    visible(&l.holder),
+                                    visible(&l.path)
                                 ));
                             }
                         }
                         0
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("fos fs-lease list: {e}\n"));
+                        stderr.push_str(&format!("fos fs-lease list: {}\n", visible(&e)));
                         ffsd_exit(&e)
                     }
                 }
@@ -3933,15 +4341,17 @@ impl ShellState {
             "no hosted plane connected; the shell supervises no local services (connect one: {next})"
         );
         if want_json {
-            stdout.push_str(&refusal(
-                "PLANE_UNAVAILABLE",
-                "unavailable",
-                &msg,
-                "none",
-                false,
-                Some(next),
-            ));
-            stdout.push('\n');
+            emit_json_line(
+                stdout,
+                &refusal(
+                    "PLANE_UNAVAILABLE",
+                    "unavailable",
+                    &msg,
+                    "none",
+                    false,
+                    Some(next),
+                ),
+            );
         } else {
             stderr.push_str(&format!("PLANE_UNAVAILABLE: {msg}\nnext: {next}\n"));
         }
@@ -3969,14 +4379,18 @@ impl ShellState {
                     };
                     if !matches!(c.as_str(), "public" | "internal" | "secret") {
                         stderr.push_str(&format!(
-                            "fos situation: invalid clearance `{c}` (public|internal|secret)\n"
+                            "fos situation: invalid clearance `{}` (public|internal|secret)\n",
+                            visible(c)
                         ));
                         return 2;
                     }
                     clearance = c.clone();
                 }
                 other => {
-                    stderr.push_str(&format!("fos situation: unknown option `{other}`\n"));
+                    stderr.push_str(&format!(
+                        "fos situation: unknown option `{}`\n",
+                        visible(other)
+                    ));
                     return 2;
                 }
             }
@@ -4042,7 +4456,7 @@ impl ShellState {
                 ),
             }
         } else if let Some(p) = self.ext4_root_path.as_deref() {
-            match Ext4Volume::open_file(p).and_then(|v| v.fsck_validate()) {
+            match self.open_ext4_image().and_then(|v| v.fsck_validate()) {
                 Ok(rep) if rep.valid => (
                     "ext4",
                     format!(
@@ -4105,7 +4519,13 @@ impl ShellState {
             matches!(
                 err,
                 PlaneError::MismatchedRequestId { .. }
+                    | PlaneError::ProtocolViolation(_)
                     | PlaneError::MalformedReply(_)
+                    | PlaneError::BeforeDispatchIntegrity { .. }
+                    | PlaneError::SessionIntroUncertain {
+                        class: "integrity",
+                        ..
+                    }
                     | PlaneError::RequestTooLarge { .. }
                     | PlaneError::SocketPathTooLong(_)
             )
@@ -4217,8 +4637,7 @@ impl ShellState {
                     ("warnings", JsonVal::Arr(Vec::new())),
                     ("commands", JsonVal::Arr(vec![JsonVal::s(&next_cmd)])),
                 ]);
-                stdout.push_str(&env.to_json_string());
-                stdout.push('\n');
+                emit_json_line(stdout, &env.to_json_string());
             } else {
                 Self::render_situation_text(&data, stdout);
             }
@@ -4325,7 +4744,7 @@ impl ShellState {
                     let _pid = opt_i64(s, "pid")?;
                     if st == "ready" && alive {
                         ready += 1;
-                    } else {
+                    } else if st != "stopped" || alive {
                         degraded.push(s.clone());
                     }
                 }
@@ -4574,8 +4993,7 @@ impl ShellState {
                     && !matches!(ov.as_str(), "passed" | "failed" | "did-not-run")
                 {
                     doctor_unknown_status = Some(format!(
-                        "plane.doctor returned unknown overall_status `{}`",
-                        visible(ov)
+                        "plane.doctor returned unknown overall_status `{ov}`"
                     ));
                 }
                 let ready_r = req_i64(&doc.data, "services_ready");
@@ -4590,14 +5008,13 @@ impl ShellState {
                         if !matches!(st, "passed" | "failed" | "did-not-run") {
                             if doctor_unknown_status.is_none() {
                                 doctor_unknown_status = Some(format!(
-                                    "plane.doctor returned unknown finding status `{}`",
-                                    visible(st)
+                                    "plane.doctor returned unknown finding status `{st}`"
                                 ));
                             }
                             return Err("status".to_string());
                         }
                         let _inv = req_str(f, "invariant")?;
-                        let _sev = req_str(f, "severity")?;
+                        let sev = req_str(f, "severity")?;
                         let _repair = opt_str(f, "repair_action")?;
                         let _detail = req_str(f, "detail")?;
                         if f.get("missing_prerequisites").is_some() {
@@ -4609,7 +5026,7 @@ impl ShellState {
                         }
                         if st == "passed" {
                             doctor_any_passed = true;
-                        } else {
+                        } else if st != "did-not-run" || sev != "info" {
                             issues.push(f.clone());
                         }
                     }
@@ -5229,7 +5646,7 @@ impl ShellState {
         let partial_msg = (!partial_reasons.is_empty()).then(|| {
             format!(
                 "one or more situation sources were refused or incomplete: {}",
-                visible(&partial_reasons.join("; "))
+                partial_reasons.join("; ")
             )
         });
         let (err_code, err_class, err_msg, exit_code) = if let Some(ref msg) = doctor_unknown_status
@@ -5298,15 +5715,16 @@ impl ShellState {
                     ]),
                 ));
             }
-            stdout.push_str(&JsonVal::obj(env_fields).to_json_string());
-            stdout.push('\n');
+            emit_json_line(stdout, &JsonVal::obj(env_fields).to_json_string());
         } else {
             Self::render_situation_text(&data, stdout);
             if let (Some(code), Some(msg)) = (err_code, err_msg) {
-                stderr.push_str(&format!("{code}: {msg}\n"));
+                let shown = situation_render_str(msg, SITUATION_ERR_MAX_BYTES, false);
+                stderr.push_str(&format!("{code}: {shown}\n"));
             } else if let Some((verdict, _)) = &doctor_verdict {
                 stderr.push_str(&format!(
-                    "plane.doctor: overall_status={verdict}. See `fos doctor`\n"
+                    "plane.doctor: overall_status={}. See `fos doctor`\n",
+                    visible(verdict)
                 ));
             }
         }
@@ -5314,13 +5732,32 @@ impl ShellState {
     }
 
     fn render_situation_text(data: &JsonVal, stdout: &mut String) {
-        let data = &all_visible(data);
         fn fmt_i64(v: Option<&JsonVal>) -> String {
             v.and_then(JsonVal::as_i64)
                 .map_or_else(|| "unknown".to_string(), |n| n.to_string())
         }
-        fn fmt_str(v: Option<&JsonVal>) -> &str {
+        fn raw_str(v: Option<&JsonVal>) -> &str {
             v.and_then(JsonVal::as_str).unwrap_or("unknown")
+        }
+        fn foreign_str(s: &str) -> String {
+            situation_render_str(s, SITUATION_FOREIGN_MAX_BYTES, false)
+        }
+        fn foreign(v: Option<&JsonVal>) -> String {
+            foreign_str(raw_str(v))
+        }
+        fn quoted_reason(v: Option<&JsonVal>, default: &str) -> String {
+            situation_render_str(
+                v.and_then(JsonVal::as_str).unwrap_or(default),
+                SITUATION_REASON_MAX_BYTES,
+                true,
+            )
+        }
+        fn quoted_next(v: Option<&JsonVal>) -> String {
+            situation_render_str(
+                v.and_then(JsonVal::as_str).unwrap_or(""),
+                SITUATION_REASON_MAX_BYTES,
+                true,
+            )
         }
         fn fmt_bool(v: Option<&JsonVal>) -> &str {
             match v.and_then(JsonVal::as_bool) {
@@ -5331,55 +5768,47 @@ impl ShellState {
         }
 
         let plane = data.get("plane").unwrap_or(&JsonVal::Null);
-        let plane_state = fmt_str(plane.get("state"));
+        let plane_state = raw_str(plane.get("state"));
         let connected = plane
             .get("connected")
             .and_then(JsonVal::as_bool)
             .unwrap_or(false);
         if connected && plane_state == "known" {
-            let posture = fmt_str(plane.get("posture"));
+            let posture = foreign(plane.get("posture"));
             let ws = data
                 .get("running")
                 .and_then(|r| r.get("workspace"))
                 .unwrap_or(&JsonVal::Null);
-            if ws.get("state").and_then(JsonVal::as_str) == Some("known") {
-                let seq = fmt_i64(ws.get("witness_head_seq"));
-                let leases = fmt_i64(ws.get("active_leases"));
-                let forks = fmt_i64(ws.get("active_forks"));
-                let budget_node = data
-                    .get("caller_may_do")
-                    .and_then(|c| c.get("budget"))
-                    .unwrap_or(&JsonVal::Null);
-                let budget_str = match (
-                    budget_node
-                        .get("workspace_available")
-                        .and_then(JsonVal::as_i64),
-                    budget_node.get("workspace_total").and_then(JsonVal::as_i64),
-                ) {
-                    (Some(a), Some(t)) => format!("{a}/{t}"),
-                    _ => "unknown".to_string(),
-                };
-                let cut_short = ws
-                    .get("atlas_cut_digest")
-                    .and_then(JsonVal::as_str)
-                    .map_or("unknown", |c| prefix_utf8(c, 16));
-                stdout.push_str(&format!(
-                    "embedding=Hosted plane=connected plane_state=known posture={posture} witness_head_seq={seq} active_leases={leases} active_forks={forks} budget={budget_str} atlas_cut={cut_short}\n"
-                ));
+            // One missing field makes the state unknown. The others are still shown.
+            let ws_known = ws.get("state").and_then(JsonVal::as_str) == Some("known");
+            let ws_unknown = if ws_known {
+                ""
             } else {
-                stdout.push_str(&format!(
-                    "embedding=Hosted plane=connected plane_state=known posture={posture} workspace_state=unknown\n"
-                ));
-            }
+                " workspace_state=unknown"
+            };
+            let seq = fmt_i64(ws.get("witness_head_seq"));
+            let leases = fmt_i64(ws.get("active_leases"));
+            let forks = fmt_i64(ws.get("active_forks"));
+            let budget_node = data
+                .get("caller_may_do")
+                .and_then(|c| c.get("budget"))
+                .unwrap_or(&JsonVal::Null);
+            let budget_str = match (
+                budget_node
+                    .get("workspace_available")
+                    .and_then(JsonVal::as_i64),
+                budget_node.get("workspace_total").and_then(JsonVal::as_i64),
+            ) {
+                (Some(a), Some(t)) => format!("{a}/{t}"),
+                _ => "unknown".to_string(),
+            };
+            let cut = foreign(ws.get("atlas_cut_digest"));
+            stdout.push_str(&format!(
+                "embedding=Hosted plane=connected plane_state=known posture={posture}{ws_unknown} witness_head_seq={seq} active_leases={leases} active_forks={forks} budget={budget_str} atlas_cut={cut}\n"
+            ));
         } else {
-            let reason = plane
-                .get("reason")
-                .and_then(JsonVal::as_str)
-                .unwrap_or("hosted plane status unknown");
-            let next = plane
-                .get("next_command")
-                .and_then(JsonVal::as_str)
-                .unwrap_or("");
+            let reason = quoted_reason(plane.get("reason"), "hosted plane status unknown");
+            let next = quoted_next(plane.get("next_command"));
             stdout.push_str(&format!(
                 "embedding=Hosted plane=unknown plane_state=unknown reason=\"{reason}\" next=\"{next}\"\n"
             ));
@@ -5387,8 +5816,9 @@ impl ShellState {
 
         // 1. running
         let running = data.get("running").unwrap_or(&JsonVal::Null);
-        let run_state = fmt_str(running.get("state"));
-        if run_state == "known" {
+        let run_state_raw = raw_str(running.get("state"));
+        let run_state = foreign_str(run_state_raw);
+        if run_state_raw == "known" {
             let r = fmt_i64(running.get("services_ready"));
             let t = fmt_i64(running.get("services_total"));
             let svcs: Vec<String> = running
@@ -5397,8 +5827,8 @@ impl ShellState {
                 .unwrap_or(&[])
                 .iter()
                 .map(|s| {
-                    let n = fmt_str(s.get("name"));
-                    let st = fmt_str(s.get("state"));
+                    let n = foreign(s.get("name"));
+                    let st = foreign(s.get("state"));
                     let pid = s
                         .get("pid")
                         .and_then(JsonVal::as_i64)
@@ -5406,17 +5836,14 @@ impl ShellState {
                     format!("{n}:{st}(pid={pid})")
                 })
                 .collect();
-            let ws_st = fmt_str(running.get("workspace").and_then(|w| w.get("state")));
+            let ws_st = foreign(running.get("workspace").and_then(|w| w.get("state")));
             stdout.push_str(&format!(
                 "running state=known services_ready={r}/{t} services=[{}] workspace_state={ws_st}\n",
                 svcs.join(",")
             ));
         } else {
-            let reason = fmt_str(running.get("reason"));
-            let next = running
-                .get("next_command")
-                .and_then(JsonVal::as_str)
-                .unwrap_or("");
+            let reason = quoted_reason(running.get("reason"), "unknown");
+            let next = quoted_next(running.get("next_command"));
             stdout.push_str(&format!(
                 "running state={run_state} reason=\"{reason}\" next=\"{next}\"\n"
             ));
@@ -5424,14 +5851,15 @@ impl ShellState {
 
         // 2. degraded (always render every answered sub-part even when another sub-part failed)
         let degraded = data.get("degraded").unwrap_or(&JsonVal::Null);
-        let deg_state = fmt_str(degraded.get("state"));
+        let deg_state_raw = raw_str(degraded.get("state"));
+        let deg_state = foreign_str(deg_state_raw);
         let dsvcs_str = match degraded.get("services").and_then(JsonVal::as_array) {
             Some(arr) => {
                 let list: Vec<String> = arr
                     .iter()
                     .map(|s| {
-                        let n = fmt_str(s.get("name"));
-                        let st = fmt_str(s.get("state"));
+                        let n = foreign(s.get("name"));
+                        let st = foreign(s.get("state"));
                         format!("{n}:{st}")
                     })
                     .collect();
@@ -5440,19 +5868,19 @@ impl ShellState {
             None => "unknown".to_string(),
         };
         let crashes_node = degraded.get("crashes").unwrap_or(&JsonVal::Null);
-        let crashes_known = fmt_str(crashes_node.get("state")) == "known";
+        let crashes_known = raw_str(crashes_node.get("state")) == "known";
         let crashes = fmt_i64(crashes_node.get("count"));
         let doctor_node = degraded.get("doctor").unwrap_or(&JsonVal::Null);
-        let doctor_known = fmt_str(doctor_node.get("state")) == "known";
-        let doc_st = fmt_str(doctor_node.get("overall_status"));
+        let doctor_known = raw_str(doctor_node.get("state")) == "known";
+        let doc_st = foreign(doctor_node.get("overall_status"));
         let doc_issues_str = match doctor_node.get("issues").and_then(JsonVal::as_array) {
             Some(arr) => {
                 let list: Vec<String> = arr
                     .iter()
                     .map(|f| {
-                        let cid = fmt_str(f.get("check_id"));
-                        let fst = fmt_str(f.get("status"));
-                        let inv = fmt_str(f.get("invariant"));
+                        let cid = foreign(f.get("check_id"));
+                        let fst = foreign(f.get("status"));
+                        let inv = foreign(f.get("invariant"));
                         format!("{cid}:{fst}({inv})")
                     })
                     .collect();
@@ -5460,17 +5888,14 @@ impl ShellState {
             }
             None => "unknown".to_string(),
         };
-        if deg_state == "known" {
+        if deg_state_raw == "known" {
             let count = fmt_i64(degraded.get("count"));
             stdout.push_str(&format!(
                 "degraded state=known count={count} degraded_services={dsvcs_str} crashes={crashes} doctor={doc_st} doctor_issues={doc_issues_str}\n"
             ));
         } else {
-            let reason = fmt_str(degraded.get("reason"));
-            let next = degraded
-                .get("next_command")
-                .and_then(JsonVal::as_str)
-                .unwrap_or("");
+            let reason = quoted_reason(degraded.get("reason"), "unknown");
+            let next = quoted_next(degraded.get("next_command"));
             let any_sub_answered = degraded
                 .get("services")
                 .and_then(JsonVal::as_array)
@@ -5490,25 +5915,27 @@ impl ShellState {
 
         // 3. caller_may_do
         let caller = data.get("caller_may_do").unwrap_or(&JsonVal::Null);
-        let caller_state = fmt_str(caller.get("state"));
-        let caller_reason = fmt_str(caller.get("reason"));
+        let caller_state = foreign(caller.get("state"));
+        let caller_reason = quoted_reason(caller.get("reason"), "unknown");
         if connected && plane_state == "known" {
             let p_node = caller.get("posture").unwrap_or(&JsonVal::Null);
-            let p_st = fmt_str(p_node.get("state"));
-            let p_lvl = if p_st == "known" {
-                fmt_str(p_node.get("achieved_level"))
+            let p_st_raw = raw_str(p_node.get("state"));
+            let p_st = foreign_str(p_st_raw);
+            let p_lvl = if p_st_raw == "known" {
+                foreign(p_node.get("achieved_level"))
             } else {
-                "unknown"
+                "unknown".to_string()
             };
-            let s_mode = if p_st == "known" {
-                fmt_str(p_node.get("session_mode"))
+            let s_mode = if p_st_raw == "known" {
+                foreign(p_node.get("session_mode"))
             } else {
-                "unknown"
+                "unknown".to_string()
             };
             let b_node = caller.get("budget").unwrap_or(&JsonVal::Null);
-            let b_st = fmt_str(b_node.get("state"));
+            let b_st_raw = raw_str(b_node.get("state"));
+            let b_st = foreign_str(b_st_raw);
             let mut b_detail = String::new();
-            if b_st != "known" {
+            if b_st_raw != "known" {
                 if let (Some(a), Some(t)) = (
                     b_node.get("workspace_available").and_then(JsonVal::as_i64),
                     b_node.get("workspace_total").and_then(JsonVal::as_i64),
@@ -5525,17 +5952,19 @@ impl ShellState {
                     b_detail.push_str(&format!(" unsettled_exposure={eu}"));
                 }
             }
-            let cap_st = fmt_str(caller.get("capabilities").and_then(|c| c.get("state")));
+            let cap_st = foreign(caller.get("capabilities").and_then(|c| c.get("state")));
             let caps_node = caller.get("capsule").unwrap_or(&JsonVal::Null);
-            let caps_st = fmt_str(caps_node.get("state"));
+            let caps_st_raw = raw_str(caps_node.get("state"));
+            let caps_st = foreign_str(caps_st_raw);
             let caps_ver = fmt_bool(caps_node.get("receipt_verified"));
             let mut cfields = Vec::new();
-            if caps_st == "known"
+            if caps_st_raw == "known"
                 && let Some(JsonVal::Obj(entries)) = caps_node.get("fields")
             {
                 for (k, v) in entries {
-                    let fst = fmt_str(v.get("state"));
-                    cfields.push(format!("{k}:{fst}"));
+                    let fk = foreign_str(k);
+                    let fst = foreign(v.get("state"));
+                    cfields.push(format!("{fk}:{fst}"));
                 }
             }
             stdout.push_str(&format!(
@@ -5543,10 +5972,7 @@ impl ShellState {
                 cfields.join(",")
             ));
         } else {
-            let next = caller
-                .get("next_command")
-                .and_then(JsonVal::as_str)
-                .unwrap_or("");
+            let next = quoted_next(caller.get("next_command"));
             stdout.push_str(&format!(
                 "caller_may_do state={caller_state} reason=\"{caller_reason}\" next=\"{next}\"\n"
             ));
@@ -5554,8 +5980,9 @@ impl ShellState {
 
         // 4. waiting_approvals
         let waiting = data.get("waiting_approvals").unwrap_or(&JsonVal::Null);
-        let wait_state = fmt_str(waiting.get("state"));
-        if wait_state == "known" {
+        let wait_state_raw = raw_str(waiting.get("state"));
+        let wait_state = foreign_str(wait_state_raw);
+        if wait_state_raw == "known" {
             let count = fmt_i64(waiting.get("count"));
             let items: Vec<String> = waiting
                 .get("items")
@@ -5563,18 +5990,18 @@ impl ShellState {
                 .unwrap_or(&[])
                 .iter()
                 .map(|a| {
-                    let oid = fmt_str(a.get("operation_id"));
+                    let oid = foreign(a.get("operation_id"));
                     let method = match a.get("method").or_else(|| a.get("effect_method")) {
-                        Some(JsonVal::Str(s)) => s.as_str(),
-                        Some(JsonVal::Null) => "none",
-                        _ => "unknown",
+                        Some(JsonVal::Str(s)) => foreign_str(s),
+                        Some(JsonVal::Null) => "none".to_string(),
+                        _ => "unknown".to_string(),
                     };
                     let target = a
                         .get("target")
                         .or_else(|| a.get("effect_identity"))
                         .and_then(JsonVal::as_str)
-                        .unwrap_or("unknown");
-                    let prop = fmt_str(a.get("proposer_id"));
+                        .map_or_else(|| "unknown".to_string(), foreign_str);
+                    let prop = foreign(a.get("proposer_id"));
                     let adm = fmt_i64(a.get("admitted_count"));
                     format!("{oid}({method}:{target} proposer={prop} admitted={adm})")
                 })
@@ -5587,11 +6014,8 @@ impl ShellState {
                 items.join(",")
             ));
         } else {
-            let reason = fmt_str(waiting.get("reason"));
-            let next = waiting
-                .get("next_command")
-                .and_then(JsonVal::as_str)
-                .unwrap_or("");
+            let reason = quoted_reason(waiting.get("reason"), "unknown");
+            let next = quoted_next(waiting.get("next_command"));
             stdout.push_str(&format!(
                 "waiting_approvals state={wait_state} reason=\"{reason}\" next=\"{next}\"\n"
             ));
@@ -5599,7 +6023,7 @@ impl ShellState {
 
         // 5. shell_local (explicitly marked as the shell's own state; no invented services)
         let local = data.get("shell_local").unwrap_or(&JsonVal::Null);
-        let root_fs = fmt_str(local.get("root_fs"));
+        let root_fs = visible(raw_str(local.get("root_fs")));
         let zo = fmt_i64(local.get("zones_open"));
         let zt = fmt_i64(local.get("zones_total"));
         let jrc = fmt_i64(local.get("job_regions_closed"));
@@ -5644,7 +6068,9 @@ impl ShellState {
                         let pid = opt_i64(svc, "pid")?
                             .map_or_else(|| "-".to_string(), |p| p.to_string());
                         out.push_str(&format!(
-                            "{name} state={state} pid={pid} region={rid} gen={generation} restarts={restarts}\n"
+                            "{} state={} pid={pid} region={rid} gen={generation} restarts={restarts}\n",
+                            visible(name),
+                            visible(state)
                         ));
                     }
                     Ok(out)
@@ -5672,7 +6098,9 @@ impl ShellState {
                             .map_or_else(|| "-".to_string(), |p| p.to_string());
                         let rev = req_i64(&rep.data, "revoked_total")?;
                         Ok(format!(
-                            "service={name} state={state} pid={pid} region={rid} gen={generation} restarts={restarts} revoked_total={rev}\n"
+                            "service={} state={} pid={pid} region={rid} gen={generation} restarts={restarts} revoked_total={rev}\n",
+                            visible(name),
+                            visible(state)
                         ))
                     },
                 )
@@ -5694,7 +6122,7 @@ impl ShellState {
                     stderr,
                     |rep| {
                         let tok = req_str(&rep.data, "token")?;
-                        Ok(format!("{tok}\n"))
+                        Ok(format!("{}\n", visible(tok)))
                     },
                 )
             }
@@ -5722,11 +6150,16 @@ impl ShellState {
                             let healthy = ping_ok && state == "ready";
                             let text = if healthy {
                                 format!(
-                                    "started={name} pid={pid} region={rid} gen={generation} active_token={tok}\n"
+                                    "started={} pid={pid} region={rid} gen={generation} active_token={}\n",
+                                    visible(name),
+                                    visible(tok)
                                 )
                             } else {
                                 format!(
-                                    "started={name} state={state} ping_ok={ping_ok} pid={pid} region={rid} gen={generation} active_token={tok}\n"
+                                    "started={} state={} ping_ok={ping_ok} pid={pid} region={rid} gen={generation} active_token={}\n",
+                                    visible(name),
+                                    visible(state),
+                                    visible(tok)
                                 )
                             };
                             Ok((healthy, text))
@@ -5777,7 +6210,9 @@ impl ShellState {
                             Ok((
                                 reaped,
                                 format!(
-                                    "{action}={name} old_pid={old_pid} reaped={reaped} retired_region={rid} retired_token={tok}\n"
+                                    "{action}={} old_pid={old_pid} reaped={reaped} retired_region={rid} retired_token={}\n",
+                                    visible(name),
+                                    visible(tok)
                                 ),
                             ))
                         })();
@@ -5818,19 +6253,37 @@ impl ShellState {
                             let ret_tok = opt_str(&rep.data, "retired_token")?.unwrap_or("-");
                             // The plane keeps it back if the caller's session ended meanwhile.
                             let act_tok = match rep.data.get("active_token") {
-                                Some(token) if req_str(token, "state") == Ok("Withheld") => {
+                                None | Some(JsonVal::Null) => "-",
+                                Some(token @ JsonVal::Obj(fields))
+                                    if fields.len() == 2
+                                        && req_str(token, "state") == Ok("Known") =>
+                                {
+                                    req_str(token, "value")
+                                        .map_err(|_| "active_token".to_string())?
+                                }
+                                Some(token @ JsonVal::Obj(fields))
+                                    if fields.len() == 2
+                                        && req_str(token, "state") == Ok("Withheld")
+                                        && req_str(token, "how").is_ok() =>
+                                {
                                     "withheld"
                                 }
-                                _ => opt_str(&rep.data, "active_token")?.unwrap_or("-"),
+                                Some(_) => return Err("active_token".to_string()),
                             };
                             let healthy = reaped_old && ping_ok;
                             let text = if healthy {
                                 format!(
-                                    "restarted={name} old_pid={old_pid} new_pid={new_pid} old_region={old_r} new_region={new_r} gen={generation} retired_token={ret_tok} active_token={act_tok}\n"
+                                    "restarted={} old_pid={old_pid} new_pid={new_pid} old_region={old_r} new_region={new_r} gen={generation} retired_token={} active_token={}\n",
+                                    visible(name),
+                                    visible(ret_tok),
+                                    visible(act_tok)
                                 )
                             } else {
                                 format!(
-                                    "restarted={name} reaped_old={reaped_old} ping_ok={ping_ok} old_pid={old_pid} new_pid={new_pid} old_region={old_r} new_region={new_r} gen={generation} retired_token={ret_tok} active_token={act_tok}\n"
+                                    "restarted={} reaped_old={reaped_old} ping_ok={ping_ok} old_pid={old_pid} new_pid={new_pid} old_region={old_r} new_region={new_r} gen={generation} retired_token={} active_token={}\n",
+                                    visible(name),
+                                    visible(ret_tok),
+                                    visible(act_tok)
                                 )
                             };
                             Ok((healthy, text))
@@ -5866,10 +6319,14 @@ impl ShellState {
                             let generation = req_i64(&rep.data, "generation")?;
                             let pong = req_bool(&rep.data, "pong")?;
                             let text = if pong {
-                                format!("pong={name} pid={pid} region={rid} gen={generation}\n")
+                                format!(
+                                    "pong={} pid={pid} region={rid} gen={generation}\n",
+                                    visible(name)
+                                )
                             } else {
                                 format!(
-                                    "pong={name} ok=false pid={pid} region={rid} gen={generation}\n"
+                                    "pong={} ok=false pid={pid} region={rid} gen={generation}\n",
+                                    visible(name)
                                 )
                             };
                             Ok((pong, text))
@@ -5922,7 +6379,7 @@ impl ShellState {
                         if !auth {
                             return Err("authorized".to_string());
                         }
-                        Ok(format!("AUTHORIZED {name} pid={pid}\n"))
+                        Ok(format!("AUTHORIZED {} pid={pid}\n", visible(name)))
                     },
                 )
             }
@@ -5994,8 +6451,7 @@ impl ShellState {
                     RecoveryPlan::Queries(fixes) => {
                         let message = if let Some(retry_note) = self.mail_retry_cmd.as_deref() {
                             format!(
-                                "no valid reply ({}). The change may have happened. {retry_note}",
-                                visible(&lost.to_string())
+                                "no valid reply ({lost}). The change may have happened. {retry_note}"
                             )
                         } else {
                             format!(
@@ -6022,25 +6478,55 @@ impl ShellState {
                 append_fixes(&mut line, &fixes_in(&envelope));
                 (class.into(), line, envelope)
             }
+            PlaneError::SessionStoreRefused(refused) => {
+                let code = nervec::plane_session::SESSION_STORE_REFUSED_CODE;
+                let fixes = [crate::plane_client::RecoveryCommand {
+                    command: refused.fix.clone(),
+                    rationale: "Fix local session store permissions or path".to_string(),
+                }];
+                let envelope =
+                    refusal_with_fixes(code, "denied", &refused.message, "none", false, &fixes);
+                let mut line = format!("{code}: {}", visible(&refused.message));
+                append_fixes(&mut line, &fixes_in(&envelope));
+                ("denied".into(), line, envelope)
+            }
             other => {
-                let (code, class, again) = match other {
-                    PlaneError::NotConnected => ("PLANE_UNAVAILABLE", "unavailable", false),
-                    PlaneError::RequestTooLarge { .. } => ("REQUEST_TOO_LARGE", "usage", false),
-                    PlaneError::SocketPathTooLong(_) => ("SOCKET_PATH_TOO_LONG", "usage", false),
-                    PlaneError::MalformedReply(_) if self.dry_run.is_some() => {
-                        ("MALFORMED_REPLY", "integrity", false)
+                let (code, class, again, wrote) = match &other {
+                    PlaneError::NotConnected => ("PLANE_UNAVAILABLE", "unavailable", false, "none"),
+                    PlaneError::RequestTooLarge { .. } => {
+                        ("REQUEST_TOO_LARGE", "usage", false, "none")
                     }
-                    _ => ("TRANSPORT_INTERRUPTED", "unavailable", true),
+                    PlaneError::SocketPathTooLong(_) => {
+                        ("SOCKET_PATH_TOO_LONG", "usage", false, "none")
+                    }
+                    PlaneError::MismatchedRequestId { .. } => {
+                        ("MISMATCHED_REQUEST_ID", "integrity", false, "none")
+                    }
+                    PlaneError::ProtocolViolation(_) | PlaneError::MalformedReply(_) => {
+                        ("MALFORMED_REPLY", "integrity", false, "none")
+                    }
+                    PlaneError::BeforeDispatchIntegrity { code, .. } => {
+                        (*code, "integrity", false, "none")
+                    }
+                    PlaneError::SessionIntroUncertain {
+                        code,
+                        class,
+                        retryable,
+                        ..
+                    } => (*code, *class, *retryable, "unknown"),
+                    PlaneError::DeadlineExceeded(_) | PlaneError::BeforeDispatchDeadline(_) => {
+                        ("DEADLINE_EXCEEDED", "deadline", true, "none")
+                    }
+                    _ => ("TRANSPORT_INTERRUPTED", "unavailable", true, "none"),
                 };
                 let message = other.to_string();
-                let envelope = refusal(code, class, &message, "none", again, None);
+                let envelope = refusal(code, class, &message, wrote, again, None);
                 let line = format!("{code}: {}", visible(&message));
                 (class.into(), line, envelope)
             }
         };
         if emit_err_json {
-            stdout.push_str(&envelope);
-            stdout.push('\n');
+            emit_json_line(stdout, &envelope);
         } else {
             stderr.push_str(&line);
             stderr.push('\n');
@@ -6107,8 +6593,7 @@ impl ShellState {
                     }
                 };
                 if want_json {
-                    stdout.push_str(&rep.raw_envelope);
-                    stdout.push('\n');
+                    emit_json_line(stdout, &rep.raw_envelope);
                 } else {
                     for warning in warnings_in(&rep.raw_envelope) {
                         stderr.push_str(&format!("{}\n", visible(&warning)));
@@ -6137,8 +6622,7 @@ impl ShellState {
             } => return emit_shell_refusal(code, class, &message, want_json, stdout, stderr),
         };
         if want_json {
-            stdout.push_str(&rep.raw_envelope);
-            stdout.push('\n');
+            emit_json_line(stdout, &rep.raw_envelope);
         } else {
             for warning in warnings_in(&rep.raw_envelope) {
                 stderr.push_str(&format!("{}\n", visible(&warning)));
@@ -6187,14 +6671,62 @@ impl ShellState {
         let rep =
             self.call_hosted_plane_defer(principal, method, args, emit_raw_json, stdout, stderr)?;
         if emit_raw_json {
-            stdout.push_str(&rep.raw_envelope);
-            stdout.push('\n');
+            emit_json_line(stdout, &rep.raw_envelope);
         } else {
             for warning in warnings_in(&rep.raw_envelope) {
                 stderr.push_str(&format!("{}\n", visible(&warning)));
             }
         }
         Ok(rep)
+    }
+
+    /// Run `work` on `oper.sock` under a fresh unsaved session for `name`, and
+    /// immediately end that session if the plane may have heard from it.
+    fn with_person_session<T>(
+        &mut self,
+        name: &str,
+        want_json: bool,
+        stdout: &mut String,
+        stderr: &mut String,
+        work: impl FnOnce(&mut Self, &mut String, &mut String) -> T,
+    ) -> Result<T, i32> {
+        let Some(agent) = self.plane_client.as_ref() else {
+            return Err(emit_shell_refusal(
+                "PLANE_UNAVAILABLE",
+                "unavailable",
+                &PlaneError::NotConnected.to_string(),
+                want_json,
+                stdout,
+                stderr,
+            ));
+        };
+        let person = match agent.for_a_person() {
+            Ok(person) => person,
+            Err(e) => {
+                return Err(emit_shell_refusal(
+                    "TERMINAL_REQUIRED",
+                    "denied",
+                    &format!("a person does this at a terminal, and there is none: {e}"),
+                    want_json,
+                    stdout,
+                    stderr,
+                ));
+            }
+        };
+        let agent = self.plane_client.replace(person);
+        let result = work(self, stdout, stderr);
+        let person = std::mem::replace(&mut self.plane_client, agent);
+        if let Some(mut person) = person.filter(PlaneClient::was_heard) {
+            // A name that stays taken blocks the person's next command. When the plane
+            // answered, give cleanup the default deadline so a short question deadline
+            // does not strand the session; after a lost answer, keep the caller's deadline
+            // (plus the client's usual patience) instead of stalling for 30 seconds.
+            if !person.had_lost_reply() {
+                person.deadline = Deadline::default();
+            }
+            person.end_person_session(name);
+        }
+        Ok(result)
     }
 
     /// Do something for the person at this terminal, on the socket for people. An
@@ -6209,7 +6741,7 @@ impl ShellState {
         stderr: &mut String,
         work: impl FnOnce(&mut Self, &mut Terminal, &mut String, &mut String) -> i32,
     ) -> i32 {
-        let Some(agent) = self.plane_client.as_ref() else {
+        if self.plane_client.is_none() {
             return emit_shell_refusal(
                 "PLANE_UNAVAILABLE",
                 "unavailable",
@@ -6218,10 +6750,9 @@ impl ShellState {
                 stdout,
                 stderr,
             );
-        };
-        let opened = Terminal::open().and_then(|t| Ok((t, agent.for_a_person()?)));
-        let (mut terminal, person) = match opened {
-            Ok(both) => both,
+        }
+        let mut terminal = match Terminal::open() {
+            Ok(terminal) => terminal,
             Err(e) => {
                 return emit_shell_refusal(
                     "TERMINAL_REQUIRED",
@@ -6233,42 +6764,64 @@ impl ShellState {
                 );
             }
         };
-        let agent = self.plane_client.replace(person);
-        let code = work(self, &mut terminal, stdout, stderr);
-        let person = std::mem::replace(&mut self.plane_client, agent);
-        if let Some(mut person) = person.filter(PlaneClient::was_heard) {
-            // The short patience of the question is none for this. If it gets lost, the
-            // session ends by itself.
-            person.deadline = Deadline::default();
-            drop(person.call(name, "session.end", JsonVal::obj(vec![])));
+        match self.with_person_session(name, want_json, stdout, stderr, |sh, out, err| {
+            work(sh, &mut terminal, out, err)
+        }) {
+            Ok(code) | Err(code) => code,
         }
-        code
     }
 
     /// Show the whole request and take the word of the person for it.
+    ///
+    /// No operator session stays open while waiting in `Terminal::ask`: the status
+    /// session ends before the question is shown, and a fresh session opens only if
+    /// the person answers `approve` or `deny`. The vote still repeats the exact
+    /// `(canonical_digest, compensation_summary, presence_nonce)` that was shown, so
+    /// a request changed during the question is refused by the plane.
     fn vote(
         &mut self,
-        terminal: &mut Terminal,
         op_id: &str,
         reviewer: &str,
         want_json: bool,
         stdout: &mut String,
         stderr: &mut String,
     ) -> i32 {
-        let args = JsonVal::obj(vec![("operation_id", JsonVal::s(op_id))]);
-        let asked = self.call_hosted_plane_defer(
-            reviewer,
-            "approval.status",
-            args,
-            want_json,
-            stdout,
-            stderr,
-        );
+        if self.plane_client.is_none() {
+            return emit_shell_refusal(
+                "PLANE_UNAVAILABLE",
+                "unavailable",
+                &PlaneError::NotConnected.to_string(),
+                want_json,
+                stdout,
+                stderr,
+            );
+        }
+        let mut terminal = match Terminal::open() {
+            Ok(terminal) => terminal,
+            Err(e) => {
+                return emit_shell_refusal(
+                    "TERMINAL_REQUIRED",
+                    "denied",
+                    &format!("a person does this at a terminal, and there is none: {e}"),
+                    want_json,
+                    stdout,
+                    stderr,
+                );
+            }
+        };
+        let asked =
+            match self.with_person_session(reviewer, want_json, stdout, stderr, |sh, out, err| {
+                let args = JsonVal::obj(vec![("operation_id", JsonVal::s(op_id))]);
+                sh.call_hosted_plane_defer(reviewer, "approval.status", args, want_json, out, err)
+            }) {
+                Ok(asked) => asked,
+                Err(code) => return code,
+            };
         let request = match asked {
             Ok(reply) => reply.data,
             Err(code) => return code,
         };
-        if let Err(field) = whole_request(&request, false) {
+        if let Err(field) = whole_request(&request, op_id, false) {
             return emit_malformed_reply(
                 "fos approval vote",
                 &format!("missing or invalid field `{field}`"),
@@ -6339,22 +6892,28 @@ impl ShellState {
             ("presence_nonce", JsonVal::s(&nonce)),
             ("approved", JsonVal::Bool(approved)),
         ]);
-        self.call_hosted_plane_checked(
-            "fos approval vote",
-            reviewer,
-            "approval.vote",
-            args,
-            want_json,
-            stdout,
-            stderr,
-            |rep| {
-                let count = req_i64(&rep.data, "admitted_count")?;
-                let ready = req_bool(&rep.data, "ready_for_execution")?;
-                Ok(format!(
-                    "vote op_id={op_id} reviewer={reviewer} approved={approved} admitted={count} ready={ready}\n"
-                ))
-            },
-        )
+        match self.with_person_session(reviewer, want_json, stdout, stderr, |sh, out, err| {
+            sh.call_hosted_plane_checked(
+                "fos approval vote",
+                reviewer,
+                "approval.vote",
+                args,
+                want_json,
+                out,
+                err,
+                |rep| {
+                    let count = req_i64(&rep.data, "admitted_count")?;
+                    let ready = req_bool(&rep.data, "ready_for_execution")?;
+                    Ok(format!(
+                        "vote op_id={} reviewer={} approved={approved} admitted={count} ready={ready}\n",
+                        visible(op_id),
+                        visible(reviewer)
+                    ))
+                },
+            )
+        }) {
+            Ok(code) | Err(code) => code,
+        }
     }
 
     fn builtin_fos_plane(
@@ -6413,7 +6972,9 @@ impl ShellState {
                                     let dig = req_str(img, "digest")?;
                                     let short = prefix_utf8(dig, 16);
                                     out.push_str(&format!(
-                                        "image name={name} layers={lc} gen={generation} digest={short}\n"
+                                        "image name={} layers={lc} gen={generation} digest={}\n",
+                                        visible(name),
+                                        visible(short)
                                     ));
                                 }
                                 Ok(out)
@@ -6497,7 +7058,9 @@ impl ShellState {
                                 let dig = req_str(&rep.data, "digest")?;
                                 let short = prefix_utf8(dig, 16);
                                 Ok(format!(
-                                    "image imported name={name} layers={lc} entries={ec} files={fc} dirs={dc} elfs={elfs} digest={short}\n"
+                                    "image imported name={} layers={lc} entries={ec} files={fc} dirs={dc} elfs={elfs} digest={}\n",
+                                    visible(name),
+                                    visible(short)
                                 ))
                             },
                         )
@@ -6528,7 +7091,12 @@ impl ShellState {
                     |rep| {
                         let status = req_str(&rep.data, "status")?;
                         let method = opt_str(&rep.data, "method")?.unwrap_or("-");
-                        Ok(format!("op={name} status={status} method={method}\n"))
+                        Ok(format!(
+                            "op={} status={} method={}\n",
+                            visible(name),
+                            visible(status),
+                            visible(method)
+                        ))
                     },
                 )
             }
@@ -6662,7 +7230,9 @@ impl ShellState {
                         };
                         let cut_short = prefix_utf8(cut, 16);
                         Ok(format!(
-                            "atlas matches={count} cut={cut_short} posture={posture}\n"
+                            "atlas matches={count} cut={} posture={}\n",
+                            visible(cut_short),
+                            visible(posture)
                         ))
                     },
                 )
@@ -6737,7 +7307,8 @@ impl ShellState {
                         let _avail = req_i64(&rep.data, "root_available_after")?;
                         let _seq = req_i64(&rep.data, "witness_seq")?;
                         Ok(format!(
-                            "budget carved agent={confirmed_agent} amount={confirmed_amount} cleanup={confirmed_cleanup} final={confirmed_final}\n"
+                            "budget carved agent={} amount={confirmed_amount} cleanup={confirmed_cleanup} final={confirmed_final}\n",
+                            visible(confirmed_agent)
                         ))
                     },
                 )
@@ -6764,14 +7335,10 @@ impl ShellState {
                             for l in leases {
                                 // The holder chose the path. It must not write to
                                 // the terminal of the one who lists it.
-                                let path_str = l
-                                    .get("path")
-                                    .and_then(|p| p.get("value"))
-                                    .and_then(|p| p.get("untrusted"))
-                                    .and_then(JsonVal::as_str)
-                                    .ok_or_else(|| "path".to_string())?;
-                                let p = path_str.escape_debug();
-                                let h = req_str(l, "holder")?;
+                                let path_str =
+                                    text_of(l, "path").ok_or_else(|| "path".to_string())?;
+                                let p = visible(&path_str);
+                                let h = visible(req_str(l, "holder")?);
                                 let tok = req_i64(l, "fence_token")?;
                                 out.push_str(&format!("lease path={p} holder={h} fence={tok}\n"));
                             }
@@ -6821,7 +7388,9 @@ impl ShellState {
                             |rep| {
                                 let fence = req_i64(&rep.data, "fence_token")?;
                                 Ok(format!(
-                                    "lease acquired agent={agent} path={path} fence={fence}\n"
+                                    "lease acquired agent={} path={} fence={fence}\n",
+                                    visible(agent),
+                                    visible(path)
                                 ))
                             },
                         )
@@ -6846,7 +7415,11 @@ impl ShellState {
                                     return Err("released".to_string());
                                 }
                                 let _seq = req_i64(&rep.data, "witness_seq")?;
-                                Ok(format!("lease released agent={agent} path={path}\n"))
+                                Ok(format!(
+                                    "lease released agent={} path={}\n",
+                                    visible(agent),
+                                    visible(path)
+                                ))
                             },
                         )
                     }
@@ -6875,7 +7448,8 @@ impl ShellState {
                         let seq = req_i64(&rep.data, "witness_seq")?;
                         let charged = req_i64(&rep.data, "charged")?;
                         Ok(format!(
-                            "edit replayed op_id={op} charged={charged} witness_seq={seq}\n"
+                            "edit replayed op_id={} charged={charged} witness_seq={seq}\n",
+                            visible(op)
                         ))
                     },
                 )
@@ -6904,22 +7478,36 @@ impl ShellState {
                     stdout,
                     stderr,
                     |rep| {
-                        let seq = req_i64(&rep.data, "witness_seq")?;
                         if is_dry_run {
-                            let would_spend = match opt_i64(&rep.data, "would_spend")? {
+                            let eff = rep
+                                .data
+                                .get("effect")
+                                .filter(|v| matches!(v, JsonVal::Obj(_)))
+                                .ok_or_else(|| "effect".to_string())?;
+                            if req_str(eff, "method").ok() != Some("workspace.edit") {
+                                return Err("effect.method".to_string());
+                            }
+                            let details = eff
+                                .get("details")
+                                .filter(|v| matches!(v, JsonVal::Obj(_)))
+                                .ok_or_else(|| "effect.details".to_string())?;
+                            let seq = req_i64(details, "witness_seq")?;
+                            let would_spend = match opt_i64(details, "would_spend")? {
                                 Some(n) => n,
-                                None => req_i64(&rep.data, "cost")?,
+                                None => req_i64(details, "cost")?,
                             };
-                            let charged = req_i64(&rep.data, "charged")?;
+                            let charged = req_i64(details, "charged")?;
                             if charged != 0 {
                                 return Err("charged".to_string());
                             }
-                            let avail = req_i64(&rep.data, "budget_available_after")?;
+                            let avail = req_i64(details, "budget_available_after")?;
                             return Ok(format!(
                                 "edit would commit agent={} path={} would_spend={would_spend} charged={charged} budget_available_after={avail} witness_seq={seq}\n",
-                                req.agent, req.path
+                                visible(req.agent),
+                                visible(req.path)
                             ));
                         }
+                        let seq = req_i64(&rep.data, "witness_seq")?;
                         let disposition = if req_bool(&rep.data, "replayed")? {
                             "replayed"
                         } else {
@@ -6928,8 +7516,10 @@ impl ShellState {
                         let op = req_str(&rep.data, "op_id")?;
                         let charged = req_i64(&rep.data, "charged")?;
                         Ok(format!(
-                            "edit {disposition} agent={} path={} op_id={op} charged={charged} witness_seq={seq}\n",
-                            req.agent, req.path
+                            "edit {disposition} agent={} path={} op_id={} charged={charged} witness_seq={seq}\n",
+                            visible(req.agent),
+                            visible(req.path),
+                            visible(op)
                         ))
                     },
                 )
@@ -7014,7 +7604,8 @@ impl ShellState {
                         let undone = req_bool(&rep.data, "undone")?;
                         let replayed = req_bool(&rep.data, "replayed")?;
                         Ok(format!(
-                            "swarm completed run_id={run_id} agents={agents} files_written={files} lease_conflict_verified={conflict} undone={undone} replayed={replayed}\n"
+                            "swarm completed run_id={} agents={agents} files_written={files} lease_conflict_verified={conflict} undone={undone} replayed={replayed}\n",
+                            visible(run_id)
                         ))
                     },
                 )
@@ -7052,7 +7643,7 @@ impl ShellState {
                         let b = req_str(&rep.data, "branch")?;
                         let _st = req_str(&rep.data, "status")?;
                         let _seq = req_i64(&rep.data, "witness_seq")?;
-                        Ok(format!("fork created branch={b}\n"))
+                        Ok(format!("fork created branch={}\n", visible(b)))
                     },
                 )
             }
@@ -7105,7 +7696,10 @@ impl ShellState {
                         let p = req_str(&rep.data, "path")?;
                         let _seq = req_i64(&rep.data, "witness_seq")?;
                         Ok(format!(
-                            "fork-edit committed branch={b} agent={ag} path={p}\n"
+                            "fork-edit committed branch={} agent={} path={}\n",
+                            visible(b),
+                            visible(ag),
+                            visible(p)
                         ))
                     },
                 )
@@ -7177,7 +7771,7 @@ impl ShellState {
                         let b = req_str(&rep.data, "branch")?;
                         let _st = req_str(&rep.data, "status")?;
                         let _seq = req_i64(&rep.data, "witness_seq")?;
-                        Ok(format!("fork promoted branch={b}\n"))
+                        Ok(format!("fork promoted branch={}\n", visible(b)))
                     },
                 )
             }
@@ -7287,7 +7881,9 @@ impl ShellState {
                             |rep| {
                                 let dig = visible(req_str(&rep.data, "canonical_digest")?);
                                 Ok(format!(
-                                    "challenge op_id={op_id} proposer={actor} digest={dig}\n"
+                                    "challenge op_id={} proposer={} digest={dig}\n",
+                                    visible(op_id),
+                                    visible(&actor)
                                 ))
                             },
                         )
@@ -7311,15 +7907,7 @@ impl ShellState {
                                 stderr,
                             );
                         }
-                        self.at_a_terminal(
-                            reviewer,
-                            want_json,
-                            stdout,
-                            stderr,
-                            |sh, terminal, out, err| {
-                                sh.vote(terminal, op_id, reviewer, want_json, out, err)
-                            },
-                        )
+                        self.vote(op_id, reviewer, want_json, stdout, stderr)
                     }
                     "list" => {
                         let full = match aargs {
@@ -7356,7 +7944,7 @@ impl ShellState {
                     }
                     "status" => {
                         let (op_id, full) = match aargs {
-                            [op_id] if op_id != "--full" => (op_id, false),
+                            [op_id] => (op_id, false),
                             [op_id, only] if only == "--full" => (op_id, true),
                             _ => {
                                 stderr.push_str(
@@ -7443,7 +8031,7 @@ impl ShellState {
                             |rep| {
                                 let _sid = req_str(&rep.data, "session_id")?;
                                 let _seq = req_i64(&rep.data, "witness_seq")?;
-                                Ok(format!("ended session of={name}\n"))
+                                Ok(format!("ended session of={}\n", visible(name)))
                             },
                         )
                     },
@@ -7509,7 +8097,11 @@ impl ShellState {
                                 }
                                 let op = req_str(&rep.data, "operator_id")?;
                                 let seal = req_str(&rep.data, "seal_status")?;
-                                Ok(format!("vault unlocked operator={op} seal={seal}\n"))
+                                Ok(format!(
+                                    "vault unlocked operator={} seal={}\n",
+                                    visible(op),
+                                    visible(seal)
+                                ))
                             },
                         )
                     }
@@ -7559,7 +8151,10 @@ impl ShellState {
                             stderr,
                             |rep| {
                                 let ver = req_i64(&rep.data, "version")?;
-                                Ok(format!("secret stored id={secret_id} version={ver}\n"))
+                                Ok(format!(
+                                    "secret stored id={} version={ver}\n",
+                                    visible(secret_id)
+                                ))
                             },
                         )
                     }
@@ -7600,7 +8195,9 @@ impl ShellState {
                                     let rev = req_bool(item, "revoked")?;
                                     let fp = req_str(item, "fingerprint_prefix")?;
                                     out.push_str(&format!(
-                                        "secret id={id} version={ver} revoked={rev} fp={fp}\n"
+                                        "secret id={} version={ver} revoked={rev} fp={}\n",
+                                        visible(id),
+                                        visible(fp)
                                     ));
                                 }
                                 Ok(out)
@@ -7671,7 +8268,10 @@ impl ShellState {
                                 let confirmed_ref = req_str(&rep.data, "ref_id")?;
                                 let rem = req_i64(&rep.data, "remaining_uses")?;
                                 Ok(format!(
-                                    "credential-ref issued ref={confirmed_ref} client={client_id} secret={secret_id} uses={rem}\n"
+                                    "credential-ref issued ref={} client={} secret={} uses={rem}\n",
+                                    visible(confirmed_ref),
+                                    visible(client_id),
+                                    visible(secret_id)
                                 ))
                             },
                         )
@@ -7698,7 +8298,11 @@ impl ShellState {
                             |rep| {
                                 let ver = req_i64(&rep.data, "secret_version")?;
                                 let sig = req_str(&rep.data, "signature_hex")?;
-                                Ok(format!("signed ref={ref_id} version={ver} sig={sig}\n"))
+                                Ok(format!(
+                                    "signed ref={} version={ver} sig={}\n",
+                                    visible(ref_id),
+                                    visible(sig)
+                                ))
                             },
                         )
                     }
@@ -7830,7 +8434,10 @@ impl ShellState {
                                 if !req_bool(&rep.data, "rotated")? {
                                     return Err("rotated".to_string());
                                 }
-                                Ok(format!("secret rotated id={secret_id} version={ver}\n"))
+                                Ok(format!(
+                                    "secret rotated id={} version={ver}\n",
+                                    visible(secret_id)
+                                ))
                             },
                         )
                     }
@@ -7873,7 +8480,7 @@ impl ShellState {
                                 if !req_bool(&rep.data, "revoked")? {
                                     return Err("revoked".to_string());
                                 }
-                                Ok(format!("secret revoked id={id}\n"))
+                                Ok(format!("secret revoked id={}\n", visible(id)))
                             },
                         )
                     }
@@ -7940,7 +8547,9 @@ impl ShellState {
                         let lvl = req_str(&rep.data, "achieved_level")?;
                         let kf = req_bool(&rep.data, "kernel_fencing")?;
                         Ok(format!(
-                            "confinement os={os} level={lvl} kernel_fencing={kf}\n"
+                            "confinement os={} level={} kernel_fencing={kf}\n",
+                            visible(os),
+                            visible(lvl)
                         ))
                     },
                 )
@@ -7971,7 +8580,8 @@ impl ShellState {
                                 let rev = req_i64(&rep.data, "revision")?;
                                 let head = req_str(&rep.data, "authority_head")?;
                                 let entries = req_arr(&rep.data, "entries")?;
-                                let mut out = format!("config revision={rev} head={head}\n");
+                                let mut out =
+                                    format!("config revision={rev} head={}\n", visible(head));
                                 for e in entries {
                                     let k = req_str(e, "key")?;
                                     let owner = req_str(e, "owner")?;
@@ -7982,7 +8592,12 @@ impl ShellState {
                                         Some(JsonVal::Null) => "-".to_string(),
                                         _ => return Err("value".to_string()),
                                     };
-                                    out.push_str(&format!("{k}={v_str} owner={owner}\n"));
+                                    out.push_str(&format!(
+                                        "{}={} owner={}\n",
+                                        visible(k),
+                                        visible(&v_str),
+                                        visible(owner)
+                                    ));
                                 }
                                 Ok(out)
                             },
@@ -8062,7 +8677,10 @@ impl ShellState {
                             |rep| {
                                 let rev = req_i64(&rep.data, "revision")?;
                                 let head = req_str(&rep.data, "new_head")?;
-                                Ok(format!("config committed revision={rev} head={head}\n"))
+                                Ok(format!(
+                                    "config committed revision={rev} head={}\n",
+                                    visible(head)
+                                ))
                             },
                         )
                     }
@@ -8114,7 +8732,8 @@ impl ShellState {
                                 let restored_from = req_i64(&rep.data, "restored_from")?;
                                 let head = req_str(&rep.data, "new_head")?;
                                 Ok(format!(
-                                    "config rolled-back revision={rev} restored_from={restored_from} head={head}\n"
+                                    "config rolled-back revision={rev} restored_from={restored_from} head={}\n",
+                                    visible(head)
                                 ))
                             },
                         )
@@ -8198,7 +8817,8 @@ impl ShellState {
                                 let rev = req_i64(&rep.data, "trial_revision")?;
                                 let deadline_ms = req_i64(&rep.data, "deadline_ms")?;
                                 Ok(format!(
-                                    "config trial started id={trial_id} revision={rev} deadline_ms={deadline_ms}\n"
+                                    "config trial started id={} revision={rev} deadline_ms={deadline_ms}\n",
+                                    visible(trial_id)
                                 ))
                             },
                         )
@@ -8303,7 +8923,9 @@ impl ShellState {
                                     opt_str(&rep.data, "synced_zone")?.unwrap_or("-")
                                 };
                                 Ok(format!(
-                                    "config views revision={rev} synced_zone={z} digest={dig}\n"
+                                    "config views revision={rev} synced_zone={} digest={}\n",
+                                    visible(z),
+                                    visible(dig)
                                 ))
                             },
                         )
@@ -8413,38 +9035,65 @@ impl ShellState {
                                 let root = req_str(&rep.data, "merkle_root")?;
                                 let short = prefix_utf8(root, 16);
                                 Ok(format!(
-                                    "audit recorded seq={seq} principal={target_p} kind={kind} merkle={short}\n"
+                                    "audit recorded seq={seq} principal={} kind={} merkle={}\n",
+                                    visible(target_p),
+                                    visible(kind),
+                                    visible(short)
                                 ))
                             },
                         )
                     }
-                    "checkpoint" => self.call_hosted_plane_checked(
-                        "fos audit checkpoint",
-                        "operator",
-                        "audit.checkpoint",
-                        JsonVal::obj(vec![]),
-                        want_json,
-                        stdout,
-                        stderr,
-                        |rep| {
-                            let s0 = req_i64(&rep.data, "start_seq")?;
-                            let s1 = req_i64(&rep.data, "end_seq")?;
-                            let root = req_str(&rep.data, "merkle_root")?;
-                            let ret = req_arr(&rep.data, "retired_handles")?.len();
-                            let short = prefix_utf8(root, 16);
-                            Ok(format!(
-                                "audit checkpoint seq={s0}..{s1} merkle={short} retired={ret}\n"
-                            ))
-                        },
-                    ),
+                    "checkpoint" => {
+                        let full = match aargs {
+                            [] => false,
+                            [only] if only == "--full" => true,
+                            _ => {
+                                stderr.push_str("usage: fos audit checkpoint [--full] [--json]\n");
+                                return 2;
+                            }
+                        };
+                        let ask = |sh: &mut Self, out: &mut String, err: &mut String| {
+                            sh.call_hosted_plane_checked(
+                                "fos audit checkpoint",
+                                "operator",
+                                "audit.checkpoint",
+                                JsonVal::obj(vec![]),
+                                want_json,
+                                out,
+                                err,
+                                |rep| {
+                                    let s0 = req_i64(&rep.data, "start_seq")?;
+                                    let s1 = req_i64(&rep.data, "end_seq")?;
+                                    let root = req_str(&rep.data, "merkle_root")?;
+                                    let ret = req_arr(&rep.data, "retired_handles")?.len();
+                                    let short = prefix_utf8(root, 16);
+                                    Ok(format!(
+                                        "audit checkpoint seq={s0}..{s1} merkle={} retired={ret}\n",
+                                        visible(short)
+                                    ))
+                                },
+                            )
+                        };
+                        if !full {
+                            return ask(self, stdout, stderr);
+                        }
+                        self.at_a_terminal(
+                            "operator",
+                            want_json,
+                            stdout,
+                            stderr,
+                            |sh, _, out, err| ask(sh, out, err),
+                        )
+                    }
                     "use-cert" => {
                         let Some(root_p) = aargs.first() else {
                             stderr.push_str(
-                                "usage: fos audit use-cert <root_principal> [--allow-sink <url>]... [--json]\n",
+                                "usage: fos audit use-cert <root_principal> [--allow-sink <url>]... [--full] [--json]\n",
                             );
                             return 2;
                         };
                         let mut sinks: Vec<JsonVal> = Vec::new();
+                        let mut full = false;
                         let mut i = 1;
                         while i < aargs.len() {
                             match aargs[i].as_str() {
@@ -8458,6 +9107,9 @@ impl ShellState {
                                     };
                                     sinks.push(JsonVal::s(v));
                                 }
+                                "--full" if !full => {
+                                    full = true;
+                                }
                                 other => {
                                     stderr.push_str(&format!(
                                         "fos audit use-cert: unknown option `{other}`\n"
@@ -8467,104 +9119,141 @@ impl ShellState {
                             }
                             i += 1;
                         }
-                        self.call_hosted_plane_outcome(
-                            "fos audit use-cert",
+                        let ask = |sh: &mut Self, out: &mut String, err: &mut String| {
+                            sh.call_hosted_plane_outcome(
+                                "fos audit use-cert",
+                                "operator",
+                                "audit.cert.use",
+                                JsonVal::obj(vec![
+                                    ("root_principal", JsonVal::s(root_p)),
+                                    ("allowed_sinks", JsonVal::Arr(sinks)),
+                                ]),
+                                want_json,
+                                out,
+                                err,
+                                |rep| {
+                                    let parsed: Result<(i32, String), String> = (|| {
+                                        let v = req_str(&rep.data, "verdict")?;
+                                        let exit_code = match v {
+                                            "Verified" => 0,
+                                            "Refuted" => FINDINGS,
+                                            "Withheld" => UNSUPPORTED,
+                                            _ => return Err("verdict".to_string()),
+                                        };
+                                        let cnt = req_i64(&rep.data, "receipt_count")?;
+                                        let reason = match rep.data.get("reason") {
+                                            Some(JsonVal::Str(s)) => s.as_str(),
+                                            Some(JsonVal::Null) if v == "Verified" => "-",
+                                            _ => return Err("reason".to_string()),
+                                        };
+                                        let covers = format_audit_covers(&rep.data)?;
+                                        let mut text = format!(
+                                            "audit use-cert principal={} verdict={v} receipts={cnt} reason={} covers={covers}\n",
+                                            visible(root_p),
+                                            visible(reason)
+                                        );
+                                        if !full
+                                            && v == "Withheld"
+                                            && reason == "work_of_others_can_be_hidden"
+                                        {
+                                            text.push_str(
+                                                "A person at a terminal can run this with --full to check another principal.\n",
+                                            );
+                                        }
+                                        Ok((exit_code, text))
+                                    })();
+                                    match parsed {
+                                        Ok((0, text)) => CheckedOutcome::Ok(text),
+                                        Ok((code, text)) => CheckedOutcome::WithExit { code, text },
+                                        Err(field) => CheckedOutcome::Malformed(field),
+                                    }
+                                },
+                            )
+                        };
+                        if !full {
+                            return ask(self, stdout, stderr);
+                        }
+                        self.at_a_terminal(
                             "operator",
-                            "audit.cert.use",
-                            JsonVal::obj(vec![
-                                ("root_principal", JsonVal::s(root_p)),
-                                ("allowed_sinks", JsonVal::Arr(sinks)),
-                            ]),
                             want_json,
                             stdout,
                             stderr,
-                            |rep| {
-                                let parsed: Result<(i32, String), String> = (|| {
-                                    let v = req_str(&rep.data, "verdict")?;
-                                    let exit_code = match v {
-                                        "Verified" => 0,
-                                        "Refuted" => FINDINGS,
-                                        "Withheld" => UNSUPPORTED,
-                                        _ => return Err("verdict".to_string()),
-                                    };
-                                    let cnt = req_i64(&rep.data, "receipt_count")?;
-                                    let reason = match rep.data.get("reason") {
-                                        Some(JsonVal::Str(s)) => s.as_str(),
-                                        Some(JsonVal::Null) if v == "Verified" => "-",
-                                        _ => return Err("reason".to_string()),
-                                    };
-                                    let covers = format_audit_covers(&rep.data)?;
-                                    Ok((
-                                        exit_code,
-                                        format!(
-                                            "audit use-cert principal={root_p} verdict={v} receipts={cnt} reason={reason} covers={covers}\n"
-                                        ),
-                                    ))
-                                })();
-                                match parsed {
-                                    Ok((0, text)) => CheckedOutcome::Ok(text),
-                                    Ok((code, text)) => CheckedOutcome::WithExit { code, text },
-                                    Err(field) => CheckedOutcome::Malformed(field),
-                                }
-                            },
+                            |sh, _, out, err| ask(sh, out, err),
                         )
                     }
                     "non-use-cert" => {
-                        if aargs.len() < 2 {
-                            stderr.push_str(
-                                "usage: fos audit non-use-cert <root_principal> <protected_subtree> [--json]\n",
-                            );
-                            return 2;
-                        }
-                        let root_p = &aargs[0];
-                        let subtree = &aargs[1];
-                        if let Some(other) = aargs.get(2) {
-                            stderr.push_str(&format!(
-                                "fos audit non-use-cert: unknown option `{other}`\n"
-                            ));
-                            return 2;
-                        }
+                        let (root_p, subtree, full) = match aargs {
+                            [root_p, subtree] => (root_p, subtree, false),
+                            [root_p, subtree, only] if only == "--full" => (root_p, subtree, true),
+                            _ => {
+                                stderr.push_str(
+                                    "usage: fos audit non-use-cert <root_principal> <protected_subtree> [--full] [--json]\n",
+                                );
+                                return 2;
+                            }
+                        };
                         let fields = vec![
                             ("root_principal", JsonVal::s(root_p)),
                             ("protected_subtree", JsonVal::s(subtree)),
                         ];
-                        self.call_hosted_plane_outcome(
-                            "fos audit non-use-cert",
+                        let ask = |sh: &mut Self, out: &mut String, err: &mut String| {
+                            sh.call_hosted_plane_outcome(
+                                "fos audit non-use-cert",
+                                "operator",
+                                "audit.cert.non-use",
+                                JsonVal::obj(fields),
+                                want_json,
+                                out,
+                                err,
+                                |rep| {
+                                    let parsed: Result<(i32, String), String> = (|| {
+                                        let v = req_str(&rep.data, "verdict")?;
+                                        let exit_code = match v {
+                                            "Verified" => 0,
+                                            "Refuted" => FINDINGS,
+                                            "Withheld" => UNSUPPORTED,
+                                            _ => return Err("verdict".to_string()),
+                                        };
+                                        let cnt = req_i64(&rep.data, "receipt_count")?;
+                                        let reason = match rep.data.get("reason") {
+                                            Some(JsonVal::Str(s)) => s.as_str(),
+                                            Some(JsonVal::Null) if v == "Verified" => "-",
+                                            _ => return Err("reason".to_string()),
+                                        };
+                                        let covers = format_audit_covers(&rep.data)?;
+                                        let mut text = format!(
+                                            "audit non-use-cert principal={} subtree={} verdict={v} receipts={cnt} reason={} covers={covers}\n",
+                                            visible(root_p),
+                                            visible(subtree),
+                                            visible(reason)
+                                        );
+                                        if !full
+                                            && v == "Withheld"
+                                            && reason == "work_of_others_can_be_hidden"
+                                        {
+                                            text.push_str(
+                                                "A person at a terminal can run this with --full to check another principal.\n",
+                                            );
+                                        }
+                                        Ok((exit_code, text))
+                                    })();
+                                    match parsed {
+                                        Ok((0, text)) => CheckedOutcome::Ok(text),
+                                        Ok((code, text)) => CheckedOutcome::WithExit { code, text },
+                                        Err(field) => CheckedOutcome::Malformed(field),
+                                    }
+                                },
+                            )
+                        };
+                        if !full {
+                            return ask(self, stdout, stderr);
+                        }
+                        self.at_a_terminal(
                             "operator",
-                            "audit.cert.non-use",
-                            JsonVal::obj(fields),
                             want_json,
                             stdout,
                             stderr,
-                            |rep| {
-                                let parsed: Result<(i32, String), String> = (|| {
-                                    let v = req_str(&rep.data, "verdict")?;
-                                    let exit_code = match v {
-                                        "Verified" => 0,
-                                        "Refuted" => FINDINGS,
-                                        "Withheld" => UNSUPPORTED,
-                                        _ => return Err("verdict".to_string()),
-                                    };
-                                    let cnt = req_i64(&rep.data, "receipt_count")?;
-                                    let reason = match rep.data.get("reason") {
-                                        Some(JsonVal::Str(s)) => s.as_str(),
-                                        Some(JsonVal::Null) if v == "Verified" => "-",
-                                        _ => return Err("reason".to_string()),
-                                    };
-                                    let covers = format_audit_covers(&rep.data)?;
-                                    Ok((
-                                        exit_code,
-                                        format!(
-                                            "audit non-use-cert principal={root_p} subtree={subtree} verdict={v} receipts={cnt} reason={reason} covers={covers}\n"
-                                        ),
-                                    ))
-                                })();
-                                match parsed {
-                                    Ok((0, text)) => CheckedOutcome::Ok(text),
-                                    Ok((code, text)) => CheckedOutcome::WithExit { code, text },
-                                    Err(field) => CheckedOutcome::Malformed(field),
-                                }
-                            },
+                            |sh, _, out, err| ask(sh, out, err),
                         )
                     }
                     other => {
@@ -8604,7 +9293,11 @@ impl ShellState {
                                 let comp = req_str(c, "component")?;
                                 let trap = req_str(c, "trap_or_signal")?;
                                 out.push_str(&format!(
-                                    "{id} kind={kind} component={comp} trap={trap}\n"
+                                    "{} kind={} component={} trap={}\n",
+                                    visible(id),
+                                    visible(kind),
+                                    visible(comp),
+                                    visible(trap)
                                 ));
                             }
                             Ok(out)
@@ -8670,7 +9363,12 @@ impl ShellState {
                                     Some(_) => return Err("backtrace_state".to_string()),
                                 };
                                 Ok(format!(
-                                    "crash {crash_id} clearance={clearance} component={comp} trap={trap} region={rid} frames={fcnt}\n"
+                                    "crash {} clearance={} component={} trap={} region={rid} frames={}\n",
+                                    visible(crash_id),
+                                    visible(&clearance),
+                                    visible(comp),
+                                    visible(trap),
+                                    visible(&fcnt)
                                 ))
                             },
                         )
@@ -8714,7 +9412,8 @@ impl ShellState {
                                     Ok((
                                         absent,
                                         format!(
-                                            "crash sealed id={crash_id} bytes={bytes} plaintext_absent={absent} egress={egress}\n"
+                                            "crash sealed id={} bytes={bytes} plaintext_absent={absent} egress={egress}\n",
+                                            visible(crash_id)
                                         ),
                                     ))
                                 })();
@@ -8771,7 +9470,9 @@ impl ShellState {
                                 let total = req_i64(&rep.data, "harvested_count")?;
                                 let egress = req_i64(&rep.data, "external_egress_bytes")?;
                                 Ok(format!(
-                                    "crash harvested id={id} slot={active_slot} total={total} egress={egress}\n"
+                                    "crash harvested id={} slot={} total={total} egress={egress}\n",
+                                    visible(id),
+                                    visible(active_slot)
                                 ))
                             },
                         )
@@ -8893,7 +9594,11 @@ impl ShellState {
                                 let rid = opt_i64(&rep.data, "region_id")?
                                     .map_or_else(|| "-".to_string(), |v| v.to_string());
                                 Ok(format!(
-                                    "crash opened id={crash_id} clearance={clearance} component={comp} trap={trap} region={rid}\n"
+                                    "crash opened id={} clearance={} component={} trap={} region={rid}\n",
+                                    visible(crash_id),
+                                    visible(&clearance),
+                                    visible(comp),
+                                    visible(trap)
                                 ))
                             },
                         )
@@ -8937,7 +9642,9 @@ impl ShellState {
                             |rep| {
                                 let cut = req_i64(&rep.data, "cut_generation")?;
                                 Ok(format!(
-                                    "graph node added id={id} scope={scope} cut={cut}\n"
+                                    "graph node added id={} scope={} cut={cut}\n",
+                                    visible(id),
+                                    visible(scope)
                                 ))
                             },
                         )
@@ -8969,7 +9676,11 @@ impl ShellState {
                             |rep| {
                                 let cut = req_i64(&rep.data, "cut_generation")?;
                                 Ok(format!(
-                                    "graph edge added {from}->{to} kind={kind} scope={scope} cut={cut}\n"
+                                    "graph edge added {}->{} kind={} scope={} cut={cut}\n",
+                                    visible(from),
+                                    visible(to),
+                                    visible(kind),
+                                    visible(scope)
                                 ))
                             },
                         )
@@ -9028,7 +9739,9 @@ impl ShellState {
                                     Ok((
                                         req,
                                         format!(
-                                            "graph query root={root} nodes={ncnt} edges={ecnt} fuel={fuel} ref_eq={req} digest={short}\n"
+                                            "graph query root={} nodes={ncnt} edges={ecnt} fuel={fuel} ref_eq={req} digest={}\n",
+                                            visible(root),
+                                            visible(short)
                                         ),
                                     ))
                                 })();
@@ -9136,7 +9849,10 @@ impl ShellState {
                             stderr,
                             |rep| {
                                 let ep = req_i64(&rep.data, "auth_epoch")?;
-                                Ok(format!("identity enrolled id={enroll_id} epoch={ep}\n"))
+                                Ok(format!(
+                                    "identity enrolled id={} epoch={ep}\n",
+                                    visible(enroll_id)
+                                ))
                             },
                         )
                     }
@@ -9185,7 +9901,7 @@ impl ShellState {
                                 if !permitted {
                                     return Err("approval_permitted".to_string());
                                 }
-                                Ok(format!("key {kid} may approve\n"))
+                                Ok(format!("key {} may approve\n", visible(kid)))
                             },
                         )
                     }
@@ -9213,7 +9929,11 @@ impl ShellState {
                                 let key = req_str(&rep.data, "key_id")?;
                                 let ag = req_str(&rep.data, "agent_principal")?;
                                 let _ep = req_i64(&rep.data, "auth_epoch")?;
-                                Ok(format!("identity delegated key={key} agent={ag}\n"))
+                                Ok(format!(
+                                    "identity delegated key={} agent={}\n",
+                                    visible(key),
+                                    visible(ag)
+                                ))
                             },
                         )
                     }
@@ -9257,7 +9977,10 @@ impl ShellState {
                                     return Err("revoked".to_string());
                                 }
                                 let ep = req_i64(&rep.data, "auth_epoch")?;
-                                Ok(format!("identity revoked key={kid} epoch={ep}\n"))
+                                Ok(format!(
+                                    "identity revoked key={} epoch={ep}\n",
+                                    visible(kid)
+                                ))
                             },
                         )
                     }
@@ -9322,7 +10045,9 @@ impl ShellState {
                                 let sid = req_str(&rep.data, "session_id")?;
                                 let ep = req_i64(&rep.data, "auth_epoch")?;
                                 Ok(format!(
-                                    "identity authenticated session={sid} key={kid} epoch={ep}\n"
+                                    "identity authenticated session={} key={} epoch={ep}\n",
+                                    visible(sid),
+                                    visible(kid)
                                 ))
                             },
                         )
@@ -9389,7 +10114,10 @@ impl ShellState {
                             |rep| {
                                 let sid = req_str(&rep.data, "session_id")?;
                                 Ok(format!(
-                                    "agent session bound session={sid} key={kid} declared_model={declared}\n"
+                                    "agent session bound session={} key={} declared_model={}\n",
+                                    visible(sid),
+                                    visible(kid),
+                                    visible(declared)
                                 ))
                             },
                         )
@@ -9462,9 +10190,10 @@ impl ShellState {
                                             let cut_hash = req_str(&rep.data, "cut_hash")?;
                                             let result_hash = req_str(&rep.data, "result_hash")?;
                                             Ok(format!(
-                                                "anchor as-of cut={rep_cut} table={rep_table} outcome=Verified cut_hash={} result_hash={}\n",
-                                                prefix_utf8(cut_hash, 16),
-                                                prefix_utf8(result_hash, 16),
+                                                "anchor as-of cut={rep_cut} table={} outcome=Verified cut_hash={} result_hash={}\n",
+                                                visible(rep_table),
+                                                visible(prefix_utf8(cut_hash, 16)),
+                                                visible(prefix_utf8(result_hash, 16)),
                                             ))
                                         })();
                                         match parsed {
@@ -9480,6 +10209,7 @@ impl ShellState {
                                         let exit_code = match rkind {
                                             "UncapturedLiveTable" => UNSUPPORTED,
                                             "HistoryTruncated" | "FutureCut" => NOT_FOUND,
+                                            "LogEndUnsettled" => UNAVAILABLE,
                                             _ => {
                                                 return CheckedOutcome::Malformed(
                                                     "reason_kind".to_string(),
@@ -9490,12 +10220,14 @@ impl ShellState {
                                             Ok(d) => d,
                                             Err(f) => return CheckedOutcome::Malformed(f),
                                         };
+                                        let safe_table = visible(&table);
                                         let text = match detail {
                                             Some(d) => format!(
-                                                "anchor as-of cut={cut_seq} table={table} outcome=Unknown reason_kind={rkind} detail={d}\n"
+                                                "anchor as-of cut={cut_seq} table={safe_table} outcome=Unknown reason_kind={rkind} detail={}\n",
+                                                visible(d)
                                             ),
                                             None => format!(
-                                                "anchor as-of cut={cut_seq} table={table} outcome=Unknown reason_kind={rkind}\n"
+                                                "anchor as-of cut={cut_seq} table={safe_table} outcome=Unknown reason_kind={rkind}\n"
                                             ),
                                         };
                                         CheckedOutcome::WithExit {
@@ -9556,7 +10288,11 @@ impl ShellState {
                                 let c = req_i64(&rep.data, "cut_seq")?;
                                 let dig = req_str(&rep.data, "anchor_digest")?;
                                 let short = prefix_utf8(dig, 16);
-                                Ok(format!("anchor captured id={aid} cut={c} digest={short}\n"))
+                                Ok(format!(
+                                    "anchor captured id={} cut={c} digest={}\n",
+                                    visible(aid),
+                                    visible(short)
+                                ))
                             },
                         )
                     }
@@ -9593,19 +10329,32 @@ impl ShellState {
                                     Ok(d) => d,
                                     Err(f) => return CheckedOutcome::Malformed(f),
                                 };
-                                if outcome == Some("Unknown") {
-                                    if v {
-                                        return CheckedOutcome::Malformed("verified".to_string());
+                                match outcome {
+                                    Some("Unknown") => {
+                                        if v {
+                                            return CheckedOutcome::Malformed(
+                                                "verified".to_string(),
+                                            );
+                                        }
+                                        let safe_aid = visible(aid);
+                                        let text = match detail {
+                                            Some(d) => format!(
+                                                "anchor verify id={safe_aid} outcome=Unknown detail={}\n",
+                                                visible(d)
+                                            ),
+                                            None => format!(
+                                                "anchor verify id={safe_aid} outcome=Unknown\n"
+                                            ),
+                                        };
+                                        return CheckedOutcome::WithExit {
+                                            code: UNAVAILABLE,
+                                            text,
+                                        };
                                     }
-                                    let detail_text =
-                                        detail.unwrap_or("anchor history no longer available");
-                                    return CheckedOutcome::Refused {
-                                        code: "ANCHOR_UNKNOWN",
-                                        class: "not_found",
-                                        message: format!(
-                                            "fos anchor verify: anchor `{aid}` outcome=Unknown detail={detail_text}"
-                                        ),
-                                    };
+                                    None | Some("Verified") => {}
+                                    Some(_) => {
+                                        return CheckedOutcome::Malformed("outcome".to_string());
+                                    }
                                 }
                                 if !v {
                                     let message = match detail {
@@ -9622,7 +10371,10 @@ impl ShellState {
                                         message,
                                     };
                                 }
-                                CheckedOutcome::Ok(format!("anchor verified id={aid} ok=true\n"))
+                                CheckedOutcome::Ok(format!(
+                                    "anchor verified id={} ok=true\n",
+                                    visible(aid)
+                                ))
                             },
                         )
                     }
@@ -9838,7 +10590,7 @@ impl ShellState {
                                 let avail = req_i64(&rep.data, "available")?;
                                 Ok(format!(
                                     "exposure reserved id={} max={max_exp} available={avail}\n",
-                                    eargs[0]
+                                    visible(&eargs[0])
                                 ))
                             },
                         )
@@ -9858,7 +10610,10 @@ impl ShellState {
                             stderr,
                             |rep| {
                                 let avail = req_i64(&rep.data, "available")?;
-                                Ok(format!("exposure cancelled id={rid} available={avail}\n"))
+                                Ok(format!(
+                                    "exposure cancelled id={} available={avail}\n",
+                                    visible(rid)
+                                ))
                             },
                         )
                     }
@@ -9908,7 +10663,8 @@ impl ShellState {
                                 let rf = req_i64(&rep.data, "refunded")?;
                                 let avail = req_i64(&rep.data, "available")?;
                                 Ok(format!(
-                                    "exposure reconciled id={rid} spent={sp} refunded={rf} available={avail}\n"
+                                    "exposure reconciled id={} spent={sp} refunded={rf} available={avail}\n",
+                                    visible(rid)
                                 ))
                             },
                         )
@@ -9984,7 +10740,8 @@ impl ShellState {
                             };
                         }
                         CheckedOutcome::Ok(format!(
-                            "capsule assembled clearance={clearance} witness_seq={wseq} capture_seq={cseq} verified=true\n"
+                            "capsule assembled clearance={} witness_seq={wseq} capture_seq={cseq} verified=true\n",
+                            visible(&clearance)
                         ))
                     },
                 )
@@ -10023,7 +10780,7 @@ impl ShellState {
                         let b = req_str(&rep.data, "branch")?;
                         let _st = req_str(&rep.data, "status")?;
                         let _seq = req_i64(&rep.data, "witness_seq")?;
-                        Ok(format!("fork discarded branch={b}\n"))
+                        Ok(format!("fork discarded branch={}\n", visible(b)))
                     },
                 )
             }
@@ -10349,7 +11106,9 @@ impl ShellState {
                     Err(code) => return code,
                 };
                 let requested_after = after_cursor.unwrap_or(0);
-                let parsed: Result<(String, Option<String>, Vec<String>), String> = (|| {
+                // The text, the next command, and why subjects and bodies are unknown.
+                type Letters = (String, Option<String>, Vec<String>, Vec<String>);
+                let parsed: Result<Letters, String> = (|| {
                     let msgs = req_arr(&rep.data, "messages")?;
                     let count = req_nonneg(&rep.data, "count")?;
                     let pending = req_nonneg(&rep.data, "pending_count")?;
@@ -10371,44 +11130,52 @@ impl ShellState {
                     let mut out = format!(
                         "mail inbox count={count} pending={pending} acked_cursor={acked_cursor} latest_cursor={latest_cursor} next_cursor={next_cursor} truncated={truncated} (subjects and bodies are untrusted foreign text)\n"
                     );
-                    let mut unknown_reasons: Vec<String> = Vec::new();
+                    let mut unknown_subject_reasons: Vec<String> = Vec::new();
+                    let mut unknown_body_reasons: Vec<String> = Vec::new();
                     for row in msgs {
                         let mid = req_str(row, "message_id")?;
                         let seq = req_nonneg(row, "event_seq")?;
                         let sender = req_str(row, "sender")?;
                         let recip = req_str(row, "recipient")?;
-                        let EpistemicText::Known(subj) =
-                            parse_epistemic_text(row.get("subject"), "messages.subject", false)?
-                        else {
-                            return Err("messages.subject".to_string());
-                        };
+                        let subject_state =
+                            parse_epistemic_text(row.get("subject"), "messages.subject")?;
                         let _digest = req_str(row, "body_digest")?;
                         let reply_to = opt_str(row, "reply_to")?;
                         let read = req_bool(row, "read")?;
                         let acked = req_bool(row, "acked")?;
                         let body_state = if include_bodies {
-                            Some(parse_epistemic_text(
-                                row.get("body"),
-                                "messages.body",
-                                true,
-                            )?)
+                            Some(parse_epistemic_text(row.get("body"), "messages.body")?)
                         } else if let Some(bval) = row.get("body")
                             && !matches!(bval, JsonVal::Null)
                         {
-                            Some(parse_epistemic_text(Some(bval), "messages.body", true)?)
+                            Some(parse_epistemic_text(Some(bval), "messages.body")?)
                         } else {
                             None
                         };
                         let reply_part = reply_to
                             .map(|r| format!(" reply_to={}", visible(r)))
                             .unwrap_or_default();
-                        out.push_str(&format!(
-                            "message seq={seq} id={} from={} to={} read={read} acked={acked}{reply_part} subject(untrusted)=\"{}\"\n",
-                            visible(mid),
-                            visible(sender),
-                            visible(recip),
-                            visible_quoted_attr(&subj),
-                        ));
+                        match subject_state {
+                            EpistemicText::Known(subj) => {
+                                out.push_str(&format!(
+                                        "message seq={seq} id={} from={} to={} read={read} acked={acked}{reply_part} subject(untrusted)=\"{}\"\n",
+                                        visible(mid),
+                                        visible(sender),
+                                        visible(recip),
+                                        visible_quoted_attr(&subj),
+                                    ));
+                            }
+                            EpistemicText::Unknown(reason) => {
+                                out.push_str(&format!(
+                                        "message seq={seq} id={} from={} to={} read={read} acked={acked}{reply_part} subject=unknown reason=\"{}\"\n",
+                                        visible(mid),
+                                        visible(sender),
+                                        visible(recip),
+                                        visible_quoted_attr(&reason),
+                                    ));
+                                unknown_subject_reasons.push(format!("{mid}: {reason}"));
+                            }
+                        }
                         match body_state {
                             Some(EpistemicText::Known(body_text)) => {
                                 out.push_str("  body(untrusted):\n");
@@ -10423,11 +11190,7 @@ impl ShellState {
                                     "  body=unknown reason=\"{}\"\n",
                                     visible_quoted_attr(&reason)
                                 ));
-                                unknown_reasons.push(format!(
-                                    "{}: {}",
-                                    visible(mid),
-                                    visible(&reason)
-                                ));
+                                unknown_body_reasons.push(format!("{mid}: {reason}"));
                             }
                             None => {}
                         }
@@ -10447,7 +11210,7 @@ impl ShellState {
                                 cmd.push_str(" --no-bodies");
                             }
                             if explicit_actor {
-                                cmd.push_str(&format!(" --actor {}", shell_quote_arg(&actor)));
+                                cmd.push_str(&option_with_value("--actor", &actor));
                             }
                             out.push_str(&format!("next: {cmd}\n"));
                             Some(cmd)
@@ -10455,91 +11218,41 @@ impl ShellState {
                     } else {
                         None
                     };
-                    Ok((out, next_cmd, unknown_reasons))
-                })(
-                );
-                let (rendered, next_cmd, unknown_reasons) = match parsed {
-                    Ok(triple) => triple,
-                    Err(field) => {
-                        return emit_malformed_reply(
-                            "fos mail inbox",
-                            &format!("missing or invalid field `{field}`"),
-                            want_json,
-                            stdout,
-                            stderr,
-                        );
-                    }
-                };
-                if !unknown_reasons.is_empty() {
-                    let msg = format!(
-                        "one or more message bodies are unknown: {}",
-                        unknown_reasons.join("; ")
+                    Ok((out, next_cmd, unknown_subject_reasons, unknown_body_reasons))
+                })();
+                let (rendered, next_cmd, unknown_subject_reasons, unknown_body_reasons) =
+                    match parsed {
+                        Ok(quad) => quad,
+                        Err(field) => {
+                            return emit_malformed_reply(
+                                "fos mail inbox",
+                                &format!("missing or invalid field `{field}`"),
+                                want_json,
+                                stdout,
+                                stderr,
+                            );
+                        }
+                    };
+                if let Some((code, msg)) =
+                    unknown_mail_partial_error(&unknown_subject_reasons, &unknown_body_reasons)
+                {
+                    return emit_mail_unknown_partial(
+                        code,
+                        &msg,
+                        &rendered,
+                        next_cmd.as_deref(),
+                        rep,
+                        want_json,
+                        stdout,
+                        stderr,
                     );
-                    if want_json {
-                        let base_env = parse_json(&rep.raw_envelope).ok();
-                        let env_field = |key: &str, fallback: JsonVal| -> JsonVal {
-                            base_env
-                                .as_ref()
-                                .and_then(|e| e.get(key))
-                                .cloned()
-                                .unwrap_or(fallback)
-                        };
-                        let mut cmds_val = env_field("commands", JsonVal::Arr(Vec::new()));
-                        if let Some(ref cmd) = next_cmd {
-                            if let JsonVal::Arr(ref mut arr) = cmds_val {
-                                arr.push(JsonVal::s(cmd));
-                            } else {
-                                cmds_val = JsonVal::Arr(vec![JsonVal::s(cmd)]);
-                            }
-                        }
-                        let env = JsonVal::obj(vec![
-                            ("ok", JsonVal::Bool(false)),
-                            (
-                                "tool_version",
-                                env_field("tool_version", JsonVal::s("0.1.0")),
-                            ),
-                            ("data", rep.data),
-                            (
-                                "meta",
-                                env_field(
-                                    "meta",
-                                    JsonVal::obj(vec![
-                                        ("embedding", JsonVal::s("Hosted")),
-                                        ("posture", JsonVal::s(&rep.posture)),
-                                    ]),
-                                ),
-                            ),
-                            ("warnings", env_field("warnings", JsonVal::Arr(Vec::new()))),
-                            ("commands", cmds_val),
-                            (
-                                "error",
-                                JsonVal::obj(vec![
-                                    ("code", JsonVal::s("MAIL_BODY_UNKNOWN")),
-                                    ("class", JsonVal::s("partial")),
-                                    ("message", JsonVal::s(&msg)),
-                                    ("wrote", JsonVal::s("none")),
-                                    ("retryable", JsonVal::Bool(false)),
-                                ]),
-                            ),
-                        ]);
-                        stdout.push_str(&env.to_json_string());
-                        stdout.push('\n');
-                    } else {
-                        for warning in warnings_in(&rep.raw_envelope) {
-                            stderr.push_str(&format!("{}\n", visible(&warning)));
-                        }
-                        stdout.push_str(&rendered);
-                        stderr.push_str(&format!("MAIL_BODY_UNKNOWN: {}\n", visible(&msg)));
-                    }
-                    return PARTIAL;
                 }
                 if want_json {
                     if let Some(ref cmd) = next_cmd {
-                        stdout.push_str(&attach_json_next_command(&rep.raw_envelope, cmd));
+                        emit_json_line(stdout, &attach_json_next_command(&rep.raw_envelope, cmd));
                     } else {
-                        stdout.push_str(&rep.raw_envelope);
+                        emit_json_line(stdout, &rep.raw_envelope);
                     }
-                    stdout.push('\n');
                 } else {
                     for warning in warnings_in(&rep.raw_envelope) {
                         stderr.push_str(&format!("{}\n", visible(&warning)));
@@ -10633,7 +11346,7 @@ impl ShellState {
                     Err(code) => return code,
                 };
                 let requested_after = after_cursor.unwrap_or(0);
-                let parsed: Result<(String, Option<String>), String> = (|| {
+                let parsed: Result<(String, Option<String>, Vec<String>), String> = (|| {
                     let events = req_arr(&rep.data, "events")?;
                     let count = req_nonneg(&rep.data, "count")?;
                     let acked_cursor = req_nonneg(&rep.data, "acked_cursor")?;
@@ -10654,16 +11367,14 @@ impl ShellState {
                     let mut out = format!(
                         "mail events count={count} acked_cursor={acked_cursor} latest_cursor={latest_cursor} next_cursor={next_cursor} truncated={truncated} (subjects are untrusted foreign text)\n"
                     );
+                    let mut unknown_subject_reasons: Vec<String> = Vec::new();
                     for row in events {
                         let seq = req_nonneg(row, "event_seq")?;
                         let kind = req_str(row, "kind")?;
                         let mid = req_str(row, "message_id")?;
                         let sender = req_str(row, "sender")?;
-                        let EpistemicText::Known(subj) =
-                            parse_epistemic_text(row.get("subject"), "events.subject", false)?
-                        else {
-                            return Err("events.subject".to_string());
-                        };
+                        let subject_state =
+                            parse_epistemic_text(row.get("subject"), "events.subject")?;
                         let _digest = req_str(row, "body_digest")?;
                         let reply_to = opt_str(row, "reply_to")?;
                         let read = req_bool(row, "read")?;
@@ -10671,13 +11382,27 @@ impl ShellState {
                         let reply_part = reply_to
                             .map(|r| format!(" reply_to={}", visible(r)))
                             .unwrap_or_default();
-                        out.push_str(&format!(
-                            "event seq={seq} kind={} id={} from={} read={read} acked={acked}{reply_part} subject(untrusted)=\"{}\"\n",
-                            visible(kind),
-                            visible(mid),
-                            visible(sender),
-                            visible_quoted_attr(&subj),
-                        ));
+                        match subject_state {
+                            EpistemicText::Known(subj) => {
+                                out.push_str(&format!(
+                                    "event seq={seq} kind={} id={} from={} read={read} acked={acked}{reply_part} subject(untrusted)=\"{}\"\n",
+                                    visible(kind),
+                                    visible(mid),
+                                    visible(sender),
+                                    visible_quoted_attr(&subj),
+                                ));
+                            }
+                            EpistemicText::Unknown(reason) => {
+                                out.push_str(&format!(
+                                    "event seq={seq} kind={} id={} from={} read={read} acked={acked}{reply_part} subject=unknown reason=\"{}\"\n",
+                                    visible(kind),
+                                    visible(mid),
+                                    visible(sender),
+                                    visible_quoted_attr(&reason),
+                                ));
+                                unknown_subject_reasons.push(format!("{mid}: {reason}"));
+                            }
+                        }
                     }
                     let next_cmd = if truncated {
                         if explicit_actor && !visible_unchanged(&actor) {
@@ -10691,7 +11416,7 @@ impl ShellState {
                                 cmd.push_str(&format!(" --limit {l}"));
                             }
                             if explicit_actor {
-                                cmd.push_str(&format!(" --actor {}", shell_quote_arg(&actor)));
+                                cmd.push_str(&option_with_value("--actor", &actor));
                             }
                             out.push_str(&format!("next: {cmd}\n"));
                             Some(cmd)
@@ -10699,10 +11424,11 @@ impl ShellState {
                     } else {
                         None
                     };
-                    Ok((out, next_cmd))
-                })();
-                let (rendered, next_cmd) = match parsed {
-                    Ok(pair) => pair,
+                    Ok((out, next_cmd, unknown_subject_reasons))
+                })(
+                );
+                let (rendered, next_cmd, unknown_subject_reasons) = match parsed {
+                    Ok(triple) => triple,
                     Err(field) => {
                         return emit_malformed_reply(
                             "fos mail events",
@@ -10713,13 +11439,25 @@ impl ShellState {
                         );
                     }
                 };
+                if let Some((code, msg)) = unknown_mail_partial_error(&unknown_subject_reasons, &[])
+                {
+                    return emit_mail_unknown_partial(
+                        code,
+                        &msg,
+                        &rendered,
+                        next_cmd.as_deref(),
+                        rep,
+                        want_json,
+                        stdout,
+                        stderr,
+                    );
+                }
                 if want_json {
                     if let Some(ref cmd) = next_cmd {
-                        stdout.push_str(&attach_json_next_command(&rep.raw_envelope, cmd));
+                        emit_json_line(stdout, &attach_json_next_command(&rep.raw_envelope, cmd));
                     } else {
-                        stdout.push_str(&rep.raw_envelope);
+                        emit_json_line(stdout, &rep.raw_envelope);
                     }
-                    stdout.push('\n');
                 } else {
                     for warning in warnings_in(&rep.raw_envelope) {
                         stderr.push_str(&format!("{}\n", visible(&warning)));
@@ -11096,7 +11834,8 @@ impl ShellState {
                 // its name says (`fos-jump3`).
                 if image != FIXTURE && self.plane_client.is_none() {
                     stderr.push_str(&format!(
-                        "PLANE_UNAVAILABLE: image `{image}` comes from a hosted plane, and none is connected. No zone was created. Connect one with --nerve-sock, or leave out --image for `{FIXTURE}`\n"
+                        "PLANE_UNAVAILABLE: image `{}` comes from a hosted plane, and none is connected. No zone was created. Connect one with --nerve-sock, or leave out --image for `{FIXTURE}`\n",
+                        visible(&image)
                     ));
                     return UNAVAILABLE;
                 }
@@ -11107,16 +11846,20 @@ impl ShellState {
                 if self.has_ext4_root()
                     && let Err(e) = self.zone_place_is_free(&root_path, overwrite)
                 {
-                    stderr.push_str(&format!("{e}\n"));
-                    return if e.starts_with("ZONE_DIR_EXISTS") {
-                        CONFLICT
-                    } else {
-                        INTERNAL
-                    };
+                    if e.starts_with("ZONE_DIR_EXISTS") {
+                        stderr.push_str(&format!("{}\n", visible(&e)));
+                        return CONFLICT;
+                    }
+                    stderr.push_str(&format!(
+                        "fos zone create: no zone was created: {}\n",
+                        visible(&e)
+                    ));
+                    return INTERNAL;
                 }
 
                 // The plane makes the files of a published image, and refuses one that is
                 // absent or invalid (Doctrine C8).
+                let mut next_zones_to_commit: Option<ZoneRegistryState> = None;
                 if image != FIXTURE {
                     let rep = match self.call_hosted_plane(
                         "operator",
@@ -11164,81 +11907,213 @@ impl ShellState {
                     image_digest = Some(digest.to_string());
                     oci_root_reported = Some(zroot.to_string());
                     if self.has_ext4_root() {
-                        let from = Path::new(zroot);
-                        let copied = self.fill_ext4_zone(&root_path, |vol, stage| {
-                            import_host_dir_into_ext4(from, vol, stage)
-                        });
-                        if let Err(e) = copied {
-                            stderr.push_str(&format!(
-                                "fos zone create: no zone was created, because the volume did not take the files of `{image}`: {e}\nThe plane still has its copy in {zroot}. The next try needs --overwrite\n"
-                            ));
-                            return INTERNAL;
-                        }
                         // Once imported into the ext4 root, the ext4 subtree is authoritative;
                         // do NOT retain a live host_root fallback.
-                        host_root = None;
+                        let mut next_zones = self.zones.clone();
+                        next_zones.zones.insert(
+                            name.clone(),
+                            ZoneRecord {
+                                name: name.clone(),
+                                image: image.clone(),
+                                root_path: root_path.clone(),
+                                rights: rights.clone(),
+                                state: "open".into(),
+                                exec_count: 0,
+                                last_exec_mode: "none".into(),
+                                host_root: None,
+                                image_digest: image_digest.clone(),
+                            },
+                        );
+                        let encoded_zones = match next_zones.encode() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                stderr.push_str(&format!(
+                                    "fos zone create: no zone was created; invalid zone record: {}\nThe plane still has its copy in {}. The next try needs --overwrite\n",
+                                    visible(&e),
+                                    visible(zroot)
+                                ));
+                                return INTERNAL;
+                            }
+                        };
+                        let from = Path::new(zroot);
+                        let copied = self.fill_ext4_zone_with_state(
+                            &root_path,
+                            Some(encoded_zones.as_bytes()),
+                            |vol, stage| import_host_dir_into_ext4(from, vol, stage),
+                        );
+                        match copied {
+                            Ok(()) => next_zones_to_commit = Some(next_zones),
+                            Err(
+                                ref err @ Ext4ZoneFillError::AfterSwapCleanup {
+                                    zones_persisted: true,
+                                    ..
+                                },
+                            ) => {
+                                self.zones = next_zones;
+                                stderr.push_str(&format_ext4_zone_fill_error(
+                                    name,
+                                    Some((image.as_str(), zroot)),
+                                    err,
+                                ));
+                                return INTERNAL;
+                            }
+                            Err(e) => {
+                                stderr.push_str(&format_ext4_zone_fill_error(
+                                    name,
+                                    Some((image.as_str(), zroot)),
+                                    &e,
+                                ));
+                                return INTERNAL;
+                            }
+                        }
                     } else {
                         host_root = Some(zroot.to_string());
                     }
                 } else if self.has_ext4_root() {
-                    let seed_res = self.fill_ext4_zone(&root_path, |vol, stage| {
-                        for sub in ["etc", "home/agent", "bin", "tmp"] {
-                            vol.mkdir_p(&format!("{stage}/{sub}"))?;
+                    let mut next_zones = self.zones.clone();
+                    next_zones.zones.insert(
+                        name.clone(),
+                        ZoneRecord {
+                            name: name.clone(),
+                            image: image.clone(),
+                            root_path: root_path.clone(),
+                            rights: rights.clone(),
+                            state: "open".into(),
+                            exec_count: 0,
+                            last_exec_mode: "none".into(),
+                            host_root: None,
+                            image_digest: None,
+                        },
+                    );
+                    let encoded_zones = match next_zones.encode() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            stderr.push_str(&format!(
+                                "fos zone create: no zone was created; invalid zone record: {}\n",
+                                visible(&e)
+                            ));
+                            return INTERNAL;
                         }
-                        let os_rel = format!(
-                            "NAME=\"FrankenOS Zone\"\nZONE=\"{name}\"\nIMAGE=\"{image}\"\nRIGHTS=\"{rights}\"\n"
-                        );
-                        vol.write_file(&format!("{stage}/etc/os-release"), os_rel.as_bytes())?;
-                        Ok(())
-                    });
-                    if let Err(e) = seed_res {
-                        stderr.push_str(&format!("fos zone create: ext4 seed failed: {e}\n"));
-                        return INTERNAL;
+                    };
+                    let seed_res = self.fill_ext4_zone_with_state(
+                        &root_path,
+                        Some(encoded_zones.as_bytes()),
+                        |vol, stage| {
+                            for sub in ["etc", "home/agent", "bin", "tmp"] {
+                                vol.mkdir_p(&format!("{stage}/{sub}"))?;
+                            }
+                            let os_rel = format!(
+                                "NAME=\"FrankenOS Zone\"\nZONE=\"{name}\"\nIMAGE=\"{image}\"\nRIGHTS=\"{rights}\"\n"
+                            );
+                            vol.write_file(&format!("{stage}/etc/os-release"), os_rel.as_bytes())?;
+                            Ok(())
+                        },
+                    );
+                    match seed_res {
+                        Ok(()) => next_zones_to_commit = Some(next_zones),
+                        Err(
+                            ref err @ Ext4ZoneFillError::AfterSwapCleanup {
+                                zones_persisted: true,
+                                ..
+                            },
+                        ) => {
+                            self.zones = next_zones;
+                            stderr.push_str(&format_ext4_zone_fill_error(name, None, err));
+                            return INTERNAL;
+                        }
+                        Err(e) => {
+                            stderr.push_str(&format_ext4_zone_fill_error(name, None, &e));
+                            return INTERNAL;
+                        }
                     }
                 } else {
                     match self.fill_host_fixture_zone(name, &image, &rights, overwrite) {
                         Ok(dir) => host_root = Some(dir),
-                        Err(e) => {
-                            stderr.push_str(&format!("{e}\n"));
-                            return if e.starts_with("ZONE_DIR_EXISTS") {
-                                CONFLICT
-                            } else {
-                                INTERNAL
-                            };
+                        Err(HostZoneFillError::ZoneExists(msg)) => {
+                            stderr.push_str(&format!("{msg}\n"));
+                            return CONFLICT;
+                        }
+                        Err(
+                            HostZoneFillError::BeforeSwap(msg)
+                            | HostZoneFillError::PlacingNewFailed(msg),
+                        ) => {
+                            stderr.push_str(&format!("{msg}\n"));
+                            return INTERNAL;
+                        }
+                        Err(HostZoneFillError::AfterSwapCleanup {
+                            host_root: dir,
+                            old,
+                            why,
+                        }) => {
+                            self.zones.zones.insert(
+                                name.clone(),
+                                ZoneRecord {
+                                    name: name.clone(),
+                                    image: image.clone(),
+                                    root_path: root_path.clone(),
+                                    rights: rights.clone(),
+                                    state: "open".into(),
+                                    exec_count: 0,
+                                    last_exec_mode: "none".into(),
+                                    host_root: Some(dir.clone()),
+                                    image_digest: None,
+                                },
+                            );
+                            stderr.push_str(&format!(
+                                "fos zone create: zone `{}` is now the new one at {}, and the zone table was updated, but removing the previous tree failed: {}; what is left lies in {}\n",
+                                visible(name),
+                                visible(&dir),
+                                visible(&why),
+                                visible(&old)
+                            ));
+                            return INTERNAL;
                         }
                     }
                 }
-                let before = self.zones.clone();
-                self.zones.zones.insert(
-                    name.clone(),
-                    ZoneRecord {
-                        name: name.clone(),
-                        image: image.clone(),
-                        root_path: root_path.clone(),
-                        rights: rights.clone(),
-                        state: "open".into(),
-                        exec_count: 0,
-                        last_exec_mode: "none".into(),
-                        host_root: host_root.clone(),
-                        image_digest: image_digest.clone(),
-                    },
-                );
-                if let Err(e) = self.persist_zones_if_mounted() {
-                    self.zones = before;
-                    stderr.push_str(&format!("fos zone create: persist failed: {e}\n"));
-                    return INTERNAL;
+                if let Some(next_zones) = next_zones_to_commit {
+                    self.zones = next_zones;
+                } else {
+                    self.zones.zones.insert(
+                        name.clone(),
+                        ZoneRecord {
+                            name: name.clone(),
+                            image: image.clone(),
+                            root_path: root_path.clone(),
+                            rights: rights.clone(),
+                            state: "open".into(),
+                            exec_count: 0,
+                            last_exec_mode: "none".into(),
+                            host_root: host_root.clone(),
+                            image_digest: image_digest.clone(),
+                        },
+                    );
                 }
                 if let (Some(hr), Some(digest)) = (&oci_root_reported, &image_digest) {
                     stdout.push_str(&format!(
-                        "created={name} image={image} image_digest={digest} root={root_path} oci_root={hr} rights={rights} {ZONE_CONFINEMENT}\n"
+                        "created={} image={} image_digest={} root={} oci_root={} rights={} {ZONE_CONFINEMENT}\n",
+                        visible(name),
+                        visible(&image),
+                        visible(digest),
+                        visible(&root_path),
+                        visible(hr),
+                        visible(&rights)
                     ));
                 } else if let Some(hr) = &host_root {
                     stdout.push_str(&format!(
-                        "created={name} image={image} root={root_path} host_root={hr} lasts=this-shell rights={rights} {ZONE_CONFINEMENT}\n"
+                        "created={} image={} root={} host_root={} lasts=this-shell rights={} {ZONE_CONFINEMENT}\n",
+                        visible(name),
+                        visible(&image),
+                        visible(&root_path),
+                        visible(hr),
+                        visible(&rights)
                     ));
                 } else {
                     stdout.push_str(&format!(
-                        "created={name} image={image} root={root_path} rights={rights} {ZONE_CONFINEMENT}\n"
+                        "created={} image={} root={} rights={} {ZONE_CONFINEMENT}\n",
+                        visible(name),
+                        visible(&image),
+                        visible(&root_path),
+                        visible(&rights)
                     ));
                 }
                 0
@@ -11247,14 +12122,14 @@ impl ShellState {
                 for rec in self.zones.zones.values() {
                     stdout.push_str(&format!(
                         "{} state={} image={} image_digest={} root={} rights={} execs={} last_exec_mode={} {ZONE_CONFINEMENT}\n",
-                        rec.name,
-                        rec.state,
-                        rec.image,
-                        rec.image_digest.as_deref().unwrap_or("-"),
-                        rec.root_path,
-                        rec.rights,
+                        visible(&rec.name),
+                        visible(&rec.state),
+                        visible(&rec.image),
+                        visible(rec.image_digest.as_deref().unwrap_or("-")),
+                        visible(&rec.root_path),
+                        visible(&rec.rights),
                         rec.exec_count,
-                        rec.last_exec_mode
+                        visible(&rec.last_exec_mode)
                     ));
                 }
                 0
@@ -11265,32 +12140,33 @@ impl ShellState {
                     return 2;
                 };
                 let Some(rec) = self.zones.zones.get(name) else {
-                    stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
+                    stderr.push_str(&format!("ZONE_NOT_FOUND: `{}`\n", visible(name)));
                     return NOT_FOUND;
                 };
                 if let Some(hr) = rec.host_root.as_deref() {
                     stdout.push_str(&format!(
-                        "zone={} state={} image={} image_digest={} root={} host_root={hr} rights={} execs={} last_exec_mode={} {ZONE_CONFINEMENT}\n",
-                        rec.name,
-                        rec.state,
-                        rec.image,
-                        rec.image_digest.as_deref().unwrap_or("-"),
-                        rec.root_path,
-                        rec.rights,
+                        "zone={} state={} image={} image_digest={} root={} host_root={} rights={} execs={} last_exec_mode={} {ZONE_CONFINEMENT}\n",
+                        visible(&rec.name),
+                        visible(&rec.state),
+                        visible(&rec.image),
+                        visible(rec.image_digest.as_deref().unwrap_or("-")),
+                        visible(&rec.root_path),
+                        visible(hr),
+                        visible(&rec.rights),
                         rec.exec_count,
-                        rec.last_exec_mode
+                        visible(&rec.last_exec_mode)
                     ));
                 } else {
                     stdout.push_str(&format!(
                         "zone={} state={} image={} image_digest={} root={} rights={} execs={} last_exec_mode={} {ZONE_CONFINEMENT}\n",
-                        rec.name,
-                        rec.state,
-                        rec.image,
-                        rec.image_digest.as_deref().unwrap_or("-"),
-                        rec.root_path,
-                        rec.rights,
+                        visible(&rec.name),
+                        visible(&rec.state),
+                        visible(&rec.image),
+                        visible(rec.image_digest.as_deref().unwrap_or("-")),
+                        visible(&rec.root_path),
+                        visible(&rec.rights),
                         rec.exec_count,
-                        rec.last_exec_mode
+                        visible(&rec.last_exec_mode)
                     ));
                 }
                 0
@@ -11316,7 +12192,11 @@ impl ShellState {
                 let bytes = match fs::read(host_src) {
                     Ok(b) => b,
                     Err(e) => {
-                        stderr.push_str(&format!("fos zone install-elf: read {host_src}: {e}\n"));
+                        stderr.push_str(&format!(
+                            "fos zone install-elf: read {}: {}\n",
+                            visible(host_src),
+                            visible(&e.to_string())
+                        ));
                         return NOT_FOUND;
                     }
                 };
@@ -11329,7 +12209,7 @@ impl ShellState {
                 let phys_dst = match child.resolve_ext4_path_checked(zone_dst) {
                     Ok(p) => p,
                     Err(e) => {
-                        stderr.push_str(&format!("fos zone install-elf: {e}\n"));
+                        stderr.push_str(&format!("fos zone install-elf: {}\n", visible(&e)));
                         return DENIED;
                     }
                 };
@@ -11343,7 +12223,10 @@ impl ShellState {
                         vol.write_file(&phys_dst, &bytes)
                     });
                     if let Err(e) = res {
-                        stderr.push_str(&format!("fos zone install-elf: ext4 write failed: {e}\n"));
+                        stderr.push_str(&format!(
+                            "fos zone install-elf: ext4 write failed: {}\n",
+                            visible(&e)
+                        ));
                         return INTERNAL;
                     }
                 } else if rec.host_root.is_some() {
@@ -11355,7 +12238,8 @@ impl ShellState {
                     });
                     if let Err(e) = res {
                         stderr.push_str(&format!(
-                            "fos zone install-elf: host zone write failed: {e}\n"
+                            "fos zone install-elf: host zone write failed: {}\n",
+                            visible(&e)
                         ));
                         return INTERNAL;
                     }
@@ -11365,7 +12249,9 @@ impl ShellState {
                     return UNAVAILABLE;
                 }
                 stdout.push_str(&format!(
-                    "installed_elf={name} path={zone_dst} bytes={}\n",
+                    "installed_elf={} path={} bytes={}\n",
+                    visible(name),
+                    visible(zone_dst),
                     bytes.len()
                 ));
                 0
@@ -11438,7 +12324,7 @@ impl ShellState {
                     zm.last_exec_mode = "confined_builtin".into();
                 }
                 if let Err(e) = self.persist_zones_if_mounted() {
-                    stderr.push_str(&format!("fos zone exec: persist failed: {e}\n"));
+                    stderr.push_str(&format!("fos zone exec: persist failed: {}\n", visible(&e)));
                     // What the command itself says about a failure comes first.
                     return if status == 0 { INTERNAL } else { status };
                 }
@@ -11451,7 +12337,7 @@ impl ShellState {
                 };
                 let was_open = {
                     let Some(rec) = self.zones.zones.get(name) else {
-                        stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
+                        stderr.push_str(&format!("ZONE_NOT_FOUND: `{}`\n", visible(name)));
                         return NOT_FOUND;
                     };
                     rec.state == "open"
@@ -11460,21 +12346,25 @@ impl ShellState {
                     let zone_cid = format!("{}:zone:{name}", client.client_id());
                     if let Err(e) = client.cancel_client(&zone_cid) {
                         stderr.push_str(&format!(
-                            "fos zone destroy: ffsd cancel_client failed: {e}\n"
+                            "fos zone destroy: ffsd cancel_client failed: {}\n",
+                            visible(&e)
                         ));
                         return ffsd_exit(&e);
                     }
                 }
                 let Some(rec) = self.zones.zones.get_mut(name) else {
-                    stderr.push_str(&format!("ZONE_NOT_FOUND: `{name}`\n"));
+                    stderr.push_str(&format!("ZONE_NOT_FOUND: `{}`\n", visible(name)));
                     return NOT_FOUND;
                 };
                 rec.state = "closed".into();
                 if let Err(e) = self.persist_zones_if_mounted() {
-                    stderr.push_str(&format!("fos zone destroy: persist failed: {e}\n"));
+                    stderr.push_str(&format!(
+                        "fos zone destroy: persist failed: {}\n",
+                        visible(&e)
+                    ));
                     return INTERNAL;
                 }
-                stdout.push_str(&format!("destroyed={name}\n"));
+                stdout.push_str(&format!("destroyed={}\n", visible(name)));
                 0
             }
             other => {
@@ -11511,14 +12401,30 @@ impl ShellState {
         image: &str,
         rights: &str,
         overwrite: bool,
-    ) -> Result<String, String> {
-        let base = self.ensure_host_zones_dir()?;
+    ) -> Result<String, HostZoneFillError> {
+        let base = self.ensure_host_zones_dir().map_err(|e| {
+            HostZoneFillError::BeforeSwap(format!(
+                "fos zone create: no zone was created; {}",
+                visible(&e)
+            ))
+        })?;
         let target = base.join(name);
+        let target_disp = visible(&target.display().to_string());
         if target.exists() && !overwrite {
-            return Err(format!(
-                "ZONE_DIR_EXISTS: {} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite",
-                target.display()
-            ));
+            return Err(HostZoneFillError::ZoneExists(format!(
+                "ZONE_DIR_EXISTS: {target_disp} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
+            )));
+        }
+        let target_str = target.to_str().ok_or_else(|| {
+            HostZoneFillError::BeforeSwap(
+                "fos zone create: no zone was created; non-utf8 host zone directory".into(),
+            )
+        })?;
+        if let Err(e) = validate_zone_host_root(target_str) {
+            return Err(HostZoneFillError::BeforeSwap(format!(
+                "fos zone create: no zone was created; {}",
+                visible(&e)
+            )));
         }
         let remove_if_present = |p: &Path| -> Result<(), String> {
             match fs::remove_dir_all(p) {
@@ -11529,48 +12435,183 @@ impl ShellState {
         };
         let stage = base.join(format!(".new.{name}"));
         let old = base.join(format!(".old.{name}"));
-        remove_if_present(&stage).map_err(|e| format!("fos zone create: clear stage dir: {e}"))?;
-        remove_if_present(&old).map_err(|e| format!("fos zone create: clear backup dir: {e}"))?;
-        for sub in ["etc", "home/agent", "bin", "tmp"] {
-            fs::create_dir_all(stage.join(sub))
-                .map_err(|e| format!("fos zone create: host seed mkdir `{sub}`: {e}"))?;
+        let stage_disp = visible(&stage.display().to_string());
+        let old_disp = visible(&old.display().to_string());
+        if let Err(e) = remove_if_present(&stage) {
+            return Err(HostZoneFillError::BeforeSwap(format!(
+                "fos zone create: no zone was created; clearing leftover {stage_disp} failed: {}; {target_disp} was not changed, though {stage_disp} may be partially removed",
+                visible(&e)
+            )));
         }
-        let os_rel = format!(
-            "NAME=\"FrankenOS Zone\"\nZONE=\"{name}\"\nIMAGE=\"{image}\"\nRIGHTS=\"{rights}\"\n"
-        );
-        fs::write(stage.join("etc/os-release"), os_rel.as_bytes())
-            .map_err(|e| format!("fos zone create: host seed os-release: {e}"))?;
+        if let Err(e) = remove_if_present(&old) {
+            return Err(HostZoneFillError::BeforeSwap(format!(
+                "fos zone create: no zone was created; clearing leftover {old_disp} failed: {}; {target_disp} was not changed, though {old_disp} may be partially removed",
+                visible(&e)
+            )));
+        }
+        let stage_res: Result<(), String> = (|| {
+            for sub in ["etc", "home/agent", "bin", "tmp"] {
+                fs::create_dir_all(stage.join(sub))
+                    .map_err(|e| format!("host seed mkdir `{sub}`: {e}"))?;
+            }
+            let os_rel = format!(
+                "NAME=\"FrankenOS Zone\"\nZONE=\"{name}\"\nIMAGE=\"{image}\"\nRIGHTS=\"{rights}\"\n"
+            );
+            fs::write(stage.join("etc/os-release"), os_rel.as_bytes())
+                .map_err(|e| format!("host seed os-release: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = stage_res {
+            let mut msg = format!(
+                "fos zone create: no zone was created; staging host zone failed: {}; {target_disp} was not changed",
+                visible(&e)
+            );
+            if let Err(ce) = remove_if_present(&stage) {
+                msg.push_str(&format!(
+                    "; {stage_disp} may be left over: {}",
+                    visible(&ce)
+                ));
+            }
+            return Err(HostZoneFillError::BeforeSwap(msg));
+        }
         let had_target = target.exists();
-        if had_target {
-            fs::rename(&target, &old)
-                .map_err(|e| format!("fos zone create: stage old host zone: {e}"))?;
+        if had_target && let Err(e) = fs::rename(&target, &old) {
+            let mut msg = format!(
+                "fos zone create: no zone was created; moving existing {target_disp} to {old_disp} failed: {}; {target_disp} was not changed",
+                visible(&e.to_string())
+            );
+            if let Err(ce) = remove_if_present(&stage) {
+                msg.push_str(&format!(
+                    "; {stage_disp} may be left over: {}",
+                    visible(&ce)
+                ));
+            }
+            return Err(HostZoneFillError::BeforeSwap(msg));
         }
         if let Err(e) = fs::rename(&stage, &target) {
-            let mut why = format!("fos zone create: place host zone dir: {e}");
-            if had_target && let Err(re) = fs::rename(&old, &target) {
-                why.push_str(&format!("; restore previous zone failed: {re}"));
+            if had_target {
+                match fs::rename(&old, &target) {
+                    Ok(()) => {
+                        let mut msg = format!(
+                            "fos zone create: no zone was created; placing {target_disp} failed: {}; {target_disp} was restored from {old_disp}",
+                            visible(&e.to_string())
+                        );
+                        if let Err(ce) = remove_if_present(&stage) {
+                            msg.push_str(&format!(
+                                "; {stage_disp} may be left over: {}",
+                                visible(&ce)
+                            ));
+                        }
+                        return Err(HostZoneFillError::BeforeSwap(msg));
+                    }
+                    Err(re) => {
+                        let mut msg = format!(
+                            "fos zone create: placing {target_disp} failed: {}; {target_disp} is now absent and restoring from {old_disp} failed: {}; the previous files lie in {old_disp}",
+                            visible(&e.to_string()),
+                            visible(&re.to_string())
+                        );
+                        if let Err(ce) = remove_if_present(&stage) {
+                            msg.push_str(&format!(
+                                "; {stage_disp} may be left over: {}",
+                                visible(&ce)
+                            ));
+                        }
+                        msg.push_str("; the zone table was not updated");
+                        return Err(HostZoneFillError::PlacingNewFailed(msg));
+                    }
+                }
             }
-            if let Err(re) = remove_if_present(&stage) {
-                why.push_str(&format!("; cleanup stage failed: {re}"));
+            let mut msg = format!(
+                "fos zone create: no zone was created; placing {target_disp} failed: {}",
+                visible(&e.to_string())
+            );
+            if let Err(ce) = remove_if_present(&stage) {
+                msg.push_str(&format!(
+                    "; {stage_disp} may be left over: {}",
+                    visible(&ce)
+                ));
             }
-            return Err(why);
+            return Err(HostZoneFillError::BeforeSwap(msg));
         }
-        if had_target {
-            remove_if_present(&old)
-                .map_err(|e| format!("fos zone create: remove old host zone: {e}"))?;
-        }
-        let canonical = fs::canonicalize(&target).unwrap_or(target);
-        let host_root = canonical
+        let canonical = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+        let host_root = match canonical
             .to_str()
-            .ok_or_else(|| "fos zone create: non-utf8 host zone directory".to_string())?
-            .to_string();
-        validate_zone_host_root(&host_root)?;
+            .ok_or_else(|| "non-utf8 host zone directory".to_string())
+            .and_then(|s| validate_zone_host_root(s).map(|()| s.to_string()))
+        {
+            Ok(s) => s,
+            Err(e) => {
+                // Roll back while `old` is still intact so disk and zone table stay aligned.
+                match fs::rename(&target, &stage) {
+                    Ok(()) => {
+                        if had_target && let Err(re) = fs::rename(&old, &target) {
+                            let mut msg = format!(
+                                "fos zone create: invalid host zone path ({}); moved new files back to {stage_disp}, but {target_disp} is absent and restoring from {old_disp} failed: {}; the previous files lie in {old_disp}; the zone table was not updated",
+                                visible(&e),
+                                visible(&re.to_string())
+                            );
+                            if let Err(ce) = remove_if_present(&stage) {
+                                msg.push_str(&format!(
+                                    "; {stage_disp} may be left over: {}",
+                                    visible(&ce)
+                                ));
+                            }
+                            return Err(HostZoneFillError::PlacingNewFailed(msg));
+                        }
+                        let mut msg = format!(
+                            "fos zone create: no zone was created; invalid host zone path ({})",
+                            visible(&e)
+                        );
+                        if let Err(ce) = remove_if_present(&stage) {
+                            msg.push_str(&format!(
+                                "; {stage_disp} may be left over: {}",
+                                visible(&ce)
+                            ));
+                        }
+                        return Err(HostZoneFillError::BeforeSwap(msg));
+                    }
+                    Err(re) => {
+                        let mut msg = format!(
+                            "fos zone create: new files are already at {target_disp}, but host zone path validation failed ({}) and rollback failed: {}",
+                            visible(&e),
+                            visible(&re.to_string())
+                        );
+                        if had_target {
+                            msg.push_str(&format!("; the previous files lie in {old_disp}"));
+                        }
+                        msg.push_str("; the zone table was not updated");
+                        return Err(HostZoneFillError::PlacingNewFailed(msg));
+                    }
+                }
+            }
+        };
+        if had_target {
+            #[cfg(test)]
+            let old_res = if self.host_zone_cleanup_fail {
+                Err(format!(
+                    "remove `{}`: injected cleanup failure",
+                    old.display()
+                ))
+            } else {
+                remove_if_present(&old)
+            };
+            #[cfg(not(test))]
+            let old_res = remove_if_present(&old);
+            if let Err(why) = old_res {
+                return Err(HostZoneFillError::AfterSwapCleanup {
+                    host_root,
+                    old: old.display().to_string(),
+                    why,
+                });
+            }
+        }
         Ok(host_root)
     }
 
     fn make_confined_zone_shell(&self, rec: &ZoneRecord) -> Self {
         let mut child = Self::new();
         child.ext4_root_path = self.ext4_root_path.clone();
+        child.ext4_root_session = self.ext4_root_session.clone();
         child.ffsd_client = self
             .ffsd_client
             .as_ref()
@@ -11582,6 +12623,8 @@ impl ShellState {
             rec.host_root.as_ref().map(PathBuf::from)
         };
         child.zone_read_only = rec.rights == "ro";
+        child.stdout_captured = self.stdout_captured;
+        child.stdout_is_terminal = self.stdout_is_terminal;
         child.cwd = "/".to_string();
         child.set_var("PWD", "/".to_string());
         child.set_var("HOME", "/home/agent".to_string());
@@ -11605,7 +12648,9 @@ impl ShellState {
         let own = "`fos zone exec <name> --builtin -- <cmd>` runs a command of fos on the files of the zone";
         if !fixture && rec.image_digest.is_none() {
             stderr.push_str(&format!(
-                "IMAGE_NOT_VERIFIED: nothing says that the files of zone `{name}` came from `{image}`. Destroy it and create it again. {own}\n"
+                "IMAGE_NOT_VERIFIED: nothing says that the files of zone `{}` came from `{}`. Destroy it and create it again. {own}\n",
+                visible(name),
+                visible(image)
             ));
             return Err(INTEGRITY);
         }
@@ -11621,7 +12666,11 @@ impl ShellState {
                 Ok(Some(file)) => file,
                 Ok(None) => continue,
                 Err(e) => {
-                    stderr.push_str(&format!("fos zone exec: `{path}`: {e}\n"));
+                    stderr.push_str(&format!(
+                        "fos zone exec: `{}`: {}\n",
+                        visible(path),
+                        visible(&e)
+                    ));
                     let refused = e.contains("PERMISSION_DENIED");
                     return Err(if refused { DENIED } else { INTERNAL });
                 }
@@ -11629,17 +12678,23 @@ impl ShellState {
             let (code, why) = why_not_started(&file, HOST_MACHINE);
             let digest = rec.image_digest.as_deref().unwrap_or("no digest");
             stderr.push_str(&format!(
-                "{code}: {path} (sha256 {}) in zone `{name}` of `{image}` ({digest}) was not started: {why}. {own}\n",
-                sha256_hex(&file)
+                "{code}: {} (sha256 {}) in zone `{}` of `{}` ({}) was not started: {why}. {own}\n",
+                visible(path),
+                sha256_hex(&file),
+                visible(name),
+                visible(image),
+                visible(digest)
             ));
             return Err(UNSUPPORTED);
         }
         if fixture {
             return Ok(());
         }
+        let visible_paths: Vec<String> = paths.iter().map(String::as_str).map(visible).collect();
         stderr.push_str(&format!(
-            "COMMAND_NOT_FOUND: `{image}` has no {}. {own}\n",
-            paths.join(", no ")
+            "COMMAND_NOT_FOUND: `{}` has no {}. {own}\n",
+            visible(image),
+            visible_paths.join(", no ")
         ));
         Err(NOT_FOUND)
     }
@@ -11676,62 +12731,605 @@ impl ShellState {
     }
 
     /// A zone gets a tree of its own. What an earlier zone of that name left goes only
-    /// with `--overwrite`.
+    /// with `--overwrite`, and anything that cannot be removed is found before any write.
     fn zone_place_is_free(&self, root: &str, overwrite: bool) -> Result<(), String> {
-        match self.open_ext4()?.list_dir(root) {
-            Ok(entries)
-                if !overwrite && entries.iter().any(|e| e.name != "." && e.name != "..") =>
-            {
-                Err(format!(
-                    "ZONE_DIR_EXISTS: {root} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
-                ))
+        let vol = self.open_ext4()?;
+        match vol.stat(root) {
+            Ok(st) if !overwrite => {
+                let occupied = st.kind != EntryKind::Directory
+                    || vol
+                        .list_dir(root)?
+                        .iter()
+                        .any(|e| e.name != "." && e.name != "..");
+                if occupied {
+                    return Err(format!(
+                        "ZONE_DIR_EXISTS: {root} has the files of an earlier zone. No zone was created. Name another, or replace them with --overwrite"
+                    ));
+                }
             }
-            Err(e) if !is_ext4_not_found(&e) => Err(e),
-            _ => Ok(()),
+            Err(e) if !is_ext4_not_found(&e) => return Err(e),
+            _ => {}
         }
-    }
-
-    /// Give a zone its first files: all of them or none. They get their place when all
-    /// are written, and only then does what was there go.
-    fn fill_ext4_zone(
-        &self,
-        root: &str,
-        fill: impl FnOnce(&mut Ext4Backend, &str) -> Result<(), String>,
-    ) -> Result<(), String> {
         let (zones, name) = root.rsplit_once('/').ok_or("a zone has a place")?;
         let (stage, old) = (
             format!("{zones}/.new.{name}"),
             format!("{zones}/.old.{name}"),
         );
-        let mut vol = self.open_ext4()?;
-        remove_ext4_tree(&mut vol, &stage, 0)?;
-        remove_ext4_tree(&mut vol, &old, 0)?;
-        vol.mkdir_p(&stage)?;
-        let placed = fill(&mut vol, &stage).and_then(|()| {
-            match vol.rename(root, &old) {
-                Err(e) if !is_ext4_not_found(&e) => return Err(e),
-                _ => {}
-            }
-            vol.rename(&stage, root)
-        });
-        let Err(mut why) = placed else {
-            return remove_ext4_tree(&mut vol, &old, 0);
-        };
-        // The next zone of that name would remove what was here before.
-        if let Err(e) = vol.rename(&old, root)
-            && !is_ext4_not_found(&e)
-        {
-            why.push_str(&format!("; the files from before are in {old}: {e}"));
-        }
-        if let Err(e) = remove_ext4_tree(&mut vol, &stage, 0) {
-            why.push_str(&format!("; {stage} is left over: {e}"));
-        }
-        Err(why)
+        check_removable_ext4_tree(&vol, root, 0)?;
+        check_removable_ext4_tree(&vol, &stage, 0)?;
+        check_removable_ext4_tree(&vol, &old, 0)?;
+        Ok(())
     }
+
+    /// Give a zone its first files: all of them or none. They get their place when all
+    /// are written, and only then does what was there go.
+    #[cfg(test)]
+    fn fill_ext4_zone(
+        &self,
+        root: &str,
+        fill: impl FnOnce(&mut Ext4Backend, &str) -> Result<(), String>,
+    ) -> Result<(), Ext4ZoneFillError> {
+        self.fill_ext4_zone_with_state(root, None, fill)
+    }
+
+    fn fill_ext4_zone_with_state(
+        &self,
+        root: &str,
+        zones_state: Option<&[u8]>,
+        fill: impl FnOnce(&mut Ext4Backend, &str) -> Result<(), String>,
+    ) -> Result<(), Ext4ZoneFillError> {
+        let (zones, name) = root
+            .rsplit_once('/')
+            .ok_or_else(|| Ext4ZoneFillError::BeforeWrite("a zone has a place".into()))?;
+        let (stage, old) = (
+            format!("{zones}/.new.{name}"),
+            format!("{zones}/.old.{name}"),
+        );
+        let mut vol = self.open_ext4().map_err(Ext4ZoneFillError::BeforeWrite)?;
+        check_removable_ext4_tree(&vol, root, 0).map_err(Ext4ZoneFillError::BeforeWrite)?;
+        check_removable_ext4_tree(&vol, &stage, 0).map_err(Ext4ZoneFillError::BeforeWrite)?;
+        check_removable_ext4_tree(&vol, &old, 0).map_err(Ext4ZoneFillError::BeforeWrite)?;
+
+        if let Err(why) = remove_ext4_tree(&mut vol, &stage, 0) {
+            return Err(Ext4ZoneFillError::PreCleanLeftover {
+                root: root.to_string(),
+                leftover: stage,
+                why,
+            });
+        }
+        if let Err(why) = remove_ext4_tree(&mut vol, &old, 0) {
+            return Err(Ext4ZoneFillError::PreCleanLeftover {
+                root: root.to_string(),
+                leftover: old,
+                why,
+            });
+        }
+
+        if let Err(why) = vol.mkdir_p(&stage).and_then(|_| fill(&mut vol, &stage)) {
+            let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
+            return Err(Ext4ZoneFillError::BeforeSwap {
+                root: root.to_string(),
+                stage,
+                why,
+                stage_left,
+            });
+        }
+
+        let had_old = match vol.rename(root, &old) {
+            Ok(()) => true,
+            Err(e) if is_ext4_not_found(&e) => false,
+            Err(why) => {
+                // Only when the volume is still healthy and confirms `root` is intact and
+                // `old` is absent do we know nothing moved.
+                let confirmed_unmoved = vol.stat(root).is_ok()
+                    && vol.stat(&old).err().is_some_and(|e| is_ext4_not_found(&e));
+                if confirmed_unmoved {
+                    let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
+                    return Err(Ext4ZoneFillError::BeforeSwap {
+                        root: root.to_string(),
+                        stage,
+                        why,
+                        stage_left,
+                    });
+                }
+                return Err(Ext4ZoneFillError::MovingOldUncertain {
+                    root: root.to_string(),
+                    old,
+                    stage,
+                    why,
+                });
+            }
+        };
+
+        if let Err(why) = vol.rename(&stage, root) {
+            if had_old {
+                match vol.rename(&old, root) {
+                    Ok(()) => {
+                        let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
+                        return Err(Ext4ZoneFillError::BeforeSwap {
+                            root: root.to_string(),
+                            stage,
+                            why,
+                            stage_left,
+                        });
+                    }
+                    Err(restore_err) => {
+                        // If the session is still healthy and confirms `root` is absent, we know
+                        // the new files stayed in `stage`; otherwise (e.g. Phase-2 sync failure)
+                        // disk state at `root` cannot be known.
+                        let confirmed_absent =
+                            vol.stat(root).err().is_some_and(|e| is_ext4_not_found(&e));
+                        let stage_err = if confirmed_absent {
+                            remove_ext4_tree(&mut vol, &stage, 0).err()
+                        } else {
+                            None
+                        };
+                        return Err(Ext4ZoneFillError::PlacingNewFailed {
+                            root: root.to_string(),
+                            stage,
+                            why,
+                            disk_unknown: !confirmed_absent,
+                            stranded: Some(Box::new(StrandedZone {
+                                old,
+                                restore_err,
+                                stage_err,
+                            })),
+                        });
+                    }
+                }
+            }
+            let confirmed_absent = vol.stat(root).err().is_some_and(|e| is_ext4_not_found(&e));
+            if confirmed_absent {
+                let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
+                return Err(Ext4ZoneFillError::BeforeSwap {
+                    root: root.to_string(),
+                    stage,
+                    why,
+                    stage_left,
+                });
+            }
+            return Err(Ext4ZoneFillError::PlacingNewFailed {
+                root: root.to_string(),
+                stage,
+                why,
+                disk_unknown: true,
+                stranded: None,
+            });
+        }
+
+        // Persist `zones.state` on the same healthy handle BEFORE removing `old`, so the zone
+        // table and `/zones/<name>` never contradict each other while the image is healthy.
+        let mut zones_persisted = false;
+        if let Some(encoded) = zones_state {
+            if let Err(why) = vol
+                .mkdir_p("/var/lib/fos")
+                .and_then(|_| vol.write_file(ZONES_STATE_PATH, encoded))
+            {
+                match vol.rename(root, &stage) {
+                    Ok(()) => {
+                        if had_old {
+                            match vol.rename(&old, root) {
+                                Ok(()) => {
+                                    let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
+                                    return Err(Ext4ZoneFillError::BeforeSwap {
+                                        root: root.to_string(),
+                                        stage,
+                                        why: format!(
+                                            "save {ZONES_STATE_PATH} failed ({why}); restored previous zone"
+                                        ),
+                                        stage_left,
+                                    });
+                                }
+                                Err(rollback_err) => {
+                                    return Err(Ext4ZoneFillError::PersistFailed {
+                                        root: root.to_string(),
+                                        old: Some(old),
+                                        stage,
+                                        why,
+                                        moved_new_back_to_stage: true,
+                                        rollback_err,
+                                    });
+                                }
+                            }
+                        }
+                        let stage_left = remove_ext4_tree(&mut vol, &stage, 0).err();
+                        return Err(Ext4ZoneFillError::BeforeSwap {
+                            root: root.to_string(),
+                            stage,
+                            why: format!(
+                                "save {ZONES_STATE_PATH} failed ({why}); removed new zone files"
+                            ),
+                            stage_left,
+                        });
+                    }
+                    Err(rollback_err) => {
+                        return Err(Ext4ZoneFillError::PersistFailed {
+                            root: root.to_string(),
+                            old: had_old.then_some(old),
+                            stage,
+                            why,
+                            moved_new_back_to_stage: false,
+                            rollback_err,
+                        });
+                    }
+                }
+            }
+            zones_persisted = true;
+        }
+
+        if had_old && let Err(why) = remove_ext4_tree(&mut vol, &old, 0) {
+            return Err(Ext4ZoneFillError::AfterSwapCleanup {
+                old,
+                why,
+                zones_persisted,
+            });
+        }
+        Ok(())
+    }
+}
+
+enum HostZoneFillError {
+    ZoneExists(String),
+    BeforeSwap(String),
+    PlacingNewFailed(String),
+    AfterSwapCleanup {
+        host_root: String,
+        old: String,
+        why: String,
+    },
+}
+
+/// The previous files of a zone that could not go back to their place.
+#[derive(Debug, PartialEq, Eq)]
+struct StrandedZone {
+    old: String,
+    restore_err: String,
+    stage_err: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Ext4ZoneFillError {
+    /// Refused before any byte was written (`open_ext4`, pre-scan, or invalid root path).
+    BeforeWrite(String),
+    /// Failed while removing a pre-existing `.new.<name>` or `.old.<name>` leftover.
+    PreCleanLeftover {
+        root: String,
+        leftover: String,
+        why: String,
+    },
+    /// Failed during staging (`mkdir_p`/`fill`), or rename/persist failed and the previous tree
+    /// was confirmed intact or restored.
+    BeforeSwap {
+        root: String,
+        stage: String,
+        why: String,
+        stage_left: Option<String>,
+    },
+    /// `rename(root, &old)` failed and the volume session can no longer confirm disk state.
+    MovingOldUncertain {
+        root: String,
+        old: String,
+        stage: String,
+        why: String,
+    },
+    /// `rename(&stage, root)` failed and the previous tree could not be restored at `root`.
+    PlacingNewFailed {
+        root: String,
+        stage: String,
+        why: String,
+        disk_unknown: bool,
+        stranded: Option<Box<StrandedZone>>,
+    },
+    /// New files reached `root`, then writing `/var/lib/fos/zones.state` failed and rolling back
+    /// `root` did not restore the previous tree.
+    PersistFailed {
+        root: String,
+        old: Option<String>,
+        stage: String,
+        why: String,
+        moved_new_back_to_stage: bool,
+        rollback_err: String,
+    },
+    /// New files are at `root` (and `zones.state` is saved when `zones_persisted` is true),
+    /// and removing `old` failed afterwards.
+    AfterSwapCleanup {
+        old: String,
+        why: String,
+        zones_persisted: bool,
+    },
+}
+
+impl std::fmt::Display for Ext4ZoneFillError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeWrite(why) => f.write_str(why),
+            Self::PreCleanLeftover { leftover, why, .. } => {
+                write!(f, "clearing leftover {leftover} failed: {why}")
+            }
+            Self::BeforeSwap {
+                stage,
+                why,
+                stage_left,
+                ..
+            } => {
+                f.write_str(why)?;
+                if let Some(clean_err) = stage_left {
+                    write!(f, "; {stage} may be left over: {clean_err}")?;
+                }
+                Ok(())
+            }
+            Self::MovingOldUncertain {
+                root,
+                old,
+                stage,
+                why,
+            } => write!(
+                f,
+                "moving {root} to {old} failed: {why}; disk state is unknown; {stage} remains staged"
+            ),
+            Self::PlacingNewFailed {
+                root,
+                stage,
+                why,
+                disk_unknown,
+                stranded,
+            } => {
+                write!(f, "placing {root} failed: {why}")?;
+                if *disk_unknown {
+                    write!(f, "; disk state is unknown ({root} or {stage})")?;
+                }
+                if let Some(zone) = stranded {
+                    write!(f, "; previous files in {}", zone.old)?;
+                }
+                Ok(())
+            }
+            Self::PersistFailed {
+                root,
+                old,
+                why,
+                rollback_err,
+                ..
+            } => {
+                write!(
+                    f,
+                    "saving {ZONES_STATE_PATH} after placing {root} failed: {why} (rollback: {rollback_err})"
+                )?;
+                if let Some(old_path) = old {
+                    write!(f, "; previous files in {old_path}")?;
+                }
+                Ok(())
+            }
+            Self::AfterSwapCleanup { old, why, .. } => {
+                write!(f, "{why}; what is left lies in {old}")
+            }
+        }
+    }
+}
+
+fn format_ext4_zone_fill_error(
+    name: &str,
+    from_image: Option<(&str, &str)>,
+    err: &Ext4ZoneFillError,
+) -> String {
+    let tail = from_image.map_or_else(String::new, |(_, zroot)| {
+        format!(
+            "\nThe plane still has its copy in {}. The next try needs --overwrite",
+            visible(zroot)
+        )
+    });
+    let from_label = from_image.map_or_else(String::new, |(image, _)| {
+        format!(" from `{}`", visible(image))
+    });
+    match err {
+        Ext4ZoneFillError::BeforeWrite(e) => match from_image {
+            Some((image, _)) => format!(
+                "fos zone create: no zone was created, because the volume did not take the files of `{}`: {}{tail}\n",
+                visible(image),
+                visible(e)
+            ),
+            None => format!(
+                "fos zone create: no zone was created; ext4 seed failed: {}\n",
+                visible(e)
+            ),
+        },
+        Ext4ZoneFillError::PreCleanLeftover {
+            root,
+            leftover,
+            why,
+        } => format!(
+            "fos zone create: no zone was created; clearing leftover {} failed: {}; {} and {ZONES_STATE_PATH} were not changed, though {} may be partially removed{tail}\n",
+            visible(leftover),
+            visible(why),
+            visible(root),
+            visible(leftover)
+        ),
+        Ext4ZoneFillError::BeforeSwap {
+            root,
+            stage,
+            why,
+            stage_left,
+        } => {
+            let mut msg = match from_image {
+                Some((image, _)) => format!(
+                    "fos zone create: no zone was created, because the volume did not take the files of `{}`: {}; {} and {ZONES_STATE_PATH} match their previous state",
+                    visible(image),
+                    visible(why),
+                    visible(root)
+                ),
+                None => format!(
+                    "fos zone create: no zone was created; ext4 seed failed: {}; {} and {ZONES_STATE_PATH} match their previous state",
+                    visible(why),
+                    visible(root)
+                ),
+            };
+            if let Some(clean_err) = stage_left {
+                msg.push_str(&format!(
+                    "; {} may be left over: {}",
+                    visible(stage),
+                    visible(clean_err)
+                ));
+            }
+            format!("{msg}{tail}\n")
+        }
+        Ext4ZoneFillError::MovingOldUncertain {
+            root,
+            old,
+            stage,
+            why,
+        } => format!(
+            "fos zone create: moving existing {} to {} failed: {}; disk state is unknown ({} may still hold the previous zone or may have moved to {}, leaving {} absent); {} remains staged and {ZONES_STATE_PATH} was not changed{tail}\n",
+            visible(root),
+            visible(old),
+            visible(why),
+            visible(root),
+            visible(old),
+            visible(root),
+            visible(stage)
+        ),
+        Ext4ZoneFillError::PlacingNewFailed {
+            root,
+            stage,
+            why,
+            disk_unknown,
+            stranded,
+        } => {
+            let mut msg = if *disk_unknown {
+                format!(
+                    "fos zone create: placing new zone{from_label} at {} failed: {}; disk state is unknown ({} may already hold the new files or may be absent with {} left over)",
+                    visible(root),
+                    visible(why),
+                    visible(root),
+                    visible(stage)
+                )
+            } else {
+                format!(
+                    "fos zone create: placing new zone{from_label} at {} failed: {}; {} is now absent",
+                    visible(root),
+                    visible(why),
+                    visible(root)
+                )
+            };
+            if let Some(zone) = stranded {
+                msg.push_str(&format!(
+                    "; the previous files lie in {} (restore failed: {})",
+                    visible(&zone.old),
+                    visible(&zone.restore_err)
+                ));
+                if let Some(se) = &zone.stage_err {
+                    msg.push_str(&format!(
+                        "; {} may be left over: {}",
+                        visible(stage),
+                        visible(se)
+                    ));
+                }
+            }
+            msg.push_str(&format!("; {ZONES_STATE_PATH} was not updated{tail}\n"));
+            msg
+        }
+        Ext4ZoneFillError::PersistFailed {
+            root,
+            old,
+            stage,
+            why,
+            moved_new_back_to_stage,
+            rollback_err,
+        } => {
+            let mut msg = if *moved_new_back_to_stage {
+                format!(
+                    "fos zone create: saving {ZONES_STATE_PATH} failed: {}; moved new files{from_label} back to {} but restoring {} failed: {}; disk state at {} may be absent or restored, and on-disk {ZONES_STATE_PATH} may be unchanged or updated while the in-memory zone table was not updated",
+                    visible(why),
+                    visible(stage),
+                    visible(root),
+                    visible(rollback_err),
+                    visible(root)
+                )
+            } else {
+                format!(
+                    "fos zone create: new files{from_label} are already at {}, but saving {ZONES_STATE_PATH} failed: {} (rollback failed: {}); on-disk {ZONES_STATE_PATH} may be unchanged or updated and the in-memory zone table was not updated",
+                    visible(root),
+                    visible(why),
+                    visible(rollback_err)
+                )
+            };
+            if let Some(old_path) = old {
+                msg.push_str(&format!(
+                    "; the previous files lie in {}",
+                    visible(old_path)
+                ));
+            }
+            format!("{msg}{tail}\n")
+        }
+        Ext4ZoneFillError::AfterSwapCleanup {
+            old,
+            why,
+            zones_persisted,
+        } => {
+            if *zones_persisted {
+                format!(
+                    "fos zone create: zone `{}` is now the new one{from_label} and its zone record was saved, but removing the previous tree failed: {}; what is left lies in {}\n",
+                    visible(name),
+                    visible(why),
+                    visible(old)
+                )
+            } else {
+                format!(
+                    "fos zone create: files for zone `{}` are now the new ones{from_label}, though {ZONES_STATE_PATH} was not updated, and removing the previous tree failed: {}; what is left lies in {}\n",
+                    visible(name),
+                    visible(why),
+                    visible(old)
+                )
+            }
+        }
+    }
+}
+
+/// Check that a directory tree (if present) contains only removable regular files
+/// and directories without writing any byte to the volume.
+fn check_removable_ext4_tree(vol: &Ext4Backend, dir: &str, depth: usize) -> Result<(), String> {
+    if depth > MAX_CALL_DEPTH {
+        return Err("ext4 directory nesting depth exceeded".into());
+    }
+    let st = match vol.stat(dir) {
+        Ok(st) => st,
+        Err(e) if is_ext4_not_found(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match st.kind {
+        EntryKind::Directory => {}
+        EntryKind::File => return Err(format!("cannot remove non-directory `{dir}`")),
+        EntryKind::Special(_) => {
+            return Err(format!("cannot remove unsupported entry type `{dir}`"));
+        }
+    }
+    for entry in vol.list_dir(dir)? {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        let path = format!("{dir}/{}", entry.name);
+        match entry.kind {
+            EntryKind::Directory => check_removable_ext4_tree(vol, &path, depth + 1)?,
+            EntryKind::File => {}
+            EntryKind::Special(_) => {
+                return Err(format!("cannot remove unsupported entry type `{path}`"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Remove a directory of the volume and everything in it. It may be absent.
 fn remove_ext4_tree(vol: &mut Ext4Backend, dir: &str, depth: usize) -> Result<(), String> {
+    if depth == 0 {
+        check_removable_ext4_tree(vol, dir, 0)?;
+    }
+    remove_ext4_tree_unchecked(vol, dir, depth)
+}
+
+fn remove_ext4_tree_unchecked(
+    vol: &mut Ext4Backend,
+    dir: &str,
+    depth: usize,
+) -> Result<(), String> {
     if depth > MAX_CALL_DEPTH {
         return Err("ext4 directory nesting depth exceeded".into());
     }
@@ -11744,8 +13342,11 @@ fn remove_ext4_tree(vol: &mut Ext4Backend, dir: &str, depth: usize) -> Result<()
         let path = format!("{dir}/{}", entry.name);
         match entry.kind {
             _ if entry.name == "." || entry.name == ".." => {}
-            EntryKind::Directory => remove_ext4_tree(vol, &path, depth + 1)?,
+            EntryKind::Directory => remove_ext4_tree_unchecked(vol, &path, depth + 1)?,
             EntryKind::File => vol.unlink(&path)?,
+            EntryKind::Special(_) => {
+                return Err(format!("cannot remove unsupported entry type `{path}`"));
+            }
         }
     }
     vol.rmdir(dir)
@@ -11771,11 +13372,13 @@ const NOT_FOUND: i32 = 3;
 const CONFLICT: i32 = 4;
 const DENIED: i32 = 5;
 const UNAVAILABLE: i32 = 7;
+const DEADLINE: i32 = 8;
 const PARTIAL: i32 = 10;
 const FINDINGS: i32 = 13;
 const INTEGRITY: i32 = 14;
 const UNSUPPORTED: i32 = 15;
 const INTERNAL: i32 = 16;
+const TERMINATE: i32 = 94;
 
 /// The exit code and the text for a report of `plane.doctor`. A `full` one, for a person
 /// at a terminal, also has what counts the work of everybody.
@@ -11793,8 +13396,12 @@ fn doctor_text(rep: &PlaneReply, full: bool) -> Result<(i32, String), String> {
         None => "withheld".to_string(),
     };
     if full {
-        req_str(data, "pre_tree_digest")?;
-        req_str(data, "post_tree_digest")?;
+        for key in ["pre_tree_digest", "post_tree_digest"] {
+            // `null` says that there is no profile folder to digest. A missing field is a hole.
+            if !matches!(data.get(key), Some(JsonVal::Null)) {
+                req_str(data, key)?;
+            }
+        }
     }
     let writes = req_i64(data, "observed_writes")?;
     let unchanged = req_bool(data, "tree_unchanged")?;
@@ -11833,7 +13440,7 @@ fn doctor_text(rep: &PlaneReply, full: bool) -> Result<(i32, String), String> {
         }
         if fst == "passed" {
             any_passed = true;
-        } else {
+        } else if fst != "did-not-run" || sev != "info" {
             issues.push((cid, fst, inv, sev, repair, detail, missing));
         }
     }
@@ -11934,29 +13541,33 @@ fn emit_shell_refusal(
     stdout: &mut String,
     stderr: &mut String,
 ) -> i32 {
-    let safe_msg = visible(message);
     if want_json {
-        stdout.push_str(&refusal(code, class, &safe_msg, "none", false, None));
-        stdout.push('\n');
+        emit_json_line(stdout, &refusal(code, class, message, "none", false, None));
     } else {
-        stderr.push_str(&format!("{code}: {safe_msg}\n"));
+        stderr.push_str(&format!("{code}: {}\n", visible(message)));
     }
     exit_for_class(class)
 }
 
 /// The exit code for a refusal of the file service or of a path, which starts
 /// with its code.
+///
+/// `IO_TIMEOUT` maps to D.2 `deadline` (8). `ACTIVATION_CANCELLED` means `ffsd`
+/// permanently cancelled the caller's activation and all child scopes, retiring
+/// its watches and leases (`FOS-INV-50`), which maps to D.2 `terminate` (94).
 pub(crate) fn ffsd_exit(refusal: &str) -> i32 {
     match refusal.split(':').next().unwrap_or_default() {
         "OUTCOME_UNKNOWN" => 11,
         "BAD_REQUEST" | "FRAME_TOO_LARGE" | "SOCKET_PATH_TOO_LONG" => 2,
         "NOT_FOUND" | "LEASE_NOT_FOUND" | "WATCH_NOT_FOUND" => NOT_FOUND,
-        "IDEMPOTENCY_CONFLICT" | "LEASE_CONFLICT" | "STALE_MOUNT_GEN" => CONFLICT,
+        "IDEMPOTENCY_CONFLICT" | "IMAGE_BUSY" | "LEASE_CONFLICT" | "STALE_MOUNT_GEN" => CONFLICT,
         "EACCES" | "PERMISSION_DENIED" => DENIED,
         "LEASE_LIMIT_EXCEEDED" | "WATCH_LIMIT_EXCEEDED" => 6,
+        "IO_TIMEOUT" => DEADLINE,
         "FS_ERROR" | "IO_ERROR" => 9,
-        "PROTOCOL_ERROR" | "PROTOCOL_MISMATCH" => INTEGRITY,
+        "IMAGE_UNCLEAN" | "PROTOCOL_ERROR" | "PROTOCOL_MISMATCH" => INTEGRITY,
         "TRACE_UNAVAILABLE" | "UNKNOWN_OP" => 15,
+        "ACTIVATION_CANCELLED" => TERMINATE,
         _ => UNAVAILABLE,
     }
 }
@@ -12063,7 +13674,7 @@ fn format_audit_covers(data: &JsonVal) -> Result<String, String> {
         let s = item
             .as_str()
             .ok_or_else(|| "covers.changes_through_this_server_under".to_string())?;
-        under.push(s);
+        under.push(visible(s));
     }
     Ok(format!(
         "reads={reads},network_sends={sends},changes_past_this_server={past},under=[{}]",
@@ -12091,15 +13702,10 @@ fn emit_fos_usage_error(
         None => msg.to_string(),
     };
     if want_json {
-        stdout.push_str(&refusal(
-            "INVALID_ARGUMENT",
-            "usage",
-            &full,
-            "none",
-            false,
-            None,
-        ));
-        stdout.push('\n');
+        emit_json_line(
+            stdout,
+            &refusal("INVALID_ARGUMENT", "usage", &full, "none", false, None),
+        );
     }
     stderr.push_str(&full);
     stderr.push('\n');
@@ -12120,6 +13726,16 @@ fn looks_like_an_option(tok: &str) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     })
+}
+
+/// An option and its value as `validate_fos_command` takes them, with a space in front.
+fn option_with_value(name: &str, value: &str) -> String {
+    let between = if looks_like_an_option(value) {
+        '='
+    } else {
+        ' '
+    };
+    format!(" {name}{between}{}", shell_quote_arg(value))
 }
 
 /// Central option and argument validator driven directly by `completion::FOS_COMMANDS`.
@@ -12281,6 +13897,20 @@ fn validate_fos_command(
             {
                 return Err(emit_fos_usage_error(
                     &format!("{cmd_name}: unexpected argument `{tok}`"),
+                    Some(spec.usage),
+                    want_json_for_err,
+                    stdout,
+                    stderr,
+                ));
+            }
+            // The command gets its words and its options in one list. With a fixed number of words it knows
+            // where they end. Otherwise it would read this word as the option.
+            let fixed = spec.pos.max == Some(spec.pos.min);
+            if !fixed && spec.options.iter().any(|o| o.name == tok) {
+                return Err(emit_fos_usage_error(
+                    &format!(
+                        "{cmd_name}: `{tok}` is an option of this command and cannot be its argument"
+                    ),
                     Some(spec.usage),
                     want_json_for_err,
                     stdout,
@@ -12705,15 +14335,10 @@ fn validate_fos_command(
 
 fn emit_invalid_plane_arg(usage: &str, want_json: bool, stdout: &mut String, stderr: &mut String) {
     if want_json {
-        stdout.push_str(&refusal(
-            "INVALID_ARGUMENT",
-            "usage",
-            usage,
-            "none",
-            false,
-            None,
-        ));
-        stdout.push('\n');
+        emit_json_line(
+            stdout,
+            &refusal("INVALID_ARGUMENT", "usage", usage, "none", false, None),
+        );
     } else {
         stderr.push_str(usage);
         stderr.push('\n');
@@ -12729,6 +14354,7 @@ fn req_str<'a>(obj: &'a JsonVal, key: &str) -> Result<&'a str, String> {
 fn req_i64(obj: &JsonVal, key: &str) -> Result<i64, String> {
     obj.get(key)
         .and_then(JsonVal::as_i64)
+        .filter(|&n| n >= 0)
         .ok_or_else(|| key.to_string())
 }
 
@@ -12743,11 +14369,7 @@ enum EpistemicText {
     Unknown(String),
 }
 
-fn parse_epistemic_text(
-    val: Option<&JsonVal>,
-    field: &str,
-    allow_unknown: bool,
-) -> Result<EpistemicText, String> {
+fn parse_epistemic_text(val: Option<&JsonVal>, field: &str) -> Result<EpistemicText, String> {
     let Some(obj @ JsonVal::Obj(_)) = val else {
         return Err(field.to_string());
     };
@@ -12768,7 +14390,7 @@ fn parse_epistemic_text(
             let _label = opt_str(inner, "label").map_err(|_| format!("{field}.value.label"))?;
             Ok(EpistemicText::Known(text.to_string()))
         }
-        "Unknown" if allow_unknown => {
+        "Unknown" => {
             let reason = obj
                 .get("reason")
                 .and_then(JsonVal::as_str)
@@ -12778,6 +14400,106 @@ fn parse_epistemic_text(
         }
         _ => Err(format!("{field}.state")),
     }
+}
+
+fn unknown_mail_partial_error(
+    subject_reasons: &[String],
+    body_reasons: &[String],
+) -> Option<(&'static str, String)> {
+    match (subject_reasons.is_empty(), body_reasons.is_empty()) {
+        (true, true) => None,
+        (true, false) => Some((
+            "MAIL_BODY_UNKNOWN",
+            format!(
+                "one or more message bodies are unknown: {}",
+                body_reasons.join("; ")
+            ),
+        )),
+        (false, true) => Some((
+            "MAIL_SUBJECT_UNKNOWN",
+            format!(
+                "one or more message subjects are unknown: {}",
+                subject_reasons.join("; ")
+            ),
+        )),
+        (false, false) => Some((
+            "MAIL_SUBJECT_UNKNOWN",
+            format!(
+                "one or more message subjects and bodies are unknown: subjects=[{}]; bodies=[{}]",
+                subject_reasons.join("; "),
+                body_reasons.join("; ")
+            ),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_mail_unknown_partial(
+    code: &str,
+    msg: &str,
+    rendered: &str,
+    next_cmd: Option<&str>,
+    rep: PlaneReply,
+    want_json: bool,
+    stdout: &mut String,
+    stderr: &mut String,
+) -> i32 {
+    if want_json {
+        let base_env = parse_json(&rep.raw_envelope).ok();
+        let env_field = |key: &str, fallback: JsonVal| -> JsonVal {
+            base_env
+                .as_ref()
+                .and_then(|e| e.get(key))
+                .cloned()
+                .unwrap_or(fallback)
+        };
+        let mut cmds_val = env_field("commands", JsonVal::Arr(Vec::new()));
+        if let Some(cmd) = next_cmd {
+            if let JsonVal::Arr(ref mut arr) = cmds_val {
+                arr.push(JsonVal::s(cmd));
+            } else {
+                cmds_val = JsonVal::Arr(vec![JsonVal::s(cmd)]);
+            }
+        }
+        let env = JsonVal::obj(vec![
+            ("ok", JsonVal::Bool(false)),
+            (
+                "tool_version",
+                env_field("tool_version", JsonVal::s("0.1.0")),
+            ),
+            ("data", rep.data),
+            (
+                "meta",
+                env_field(
+                    "meta",
+                    JsonVal::obj(vec![
+                        ("embedding", JsonVal::s("Hosted")),
+                        ("posture", JsonVal::s(&rep.posture)),
+                    ]),
+                ),
+            ),
+            ("warnings", env_field("warnings", JsonVal::Arr(Vec::new()))),
+            ("commands", cmds_val),
+            (
+                "error",
+                JsonVal::obj(vec![
+                    ("code", JsonVal::s(code)),
+                    ("class", JsonVal::s("partial")),
+                    ("message", JsonVal::s(msg)),
+                    ("wrote", JsonVal::s("none")),
+                    ("retryable", JsonVal::Bool(false)),
+                ]),
+            ),
+        ]);
+        emit_json_line(stdout, &env.to_json_string());
+    } else {
+        for warning in warnings_in(&rep.raw_envelope) {
+            stderr.push_str(&format!("{}\n", visible(&warning)));
+        }
+        stdout.push_str(rendered);
+        stderr.push_str(&format!("{code}: {}\n", visible(msg)));
+    }
+    PARTIAL
 }
 
 fn new_mail_idem_key() -> String {
@@ -12875,14 +14597,10 @@ fn format_mail_retry_cmd(
         }
     }
     for (flag, val) in opts {
-        out.push(' ');
-        out.push_str(flag);
-        out.push(' ');
-        out.push_str(&shell_quote_arg(val));
+        out.push_str(&option_with_value(flag, val));
     }
     if let Some(a) = actor {
-        out.push_str(" --actor ");
-        out.push_str(&shell_quote_arg(a));
+        out.push_str(&option_with_value("--actor", a));
     }
     if want_json {
         out.push_str(" --json");
@@ -12932,7 +14650,11 @@ fn req_arr<'a>(obj: &'a JsonVal, key: &str) -> Result<&'a [JsonVal], String> {
 fn opt_i64(obj: &JsonVal, key: &str) -> Result<Option<i64>, String> {
     match obj.get(key) {
         None | Some(JsonVal::Null) => Ok(None),
-        Some(v) => v.as_i64().map(Some).ok_or_else(|| key.to_string()),
+        Some(v) => v
+            .as_i64()
+            .filter(|&n| n >= 0)
+            .map(Some)
+            .ok_or_else(|| key.to_string()),
     }
 }
 
@@ -13003,9 +14725,55 @@ fn approval_line(e: &JsonVal) -> Result<String, String> {
     ))
 }
 
+struct SpentSummary {
+    op_id: String,
+    principal: String,
+    method: String,
+    target: String,
+    outcome: String,
+}
+
+fn validate_effect(effect: &JsonVal) -> Result<(&str, &str), String> {
+    let method = req_str(effect, "method").map_err(|_| "effect.method".to_string())?;
+    let target = req_str(effect, "target").map_err(|_| "effect.target".to_string())?;
+    if !matches!(effect.get("details"), Some(JsonVal::Obj(_))) {
+        return Err("effect.details".to_string());
+    }
+    Ok((method, target))
+}
+
+fn validate_spent(spent: &JsonVal) -> Result<SpentSummary, String> {
+    if !matches!(spent, JsonVal::Obj(_)) {
+        return Err("spent".to_string());
+    }
+    let field = |key: &str| {
+        let value = req_str(spent, key).map(visible);
+        value.map_err(|_| format!("spent.{key}"))
+    };
+    let op_id = field("op_id")?;
+    let principal = field("principal")?;
+    let method = field("method")?;
+    let target = field("target")?;
+    let _seq = req_u64(spent, "witness_seq").map_err(|_| "spent.witness_seq".to_string())?;
+    let raw_outcome = req_str(spent, "outcome").map_err(|_| "spent.outcome".to_string())?;
+    if !matches!(raw_outcome, "COMMITTED" | "UNKNOWN") {
+        return Err("spent.outcome".to_string());
+    }
+    Ok(SpentSummary {
+        op_id,
+        principal,
+        method,
+        target,
+        outcome: visible(raw_outcome),
+    })
+}
+
 /// How far a request is, and what it would do if the plane says so. A `full` one, for a person
 /// at a terminal, also has what a vote shows: who asked, the whole effect and how to undo it.
 fn approval_text(rep: &PlaneReply, op_id: &str, full: bool) -> Result<String, String> {
+    if req_str(&rep.data, "operation_id")? != op_id {
+        return Err("operation_id".to_string());
+    }
     let count = req_i64(&rep.data, "admitted_count")?;
     let consumed = req_bool(&rep.data, "consumed")?;
     let ready = req_bool(&rep.data, "ready_for_execution")?;
@@ -13015,7 +14783,7 @@ fn approval_text(rep: &PlaneReply, op_id: &str, full: bool) -> Result<String, St
         .iter()
         .any(|w| w.starts_with("warning: REQUEST_OF_ANOTHER: "));
     if full {
-        whole_request(&rep.data, shortened)?;
+        whole_request(&rep.data, op_id, shortened)?;
     }
     let spent = rep.data.get("spent");
     let used = spent.is_some_and(|spent| *spent != JsonVal::Null);
@@ -13030,14 +14798,12 @@ fn approval_text(rep: &PlaneReply, op_id: &str, full: bool) -> Result<String, St
     };
     let (method, target) = match effect {
         None => ("-", "-"),
-        Some(effect) => (
-            req_str(effect, "method").map_err(|_| "effect.method".to_string())?,
-            req_str(effect, "target").map_err(|_| "effect.target".to_string())?,
-        ),
+        Some(effect) => validate_effect(effect)?,
     };
     let (method, target) = (visible(method), visible(target));
     let mut text = format!(
-        "approval op_id={op_id} admitted={count} consumed={consumed} ready={ready} method={method} target={target}\n"
+        "approval op_id={} admitted={count} consumed={consumed} ready={ready} method={method} target={target}\n",
+        visible(op_id)
     );
     if let Some(asker) = opt_str(&rep.data, "proposer_id")?.filter(|_| full) {
         let undo = text_of(&rep.data, "compensation_summary")
@@ -13054,17 +14820,10 @@ fn approval_text(rep: &PlaneReply, op_id: &str, full: bool) -> Result<String, St
     match spent {
         None | Some(JsonVal::Null) => {}
         Some(spent) => {
-            let field = |key: &str| {
-                let value = req_str(spent, key).map(visible);
-                value.map_err(|_| format!("spent.{key}"))
-            };
+            let s = validate_spent(spent)?;
             text.push_str(&format!(
                 "used_by op_id={} principal={} method={} target={} outcome={}\n",
-                field("op_id")?,
-                field("principal")?,
-                field("method")?,
-                field("target")?,
-                field("outcome")?
+                s.op_id, s.principal, s.method, s.target, s.outcome
             ));
         }
     }
@@ -13073,7 +14832,10 @@ fn approval_text(rep: &PlaneReply, op_id: &str, full: bool) -> Result<String, St
 
 /// Whether a person got the whole request, or the plain answer that nobody asked under this
 /// name. Otherwise the field that is missing or does not fit.
-fn whole_request(data: &JsonVal, shortened: bool) -> Result<(), String> {
+fn whole_request(data: &JsonVal, op_id: &str, shortened: bool) -> Result<(), String> {
+    if req_str(data, "operation_id")? != op_id {
+        return Err("operation_id".to_string());
+    }
     // The plane keeps the rest from whoever gets this warning.
     if shortened {
         return Err("effect".to_string());
@@ -13101,6 +14863,9 @@ fn whole_request(data: &JsonVal, shortened: bool) -> Result<(), String> {
         "effect",
         matches!(effect, Some(JsonVal::Null | JsonVal::Obj(_))),
     )?;
+    if asked && let Some(eff @ JsonVal::Obj(_)) = effect {
+        validate_effect(eff)?;
+    }
     if !asked {
         for key in ["consumed", "ready_for_execution"] {
             if req_bool(data, key)? {
@@ -13110,29 +14875,51 @@ fn whole_request(data: &JsonVal, shortened: bool) -> Result<(), String> {
         if req_i64(data, "admitted_count")? != 0 {
             return Err("admitted_count".to_string());
         }
+    } else {
+        let _ = req_i64(data, "admitted_count")?;
     }
     let used = req_bool(data, "consumed")?;
     match data.get("spent") {
-        Some(JsonVal::Obj(_)) if used => Ok(()),
+        Some(spent @ JsonVal::Obj(_)) if used => {
+            validate_spent(spent)?;
+            Ok(())
+        }
         Some(JsonVal::Null) if !used => Ok(()),
         _ => Err("spent".to_string()),
     }
 }
 
-/// A text of a reply. The plane marks those that somebody else wrote.
+/// A text of a reply. The plane marks those that somebody else wrote; an epistemic
+/// object counts only when its `state` is `Known`.
 fn text_of(data: &JsonVal, key: &str) -> Option<String> {
-    let field = data.get(key)?;
-    let own = field.get("value").and_then(|v| v.get("untrusted"));
-    own.unwrap_or(field).as_str().map(String::from)
+    match data.get(key)? {
+        JsonVal::Str(text) => Some(text.clone()),
+        field @ JsonVal::Obj(_) => {
+            if field.get("state").and_then(JsonVal::as_str) != Some("Known") {
+                return None;
+            }
+            field
+                .get("value")
+                .and_then(|v| v.get("untrusted"))
+                .and_then(JsonVal::as_str)
+                .map(String::from)
+        }
+        _ => None,
+    }
 }
 
 fn situation_err_reason(err: &PlaneError) -> String {
     match err {
-        PlaneError::Remote { code, message, .. } => {
-            format!("{}: {}", visible(code), visible(message))
+        PlaneError::Remote { code, message, .. } => format!("{code}: {message}"),
+        PlaneError::Transport(detail) => format!("TRANSPORT_INTERRUPTED: {detail}"),
+        PlaneError::DeadlineExceeded(detail) | PlaneError::BeforeDispatchDeadline(detail) => {
+            format!("DEADLINE_EXCEEDED: {detail}")
         }
-        PlaneError::Transport(detail) => format!("TRANSPORT_INTERRUPTED: {}", visible(detail)),
-        other => visible(&other.to_string()),
+        PlaneError::BeforeDispatchIntegrity { code, detail }
+        | PlaneError::SessionIntroUncertain { code, detail, .. } => {
+            format!("{code}: {detail}")
+        }
+        other => other.to_string(),
     }
 }
 
@@ -13142,21 +14929,40 @@ fn emit_situation_integrity_err(
     stdout: &mut String,
     stderr: &mut String,
 ) -> i32 {
-    let (code, class, msg) = match &err {
-        PlaneError::MismatchedRequestId { .. } => {
-            ("MISMATCHED_REQUEST_ID", "unavailable", err.to_string())
+    let (code, class, wrote, msg) = match &err {
+        PlaneError::MismatchedRequestId { .. } => (
+            "MISMATCHED_REQUEST_ID",
+            "integrity",
+            "none",
+            err.to_string(),
+        ),
+        PlaneError::ProtocolViolation(_) | PlaneError::MalformedReply(_) => {
+            ("MALFORMED_REPLY", "integrity", "none", err.to_string())
         }
-        PlaneError::MalformedReply(_) => ("MALFORMED_REPLY", "unavailable", err.to_string()),
-        PlaneError::RequestTooLarge { .. } => ("REQUEST_TOO_LARGE", "usage", err.to_string()),
-        PlaneError::SocketPathTooLong(_) => ("SOCKET_PATH_TOO_LONG", "usage", err.to_string()),
-        other => ("PLANE_UNAVAILABLE", "unavailable", other.to_string()),
+        PlaneError::BeforeDispatchIntegrity { code, .. } => {
+            (*code, "integrity", "none", err.to_string())
+        }
+        PlaneError::SessionIntroUncertain { code, class, .. } => {
+            (*code, *class, "unknown", err.to_string())
+        }
+        PlaneError::RequestTooLarge { .. } => {
+            ("REQUEST_TOO_LARGE", "usage", "none", err.to_string())
+        }
+        PlaneError::SocketPathTooLong(_) => {
+            ("SOCKET_PATH_TOO_LONG", "usage", "none", err.to_string())
+        }
+        other => (
+            "PLANE_UNAVAILABLE",
+            "unavailable",
+            "none",
+            other.to_string(),
+        ),
     };
-    let safe_msg = visible(&msg);
     if want_json {
-        stdout.push_str(&refusal(code, class, &safe_msg, "none", false, None));
-        stdout.push('\n');
+        emit_json_line(stdout, &refusal(code, class, &msg, wrote, false, None));
     } else {
-        stderr.push_str(&format!("{code}: {safe_msg}\n"));
+        let shown = situation_render_str(&msg, SITUATION_ERR_MAX_BYTES, false);
+        stderr.push_str(&format!("{code}: {shown}\n"));
     }
     exit_for_class(class)
 }
@@ -13170,17 +14976,12 @@ fn emit_malformed_reply(
 ) -> i32 {
     let msg = format!("{cmd}: plane reply {detail}");
     if want_json {
-        stdout.push_str(&refusal(
-            "MALFORMED_REPLY",
-            "integrity",
-            &msg,
-            "unknown",
-            false,
-            None,
-        ));
-        stdout.push('\n');
+        emit_json_line(
+            stdout,
+            &refusal("MALFORMED_REPLY", "integrity", &msg, "unknown", false, None),
+        );
     } else {
-        stderr.push_str(&format!("MALFORMED_REPLY: {msg}\n"));
+        stderr.push_str(&format!("MALFORMED_REPLY: {}\n", visible(&msg)));
     }
     INTEGRITY
 }
@@ -13250,7 +15051,7 @@ fn edit_request(args: &[String]) -> Option<EditRequest<'_>> {
     let agent = args[0].as_str();
     let path = args[1].as_str();
     let content = args[2].as_str();
-    if !valid_principal_tag(agent) || path.is_empty() || path.starts_with("--") {
+    if !valid_principal_tag(agent) || path.is_empty() {
         return None;
     }
     let mut cost: Option<u64> = None;
@@ -13608,7 +15409,7 @@ impl ShellState {
             match self.fs_read_string(f) {
                 Ok(s) => combined.push_str(&s),
                 Err(e) => {
-                    stderr.push_str(&format!("{cmd}: {f}: {e}\n"));
+                    stderr.push_str(&format!("{cmd}: {}: {}\n", visible(f), visible(&e)));
                     return Err(1);
                 }
             }
@@ -13649,6 +15450,14 @@ impl ShellState {
                 files.push(a.as_str());
             }
         }
+        let to_tty = self.stdout_goes_to_terminal();
+        let display_name = |name: &str| {
+            if to_tty {
+                visible(name)
+            } else {
+                name.to_string()
+            }
+        };
         let format_row = |l: usize, w: usize, b: usize, label: Option<&str>| -> String {
             let all = !fl && !fw && !fc;
             let mut cols = Vec::new();
@@ -13664,7 +15473,7 @@ impl ShellState {
             let mut row = cols.join(" ");
             if let Some(name) = label {
                 row.push(' ');
-                row.push_str(name);
+                row.push_str(&display_name(name));
             }
             row.push('\n');
             row
@@ -13693,7 +15502,7 @@ impl ShellState {
                 match self.fs_read_string(f) {
                     Ok(s) => s,
                     Err(e) => {
-                        stderr.push_str(&format!("wc: {f}: {e}\n"));
+                        stderr.push_str(&format!("wc: {}: {}\n", visible(f), visible(&e)));
                         return 1;
                     }
                 }
@@ -13770,6 +15579,14 @@ impl ShellState {
                 stdout.push_str(&format!("{matches}\n"));
             }
         } else {
+            let to_tty = self.stdout_goes_to_terminal();
+            let display_name = |name: &str| {
+                if to_tty {
+                    visible(name)
+                } else {
+                    name.to_string()
+                }
+            };
             let mut stdin_used = false;
             for f in files {
                 let text = if *f == "-" {
@@ -13783,11 +15600,12 @@ impl ShellState {
                     match self.fs_read_string(f) {
                         Ok(s) => s,
                         Err(e) => {
-                            stderr.push_str(&format!("grep: {f}: {e}\n"));
+                            stderr.push_str(&format!("grep: {}: {}\n", visible(f), visible(&e)));
                             return 2;
                         }
                     }
                 };
+                let shown_f = display_name(f);
                 let mut matches = 0usize;
                 for (idx, line) in text.lines().enumerate() {
                     if line.contains(pat) != invert {
@@ -13795,15 +15613,15 @@ impl ShellState {
                         any_matched = true;
                         if !count_only {
                             if line_no {
-                                stdout.push_str(&format!("{f}:{}:{line}\n", idx + 1));
+                                stdout.push_str(&format!("{shown_f}:{}:{line}\n", idx + 1));
                             } else {
-                                stdout.push_str(&format!("{f}:{line}\n"));
+                                stdout.push_str(&format!("{shown_f}:{line}\n"));
                             }
                         }
                     }
                 }
                 if count_only {
-                    stdout.push_str(&format!("{f}:{matches}\n"));
+                    stdout.push_str(&format!("{shown_f}:{matches}\n"));
                 }
             }
         }
@@ -14034,15 +15852,23 @@ impl ShellState {
             stdout.push_str(&format!("{dig}  -\n"));
             return 0;
         }
+        let to_tty = self.stdout_goes_to_terminal();
+        let display_name = |name: &str| {
+            if to_tty {
+                visible(name)
+            } else {
+                name.to_string()
+            }
+        };
         for path in args {
             match self.fs_read_bytes(path) {
                 Ok(bytes) => {
                     let dig = sha256_hex(&bytes);
-                    stdout.push_str(&format!("{dig}  {path}\n"));
+                    stdout.push_str(&format!("{dig}  {}\n", display_name(path)));
                 }
                 Err(e) => {
-                    stderr.push_str(&format!("sha256sum: {path}: {e}\n"));
-                    return 1;
+                    stderr.push_str(&format!("sha256sum: {}: {}\n", visible(path), visible(&e)));
+                    return ext4_error_exit_code(&e).unwrap_or(1);
                 }
             }
         }
@@ -14111,33 +15937,50 @@ impl ShellState {
             true
         };
 
+        let to_tty = self.stdout_goes_to_terminal();
+        let display_name = |name: &str| {
+            if to_tty {
+                visible(name)
+            } else {
+                name.to_string()
+            }
+        };
+
         if self.has_ext4_root() {
             let resolved = match self.resolve_ext4_path_checked(&root_arg) {
                 Ok(p) => p,
                 Err(e) => {
-                    stderr.push_str(&format!("find: {root_arg}: {e}\n"));
+                    stderr.push_str(&format!("find: {}: {}\n", visible(&root_arg), visible(&e)));
                     return 1;
                 }
             };
             let vol = match self.open_ext4() {
                 Ok(v) => v,
                 Err(e) => {
-                    stderr.push_str(&format!("find: {e}\n"));
-                    return 1;
+                    stderr.push_str(&format!("find: {}\n", visible(&e)));
+                    return ext4_error_exit_code(&e).unwrap_or(1);
                 }
             };
             let mut stack = vec![(resolved, root_arg.clone())];
             let mut visited_dirs: BTreeSet<u32> = BTreeSet::new();
             let mut results: Vec<(String, char)> = Vec::new();
             while let Some((phys, disp)) = stack.pop() {
-                let Ok(st) = vol.stat(&phys) else {
-                    stderr.push_str(&format!("find: {disp}: not found\n"));
-                    return 1;
+                let st = match vol.stat(&phys) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if is_ext4_not_found(&e) {
+                            stderr.push_str(&format!("find: {}: not found\n", visible(&disp)));
+                            return 1;
+                        }
+                        stderr.push_str(&format!("find: {}: {}\n", visible(&disp), visible(&e)));
+                        return ext4_error_exit_code(&e).unwrap_or(1);
+                    }
                 };
                 let is_dir = st.kind == EntryKind::Directory;
                 if is_dir && !visited_dirs.insert(st.ino) {
                     stderr.push_str(&format!(
-                        "find: {disp}: directory cycle detected at inode {}\n",
+                        "find: {}: directory cycle detected at inode {}\n",
+                        visible(&disp),
                         st.ino
                     ));
                     return 1;
@@ -14147,8 +15990,12 @@ impl ShellState {
                     let mut ents = match vol.list_dir(&phys) {
                         Ok(ents) => ents,
                         Err(e) => {
-                            stderr.push_str(&format!("find: {disp}: {e}\n"));
-                            return 1;
+                            stderr.push_str(&format!(
+                                "find: {}: {}\n",
+                                visible(&disp),
+                                visible(&e)
+                            ));
+                            return ext4_error_exit_code(&e).unwrap_or(1);
                         }
                     };
                     ents.sort_by(|a, b| b.name.cmp(&a.name));
@@ -14159,8 +16006,9 @@ impl ShellState {
                         if ent.name.is_empty() || ent.name.contains('/') || ent.name.contains('\0')
                         {
                             stderr.push_str(&format!(
-                                "find: {disp}: refusing invalid directory entry name `{}`\n",
-                                ent.name
+                                "find: {}: refusing invalid directory entry name `{}`\n",
+                                visible(&disp),
+                                visible(&ent.name)
                             ));
                             return 1;
                         }
@@ -14180,7 +16028,7 @@ impl ShellState {
             }
             for (disp, kind_ch) in results {
                 if matches_filters(&disp, kind_ch) {
-                    stdout.push_str(&disp);
+                    stdout.push_str(&display_name(&disp));
                     stdout.push('\n');
                 }
             }
@@ -14191,19 +16039,22 @@ impl ShellState {
             match self.resolve_host_zone_path(&root_arg) {
                 Ok(p) => p,
                 Err(e) => {
-                    stderr.push_str(&format!("find: {root_arg}: {e}\n"));
+                    stderr.push_str(&format!("find: {}: {}\n", visible(&root_arg), visible(&e)));
                     return 1;
                 }
             }
         } else {
             if let Err(e) = self.check_host_fs_allowed() {
-                stderr.push_str(&format!("find: {root_arg}: {e}\n"));
+                stderr.push_str(&format!("find: {}: {}\n", visible(&root_arg), visible(&e)));
                 return 1;
             }
             PathBuf::from(&root_arg)
         };
         if fs::symlink_metadata(&start_host).is_err() {
-            stderr.push_str(&format!("find: {root_arg}: No such file or directory\n"));
+            stderr.push_str(&format!(
+                "find: {}: No such file or directory\n",
+                visible(&root_arg)
+            ));
             return 1;
         }
         let mut status = 0;
@@ -14212,7 +16063,11 @@ impl ShellState {
             let meta = match fs::symlink_metadata(&hp) {
                 Ok(m) => m,
                 Err(e) => {
-                    stderr.push_str(&format!("find: {disp}: {e}\n"));
+                    stderr.push_str(&format!(
+                        "find: {}: {}\n",
+                        visible(&disp),
+                        visible(&e.to_string())
+                    ));
                     status = 1;
                     continue;
                 }
@@ -14226,7 +16081,7 @@ impl ShellState {
                 'f'
             };
             if matches_filters(&disp, kind_ch) {
-                stdout.push_str(&disp);
+                stdout.push_str(&display_name(&disp));
                 stdout.push('\n');
             }
             if ft.is_dir() {
@@ -14242,7 +16097,11 @@ impl ShellState {
                                     ));
                                 }
                                 Err(e) => {
-                                    stderr.push_str(&format!("find: {disp}: {e}\n"));
+                                    stderr.push_str(&format!(
+                                        "find: {}: {}\n",
+                                        visible(&disp),
+                                        visible(&e.to_string())
+                                    ));
                                     status = 1;
                                 }
                             }
@@ -14258,7 +16117,11 @@ impl ShellState {
                         }
                     }
                     Err(e) => {
-                        stderr.push_str(&format!("find: {disp}: {e}\n"));
+                        stderr.push_str(&format!(
+                            "find: {}: {}\n",
+                            visible(&disp),
+                            visible(&e.to_string())
+                        ));
                         status = 1;
                     }
                 }
@@ -14476,17 +16339,17 @@ mod whole_report_tests {
         let whole = r#"{"overall_status":"did-not-run","services_ready":1,"services_total":2,
             "observed_reads":3,"observed_writes":0,"tree_unchanged":true,
             "pre_tree_digest":"blake3:aa","post_tree_digest":"blake3:aa",
-            "findings":[{"check_id":"c1","status":"did-not-run","invariant":"i1","severity":"info",
-                "repair_action":null,"detail":"no\u001b[2K\nroot","missing_prerequisites":["ro\u202eot"]}],
+            "findings":[{"check_id":"c\u001b[2K1","status":"did-not-run","invariant":"i\u202e1","severity":"in\u009bfo",
+                "repair_action":"re\npair","detail":"no\u001b[2K\nroot","missing_prerequisites":["ro\u202eot"]}],
             "logs":{"not_writable":[],"lost_refusals":[],"cut_lines":[]}}"#;
-        let said = "doctor status=did-not-run services_ready=1/2 reads=3 writes=0 tree_unchanged=true \
-                    checks=1 issues=1\n\
-                    finding check=c1 status=did-not-run invariant=i1 severity=info repair=- \
-                    missing=[ro\\u{202e}ot] detail=no\\u{1b}[2K\\u{a}root\n";
-        assert_eq!(
-            doctor_text(&reply(whole), true),
-            Ok((UNAVAILABLE, said.to_string()))
+        let finding_line = "finding check=c\\u{1b}[2K1 status=did-not-run invariant=i\\u{202e}1 \
+                            severity=in\\u{9b}fo repair=re\\u{a}pair missing=[ro\\u{202e}ot] \
+                            detail=no\\u{1b}[2K\\u{a}root\n";
+        let said = format!(
+            "doctor status=did-not-run services_ready=1/2 reads=3 writes=0 tree_unchanged=true \
+             checks=1 issues=1\n{finding_line}"
         );
+        assert_eq!(doctor_text(&reply(whole), true), Ok((UNAVAILABLE, said)));
         // An agent gets a report without these. In that of a person each of them is a hole.
         let bare = r#"[{"check_id":"c1","status":"passed","invariant":"i1","severity":"info",
             "repair_action":null,"detail":"in order"}]"#;
@@ -14502,11 +16365,143 @@ mod whole_report_tests {
             // It says so itself if the plane kept the number.
             let kept = short.contains(" reads=withheld writes=0 ");
             assert_eq!(kept, key == "observed_reads", "{short}");
+            if key != "findings" {
+                assert!(
+                    short.contains(finding_line)
+                        && !short.contains('\x1b')
+                        && !short.contains('\u{202e}')
+                        && !short.contains('\u{9b}'),
+                    "{key}: {short:?}"
+                );
+            }
+        }
+        for key in ["pre_tree_digest", "post_tree_digest"] {
+            let no_profile = but(whole, key, Some("null"));
+            assert_eq!(
+                doctor_text(&no_profile, true),
+                doctor_text(&reply(whole), true),
+                "{key}"
+            );
+            let number = but(whole, key, Some("7"));
+            assert_eq!(doctor_text(&number, true), Err(key.to_string()));
         }
         for full in [false, true] {
             let torn = but(whole, "logs", None);
             assert_eq!(doctor_text(&torn, full), Err("logs".to_string()));
         }
+        for key in [
+            "services_ready",
+            "services_total",
+            "observed_reads",
+            "observed_writes",
+        ] {
+            let neg = but(whole, key, Some("-1"));
+            assert_eq!(doctor_text(&neg, true), Err(key.to_string()));
+            assert_eq!(doctor_text(&neg, false), Err(key.to_string()));
+        }
+    }
+
+    #[test]
+    fn fos_zckc7_5_doctor_logs_escapes_controls_in_all_filled_lists() {
+        let hostile = r#"{"overall_status":"failed","services_ready":1,"services_total":2,
+            "observed_reads":3,"observed_writes":0,"tree_unchanged":true,
+            "pre_tree_digest":"blake3:aa","post_tree_digest":"blake3:aa",
+            "findings":[],
+            "logs":{
+                "not_writable":[{"store":"wit\u001b[2Kness.log","reason":"di\u009bsk\u202e\nfull"}],
+                "lost_refusals":[{"store":"sec\u202e.log","by_method":{"sec\u001b[2K.add":2,"sec\u009b.sign":"1"}}],
+                "cut_lines":[{"event":"log.cut","log":"cut\u001b[2K.log","offset":9,"bytes":7,
+                    "blake3":"blake3:\u202eab\u009b","copied":true}]}}"#;
+        let expected_full_logs = "log=wit\\u{1b}[2Kness.log writable=false reason=di\\u{9b}sk\\u{202e}\\u{a}full\n\
+             log=sec\\u{202e}.log lost_refusals=[sec\\u{1b}[2K.add:2,sec\\u{9b}.sign:1]\n\
+             log=cut\\u{1b}[2K.log cut_line=true copied=true offset=9 bytes=7 blake3=blake3:\\u{202e}ab\\u{9b}\n";
+        let expected_short_logs = "log=wit\\u{1b}[2Kness.log writable=false reason=di\\u{9b}sk\\u{202e}\\u{a}full\n\
+             log=sec\\u{202e}.log lost_refusals=[sec\\u{1b}[2K.add:2,sec\\u{9b}.sign:1]\n\
+             log=cut\\u{1b}[2K.log cut_line=true copied=true\n";
+
+        let parsed = parse_json(hostile).expect("hostile logs json");
+        assert_eq!(
+            doctor_logs(&parsed, true).as_deref(),
+            Ok(expected_full_logs)
+        );
+        assert_eq!(
+            doctor_logs(&parsed, false).as_deref(),
+            Ok(expected_short_logs)
+        );
+        for (full, expected_suffix) in [(true, expected_full_logs), (false, expected_short_logs)] {
+            let (exit, rendered) = doctor_text(&reply(hostile), full).expect("doctor_text");
+            assert_eq!(exit, FINDINGS);
+            assert!(
+                rendered.ends_with(expected_suffix),
+                "full={full}: {rendered:?}"
+            );
+            assert!(
+                !rendered.contains('\x1b')
+                    && !rendered.contains('\u{9b}')
+                    && !rendered.contains('\u{202e}'),
+                "full={full}: raw control leaked: {rendered:?}"
+            );
+        }
+
+        // Agent-redacted shape (`by_method: null` and omitted) with hostile `store`, plus
+        // multiple `cut_lines` rows; full mode must still reject missing/null `by_method`.
+        let redacted = r#"{"logs":{
+            "not_writable":[],
+            "lost_refusals":[
+                {"store":"sec\u001b[2K.log","by_method":null},
+                {"store":"id\u202e.log"}
+            ],
+            "cut_lines":[
+                {"event":"log.cut","log":"a\u001b[2K.log","offset":1,"bytes":2,"blake3":"blake3:\u009b1","copied":true},
+                {"event":"log.cut","log":"b\u202e.log","offset":3,"bytes":4,"blake3":"blake3:\u001b2","copied":false}
+            ]}}"#;
+        let parsed_redacted = parse_json(redacted).expect("redacted logs json");
+        assert_eq!(
+            doctor_logs(&parsed_redacted, false).as_deref(),
+            Ok("log=sec\\u{1b}[2K.log lost_refusals=true\n\
+                log=id\\u{202e}.log lost_refusals=true\n\
+                log=a\\u{1b}[2K.log cut_line=true copied=true\n\
+                log=b\\u{202e}.log cut_line=true copied=false\n")
+        );
+        assert_eq!(
+            doctor_logs(&parsed_redacted, true),
+            Err("by_method".to_string())
+        );
+
+        // Full doctor rejects both `null` and omitted `observed_reads`, while non-full prints
+        // `reads=withheld`.
+        let null_reads = r#"{"overall_status":"passed","services_ready":1,"services_total":1,
+            "observed_reads":null,"observed_writes":0,"tree_unchanged":true,
+            "pre_tree_digest":"blake3:aa","post_tree_digest":"blake3:aa",
+            "findings":[],"logs":{"not_writable":[],"lost_refusals":[],"cut_lines":[]}}"#;
+        assert_eq!(
+            doctor_text(&reply(null_reads), true),
+            Err("observed_reads".to_string())
+        );
+        assert_eq!(
+            doctor_text(&but(null_reads, "observed_reads", None), true),
+            Err("observed_reads".to_string())
+        );
+        assert!(
+            doctor_text(&reply(null_reads), false)
+                .expect("non-full null observed_reads")
+                .1
+                .contains("reads=withheld writes=0")
+        );
+
+        // Positive control: clean filled lists stay readable and unchanged.
+        let clean = r#"{"logs":{
+            "not_writable":[{"store":"witness.log","reason":"full"}],
+            "lost_refusals":[{"store":"secrets.log","by_method":{"secret.add":1}}],
+            "cut_lines":[{"event":"log.cut","log":"witness.log","offset":4,"bytes":2,
+                "blake3":"blake3:cd","copied":false}]}}"#;
+        let clean = parse_json(clean).expect("clean logs json");
+        assert_eq!(
+            doctor_logs(&clean, true).as_deref(),
+            Ok("log=witness.log writable=false reason=full\n\
+                log=secrets.log lost_refusals=[secret.add:1]\n\
+                log=witness.log cut_line=true copied=false offset=4 bytes=2 blake3=blake3:cd\n")
+        );
     }
 
     #[test]
@@ -14530,9 +16525,24 @@ mod whole_report_tests {
         );
         let counted = approvals_text(&short, false).expect("the list of an agent");
         assert!(counted.contains(" others=2 "), "{counted:?}");
+        for key in [
+            "waiting_for_decision",
+            "ready_to_use",
+            "total",
+            "others_count",
+        ] {
+            let neg = but(list, key, Some("-1")).data;
+            for full in [false, true] {
+                assert_eq!(approvals_text(&neg, full), Err(key.to_string()));
+            }
+        }
         let entry = r#"{"operation_id":"o","proposer_id":"ann","admitted_count":0,"ready_for_execution":true,
             "effect_method":null,"effect_identity":"blake3:1","expires_at_ms":1}"#;
         assert!(approval_line(&reply(entry).data).is_ok());
+        assert_eq!(
+            approval_line(&but(entry, "admitted_count", Some("-1")).data),
+            Err("admitted_count".to_string())
+        );
         for key in [
             "operation_id",
             "proposer_id",
@@ -14549,7 +16559,7 @@ mod whole_report_tests {
 
     #[test]
     fn fos_59941_a_person_reads_the_whole_request() {
-        let asked = r#"{"admitted_count":0,"consumed":false,"ready_for_execution":false,"proposer_id":"ann",
+        let asked = r#"{"operation_id":"op-1","admitted_count":0,"consumed":false,"ready_for_execution":false,"proposer_id":"ann",
             "effect":{"method":"service.fault","target":"exa\u001b[2Kmple","details":{"name":"example"}},
             "compensation_summary":{"state":"Known","value":{"untrusted":"start\u202e it","origin":"ann"}},
             "effect_identity":"blake3:1","canonical_digest":"blake3:2","presence_nonce":"n",
@@ -14573,6 +16583,48 @@ mod whole_report_tests {
             whole.ends_with("\nto_undo_it=start\\u{202e} it\n"),
             "{whole:?}"
         );
+        // Mismatched or missing `operation_id`, missing/non-object `effect.details`, negative
+        // `admitted_count`, and non-`Known` `text_of` epistemic wrappers are refused.
+        for full in [false, true] {
+            assert_eq!(
+                approval_text(&reply(asked), "other-op", full),
+                Err("operation_id".to_string())
+            );
+            assert_eq!(
+                approval_text(&but(asked, "operation_id", None), "op-1", full),
+                Err("operation_id".to_string())
+            );
+            assert_eq!(
+                approval_text(&but(asked, "admitted_count", Some("-1")), "op-1", full),
+                Err("admitted_count".to_string())
+            );
+            for bad_eff in [
+                r#"{"method":"service.fault","target":"example"}"#,
+                r#"{"method":"service.fault","target":"example","details":null}"#,
+                r#"{"method":"service.fault","target":"example","details":"not-an-obj"}"#,
+            ] {
+                assert_eq!(
+                    approval_text(&but(asked, "effect", Some(bad_eff)), "op-1", full),
+                    Err("effect.details".to_string())
+                );
+            }
+        }
+        for bad_undo in [
+            r#"{"state":"Unknown","value":{"untrusted":"spoof","origin":"ann"}}"#,
+            r#"{"state":"Withheld","value":{"untrusted":"spoof","origin":"ann"}}"#,
+            r#"{"state":"Stale","value":{"untrusted":"spoof","origin":"ann"}}"#,
+            r#"{"value":{"untrusted":"spoof","origin":"ann"}}"#,
+        ] {
+            let torn = but(asked, "compensation_summary", Some(bad_undo));
+            assert_eq!(
+                approval_text(&torn, "op-1", true),
+                Err("compensation_summary".to_string())
+            );
+            assert_eq!(
+                whole_request(&torn.data, "op-1", false),
+                Err("compensation_summary".to_string())
+            );
+        }
         // What the plane keeps from an agent is a hole in the answer to a person, and so is a
         // field that says nothing although somebody asked.
         for key in [
@@ -14606,14 +16658,27 @@ mod whole_report_tests {
         );
 
         // What used it. Nothing used it, or it says what.
-        let spent = r#"{"op_id":"op\n2","principal":"ann","method":"service.fault","target":"t","outcome":"COMMITTED"}"#;
+        let spent = r#"{"op_id":"op\n2","principal":"an\u202en","method":"svc\u001b[2K","target":"t\u009b1","witness_seq":7,"outcome":"COMMITTED"}"#;
         let used = asked
             .replace(r#""consumed":false"#, r#""consumed":true"#)
             .replace(r#""spent":null"#, &format!(r#""spent":{spent}"#));
+        for outcome in ["COMMITTED", "UNKNOWN"] {
+            let used_o = used.replace("COMMITTED", outcome);
+            for full in [false, true] {
+                let read = approval_text(&reply(&used_o), "op-1", full).expect("a used request");
+                let by = format!(
+                    "used_by op_id=op\\u{{a}}2 principal=an\\u{{202e}}n method=svc\\u{{1b}}[2K target=t\\u{{9b}}1 outcome={outcome}\n"
+                );
+                assert!(read.ends_with(&by), "{read:?}");
+            }
+        }
+        // Another outcome is no answer, so its control characters reach nobody.
+        let strange = used.replace("COMMITTED", r"CO\rMMITTED");
         for full in [false, true] {
-            let read = approval_text(&reply(&used), "op-1", full).expect("a used request");
-            let by = "used_by op_id=op\\u{a}2 principal=ann method=service.fault target=t outcome=COMMITTED\n";
-            assert!(read.ends_with(by), "{read:?}");
+            assert_eq!(
+                approval_text(&reply(&strange), "op-1", full),
+                Err("spent.outcome".to_string())
+            );
         }
         for (key, value) in [("spent", "null"), ("consumed", "false")] {
             let torn = but(&used, key, Some(value));
@@ -14627,17 +16692,42 @@ mod whole_report_tests {
         let mut theirs = but(&theirs, "effect", None);
         theirs.raw_envelope.clone_from(&short.raw_envelope);
         assert!(approval_text(&theirs, "op-1", false).is_ok());
-        for key in ["op_id", "principal", "method", "target", "outcome"] {
+        for key in [
+            "op_id",
+            "principal",
+            "method",
+            "target",
+            "witness_seq",
+            "outcome",
+        ] {
             let torn = but(spent, key, None).data.to_json_string();
             let torn = but(&used, "spent", Some(&torn));
+            for full in [false, true] {
+                assert_eq!(
+                    approval_text(&torn, "op-1", full),
+                    Err(format!("spent.{key}"))
+                );
+            }
+        }
+        let neg_seq = but(spent, "witness_seq", Some("-1")).data.to_json_string();
+        let neg_seq = but(&used, "spent", Some(&neg_seq));
+        let bad_outcome = but(spent, "outcome", Some(r#""MAYBE""#))
+            .data
+            .to_json_string();
+        let bad_outcome = but(&used, "spent", Some(&bad_outcome));
+        for full in [false, true] {
             assert_eq!(
-                approval_text(&torn, "op-1", false),
-                Err(format!("spent.{key}"))
+                approval_text(&neg_seq, "op-1", full),
+                Err("spent.witness_seq".to_string())
+            );
+            assert_eq!(
+                approval_text(&bad_outcome, "op-1", full),
+                Err("spent.outcome".to_string())
             );
         }
 
         // Nobody asked for it, and then nothing can say more.
-        let none = r#"{"admitted_count":0,"consumed":false,"ready_for_execution":false,"proposer_id":null,"effect":null,
+        let none = r#"{"operation_id":"op-2","admitted_count":0,"consumed":false,"ready_for_execution":false,"proposer_id":null,"effect":null,
             "compensation_summary":null,"effect_identity":null,"canonical_digest":null,"presence_nonce":null,
             "expires_at_ms":null,"spent":null}"#;
         assert_eq!(
@@ -14648,7 +16738,7 @@ mod whole_report_tests {
             ("admitted_count", "1"),
             ("consumed", "true"),
             ("ready_for_execution", "true"),
-            ("effect", r#"{"method":"m","target":"t"}"#),
+            ("effect", r#"{"method":"m","target":"t","details":{}}"#),
             ("compensation_summary", r#""undo""#),
             ("effect_identity", r#""blake3:1""#),
             ("canonical_digest", r#""blake3:2""#),
@@ -14658,6 +16748,29 @@ mod whole_report_tests {
         ] {
             let torn = approval_text(&but(none, key, Some(value)), "op-2", true);
             assert_eq!(torn, Err(key.to_string()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod advised_command_tests {
+    use super::*;
+
+    #[test]
+    fn fos_lvb12_1_the_shell_takes_the_command_it_advises() {
+        for (to, body, who) in [
+            ("bob", "hello", "ann"),
+            ("bob", "--hello", "--ann"),
+            ("--bob", "--body", "ann"),
+            ("bob", "--a b", "-ann"),
+        ] {
+            let opts = [("--body", body), ("--idem", "--key-1")];
+            let advised =
+                format_mail_retry_cmd("fos mail send", &[to, "s"], &opts, Some(who), true);
+            // Nothing is connected here, so a command that is right gets as far as the missing plane.
+            let done = ShellState::new().eval_script(&advised).unwrap();
+            let said = format!("{}{}", done.stdout, done.stderr);
+            assert_eq!(done.exit_code, 7, "{advised}: {said}");
         }
     }
 }
@@ -14821,6 +16934,7 @@ mod zone_confinement_tests {
             filled += 1;
         }
         assert!(filled > 0);
+        drop(vol);
         sh.ext4_root_path = Some(full);
         for (cmd, code) in [("true", INTERNAL), ("false", 1)] {
             let (status, _, err) = told(&mut sh, &format!("fos zone exec dev --builtin -- {cmd}"));
@@ -14909,7 +17023,7 @@ mod zone_confinement_tests {
                 let filled = sh.fill_ext4_zone(root, |vol, stage| {
                     import_host_dir_into_ext4(&files, vol, stage)
                 });
-                assert!(filled.unwrap_err().contains("is a link"));
+                assert!(filled.unwrap_err().to_string().contains("is a link"));
                 let found = told(sh, &format!("cat {root}/etc/os-release")).0 == 0;
                 assert_eq!(found, left, "{root}");
                 assert_eq!(names(sh), ["dev"]);
@@ -15442,9 +17556,54 @@ mod zone_confinement_tests {
             &mut out_mm,
             &mut err_mm,
         );
-        assert_eq!(rc_mm, UNAVAILABLE);
+        assert_eq!(rc_mm, INTEGRITY);
         assert!(err_mm.contains("MISMATCHED_REQUEST_ID"));
         assert!(!err_mm.contains("PEER") && !err_mm.contains('\x1b'));
+
+        //  (e) `emit_situation_integrity_err` maps `MalformedReply`/`ProtocolViolation` to
+        //      `integrity` (exit 14), escapes once in text stderr, and keeps raw JSON in `--json`.
+        let raw_bad = "bad\x1b[31m\r\u{202e}msg";
+        let (mut out_mal_j, mut err_mal_j) = (String::new(), String::new());
+        let rc_mal_j = emit_situation_integrity_err(
+            PlaneError::MalformedReply(raw_bad.into()),
+            true,
+            &mut out_mal_j,
+            &mut err_mal_j,
+        );
+        assert_eq!(rc_mal_j, INTEGRITY);
+        assert!(err_mal_j.is_empty());
+        let parsed_mal = parse_json(out_mal_j.trim()).expect("parse malformed json");
+        assert_eq!(
+            parsed_mal
+                .get("error")
+                .and_then(|e| e.get("class"))
+                .and_then(JsonVal::as_str),
+            Some("integrity")
+        );
+        assert_eq!(
+            parsed_mal
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(JsonVal::as_str),
+            Some("MALFORMED_REPLY: bad\x1b[31m\r\u{202e}msg"),
+            "emit_situation_integrity_err --json must not double-escape"
+        );
+        let (mut out_mal_t, mut err_mal_t) = (String::new(), String::new());
+        let rc_mal_t = emit_situation_integrity_err(
+            PlaneError::ProtocolViolation(raw_bad.into()),
+            false,
+            &mut out_mal_t,
+            &mut err_mal_t,
+        );
+        assert_eq!(rc_mal_t, INTEGRITY);
+        assert!(out_mal_t.is_empty());
+        assert!(
+            err_mal_t.contains(r"bad\u{1b}[31m\u{d}\u{202e}msg")
+                && !err_mal_t.contains('\x1b')
+                && !err_mal_t.contains('\r')
+                && !err_mal_t.contains('\u{202e}'),
+            "err_mal_t={err_mal_t:?}"
+        );
 
         fs::remove_dir_all(&base).unwrap();
     }
@@ -15560,5 +17719,1262 @@ mod zone_confinement_tests {
         assert_eq!(fs::read(&inside_file).unwrap(), b"inside-keep");
 
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// In one shell session, after command 1 fails mid-write,
+    /// command 2 (`touch`, `cat`, `fos sync`, `fos fsck`) must all refuse with `IMAGE_UNCLEAN`
+    /// (exit 14) stating an earlier write broke off, never healing `write_failed`; clean shell
+    /// drop must leave `EXT4_VALID_FS` cleared so the next open checks the torn image.
+    #[test]
+    fn failed_mid_write_in_shell_ends_session_for_second_command_and_sync() {
+        use crate::ext4_volume::{EXT4_SB_OFFSET, EXT4_SB_STATE_OFFSET, EXT4_VALID_FS};
+
+        let img =
+            std::env::temp_dir().join(format!("fos-sh-two-commands-{}.ext4", std::process::id()));
+        drop(fs::remove_file(&img));
+        {
+            let mut vol = Ext4Volume::create_file(&img, 64, "find1").expect("create ext4");
+            vol.write_file("/seed.txt", b"seed\n").expect("seed");
+        }
+
+        let mut sh = ShellState::with_ext4_root(img.clone()).expect("mount ext4");
+        sh.ext4_root_session
+            .as_ref()
+            .expect("mounted ext4 session")
+            .set_fail_after_blocks(Some(2));
+
+        // Command 1: fails mid-write after Phase 1 data block + Phase 2 block 0 (superblock
+        // counters) hit disk.
+        let cmd1 = sh.eval_script("echo half > /half.txt").expect("eval cmd1");
+        assert_ne!(cmd1.exit_code, 0, "cmd1 must fail mid-write");
+        assert!(
+            cmd1.stderr.contains("injected I/O error"),
+            "cmd1 stderr={:?}",
+            cmd1.stderr
+        );
+
+        // Clear the fault hook: if the session allowed a second command, `touch` would succeed
+        // and reset `write_failed = false`, letting `Drop` mark the torn image clean.
+        sh.ext4_root_session
+            .as_ref()
+            .expect("mounted ext4 session")
+            .set_fail_after_blocks(None);
+
+        // Command 2 (write), read, `fos sync`, `fos fsck`, and `fos zone list` (via
+        // `reload_zones_if_mounted`) must all refuse with exit 14.
+        for script in [
+            "touch /seed.txt",
+            "cat /seed.txt",
+            "fos sync",
+            "fos fsck",
+            "fos zone list",
+        ] {
+            let res = sh.eval_script(script).expect("eval post-failure command");
+            assert_eq!(
+                res.exit_code, 14,
+                "`{script}` after broken write must exit 14: out={:?} err={:?}",
+                res.stdout, res.stderr
+            );
+            assert!(
+                res.stdout.is_empty(),
+                "`{script}` must print no success output: {:?}",
+                res.stdout
+            );
+            assert!(
+                res.stderr.contains("IMAGE_UNCLEAN")
+                    && res.stderr.contains("earlier write broke off"),
+                "`{script}` stderr must report IMAGE_UNCLEAN + earlier write broke off: {:?}",
+                res.stderr
+            );
+        }
+
+        // F3b: with `--json`, `reload_zones_if_mounted` refusals emit ONE JSON error envelope
+        // on `stdout` and keep `stderr` empty.
+        for script in ["fos situation --json", "fos service list --json"] {
+            let res = sh.eval_script(script).expect("eval post-failure json");
+            assert_eq!(
+                res.exit_code, 14,
+                "`{script}` must exit 14: out={:?} err={:?}",
+                res.stdout, res.stderr
+            );
+            assert!(
+                res.stderr.is_empty(),
+                "`{script}` must keep stderr empty: {:?}",
+                res.stderr
+            );
+            let env = parse_json(res.stdout.trim()).expect("parse reload refusal json");
+            assert_eq!(env.get("ok"), Some(&JsonVal::Bool(false)), "{script}");
+            let err = env.get("error").expect("error obj");
+            assert_eq!(
+                err.get("code").and_then(JsonVal::as_str),
+                Some("IMAGE_UNCLEAN"),
+                "{script}"
+            );
+            assert_eq!(
+                err.get("class").and_then(JsonVal::as_str),
+                Some("integrity"),
+                "{script}"
+            );
+            assert_eq!(
+                err.get("wrote").and_then(JsonVal::as_str),
+                Some("none"),
+                "{script}"
+            );
+            assert_eq!(
+                err.get("retryable").and_then(JsonVal::as_bool),
+                Some(false),
+                "{script}"
+            );
+            assert!(
+                err.get("message")
+                    .and_then(JsonVal::as_str)
+                    .is_some_and(|m| m.contains("earlier write broke off")),
+                "{script}: {env:?}"
+            );
+        }
+
+        // Clean shell exit must keep `EXT4_VALID_FS` cleared on disk.
+        drop(sh);
+        let raw = fs::read(&img).expect("read torn image");
+        let off = EXT4_SB_OFFSET + EXT4_SB_STATE_OFFSET;
+        let s_state = u16::from_le_bytes([raw[off], raw[off + 1]]);
+        assert_eq!(
+            s_state & EXT4_VALID_FS,
+            0,
+            "clean shell drop after failed write must leave EXT4_VALID_FS cleared"
+        );
+
+        // Next open checks the torn image and refuses `IMAGE_UNCLEAN`.
+        let reopen = Ext4Volume::open_file(&img)
+            .err()
+            .expect("reopening torn image must refuse IMAGE_UNCLEAN");
+        assert!(
+            reopen.starts_with("IMAGE_UNCLEAN:")
+                && reopen.contains("superblock and BGDT free counters disagree"),
+            "unexpected reopen error: {reopen:?}"
+        );
+
+        drop(fs::remove_file(&img));
+    }
+
+    /// Same-file remount reuses the exact held `Arc` session
+    /// (zero unlock-then-relock gap), and a failed remount (e.g. corrupt `zones.state`) must NOT
+    /// overwrite the held session's stored path.
+    #[cfg(unix)]
+    #[test]
+    fn mount_ext4_root_keeps_session_arc_and_preserves_path_on_failed_remount() {
+        let base = std::env::temp_dir().join(format!("fos-sh-remount-{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        fs::create_dir_all(&base).expect("mkdir");
+        let img = base.join("main.ext4");
+        let other = base.join("other.ext4");
+        drop(Ext4Volume::create_file(&img, 64, "main").expect("create main"));
+        drop(Ext4Volume::create_file(&other, 64, "other").expect("create other"));
+
+        let mut sh = ShellState::with_ext4_root(img.clone()).expect("mount main");
+        let orig = Arc::clone(sh.ext4_root_session.as_ref().expect("held session"));
+
+        // Same-file remount via dotted spelling keeps the exact same `Arc<Ext4ImageSession>`.
+        let dotted = base.join(".").join("main.ext4");
+        sh.mount_ext4_root(dotted.clone()).expect("remount dotted");
+        assert!(
+            Arc::ptr_eq(&orig, sh.ext4_root_session.as_ref().expect("session")),
+            "same-file remount must reuse the exact held session Arc without dropping lock"
+        );
+
+        // Plant corrupt `/var/lib/fos/zones.state` on disk via the held session, then attempt
+        // remount via symlink `alias -> main.ext4`: `finish_mount_ext4` fails on corrupt zones.
+        {
+            let mut v = Ext4Volume::open_with_session(Arc::clone(&orig)).expect("open held");
+            v.mkdir_p("/var/lib/fos").expect("mkdir");
+            v.write_file(ZONES_STATE_PATH, b"not valid zones state")
+                .expect("write corrupt zones");
+        }
+        let alias = base.join("alias.ext4");
+        std::os::unix::fs::symlink(&img, &alias).expect("symlink alias -> main");
+        let err = sh
+            .mount_ext4_root(alias.clone())
+            .expect_err("remount with corrupt zones.state must fail");
+        assert!(err.contains("corrupt /var/lib/fos/zones.state"), "{err:?}");
+
+        // Now point `alias -> other.ext4`: if the failed remount had overwritten the session's
+        // stored path with `alias`, the held session would now fail with "was replaced on disk".
+        let tmp_alias = base.join("alias_tmp.ext4");
+        std::os::unix::fs::symlink(&other, &tmp_alias).expect("symlink tmp -> other");
+        fs::rename(&tmp_alias, &alias).expect("swap alias -> other");
+        assert_eq!(sh.ext4_root_path.as_deref(), Some(dotted.as_path()));
+        let after = sh
+            .eval_script("echo still-ok > /after_failed_remount.txt")
+            .expect("write after failed remount");
+        assert_eq!(
+            after.exit_code, 0,
+            "held session path was poisoned by failed remount: err={:?}",
+            after.stderr
+        );
+
+        drop(orig);
+        drop(sh);
+        drop(fs::remove_dir_all(&base));
+    }
+
+    /// If `init_or_open_ext4_root` aborts at ANY step of bootstrap or in `finish_mount_ext4`,
+    /// the half-bootstrapped image keeps `EXT4_VALID_FS` cleared on disk; `--root-image` never
+    /// adds missing files, a later `--init-root` on an unclean image creates only what was
+    /// missing without overwriting anything, and a clean image is opened as it is whatever it
+    /// lacks.
+    #[test]
+    fn init_or_open_ext4_root_aborted_bootstrap_leaves_valid_fs_cleared() {
+        use crate::ext4_volume::{EXT4_SB_OFFSET, EXT4_SB_STATE_OFFSET, EXT4_VALID_FS};
+
+        let read_s_state = |p: &Path| -> u16 {
+            let raw = fs::read(p).expect("read image");
+            let off = EXT4_SB_OFFSET + EXT4_SB_STATE_OFFSET;
+            u16::from_le_bytes([raw[off], raw[off + 1]])
+        };
+
+        let base = std::env::temp_dir().join(format!("fos-sh-init-root-{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        fs::create_dir_all(&base).expect("mkdir");
+
+        // Case 1: abort at EVERY bootstrap step (0=after create_new, 1=after /etc,
+        //         2=after /home/agent, 3=after /var/lib/fos, 4=after /etc/os-release).
+        for abort_step in 0usize..=4 {
+            let img = base.join(format!("abort_step_{abort_step}.ext4"));
+            let mut fail_at_step = |step: usize,
+                                    _s: &Arc<Ext4ImageSession>,
+                                    _v: &mut Ext4Volume|
+             -> Result<(), String> {
+                if step == abort_step {
+                    Err(format!("simulated bootstrap abort at step {step}"))
+                } else {
+                    Ok(())
+                }
+            };
+            let err = ShellState::init_or_open_ext4_root_impl(img.clone(), Some(&mut fail_at_step))
+                .expect_err("aborted init must return Err");
+            assert!(
+                err.contains(&format!("abort at step {abort_step}")),
+                "step={abort_step}: {err:?}"
+            );
+            assert_eq!(
+                read_s_state(&img) & EXT4_VALID_FS,
+                0,
+                "step={abort_step}: half-bootstrapped image must NOT have EXT4_VALID_FS set on drop"
+            );
+
+            // `--root-image` (`with_ext4_root`) never adds anything to an unclean image.
+            {
+                let mut plain = ShellState::with_ext4_root(img.clone()).expect("open plain");
+                let check_os = plain
+                    .eval_script("cat /etc/os-release")
+                    .expect("cat os-release");
+                if abort_step < 4 {
+                    assert_ne!(
+                        check_os.exit_code, 0,
+                        "step={abort_step}: --root-image must not create /etc/os-release"
+                    );
+                } else {
+                    assert_eq!(check_os.exit_code, 0);
+                }
+            }
+
+            // Re-running `--init-root` (`init_or_open_ext4_root`) on the unclean image finishes
+            // every missing bootstrap item.
+            {
+                let mut recovered = ShellState::init_or_open_ext4_root(img.clone())
+                    .expect("init_or_open recovers aborted bootstrap");
+                let os_rel = recovered
+                    .eval_script("cat /etc/os-release")
+                    .expect("cat recovered os-release");
+                assert_eq!(
+                    os_rel.exit_code, 0,
+                    "step={abort_step}: recovered image must have /etc/os-release: {:?}",
+                    os_rel.stderr
+                );
+                assert!(os_rel.stdout.contains("ID=frankenos"));
+                for dir in ["/etc", "/home/agent", "/var/lib/fos"] {
+                    let st = recovered
+                        .eval_script(&format!("test -d {dir}"))
+                        .expect("check dir");
+                    assert_eq!(st.exit_code, 0, "step={abort_step}: missing {dir}");
+                }
+            }
+            if abort_step < 4 {
+                assert_ne!(
+                    read_s_state(&img) & EXT4_VALID_FS,
+                    0,
+                    "step={abort_step}: clean close after completing bootstrap must set EXT4_VALID_FS"
+                );
+            }
+        }
+
+        // Case 2: bootstrap files succeed, then `finish_mount_ext4` fails on corrupt `zones.state`.
+        let img2 = base.join("abort_corrupt_zones.ext4");
+        let mut plant_corrupt_zones =
+            |step: usize, _s: &Arc<Ext4ImageSession>, v: &mut Ext4Volume| -> Result<(), String> {
+                if step == 0 {
+                    v.mkdir_p("/var/lib/fos")?;
+                    v.write_file(ZONES_STATE_PATH, b"bad zones")?;
+                }
+                Ok(())
+            };
+        let err2 =
+            ShellState::init_or_open_ext4_root_impl(img2.clone(), Some(&mut plant_corrupt_zones))
+                .expect_err("corrupt zones during init must fail");
+        assert!(
+            err2.contains("corrupt /var/lib/fos/zones.state"),
+            "{err2:?}"
+        );
+        assert_eq!(
+            read_s_state(&img2) & EXT4_VALID_FS,
+            0,
+            "image failing finish_mount_ext4 must NOT have EXT4_VALID_FS set on drop"
+        );
+
+        // Case 3: unclean existing image with custom `/etc/os-release` and missing dirs ->
+        //         `--init-root` creates missing dirs and overwrites NOTHING.
+        let img3 = base.join("unclean_custom.ext4");
+        {
+            let mut vol = Ext4Volume::create_file(&img3, 64, "custom").expect("create img3");
+            vol.mkdir("/etc").expect("mkdir /etc");
+            vol.write_file("/etc/os-release", b"NAME=\"Custom\"\n")
+                .expect("write custom os-release");
+        }
+        {
+            let mut raw = fs::read(&img3).expect("read img3");
+            let off = EXT4_SB_OFFSET + EXT4_SB_STATE_OFFSET;
+            raw[off..off + 2].copy_from_slice(&0u16.to_le_bytes());
+            fs::write(&img3, &raw).expect("mark img3 unclean");
+        }
+        {
+            let mut sh =
+                ShellState::init_or_open_ext4_root(img3.clone()).expect("init_or_open unclean");
+            let cat = sh.eval_script("cat /etc/os-release").expect("cat custom");
+            assert_eq!(cat.exit_code, 0);
+            assert_eq!(
+                cat.stdout, "NAME=\"Custom\"\n",
+                "--init-root must never overwrite an existing /etc/os-release"
+            );
+            for dir in ["/home/agent", "/var/lib/fos"] {
+                let st = sh
+                    .eval_script(&format!("test -d {dir}"))
+                    .expect("check dir");
+                assert_eq!(st.exit_code, 0, "missing {dir}");
+            }
+        }
+
+        // Case 4: clean existing image (`EXT4_VALID_FS == 1`) lacking all bootstrap paths ->
+        //         `--init-root` opens it as it is and adds/changes ZERO bytes.
+        let img4 = base.join("clean_bare.ext4");
+        drop(Ext4Volume::create_file(&img4, 64, "bare").expect("create bare"));
+        assert_ne!(read_s_state(&img4) & EXT4_VALID_FS, 0);
+        let bare_before = fs::read(&img4).expect("snapshot bare");
+        {
+            let mut sh = ShellState::init_or_open_ext4_root(img4.clone()).expect("open clean bare");
+            let cat = sh.eval_script("cat /etc/os-release").expect("cat bare");
+            assert_ne!(
+                cat.exit_code, 0,
+                "clean image must be opened as-is without adding /etc/os-release"
+            );
+            let td = sh.eval_script("test -d /home/agent").expect("check home");
+            assert_ne!(
+                td.exit_code, 0,
+                "clean image must be opened as-is without adding /home/agent"
+            );
+        }
+        assert_eq!(
+            fs::read(&img4).expect("read bare after drop"),
+            bare_before,
+            "opening a clean image with --init-root without writes must change zero bytes"
+        );
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn zone_overwrite_refuses_special_entry_before_any_write_and_reports_after_swap_cleanup() {
+        use crate::ext4_volume::{
+            BLOCK_SIZE, EXT4_INODE_SIZE, EXT4_S_IFSOCK, INODE_TABLE_START_BLOCK,
+        };
+
+        let patch_empty_file_to_socket = |img: &Path, dir_path: &str, name: &str| {
+            let mut raw = fs::read(img).expect("read image");
+            let vol = Ext4Volume::open_bytes(&raw).expect("open_bytes");
+            let dir_ino = vol.stat(dir_path).expect("stat dir").ino;
+            let file_ino = vol
+                .stat(&format!("{dir_path}/{name}"))
+                .expect("stat entry")
+                .ino;
+            let inode_off = |ino: u32| -> usize {
+                (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE
+                    + ((ino as usize) - 1) * EXT4_INODE_SIZE
+            };
+            let dir_off = inode_off(dir_ino);
+            let eh_entries = usize::from(u16::from_le_bytes([
+                raw[dir_off + 0x2A],
+                raw[dir_off + 0x2B],
+            ]));
+            let mut patched_dir = false;
+            for idx in 0..eh_entries {
+                let ext_off = dir_off + 0x28 + 12 + idx * 12;
+                let len = u32::from(u16::from_le_bytes([raw[ext_off + 4], raw[ext_off + 5]]));
+                let phys_start = u32::from_le_bytes([
+                    raw[ext_off + 8],
+                    raw[ext_off + 9],
+                    raw[ext_off + 10],
+                    raw[ext_off + 11],
+                ]);
+                for blk in phys_start..phys_start + len {
+                    let base = (blk as usize) * BLOCK_SIZE;
+                    let mut off = 0usize;
+                    while off < BLOCK_SIZE {
+                        let e_ino = u32::from_le_bytes([
+                            raw[base + off],
+                            raw[base + off + 1],
+                            raw[base + off + 2],
+                            raw[base + off + 3],
+                        ]);
+                        let rec_len = usize::from(u16::from_le_bytes([
+                            raw[base + off + 4],
+                            raw[base + off + 5],
+                        ]));
+                        let nlen = usize::from(raw[base + off + 6]);
+                        if e_ino == file_ino
+                            && &raw[base + off + 8..base + off + 8 + nlen] == name.as_bytes()
+                        {
+                            raw[base + off + 7] = EXT4_FT_SOCK;
+                            patched_dir = true;
+                            break;
+                        }
+                        off += rec_len;
+                    }
+                    if patched_dir {
+                        break;
+                    }
+                }
+                if patched_dir {
+                    break;
+                }
+            }
+            assert!(patched_dir, "missing dir entry `{name}` in `{dir_path}`");
+
+            let file_off = inode_off(file_ino);
+            raw[file_off..file_off + 2].copy_from_slice(&(EXT4_S_IFSOCK | 0o755).to_le_bytes());
+            raw[file_off + 0x04..file_off + 0x08].copy_from_slice(&0u32.to_le_bytes());
+            raw[file_off + 0x1C..file_off + 0x20].copy_from_slice(&0u32.to_le_bytes());
+            raw[file_off + 0x20..file_off + 0x24].copy_from_slice(&0u32.to_le_bytes());
+            raw[file_off + 0x28..file_off + 0x28 + 60].fill(0);
+            fs::write(img, &raw).expect("write socket image");
+            let ro = Ext4Volume::open_file_read_only(img).expect("reopen socket image");
+            assert!(
+                ro.fsck_validate().expect("fsck socket image").valid,
+                "patched socket image must be valid ext4"
+            );
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "fos-sh-zone-overwrite-prescan-{}",
+            std::process::id()
+        ));
+        drop(fs::remove_dir_all(&base));
+        fs::create_dir_all(&base).expect("mkdir");
+
+        // Case 1: old zone has files, a subdirectory, and a socket between them in name order.
+        let img1 = base.join("mid_sock.ext4");
+        {
+            let mut vol = Ext4Volume::create_file(&img1, 64, "zmid").expect("create img1");
+            vol.mkdir_p("/zones/dev/b_dir").expect("mkdir b_dir");
+            vol.write_file("/zones/dev/aaa.txt", b"keep-a")
+                .expect("write aaa");
+            vol.write_file("/zones/dev/b_dir/keep.txt", b"keep-dir")
+                .expect("write keep");
+            vol.write_file("/zones/dev/m_sock", b"")
+                .expect("write sock");
+            vol.write_file("/zones/dev/zzz.txt", b"keep-z")
+                .expect("write zzz");
+        }
+        patch_empty_file_to_socket(&img1, "/zones/dev", "m_sock");
+        let before1 = fs::read(&img1).expect("snapshot img1");
+        {
+            let mut sh = ShellState::with_ext4_root(img1.clone()).expect("mount img1");
+            let res = sh
+                .eval_script("fos zone create dev --overwrite")
+                .expect("eval create");
+            assert_eq!(res.exit_code, INTERNAL, "stderr={:?}", res.stderr);
+            assert!(
+                res.stderr.contains("/zones/dev/m_sock"),
+                "must name socket entry: {:?}",
+                res.stderr
+            );
+            assert!(
+                res.stderr.contains("no zone was created"),
+                "must report no zone created before swap: {:?}",
+                res.stderr
+            );
+        }
+        assert_eq!(
+            fs::read(&img1).expect("after img1"),
+            before1,
+            "refusing mid-zone socket must leave every byte of the image unchanged"
+        );
+
+        // Case 2: socket deep inside a subdirectory of the old zone.
+        let img2 = base.join("deep_sock.ext4");
+        {
+            let mut vol = Ext4Volume::create_file(&img2, 64, "zdeep").expect("create img2");
+            vol.mkdir_p("/zones/dev/b_dir/nested")
+                .expect("mkdir nested");
+            vol.write_file("/zones/dev/aaa.txt", b"keep-a")
+                .expect("write aaa");
+            vol.write_file("/zones/dev/b_dir/nested/a_before.txt", b"before")
+                .expect("write before");
+            vol.write_file("/zones/dev/b_dir/nested/deep_sock", b"")
+                .expect("write deep_sock");
+            vol.write_file("/zones/dev/b_dir/nested/z_after.txt", b"after")
+                .expect("write after");
+            vol.write_file("/zones/dev/zzz.txt", b"keep-z")
+                .expect("write zzz");
+        }
+        patch_empty_file_to_socket(&img2, "/zones/dev/b_dir/nested", "deep_sock");
+        let before2 = fs::read(&img2).expect("snapshot img2");
+        {
+            let mut sh = ShellState::with_ext4_root(img2.clone()).expect("mount img2");
+            let res = sh
+                .eval_script("fos zone create dev --overwrite")
+                .expect("eval create deep");
+            assert_eq!(res.exit_code, INTERNAL, "stderr={:?}", res.stderr);
+            assert!(
+                res.stderr.contains("/zones/dev/b_dir/nested/deep_sock"),
+                "must name deep socket entry: {:?}",
+                res.stderr
+            );
+            assert!(
+                res.stderr.contains("no zone was created"),
+                "{:?}",
+                res.stderr
+            );
+        }
+        assert_eq!(
+            fs::read(&img2).expect("after img2"),
+            before2,
+            "refusing nested socket must leave every byte of the image unchanged"
+        );
+
+        // Case 3: leftover `.old.NAME` containing a socket (and leftover `.new.NAME`).
+        for (tag, leftover) in [("old", "/zones/.old.dev"), ("new", "/zones/.new.dev")] {
+            let img3 = base.join(format!("leftover_{tag}.ext4"));
+            {
+                let mut vol = Ext4Volume::create_file(&img3, 64, "zleft").expect("create img3");
+                vol.mkdir_p("/zones/dev").expect("mkdir dev");
+                vol.write_file("/zones/dev/aaa.txt", b"keep-dev")
+                    .expect("write dev");
+                vol.mkdir_p(leftover).expect("mkdir leftover");
+                vol.write_file(&format!("{leftover}/aaa.txt"), b"keep-left")
+                    .expect("write left aaa");
+                vol.write_file(&format!("{leftover}/left_sock"), b"")
+                    .expect("write left_sock");
+                vol.write_file(&format!("{leftover}/zzz.txt"), b"keep-left-z")
+                    .expect("write left zzz");
+            }
+            patch_empty_file_to_socket(&img3, leftover, "left_sock");
+            let before3 = fs::read(&img3).expect("snapshot img3");
+            {
+                let mut sh = ShellState::with_ext4_root(img3.clone()).expect("mount img3");
+                let res = sh
+                    .eval_script("fos zone create dev --overwrite")
+                    .expect("eval create leftover");
+                assert_eq!(res.exit_code, INTERNAL, "{tag}: stderr={:?}", res.stderr);
+                assert!(
+                    res.stderr.contains(&format!("{leftover}/left_sock")),
+                    "{tag}: must name leftover socket: {:?}",
+                    res.stderr
+                );
+                assert!(
+                    res.stderr.contains("no zone was created"),
+                    "{tag}: {:?}",
+                    res.stderr
+                );
+            }
+            assert_eq!(
+                fs::read(&img3).expect("after img3"),
+                before3,
+                "{tag}: refusing leftover socket must leave every byte of the image unchanged"
+            );
+        }
+
+        // Case 4: removing `.old.NAME` fails AFTER the new zone already replaced `root`.
+        let img4 = base.join("after_swap.ext4");
+        {
+            let mut vol = Ext4Volume::create_file(&img4, 64, "zafter").expect("create img4");
+            vol.mkdir_p("/zones/dev").expect("mkdir dev");
+            vol.write_file("/zones/dev/old.txt", b"old-payload")
+                .expect("write old");
+        }
+        {
+            let sh = ShellState::with_ext4_root(img4.clone()).expect("mount img4");
+            let session = Arc::clone(sh.ext4_root_session.as_ref().expect("held session"));
+            let err = sh
+                .fill_ext4_zone("/zones/dev", |vol, stage| {
+                    vol.write_file(&format!("{stage}/fresh.txt"), b"new-payload")?;
+                    // Both renames write 3 metadata blocks; unlinking old.txt writes 7 blocks.
+                    session.set_fail_after_blocks(Some(4));
+                    Ok(())
+                })
+                .expect_err("after-swap cleanup failure must return AfterSwap");
+            match &err {
+                Ext4ZoneFillError::AfterSwapCleanup {
+                    old,
+                    why,
+                    zones_persisted: false,
+                } => {
+                    assert_eq!(old, "/zones/.old.dev");
+                    assert!(why.contains("injected I/O error"), "{why:?}");
+                }
+                other => panic!("expected AfterSwapCleanup, got {other:?}"),
+            }
+            let persisted_after = Ext4ZoneFillError::AfterSwapCleanup {
+                old: "/zones/.old.dev".into(),
+                why: "injected I/O error".into(),
+                zones_persisted: true,
+            };
+            for caller in [Some(("demo:v1", "/srv/zones/dev")), None] {
+                let msg = format_ext4_zone_fill_error("dev", caller, &persisted_after);
+                assert!(
+                    !msg.contains("no zone was created"),
+                    "after-swap message must not claim no zone was created: {msg:?}"
+                );
+                assert!(
+                    msg.contains("is now the new one")
+                        && msg.contains("zone record was saved")
+                        && msg.contains("/zones/.old.dev"),
+                    "after-swap message must state new zone is in place, record saved, and name .old.dev: {msg:?}"
+                );
+            }
+            let pre_err = Ext4ZoneFillError::BeforeWrite("disk full".into());
+            for caller in [Some(("demo:v1", "/srv/zones/dev")), None] {
+                let msg = format_ext4_zone_fill_error("dev", caller, &pre_err);
+                assert!(
+                    msg.contains("no zone was created"),
+                    "before-write message must state no zone was created: {msg:?}"
+                );
+            }
+        }
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn zone_overwrite_disk_truth_and_registry_sync_across_every_failure_step() {
+        use crate::ext4_volume::{
+            BLOCK_SIZE, EXT4_INODE_SIZE, EXT4_S_IFSOCK, INODE_TABLE_START_BLOCK,
+        };
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let patch_empty_file_to_socket = |img: &Path, dir_path: &str, name: &str| {
+            let mut raw = fs::read(img).expect("read image");
+            let vol = Ext4Volume::open_bytes(&raw).expect("open_bytes");
+            let dir_ino = vol.stat(dir_path).expect("stat dir").ino;
+            let file_ino = vol
+                .stat(&format!("{dir_path}/{name}"))
+                .expect("stat entry")
+                .ino;
+            let inode_off = |ino: u32| -> usize {
+                (INODE_TABLE_START_BLOCK as usize) * BLOCK_SIZE
+                    + ((ino as usize) - 1) * EXT4_INODE_SIZE
+            };
+            let dir_off = inode_off(dir_ino);
+            let eh_entries = usize::from(u16::from_le_bytes([
+                raw[dir_off + 0x2A],
+                raw[dir_off + 0x2B],
+            ]));
+            let mut patched_dir = false;
+            for idx in 0..eh_entries {
+                let ext_off = dir_off + 0x28 + 12 + idx * 12;
+                let len = u32::from(u16::from_le_bytes([raw[ext_off + 4], raw[ext_off + 5]]));
+                let phys_start = u32::from_le_bytes([
+                    raw[ext_off + 8],
+                    raw[ext_off + 9],
+                    raw[ext_off + 10],
+                    raw[ext_off + 11],
+                ]);
+                for blk in phys_start..phys_start + len {
+                    let b_off = (blk as usize) * BLOCK_SIZE;
+                    let mut off = 0usize;
+                    while off < BLOCK_SIZE {
+                        let e_ino = u32::from_le_bytes([
+                            raw[b_off + off],
+                            raw[b_off + off + 1],
+                            raw[b_off + off + 2],
+                            raw[b_off + off + 3],
+                        ]);
+                        let rec_len = usize::from(u16::from_le_bytes([
+                            raw[b_off + off + 4],
+                            raw[b_off + off + 5],
+                        ]));
+                        let nlen = usize::from(raw[b_off + off + 6]);
+                        if e_ino == file_ino
+                            && &raw[b_off + off + 8..b_off + off + 8 + nlen] == name.as_bytes()
+                        {
+                            raw[b_off + off + 7] = EXT4_FT_SOCK;
+                            patched_dir = true;
+                            break;
+                        }
+                        off += rec_len;
+                    }
+                    if patched_dir {
+                        break;
+                    }
+                }
+                if patched_dir {
+                    break;
+                }
+            }
+            assert!(patched_dir, "missing dir entry `{name}` in `{dir_path}`");
+
+            let file_off = inode_off(file_ino);
+            raw[file_off..file_off + 2].copy_from_slice(&(EXT4_S_IFSOCK | 0o755).to_le_bytes());
+            raw[file_off + 0x04..file_off + 0x08].copy_from_slice(&0u32.to_le_bytes());
+            raw[file_off + 0x1C..file_off + 0x20].copy_from_slice(&0u32.to_le_bytes());
+            raw[file_off + 0x20..file_off + 0x24].copy_from_slice(&0u32.to_le_bytes());
+            raw[file_off + 0x28..file_off + 0x28 + 60].fill(0);
+            fs::write(img, &raw).expect("write socket image");
+        };
+
+        let base =
+            std::env::temp_dir().join(format!("fos-sh-zone-disk-truth-{}", std::process::id()));
+        drop(fs::remove_dir_all(&base));
+        fs::create_dir_all(&base).expect("mkdir");
+
+        // A. `--image` pre-scan refuses BEFORE calling `oci.materialize` and writes 0 bytes.
+        {
+            let img = base.join("prescan_img.ext4");
+            {
+                let mut vol = Ext4Volume::create_file(&img, 64, "zpreimg").expect("create");
+                vol.mkdir_p("/zones/dev").expect("mkdir dev");
+                vol.write_file("/zones/dev/m_sock", b"")
+                    .expect("write sock");
+            }
+            patch_empty_file_to_socket(&img, "/zones/dev", "m_sock");
+            let before = fs::read(&img).expect("snapshot");
+
+            let sock_path = base.join("nerve.sock");
+            let listener = UnixListener::bind(&sock_path).expect("bind sock");
+            let stop = Arc::new(AtomicBool::new(false));
+            let plane_calls = Arc::new(AtomicUsize::new(0));
+            let stop_bg = Arc::clone(&stop);
+            let calls_bg = Arc::clone(&plane_calls);
+            let srv = std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = conn else { break };
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    calls_bg.fetch_add(1, Ordering::AcqRel);
+                    drop(stream.write_all(b"{\"ok\":false}\n"));
+                    drop(stream.flush());
+                }
+            });
+
+            {
+                let mut sh = ShellState::with_ext4_root(img.clone()).expect("mount");
+                sh.set_nerve_socket(sock_path.clone());
+                let res = sh
+                    .eval_script("fos zone create dev --image demo:v1 --overwrite")
+                    .expect("eval --image prescan");
+                assert_eq!(res.exit_code, INTERNAL, "stderr={:?}", res.stderr);
+                assert!(
+                    res.stderr.contains("no zone was created")
+                        && res.stderr.contains("/zones/dev/m_sock"),
+                    "stderr={:?}",
+                    res.stderr
+                );
+            }
+            stop.store(true, Ordering::Release);
+            drop(std::os::unix::net::UnixStream::connect(&sock_path));
+            srv.join().expect("join srv");
+            assert_eq!(
+                plane_calls.load(Ordering::Acquire),
+                0,
+                "pre-scan must refuse before calling oci.materialize"
+            );
+            assert_eq!(fs::read(&img).expect("after"), before);
+        }
+
+        // B. Pre-clean leftover failure: names leftover, keeps `/zones/dev` and `zones.state`.
+        {
+            let img = base.join("preclean.ext4");
+            {
+                let mut vol = Ext4Volume::create_file(&img, 64, "zprecl").expect("create");
+                vol.mkdir_p("/zones/dev").expect("mkdir dev");
+                vol.write_file("/zones/dev/old.txt", b"keep-old")
+                    .expect("write old");
+                vol.mkdir_p("/zones/.old.dev").expect("mkdir old");
+                vol.write_file("/zones/.old.dev/big.txt", &[b'o'; BLOCK_SIZE * 3])
+                    .expect("write big leftover");
+            }
+            {
+                let mut sh = ShellState::with_ext4_root(img.clone()).expect("mount");
+                let session = Arc::clone(sh.ext4_root_session.as_ref().expect("session"));
+                // Unlinking 3-block leftover writes 6 meta + 3 freed = 9 blocks.
+                session.set_fail_after_blocks(Some(8));
+                let res = sh
+                    .eval_script("fos zone create dev --overwrite")
+                    .expect("eval preclean");
+                assert_eq!(res.exit_code, INTERNAL, "stderr={:?}", res.stderr);
+                assert!(
+                    res.stderr.contains("no zone was created")
+                        && res
+                            .stderr
+                            .contains("clearing leftover /zones/.old.dev failed")
+                        && res
+                            .stderr
+                            .contains("/zones/dev and /var/lib/fos/zones.state were not changed")
+                        && !res.stderr.contains("the files from before are in"),
+                    "stderr={:?}",
+                    res.stderr
+                );
+            }
+            let ro = Ext4Volume::open_file_read_only(&img).expect("reopen preclean");
+            assert_eq!(ro.read_file("/zones/dev/old.txt").unwrap(), b"keep-old");
+        }
+
+        // C. Staging failure before swap: NEVER claims the old files moved to `.old.dev`.
+        {
+            let img = base.join("stage_fail.ext4");
+            {
+                let mut vol = Ext4Volume::create_file(&img, 64, "zstage").expect("create");
+                vol.mkdir_p("/zones/dev").expect("mkdir dev");
+                vol.write_file("/zones/dev/old.txt", b"intact-old")
+                    .expect("write old");
+            }
+            {
+                let mut sh = ShellState::with_ext4_root(img.clone()).expect("mount");
+                let session = Arc::clone(sh.ext4_root_session.as_ref().expect("session"));
+                session.set_fail_after_blocks(Some(0));
+                let res = sh
+                    .eval_script("fos zone create dev --overwrite")
+                    .expect("eval stage fail");
+                assert_eq!(res.exit_code, INTERNAL, "stderr={:?}", res.stderr);
+                assert!(
+                    res.stderr.contains("no zone was created")
+                        && res.stderr.contains(
+                            "/zones/dev and /var/lib/fos/zones.state match their previous state"
+                        )
+                        && !res.stderr.contains("/zones/.old.dev"),
+                    "staging failure must never mention .old.dev: {:?}",
+                    res.stderr
+                );
+            }
+            let ro = Ext4Volume::open_file_read_only(&img).expect("reopen stage_fail");
+            assert_eq!(ro.read_file("/zones/dev/old.txt").unwrap(), b"intact-old");
+            assert!(ro.stat("/zones/.old.dev").is_err());
+        }
+
+        // D. `rename(root, old)` Phase-2 `sync_all` failure: says disk state is unknown.
+        {
+            let img = base.join("move_old_sync.ext4");
+            {
+                let mut vol = Ext4Volume::create_file(&img, 64, "zmov").expect("create");
+                vol.mkdir_p("/zones/dev").expect("mkdir dev");
+                vol.write_file("/zones/dev/old.txt", b"old-d")
+                    .expect("write old");
+            }
+            let mut next = ZoneRegistryState::empty();
+            next.zones.insert(
+                "dev".into(),
+                ZoneRecord {
+                    name: "dev".into(),
+                    image: FIXTURE.into(),
+                    root_path: "/zones/dev".into(),
+                    rights: "rw".into(),
+                    state: "open".into(),
+                    exec_count: 0,
+                    last_exec_mode: "none".into(),
+                    host_root: None,
+                    image_digest: None,
+                },
+            );
+            let encoded = next.encode().expect("encode");
+            {
+                let sh = ShellState::with_ext4_root(img.clone()).expect("mount");
+                let session = Arc::clone(sh.ext4_root_session.as_ref().expect("session"));
+                let err = sh
+                    .fill_ext4_zone_with_state(
+                        "/zones/dev",
+                        Some(encoded.as_bytes()),
+                        |vol, stage| {
+                            vol.write_file(&format!("{stage}/new.txt"), b"new-d")?;
+                            session.set_fail_on_block_sync(true);
+                            Ok(())
+                        },
+                    )
+                    .expect_err("rename(root, old) sync failure must fail");
+                assert!(
+                    matches!(err, Ext4ZoneFillError::MovingOldUncertain { .. }),
+                    "expected MovingOldUncertain, got {err:?}"
+                );
+                let msg = format_ext4_zone_fill_error(
+                    "dev",
+                    Some(("demo:v1", "/tmp/\u{9b}31m\u{202e}zroot")),
+                    &err,
+                );
+                assert!(
+                    !msg.contains("no zone was created")
+                        && msg.contains("disk state is unknown")
+                        && msg.contains("/zones/.old.dev")
+                        && msg.contains("/zones/.new.dev remains staged")
+                        && !msg.contains('\u{9b}')
+                        && !msg.contains('\u{202e}')
+                        && msg.contains(r"\u{9b}31m\u{202e}zroot"),
+                    "unexpected MovingOldUncertain msg: {msg:?}"
+                );
+            }
+            let ro = Ext4Volume::open_file_read_only(&img).expect("reopen move_old");
+            assert!(ro.stat("/zones/dev").is_err());
+            assert_eq!(ro.read_file("/zones/.old.dev/old.txt").unwrap(), b"old-d");
+        }
+
+        // E. `rename(stage, root)` Phase-2 `sync_all` failure: disk already has new files,
+        //    so error says disk state is unknown and NEVER says "no zone was created".
+        {
+            let img = base.join("place_new_sync.ext4");
+            {
+                let mut vol = Ext4Volume::create_file(&img, 64, "zplc").expect("create");
+                vol.mkdir_p("/zones").expect("mkdir zones");
+            }
+            {
+                let sh = ShellState::with_ext4_root(img.clone()).expect("mount");
+                let session = Arc::clone(sh.ext4_root_session.as_ref().expect("session"));
+                let err = sh
+                    .fill_ext4_zone_with_state("/zones/dev", Some(b""), |vol, stage| {
+                        vol.write_file(&format!("{stage}/new.txt"), b"new-e")?;
+                        session.set_fail_on_block_sync(true);
+                        Ok(())
+                    })
+                    .expect_err("rename(stage, root) sync failure must fail");
+                assert!(
+                    matches!(
+                        err,
+                        Ext4ZoneFillError::PlacingNewFailed {
+                            disk_unknown: true,
+                            ..
+                        }
+                    ),
+                    "expected PlacingNewFailed(disk_unknown=true), got {err:?}"
+                );
+                let msg = format_ext4_zone_fill_error("dev", None, &err);
+                assert!(
+                    !msg.contains("no zone was created")
+                        && msg.contains("disk state is unknown")
+                        && msg.contains("may already hold the new files"),
+                    "unexpected PlacingNewFailed msg: {msg:?}"
+                );
+            }
+            let ro = Ext4Volume::open_file_read_only(&img).expect("reopen place_new");
+            assert_eq!(ro.read_file("/zones/dev/new.txt").unwrap(), b"new-e");
+        }
+
+        // F1. `zones.state` write I/O failure after swap -> `PersistFailed` tells disk truth.
+        {
+            let img = base.join("persist_io.ext4");
+            {
+                let mut vol = Ext4Volume::create_file(&img, 64, "zperio").expect("create");
+                vol.mkdir_p("/zones/dev").expect("mkdir dev");
+                vol.write_file("/zones/dev/old.txt", b"old-f1")
+                    .expect("write old");
+                vol.mkdir_p("/var/lib/fos").expect("mkdir var");
+                vol.write_file(
+                    ZONES_STATE_PATH,
+                    b"ZONE2\tdev\tfixture\t/zones/dev\trw\tclosed\t0\tnone\t-\t-\n",
+                )
+                .expect("seed state");
+            }
+            {
+                let sh = ShellState::with_ext4_root(img.clone()).expect("mount");
+                let session = Arc::clone(sh.ext4_root_session.as_ref().expect("session"));
+                let err = sh
+                    .fill_ext4_zone_with_state(
+                        "/zones/dev",
+                        Some(b"ZONE2\tdev\tfixture\t/zones/dev\trw\topen\t0\tnone\t-\t-\n"),
+                        |vol, stage| {
+                            vol.write_file(&format!("{stage}/new.txt"), b"new-f1")?;
+                            // Both renames write 3 blocks; overwriting zones.state writes 6 blocks.
+                            session.set_fail_after_blocks(Some(4));
+                            Ok(())
+                        },
+                    )
+                    .expect_err("persist I/O failure must fail");
+                assert!(
+                    matches!(
+                        err,
+                        Ext4ZoneFillError::PersistFailed {
+                            moved_new_back_to_stage: false,
+                            ..
+                        }
+                    ),
+                    "expected PersistFailed, got {err:?}"
+                );
+                let msg = format_ext4_zone_fill_error("dev", None, &err);
+                assert!(
+                    !msg.contains("no zone was created")
+                        && msg.contains("new files are already at /zones/dev")
+                        && msg.contains(
+                            "on-disk /var/lib/fos/zones.state may be unchanged or updated"
+                        )
+                        && msg.contains("/zones/.old.dev"),
+                    "unexpected PersistFailed msg: {msg:?}"
+                );
+            }
+        }
+
+        // F2. Healthy-image ENOSPC when writing `zones.state` rolls back `/zones/dev` so disk
+        //     and `zones.state` stay completely consistent.
+        {
+            let img = base.join("persist_enospc.ext4");
+            let old_state = "ZONE2\tdev\tfixture\t/zones/dev\trw\tclosed\t0\tnone\t-\t-\n";
+            {
+                let mut vol = Ext4Volume::create_file(&img, 32, "znoen").expect("create");
+                vol.mkdir_p("/zones/dev").expect("mkdir dev");
+                vol.write_file("/zones/dev/old.txt", b"old-f2")
+                    .expect("write old");
+                vol.mkdir_p("/var/lib/fos").expect("mkdir var");
+                vol.write_file(ZONES_STATE_PATH, old_state.as_bytes())
+                    .expect("write old state");
+                let free = vol.fsck_validate().expect("fsck").free_blocks as usize;
+                assert!(free >= 2, "need at least 2 free blocks, got {free}");
+                // Leave exactly 1 free block: enough for `mkdir("/zones/.new.dev")`, zero left
+                // for allocating the replacement block of `zones.state`.
+                let filler = vec![b'f'; (free - 1) * BLOCK_SIZE];
+                vol.write_file("/filler.bin", &filler).expect("fill disk");
+                assert_eq!(vol.fsck_validate().expect("fsck after fill").free_blocks, 1);
+            }
+            {
+                let sh = ShellState::with_ext4_root(img.clone()).expect("mount");
+                let err = sh
+                    .fill_ext4_zone_with_state(
+                        "/zones/dev",
+                        Some(b"ZONE2\tdev\tfixture\t/zones/dev\trw\topen\t0\tnone\t-\t-\n"),
+                        |vol, stage| {
+                            vol.write_file(&format!("{stage}/empty"), b"")?;
+                            Ok(())
+                        },
+                    )
+                    .expect_err("ENOSPC on zones.state must fail and roll back");
+                assert!(
+                    matches!(
+                        err,
+                        Ext4ZoneFillError::BeforeSwap {
+                            stage_left: None,
+                            ..
+                        }
+                    ),
+                    "expected clean BeforeSwap rollback on ENOSPC, got {err:?}"
+                );
+                let msg = format_ext4_zone_fill_error("dev", None, &err);
+                assert!(
+                    msg.contains("no zone was created") && msg.contains("restored previous zone"),
+                    "unexpected ENOSPC rollback msg: {msg:?}"
+                );
+                let vol = sh.open_ext4().expect("session stays healthy");
+                assert_eq!(vol.read_file("/zones/dev/old.txt").unwrap(), b"old-f2");
+                assert_eq!(
+                    vol.read_file(ZONES_STATE_PATH).unwrap(),
+                    old_state.as_bytes()
+                );
+                assert!(vol.fsck_validate().expect("fsck healthy rollback").valid);
+            }
+        }
+
+        // G. End-to-end `fos zone create dev --overwrite` where `.old.dev` cleanup fails AFTER
+        //    swap + persisting `zones.state`: `self.zones`, on-disk `zones.state`, and `/zones/dev`
+        //    all agree that `dev` is now the new open zone.
+        {
+            let img = base.join("e2e_after_swap.ext4");
+            drop(Ext4Volume::create_file(&img, 64, "ze2e").expect("create"));
+            {
+                let mut sh = ShellState::with_ext4_root(img.clone()).expect("mount");
+                assert_eq!(
+                    sh.eval_script("fos zone create dev")
+                        .expect("create")
+                        .exit_code,
+                    0
+                );
+                // Put a 3-block file in `/zones/dev` so unlinking `.old.dev/old.txt` writes
+                // 6 meta + 3 freed = 9 blocks while every step through `zones.state` writes <= 7.
+                sh.open_ext4()
+                    .unwrap()
+                    .write_file("/zones/dev/old.txt", &[b'x'; BLOCK_SIZE * 3])
+                    .expect("write 3-block old.txt");
+                assert_eq!(
+                    sh.eval_script("fos zone destroy dev")
+                        .expect("destroy")
+                        .exit_code,
+                    0
+                );
+                assert_eq!(sh.zones.zones["dev"].state, "closed");
+
+                let session = Arc::clone(sh.ext4_root_session.as_ref().expect("session"));
+                session.set_fail_after_blocks(Some(8));
+                let res = sh
+                    .eval_script("fos zone create dev --overwrite")
+                    .expect("eval overwrite");
+                assert_eq!(res.exit_code, INTERNAL, "stderr={:?}", res.stderr);
+                assert!(
+                    !res.stderr.contains("no zone was created")
+                        && res.stderr.contains("zone `dev` is now the new one")
+                        && res.stderr.contains("zone record was saved")
+                        && res.stderr.contains("/zones/.old.dev"),
+                    "stderr={:?}",
+                    res.stderr
+                );
+                assert_eq!(
+                    sh.zones.zones["dev"].state, "open",
+                    "in-memory zone table must match disk after saved AfterSwapCleanup"
+                );
+            }
+            let ro = Ext4Volume::open_file_read_only(&img).expect("reopen e2e");
+            assert!(ro.fsck_validate().expect("fsck e2e").valid);
+            assert!(
+                String::from_utf8(ro.read_file("/zones/dev/etc/os-release").unwrap())
+                    .unwrap()
+                    .contains("ZONE=\"dev\"")
+            );
+            assert!(ro.stat("/zones/dev/old.txt").is_err());
+            assert!(ro.stat("/zones/.old.dev").is_ok());
+            let disk_zones = ZoneRegistryState::decode(
+                &String::from_utf8(ro.read_file(ZONES_STATE_PATH).unwrap()).unwrap(),
+            )
+            .expect("decode disk zones.state");
+            assert_eq!(
+                disk_zones.zones["dev"].state, "open",
+                "on-disk zones.state must agree with /zones/dev"
+            );
+        }
+
+        // H. Host fixture overwrite: pre-clean failure keeps old zone untouched, and
+        //    after-swap cleanup failure keeps `self.zones` aligned with the new host directory.
+        {
+            let mut hsh = ShellState::new();
+            let c1 = hsh
+                .eval_script("fos zone create hdev")
+                .expect("create host zone");
+            assert_eq!(c1.exit_code, 0, "stderr={:?}", c1.stderr);
+            let hroot = PathBuf::from(
+                hsh.zones.zones["hdev"]
+                    .host_root
+                    .as_deref()
+                    .expect("host_root"),
+            );
+            let hbase = hroot.parent().expect("parent").to_path_buf();
+            fs::write(hroot.join("old_marker.txt"), b"from-old").expect("write marker");
+            assert_eq!(
+                hsh.eval_script("fos zone destroy hdev")
+                    .expect("destroy host zone")
+                    .exit_code,
+                0
+            );
+            assert_eq!(hsh.zones.zones["hdev"].state, "closed");
+
+            // H1: regular file at `.old.hdev` makes `remove_dir_all` fail `ENOTDIR` even as root.
+            let blocking_old = hbase.join(".old.hdev");
+            fs::write(&blocking_old, b"not-a-dir").expect("write blocking file");
+            let pre = hsh
+                .eval_script("fos zone create hdev --overwrite")
+                .expect("eval host preclean fail");
+            assert_eq!(pre.exit_code, INTERNAL, "stderr={:?}", pre.stderr);
+            assert!(
+                pre.stderr.contains("no zone was created")
+                    && pre.stderr.contains("clearing leftover")
+                    && pre.stderr.contains("was not changed"),
+                "stderr={:?}",
+                pre.stderr
+            );
+            assert_eq!(hsh.zones.zones["hdev"].state, "closed");
+            assert_eq!(fs::read(hroot.join("old_marker.txt")).unwrap(), b"from-old");
+            fs::remove_file(&blocking_old).expect("remove blocking file");
+
+            // H2: after-swap cleanup failure updates `self.zones` to match the new host directory.
+            hsh.host_zone_cleanup_fail = true;
+            let after = hsh
+                .eval_script("fos zone create hdev --overwrite")
+                .expect("eval host after-swap cleanup fail");
+            hsh.host_zone_cleanup_fail = false;
+            assert_eq!(after.exit_code, INTERNAL, "stderr={:?}", after.stderr);
+            assert!(
+                !after.stderr.contains("no zone was created")
+                    && after.stderr.contains("zone `hdev` is now the new one")
+                    && after.stderr.contains("zone table was updated")
+                    && after.stderr.contains(".old.hdev"),
+                "stderr={:?}",
+                after.stderr
+            );
+            assert_eq!(hsh.zones.zones["hdev"].state, "open");
+            assert!(!hroot.join("old_marker.txt").exists());
+            assert!(hbase.join(".old.hdev/old_marker.txt").is_file());
+            let st = hsh
+                .eval_script("fos zone status hdev")
+                .expect("host zone status");
+            assert_eq!(st.exit_code, 0, "stderr={:?}", st.stderr);
+            assert!(st.stdout.contains("state=open"), "stdout={:?}", st.stdout);
+            drop(fs::remove_dir_all(&hbase));
+        }
+
+        drop(fs::remove_dir_all(&base));
+    }
+
+    #[test]
+    fn whole_request_rejects_mismatched_op_id_and_escape_json_controls_preserves_values() {
+        // `whole_request` rejects a reply whose `operation_id` disagrees with the requested one.
+        let mismatched = parse_json(
+            r#"{"operation_id":"op2","proposer_id":"alice","effect":null,
+                "compensation_summary":{"state":"Known","value":{"untrusted":"undo","origin":"alice"}},
+                "effect_identity":"fos-effect-v1:1","canonical_digest":"d1",
+                "presence_nonce":"n1","expires_at_ms":"4000000000000",
+                "admitted_count":0,"consumed":false,"spent":null}"#,
+        )
+        .expect("parse mismatched");
+        assert_eq!(
+            whole_request(&mismatched, "op1", false),
+            Err("operation_id".to_string())
+        );
+        assert_eq!(whole_request(&mismatched, "op2", false), Ok(()));
+
+        // Central JSON control escaper escapes C0, C1, bidi, and non-BMP tag scalars inside JSON
+        // strings without double-escaping existing `\u001b`, and normalizes literal control
+        // whitespace outside strings so parsed JSON stays identical.
+        let raw_val = "a\x1b[31m\u{9b}2K\u{202e}b\u{e0001}\"q\"\\s";
+        let pretty = format!(
+            "{{\n\t\"v\": {},\t\"k\": \"ok\"\n}}",
+            JsonVal::s(raw_val).to_json_string()
+        );
+        let escaped = escape_json_controls(&pretty);
+        assert!(
+            !escaped.chars().any(hides_terminal_char),
+            "escaped JSON must contain zero terminal control/bidi chars: {escaped:?}"
+        );
+        assert!(
+            escaped.contains(r"\u001b")
+                && escaped.contains(r"\u009b")
+                && escaped.contains(r"\u202e")
+                && escaped.contains(r"\udb40\udc01")
+                && !escaped.contains(r"\\u001b"),
+            "unexpected JSON escapes: {escaped:?}"
+        );
+        let parsed = parse_json(&escaped).expect("escaped JSON must parse cleanly");
+        assert_eq!(
+            parsed.get("v").and_then(JsonVal::as_str),
+            Some(raw_val),
+            "parsed JSON value must match original byte-for-byte"
+        );
     }
 }

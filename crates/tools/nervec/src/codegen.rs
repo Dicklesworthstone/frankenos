@@ -1,7 +1,8 @@
 //! Deterministic 8-artifact generator (`fos-ixi`, §23.2, Appendix D.10) and
 //! generated-binding wire verifier across IPC, MCP, and CLI surfaces.
 
-use crate::ast::{EffectClass, InterfaceDef, MethodDef, TypeExpr};
+use crate::ast::{EffectClass, InterfaceDef, MethodDef, ParamDef, RecordDef, TypeExpr};
+use crate::contract_kit::{EpistemicValue, is_foreign_text_wrapper};
 use crate::json::{JsonValue, parse_canonical_u64_str, parse_json};
 use crate::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,17 +54,47 @@ fn jobj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
     JsonValue::Object(map)
 }
 
+pub(crate) const MAX_SCALAR_ABS: i64 = (1_i64 << 53) - 1;
+
+pub(crate) fn is_valid_scalar_int(n: i64) -> bool {
+    n.unsigned_abs() < (1_u64 << 53)
+}
+
+fn is_optional_workspace(p: &ParamDef) -> bool {
+    p.name == "workspace" && matches!(&p.ty, TypeExpr::Named(n) if n == "DirHandle")
+}
+
+fn is_nullable_param(p: &ParamDef) -> bool {
+    p.ty.is_optional() || p.default_value.is_some() || is_optional_workspace(p)
+}
+
+fn mcp_default_json(ty: &TypeExpr, default: &str) -> JsonValue {
+    let base = match ty {
+        TypeExpr::Option(inner) => inner.as_ref(),
+        other => other,
+    };
+    match base {
+        TypeExpr::Named(n) => match n.as_str() {
+            "bool" => JsonValue::Bool(default == "true"),
+            "u8" | "u16" | "u32" | "i32" => default
+                .parse::<i64>()
+                .map_or_else(|_| jstr(default), JsonValue::Int),
+            _ => jstr(default),
+        },
+        _ => jstr(default),
+    }
+}
+
 fn method_schema_json(iface: &InterfaceDef, svc_name: &str, m: &MethodDef) -> JsonValue {
     let mut params = Vec::new();
     for p in &m.params {
+        let nullable = is_nullable_param(p);
         params.push(jobj(vec![
             ("name", jstr(&p.name)),
             ("type", jstr(&p.ty.canonical_name())),
             ("wire_encoding", jstr(p.ty.wire_encoding())),
-            (
-                "optional",
-                JsonValue::Bool(p.ty.is_optional() || p.default_value.is_some()),
-            ),
+            ("optional", JsonValue::Bool(nullable)),
+            ("nullable", JsonValue::Bool(nullable)),
             (
                 "default",
                 match &p.default_value {
@@ -118,8 +149,8 @@ fn rust_type_for(ty: &TypeExpr) -> String {
             "Text" | "SecretText" | "Hash" | "RelPath" | "Duration" | "Timestamp" | "FieldSet"
             | "PrincipalRef" | "ObjectAlias" | "LeaseId" | "DirHandle" | "LeaseAdminHandle"
             | "Name" => "String".to_string(),
-            // The JSON text of the value.
-            "Scalar" | "WitnessPayload" => "String".to_string(),
+            "WitnessPayload" => "WitnessPayload".to_string(),
+            "Scalar" => "Scalar".to_string(),
             other => other.to_string(),
         },
         TypeExpr::Option(inner) => format!("Option<{}>", rust_type_for(inner)),
@@ -173,6 +204,55 @@ fn to_pascal_case(name: &str) -> String {
     out
 }
 
+fn shared_record_signature(
+    iface: &InterfaceDef,
+    rec_name: &str,
+    open: &mut Vec<String>,
+) -> Result<String, String> {
+    let Some(rec) = iface.records.iter().find(|r| r.name == rec_name) else {
+        return Err(format!("missing record `{rec_name}`"));
+    };
+    if open.iter().any(|n| n == rec_name) {
+        return Err(format!("the record `{rec_name}` contains itself"));
+    }
+    open.push(rec_name.to_string());
+    let mut parts = Vec::with_capacity(rec.fields.len());
+    for f in &rec.fields {
+        let sig = shared_type_signature(iface, &f.ty, open)?;
+        parts.push(format!("{}:{sig}", f.name));
+    }
+    open.pop();
+    Ok(format!("{{{}}}", parts.join(",")))
+}
+
+fn shared_type_signature(
+    iface: &InterfaceDef,
+    ty: &TypeExpr,
+    open: &mut Vec<String>,
+) -> Result<String, String> {
+    Ok(match ty {
+        TypeExpr::Option(inner) => {
+            format!("Option<{}>", shared_type_signature(iface, inner, open)?)
+        }
+        TypeExpr::List(inner) => format!("[{}]", shared_type_signature(iface, inner, open)?),
+        TypeExpr::Page(inner) => format!("page<{}>", shared_type_signature(iface, inner, open)?),
+        TypeExpr::Map(inner) => format!("Map<{}>", shared_type_signature(iface, inner, open)?),
+        TypeExpr::Epistemic(inner) => {
+            format!("Epistemic<{}>", shared_type_signature(iface, inner, open)?)
+        }
+        TypeExpr::Untrusted(inner) => {
+            format!("Untrusted<{}>", shared_type_signature(iface, inner, open)?)
+        }
+        TypeExpr::Named(name) => {
+            if iface.records.iter().any(|r| r.name == *name) {
+                shared_record_signature(iface, name, open)?
+            } else {
+                name.clone()
+            }
+        }
+    })
+}
+
 /// The Rust table of every method of these interfaces. The hosted plane is built from it, so it
 /// serves these methods and no other (`fos-zckc7.6`).
 pub fn method_table(ifaces: &[InterfaceDef]) -> Result<String, String> {
@@ -219,6 +299,49 @@ pub fn method_table(ifaces: &[InterfaceDef]) -> Result<String, String> {
         }
         records = types.records;
     }
+    let mut shared_consts = String::new();
+    for (rec_name, const_name) in [
+        ("PreviewReport", "PREVIEW_REPORT"),
+        ("ReplayFields", "REPLAY_FIELDS"),
+    ] {
+        let declarers: Vec<&InterfaceDef> = ifaces
+            .iter()
+            .filter(|iface| iface.records.iter().any(|r| r.name == rec_name))
+            .collect();
+        if let Some(&first_iface) = declarers.first() {
+            let expected_sig = shared_record_signature(first_iface, rec_name, &mut Vec::new())?;
+            for other in declarers.iter().skip(1) {
+                let sig = shared_record_signature(other, rec_name, &mut Vec::new())?;
+                if sig != expected_sig {
+                    return Err(format!(
+                        "two interfaces disagree on `{rec_name}` (`{}` vs `{}`)",
+                        first_iface.name, other.name
+                    ));
+                }
+            }
+            let rec = first_iface
+                .records
+                .iter()
+                .find(|r| r.name == rec_name)
+                .expect("checked declarer");
+            let mut types = TableTypes {
+                iface: first_iface,
+                records,
+                open: vec![rec.name.as_str()],
+            };
+            let fields = rec
+                .fields
+                .iter()
+                .map(|f| types.field(&f.name, &f.ty, None, true))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|why| format!("`{rec_name}`: {why}"))?;
+            records = types.records;
+            shared_consts.push_str(&format!(
+                "pub(crate) const {const_name}: &[Param] = &[{}];\n",
+                fields.join(", ")
+            ));
+        }
+    }
     let count = rows.len();
     let records: String = records
         .into_iter()
@@ -232,7 +355,7 @@ pub fn method_table(ifaces: &[InterfaceDef]) -> Result<String, String> {
     Ok(format!(
         "// `nervec method-table nerve/workspace.nerve nerve/plane.nerve` wrote this file. Do not edit it.\n\
          use super::{{Authority, Contract, Effect, Param, Type}};\n\n\
-         {records}\n\
+         {records}{shared_consts}\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub(crate) enum Method {{\n{variants}}}\n\n\
          pub(crate) const CONTRACTS: [Contract; {count}] = [\n{rows}];\n"
@@ -366,24 +489,292 @@ impl<'a> TableTypes<'a> {
     }
 }
 
-fn ipc_field_serializer(expr: &str, ty: &TypeExpr) -> String {
+fn ipc_field_serializer(
+    expr: &str,
+    ty: &TypeExpr,
+    enums: &BTreeSet<&str>,
+    records: &BTreeSet<&str>,
+    depth: usize,
+) -> String {
     match ty {
         TypeExpr::Named(n) => match n.as_str() {
             "u64" | "i64" | "u128" | "i128" => format!("format!(\"\\\"{{}}\\\"\", {expr})"),
             "u8" | "u16" | "u32" | "i32" => format!("format!(\"{{}}\", {expr})"),
-            "bool" => {
-                format!("if *{expr} {{ \"true\".to_string() }} else {{ \"false\".to_string() }}")
-            }
-            _ => format!("escape_json_str({expr}.as_str())"),
+            "bool" => format!("serialize_bool({expr})"),
+            "Scalar" => format!("serialize_scalar({expr})"),
+            "WitnessPayload" => format!("serialize_witness_payload({expr})"),
+            other if enums.contains(other) => format!("escape_json_str({other}::as_str({expr}))"),
+            other if records.contains(other) => format!("serialize_record_{other}({expr})"),
+            _ => format!("escape_json_str({expr})"),
         },
-        TypeExpr::Option(inner) => ipc_field_serializer(expr, inner),
-        _ => format!("escape_json_str(&format!(\"{{:?}}\", {expr}))"),
+        TypeExpr::Option(inner) => {
+            let bind = format!("opt{depth}");
+            let inner_ser = ipc_field_serializer(&bind, inner, enums, records, depth + 1);
+            format!("match {expr} {{ Some({bind}) => {inner_ser}, None => \"null\".to_string() }}")
+        }
+        TypeExpr::List(inner) | TypeExpr::Page(inner) => {
+            let list = format!("list{depth}");
+            let item = format!("item{depth}");
+            let item_ser = ipc_field_serializer(&item, inner, enums, records, depth + 1);
+            format!(
+                "{{ let {list} = {expr}; format!(\"[{arr}]\", {list}.iter().map(|{item}| {item_ser}).collect::<Vec<String>>().join(\",\")) }}",
+                arr = "{}",
+            )
+        }
+        TypeExpr::Map(inner) => {
+            let map = format!("map{depth}");
+            let k = format!("k{depth}");
+            let v = format!("v{depth}");
+            let val_ser = ipc_field_serializer(&v, inner, enums, records, depth + 1);
+            format!(
+                "{{ let {map} = {expr}; format!(\"{obj}\", {map}.iter().map(|({k}, {v})| format!(\"{kv}\", escape_json_str({k}), {val_ser})).collect::<Vec<String>>().join(\",\")) }}",
+                obj = "{{{}}}",
+                kv = "{}:{}",
+            )
+        }
+        TypeExpr::Untrusted(inner) => {
+            let u = format!("u{depth}");
+            let inner_ser =
+                ipc_field_serializer(&format!("&{u}.untrusted"), inner, enums, records, depth + 1);
+            format!(
+                "{{ let {u} = {expr}; format!(\"{tmpl}\", escape_json_str(&{u}.label), escape_json_str(&{u}.origin), {inner_ser}) }}",
+                tmpl = r#"{{\"label\":{},\"origin\":{},\"untrusted\":{}}}"#,
+            )
+        }
+        TypeExpr::Epistemic(inner) => {
+            let v = format!("ep{depth}");
+            let inner_ser = ipc_field_serializer(&v, inner, enums, records, depth + 1);
+            format!(
+                "match {expr} {{ Epistemic::Known({v}) => format!(\"{k}\", {inner_ser}), Epistemic::Pending {{ how }} => format!(\"{p}\", escape_json_str(how)), Epistemic::Unknown {{ reason }} => format!(\"{u}\", escape_json_str(reason)), Epistemic::Withheld {{ how }} => format!(\"{w}\", escape_json_str(how)), Epistemic::Stale {{ value: {v}, as_of }} => format!(\"{s}\", {inner_ser}, escape_json_str(as_of)), Epistemic::Absent => \"{a}\".to_string() }}",
+                k = r#"{{\"state\":\"Known\",\"value\":{}}}"#,
+                p = r#"{{\"state\":\"Pending\",\"how\":{}}}"#,
+                u = r#"{{\"state\":\"Unknown\",\"reason\":{}}}"#,
+                w = r#"{{\"state\":\"Withheld\",\"how\":{}}}"#,
+                s = r#"{{\"state\":\"Stale\",\"value\":{},\"as_of\":{}}}"#,
+                a = r#"{\"state\":\"Absent\"}"#,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_ipc_param_types<'a>(
+    ty: &'a TypeExpr,
+    records_by_name: &BTreeMap<&'a str, &'a RecordDef>,
+    enum_set: &BTreeSet<&'a str>,
+    in_record: bool,
+    used_custom: &mut BTreeSet<&'a str>,
+    used_records: &mut BTreeSet<&'a str>,
+    used_scalar: &mut bool,
+    used_witness_payload: &mut bool,
+    used_untrusted: &mut bool,
+    used_epistemic: &mut bool,
+) {
+    match ty {
+        TypeExpr::Option(inner)
+        | TypeExpr::List(inner)
+        | TypeExpr::Page(inner)
+        | TypeExpr::Map(inner) => {
+            collect_ipc_param_types(
+                inner,
+                records_by_name,
+                enum_set,
+                in_record,
+                used_custom,
+                used_records,
+                used_scalar,
+                used_witness_payload,
+                used_untrusted,
+                used_epistemic,
+            );
+        }
+        TypeExpr::Untrusted(inner) => {
+            if !in_record {
+                *used_untrusted = true;
+            }
+            collect_ipc_param_types(
+                inner,
+                records_by_name,
+                enum_set,
+                in_record,
+                used_custom,
+                used_records,
+                used_scalar,
+                used_witness_payload,
+                used_untrusted,
+                used_epistemic,
+            );
+        }
+        TypeExpr::Epistemic(inner) => {
+            *used_epistemic = true;
+            collect_ipc_param_types(
+                inner,
+                records_by_name,
+                enum_set,
+                in_record,
+                used_custom,
+                used_records,
+                used_scalar,
+                used_witness_payload,
+                used_untrusted,
+                used_epistemic,
+            );
+        }
+        TypeExpr::Named(n) => {
+            if n == "Scalar" {
+                *used_scalar = true;
+            } else if n == "WitnessPayload" {
+                *used_witness_payload = true;
+            } else if let Some(&decl) = enum_set.get(n.as_str()) {
+                used_custom.insert(decl);
+            } else if let Some(&rec) = records_by_name.get(n.as_str()) {
+                used_custom.insert(rec.name.as_str());
+                if used_records.insert(rec.name.as_str()) {
+                    for f in &rec.fields {
+                        collect_ipc_param_types(
+                            &f.ty,
+                            records_by_name,
+                            enum_set,
+                            true,
+                            used_custom,
+                            used_records,
+                            used_scalar,
+                            used_witness_payload,
+                            used_untrusted,
+                            used_epistemic,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn types_catalog_json(iface: &InterfaceDef) -> JsonValue {
+    let mut enums = BTreeMap::new();
+    for e in &iface.enums {
+        enums.insert(
+            e.name.clone(),
+            JsonValue::Array(e.variants.iter().map(|v| jstr(v)).collect()),
+        );
+    }
+    let mut records = BTreeMap::new();
+    for r in &iface.records {
+        let fields = r
+            .fields
+            .iter()
+            .map(|f| {
+                jobj(vec![
+                    ("name", jstr(&f.name)),
+                    ("type", jstr(&f.ty.canonical_name())),
+                    ("nullable", JsonValue::Bool(f.ty.is_optional())),
+                ])
+            })
+            .collect();
+        records.insert(r.name.clone(), JsonValue::Array(fields));
+    }
+    jobj(vec![
+        ("enums", JsonValue::Object(enums)),
+        ("records", JsonValue::Object(records)),
+    ])
+}
+
+fn raw_string_hashes(s: &str) -> usize {
+    let mut hashes = 1usize;
+    loop {
+        let close = format!("\"{}", "#".repeat(hashes));
+        if !s.contains(&close) {
+            return hashes;
+        }
+        hashes += 1;
+    }
+}
+
+fn ipc_method_stem_snake(multi_service: bool, svc_name: &str, m: &MethodDef) -> String {
+    if multi_service {
+        m.wire_name(svc_name).replace(['.', '-'], "_")
+    } else {
+        m.name.clone()
+    }
+}
+
+fn ipc_wire_method_name(multi_service: bool, svc_name: &str, m: &MethodDef) -> String {
+    if multi_service {
+        m.wire_name(svc_name)
+    } else {
+        m.wire.clone().unwrap_or_else(|| m.name.clone())
+    }
+}
+
+fn mcp_tool_name(iface: &InterfaceDef, svc_name: &str, m: &MethodDef) -> String {
+    if iface.services.len() > 1 {
+        let root = iface.name.split('.').next().unwrap_or(&iface.name);
+        format!("{root}_{}", m.wire_name(svc_name).replace(['.', '-'], "_"))
+    } else {
+        let prefix = iface.name.replace('.', "_");
+        format!("{prefix}_{}", m.name)
     }
 }
 
 fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
+    let multi_service = iface.services.len() > 1;
+    let has_status_method = !multi_service
+        && iface
+            .services
+            .iter()
+            .flat_map(|svc| &svc.methods)
+            .any(|m| m.name == "status");
+    let records_by_name: BTreeMap<&str, &RecordDef> =
+        iface.records.iter().map(|r| (r.name.as_str(), r)).collect();
+    let record_set: BTreeSet<&str> = records_by_name.keys().copied().collect();
+    let enum_set: BTreeSet<&str> = iface.enums.iter().map(|e| e.name.as_str()).collect();
+    let mut used_custom: BTreeSet<&str> = BTreeSet::new();
+    let mut used_records: BTreeSet<&str> = BTreeSet::new();
+    let mut used_scalar = false;
+    let mut used_witness_payload = false;
+    let mut used_untrusted = false;
+    let mut used_epistemic = false;
+    for svc in &iface.services {
+        for m in &svc.methods {
+            for p in &m.params {
+                collect_ipc_param_types(
+                    &p.ty,
+                    &records_by_name,
+                    &enum_set,
+                    false,
+                    &mut used_custom,
+                    &mut used_records,
+                    &mut used_scalar,
+                    &mut used_witness_payload,
+                    &mut used_untrusted,
+                    &mut used_epistemic,
+                );
+            }
+        }
+    }
+
     let mut out = String::new();
     out.push_str("\n#[allow(dead_code)]\npub mod generated_ipc_client {\n");
+    if !used_custom.is_empty() {
+        let imports: Vec<&str> = used_custom.into_iter().collect();
+        if imports.len() == 1 {
+            out.push_str(&format!("    use super::{};\n", imports[0]));
+        } else {
+            out.push_str(&format!("    use super::{{{}}};\n", imports.join(", ")));
+        }
+    }
+    if used_scalar {
+        out.push_str("    use super::Scalar;\n");
+    }
+    if used_witness_payload {
+        out.push_str("    use super::WitnessPayload;\n");
+    }
+    if used_untrusted {
+        out.push_str("    use super::Untrusted;\n");
+    }
+    if used_epistemic {
+        out.push_str("    use super::Epistemic;\n");
+    }
     out.push_str("    use std::io::{BufRead, BufReader, Read, Write};\n");
     out.push_str("    use std::os::unix::net::UnixStream;\n");
     out.push_str("    use std::path::Path;\n");
@@ -424,6 +815,68 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("        out.push('\"');\n");
     out.push_str("        out\n");
     out.push_str("    }\n\n");
+    out.push_str("    fn serialize_bool(v: &bool) -> String {\n");
+    out.push_str("        if *v {\n");
+    out.push_str("            \"true\".to_string()\n");
+    out.push_str("        } else {\n");
+    out.push_str("            \"false\".to_string()\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    if used_scalar {
+        out.push_str("    fn serialize_scalar(v: &Scalar) -> String {\n");
+        out.push_str("        match v {\n");
+        out.push_str("            Scalar::Bool(b) => serialize_bool(b),\n");
+        out.push_str("            Scalar::Int(n) => n.get().to_string(),\n");
+        out.push_str("            Scalar::Str(s) => escape_json_str(s),\n");
+        out.push_str("        }\n");
+        out.push_str("    }\n\n");
+    }
+    if used_witness_payload {
+        out.push_str("    fn serialize_witness_payload(v: &WitnessPayload) -> String {\n");
+        out.push_str("        v.as_json().to_string()\n");
+        out.push_str("    }\n\n");
+    }
+    for rec_name in &used_records {
+        if let Some(rec) = records_by_name.get(rec_name) {
+            out.push_str("    #[allow(non_snake_case)]\n");
+            if rec.fields.is_empty() {
+                out.push_str(&format!(
+                    "    fn serialize_record_{}(_v: &{}) -> String {{\n        \"{{}}\".to_string()\n    }}\n\n",
+                    rec.name, rec.name
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    fn serialize_record_{}(v: &{}) -> String {{\n",
+                    rec.name, rec.name
+                ));
+                out.push_str("        let mut pairs: Vec<(String, String)> = Vec::new();\n");
+                for f in &rec.fields {
+                    if let TypeExpr::Option(inner) = &f.ty {
+                        let ser = ipc_field_serializer("val", inner, &enum_set, &record_set, 0);
+                        out.push_str(&format!(
+                            "        if let Some(val) = v.{}.as_ref() {{\n            pairs.push((\"{}\".to_string(), {ser}));\n        }}\n",
+                            f.name, f.name
+                        ));
+                    } else {
+                        let ser = ipc_field_serializer(
+                            &format!("&v.{}", f.name),
+                            &f.ty,
+                            &enum_set,
+                            &record_set,
+                            0,
+                        );
+                        out.push_str(&format!(
+                            "        pairs.push((\"{}\".to_string(), {ser}));\n",
+                            f.name
+                        ));
+                    }
+                }
+                out.push_str("        let body: Vec<String> = pairs.iter().map(|(k, val)| format!(\"{}:{val}\", escape_json_str(k))).collect();\n");
+                out.push_str("        format!(\"{{{}}}\", body.join(\",\"))\n");
+                out.push_str("    }\n\n");
+            }
+        }
+    }
     out.push_str("    fn encode_frame(ctx: &IpcCallContext, method: &str, args_pairs: &[(String, String)]) -> String {\n");
     out.push_str("        let mut fields: Vec<(String, String)> = vec![\n");
     out.push_str("            (\"surface\".to_string(), escape_json_str(\"ipc\")),\n");
@@ -465,27 +918,29 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
     out.push_str("        let body: Vec<String> = fields.iter().map(|(k, v)| format!(\"{}:{v}\", escape_json_str(k))).collect();\n");
     out.push_str("        format!(\"{{{}}}\", body.join(\",\"))\n");
     out.push_str("    }\n\n");
-    out.push_str("    pub fn encode_status_ipc_frame(\n");
-    out.push_str("        ctx: &IpcCallContext,\n");
-    out.push_str("        operation: &str,\n");
-    out.push_str("        idempotency_key: &str,\n");
-    out.push_str("        withhold_holder: Option<bool>,\n");
-    out.push_str("        clearance: Option<bool>,\n");
-    out.push_str("    ) -> String {\n");
-    out.push_str("        let mut args = vec![\n");
-    out.push_str("            (\"operation\".to_string(), escape_json_str(operation)),\n");
-    out.push_str(
-        "            (\"idempotency_key\".to_string(), escape_json_str(idempotency_key)),\n",
-    );
-    out.push_str("        ];\n");
-    out.push_str("        if let Some(wh) = withhold_holder {\n");
-    out.push_str("            args.push((\"withhold_holder\".to_string(), if wh { \"true\" } else { \"false\" }.to_string()));\n");
-    out.push_str("        }\n");
-    out.push_str("        if let Some(cl) = clearance {\n");
-    out.push_str("            args.push((\"clearance\".to_string(), if cl { \"true\" } else { \"false\" }.to_string()));\n");
-    out.push_str("        }\n");
-    out.push_str("        encode_frame(ctx, \"status\", &args)\n");
-    out.push_str("    }\n\n");
+    if !has_status_method {
+        out.push_str("    pub fn encode_status_ipc_frame(\n");
+        out.push_str("        ctx: &IpcCallContext,\n");
+        out.push_str("        operation: &str,\n");
+        out.push_str("        idempotency_key: &str,\n");
+        out.push_str("        withhold_holder: Option<bool>,\n");
+        out.push_str("        clearance: Option<bool>,\n");
+        out.push_str("    ) -> String {\n");
+        out.push_str("        let mut args = vec![\n");
+        out.push_str("            (\"operation\".to_string(), escape_json_str(operation)),\n");
+        out.push_str(
+            "            (\"idempotency_key\".to_string(), escape_json_str(idempotency_key)),\n",
+        );
+        out.push_str("        ];\n");
+        out.push_str("        if let Some(wh) = withhold_holder {\n");
+        out.push_str("            args.push((\"withhold_holder\".to_string(), if wh { \"true\" } else { \"false\" }.to_string()));\n");
+        out.push_str("        }\n");
+        out.push_str("        if let Some(cl) = clearance {\n");
+        out.push_str("            args.push((\"clearance\".to_string(), if cl { \"true\" } else { \"false\" }.to_string()));\n");
+        out.push_str("        }\n");
+        out.push_str("        encode_frame(ctx, \"status\", &args)\n");
+        out.push_str("    }\n\n");
+    }
     out.push_str("    pub fn invoke_ipc_unix(sock_path: &Path, frame_json: &str, is_mutation: bool) -> IpcTransportOutcome {\n");
     out.push_str("        let mut stream = match UnixStream::connect(sock_path) {\n");
     out.push_str("            Ok(s) => s,\n");
@@ -518,7 +973,19 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
 
     for svc in &iface.services {
         for m in &svc.methods {
-            let struct_name = format!("{}WireArgs", to_pascal_case(&m.name));
+            let stem_snake = ipc_method_stem_snake(multi_service, &svc.name, m);
+            let wire_method = ipc_wire_method_name(multi_service, &svc.name, m);
+            let struct_name = format!("{}WireArgs", to_pascal_case(&stem_snake));
+            let has_param = |name: &str| m.params.iter().any(|p| p.name == name);
+            let extra_dry_run = m.dry_run && !has_param("dry_run");
+            let extra_idem = m.idempotency_key && !has_param("idempotency_key");
+            let extra_approval_id = matches!(m.effect, Some(EffectClass::R2 | EffectClass::R3))
+                && !has_param("approval_id");
+            let extra_approval_token = matches!(m.effect, Some(EffectClass::R2 | EffectClass::R3))
+                && !has_param("approval_token");
+            let extra_withhold_holder = !has_param("withhold_holder");
+            let extra_clearance = !has_param("clearance");
+
             out.push_str("    #[derive(Clone, Debug)]\n");
             out.push_str(&format!("    pub struct {struct_name} {{\n"));
             for p in &m.params {
@@ -528,55 +995,71 @@ fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
                     rust_type_for(&p.ty)
                 ));
             }
-            if m.dry_run {
+            if extra_dry_run {
                 out.push_str("        pub dry_run: Option<bool>,\n");
             }
-            if m.idempotency_key {
+            if extra_idem {
                 out.push_str("        pub idempotency_key: Option<String>,\n");
             }
-            if matches!(m.effect, Some(EffectClass::R2 | EffectClass::R3)) {
+            if extra_approval_id {
                 out.push_str("        pub approval_id: Option<String>,\n");
+            }
+            if extra_approval_token {
                 out.push_str("        pub approval_token: Option<String>,\n");
             }
-            out.push_str("        pub withhold_holder: Option<bool>,\n");
-            out.push_str("        pub clearance: Option<bool>,\n");
+            if extra_withhold_holder {
+                out.push_str("        pub withhold_holder: Option<bool>,\n");
+            }
+            if extra_clearance {
+                out.push_str("        pub clearance: Option<bool>,\n");
+            }
             out.push_str("    }\n\n");
 
             out.push_str(&format!(
-                "    pub fn encode_{}_ipc_frame(ctx: &IpcCallContext, args: &{struct_name}) -> String {{\n",
-                m.name
+                "    pub fn encode_{stem_snake}_ipc_frame(ctx: &IpcCallContext, args: &{struct_name}) -> String {{\n"
             ));
             out.push_str("        let mut pairs: Vec<(String, String)> = Vec::new();\n");
             for p in &m.params {
                 if let TypeExpr::Option(inner) = &p.ty {
-                    let ser = ipc_field_serializer("v", inner);
+                    let ser = ipc_field_serializer("v", inner, &enum_set, &record_set, 0);
                     out.push_str(&format!(
-                        "        if let Some(ref v) = args.{} {{\n            pairs.push((\"{}\".to_string(), {ser}));\n        }}\n",
+                        "        if let Some(v) = args.{}.as_ref() {{\n            pairs.push((\"{}\".to_string(), {ser}));\n        }}\n",
                         p.name, p.name
                     ));
                 } else {
-                    let ser = ipc_field_serializer(&format!("(&args.{})", p.name), &p.ty);
+                    let ser = ipc_field_serializer(
+                        &format!("&args.{}", p.name),
+                        &p.ty,
+                        &enum_set,
+                        &record_set,
+                        0,
+                    );
                     out.push_str(&format!(
                         "        pairs.push((\"{}\".to_string(), {ser}));\n",
                         p.name
                     ));
                 }
             }
-            if m.dry_run {
+            if extra_dry_run {
                 out.push_str("        if let Some(dr) = args.dry_run {\n            pairs.push((\"dry_run\".to_string(), if dr { \"true\" } else { \"false\" }.to_string()));\n        }\n");
             }
-            if m.idempotency_key {
+            if extra_idem {
                 out.push_str("        if let Some(ref k) = args.idempotency_key {\n            pairs.push((\"idempotency_key\".to_string(), escape_json_str(k)));\n        }\n");
             }
-            if matches!(m.effect, Some(EffectClass::R2 | EffectClass::R3)) {
+            if extra_approval_id {
                 out.push_str("        if let Some(ref aid) = args.approval_id {\n            pairs.push((\"approval_id\".to_string(), escape_json_str(aid)));\n        }\n");
+            }
+            if extra_approval_token {
                 out.push_str("        if let Some(ref atok) = args.approval_token {\n            pairs.push((\"approval_token\".to_string(), escape_json_str(atok)));\n        }\n");
             }
-            out.push_str("        if let Some(wh) = args.withhold_holder {\n            pairs.push((\"withhold_holder\".to_string(), if wh { \"true\" } else { \"false\" }.to_string()));\n        }\n");
-            out.push_str("        if let Some(cl) = args.clearance {\n            pairs.push((\"clearance\".to_string(), if cl { \"true\" } else { \"false\" }.to_string()));\n        }\n");
+            if extra_withhold_holder {
+                out.push_str("        if let Some(wh) = args.withhold_holder {\n            pairs.push((\"withhold_holder\".to_string(), if wh { \"true\" } else { \"false\" }.to_string()));\n        }\n");
+            }
+            if extra_clearance {
+                out.push_str("        if let Some(cl) = args.clearance {\n            pairs.push((\"clearance\".to_string(), if cl { \"true\" } else { \"false\" }.to_string()));\n        }\n");
+            }
             out.push_str(&format!(
-                "        encode_frame(ctx, \"{}\", &pairs)\n",
-                m.name
+                "        encode_frame(ctx, \"{wire_method}\", &pairs)\n"
             ));
             out.push_str("    }\n\n");
         }
@@ -618,15 +1101,219 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
             jstr(&format!("{}@{}", iface.name, iface.major)),
         ),
         ("methods", JsonValue::Array(ipc_methods)),
+        ("types", types_catalog_json(iface)),
     ]);
-    out.push_str("pub const IPC_WIRE_SCHEMA_JSON: &str = r#\"");
-    out.push_str(&ipc_meta.to_canonical_string());
-    out.push_str("\"#;\n\n");
+    let ipc_json = ipc_meta.to_canonical_string();
+    let hashes = "#".repeat(raw_string_hashes(&ipc_json));
+    out.push_str(&format!(
+        "pub const IPC_WIRE_SCHEMA_JSON: &str = r{hashes}\"{ipc_json}\"{hashes};\n\n"
+    ));
 
     out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
     out.push_str("pub enum Epistemic<T> {\n    Known(T),\n    Pending { how: String },\n    Unknown { reason: String },\n    Withheld { how: String },\n    Stale { value: T, as_of: String },\n    Absent,\n}\n\n");
     out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
-    out.push_str("pub struct Untrusted<T> {\n    pub value: T,\n    pub origin: String,\n}\n\n");
+    out.push_str(
+        "pub struct Untrusted<T> {\n    pub label: String,\n    pub origin: String,\n    pub untrusted: T,\n}\n\n",
+    );
+    out.push_str("#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]\n");
+    out.push_str("pub struct ScalarInt(i64);\n\n");
+    out.push_str("impl ScalarInt {\n");
+    out.push_str("    pub const MAX_ABS: i64 = (1_i64 << 53) - 1;\n\n");
+    out.push_str("    pub fn new(n: i64) -> Result<Self, String> {\n");
+    out.push_str("        if n.unsigned_abs() < (1_u64 << 53) {\n");
+    out.push_str("            Ok(Self(n))\n");
+    out.push_str("        } else {\n");
+    out.push_str("            Err(format!(\n");
+    out.push_str(
+        "                \"Scalar::Int({n}) must be between -(2^53 - 1) and (2^53 - 1)\"\n",
+    );
+    out.push_str("            ))\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    pub fn get(self) -> i64 {\n");
+    out.push_str("        self.0\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("impl std::fmt::Display for ScalarInt {\n");
+    out.push_str("    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {\n");
+    out.push_str("        write!(f, \"{}\", self.0)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("impl TryFrom<i64> for ScalarInt {\n");
+    out.push_str("    type Error = String;\n\n");
+    out.push_str("    fn try_from(n: i64) -> Result<Self, Self::Error> {\n");
+    out.push_str("        Self::new(n)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
+    out.push_str(
+        "pub enum Scalar {\n    Bool(bool),\n    Int(ScalarInt),\n    Str(String),\n}\n\n",
+    );
+    out.push_str("impl Scalar {\n");
+    out.push_str("    pub fn int(n: i64) -> Result<Self, String> {\n");
+    out.push_str("        ScalarInt::new(n).map(Self::Int)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("impl TryFrom<i64> for Scalar {\n");
+    out.push_str("    type Error = String;\n\n");
+    out.push_str("    fn try_from(n: i64) -> Result<Self, Self::Error> {\n");
+    out.push_str("        Self::int(n)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
+    out.push_str("pub struct WitnessPayload(String);\n\n");
+    out.push_str("impl WitnessPayload {\n");
+    out.push_str("    pub fn parse(raw: &str) -> Result<Self, String> {\n");
+    out.push_str("        if is_single_json_object(raw) {\n");
+    out.push_str("            // A request is one line. No string holds a raw line break, so each one is mere spacing.\n");
+    out.push_str("            Ok(Self(raw.trim().replace(['\\n', '\\r'], \" \")))\n");
+    out.push_str("        } else {\n");
+    out.push_str("            Err(\"WitnessPayload must be a single JSON object\".to_string())\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n\n");
+    out.push_str("    pub fn as_json(&self) -> &str {\n");
+    out.push_str("        &self.0\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("fn is_single_json_object(raw: &str) -> bool {\n");
+    out.push_str("    fn skip_ws(b: &[u8], mut i: usize) -> usize {\n");
+    out.push_str(
+        "        while i < b.len() && matches!(b[i], b' ' | b'\\t' | b'\\r' | b'\\n') {\n",
+    );
+    out.push_str("            i += 1;\n");
+    out.push_str("        }\n");
+    out.push_str("        i\n");
+    out.push_str("    }\n");
+    out.push_str("    fn scan_string(b: &[u8], mut i: usize) -> Option<usize> {\n");
+    out.push_str("        if b.get(i) != Some(&b'\"') {\n");
+    out.push_str("            return None;\n");
+    out.push_str("        }\n");
+    out.push_str("        i += 1;\n");
+    out.push_str("        while i < b.len() {\n");
+    out.push_str("            match b[i] {\n");
+    out.push_str("                b'\"' => return Some(i + 1),\n");
+    out.push_str("                b'\\\\' => {\n");
+    out.push_str("                    i += 1;\n");
+    out.push_str("                    match *b.get(i)? {\n");
+    out.push_str("                        b'\"' | b'\\\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,\n");
+    out.push_str("                        b'u' => {\n");
+    out.push_str("                            i += 1;\n");
+    out.push_str("                            if i + 4 > b.len() || !b[i..i + 4].iter().all(u8::is_ascii_hexdigit) {\n");
+    out.push_str("                                return None;\n");
+    out.push_str("                            }\n");
+    out.push_str("                            i += 4;\n");
+    out.push_str("                        }\n");
+    out.push_str("                        _ => return None,\n");
+    out.push_str("                    }\n");
+    out.push_str("                }\n");
+    out.push_str("                c if c < 0x20 => return None,\n");
+    out.push_str("                _ => i += 1,\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("        None\n");
+    out.push_str("    }\n");
+    out.push_str("    fn scan_number(b: &[u8], mut i: usize) -> Option<usize> {\n");
+    out.push_str("        if b.get(i) == Some(&b'-') {\n");
+    out.push_str("            i += 1;\n");
+    out.push_str("        }\n");
+    out.push_str("        match *b.get(i)? {\n");
+    out.push_str("            b'0' => i += 1,\n");
+    out.push_str("            b'1'..=b'9' => {\n");
+    out.push_str("                i += 1;\n");
+    out.push_str("                while i < b.len() && b[i].is_ascii_digit() {\n");
+    out.push_str("                    i += 1;\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("            _ => return None,\n");
+    out.push_str("        }\n");
+    out.push_str("        if b.get(i) == Some(&b'.') {\n");
+    out.push_str("            i += 1;\n");
+    out.push_str("            if !b.get(i).is_some_and(u8::is_ascii_digit) {\n");
+    out.push_str("                return None;\n");
+    out.push_str("            }\n");
+    out.push_str("            while i < b.len() && b[i].is_ascii_digit() {\n");
+    out.push_str("                i += 1;\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("        if matches!(b.get(i), Some(b'e' | b'E')) {\n");
+    out.push_str("            i += 1;\n");
+    out.push_str("            if matches!(b.get(i), Some(b'+' | b'-')) {\n");
+    out.push_str("                i += 1;\n");
+    out.push_str("            }\n");
+    out.push_str("            if !b.get(i).is_some_and(u8::is_ascii_digit) {\n");
+    out.push_str("                return None;\n");
+    out.push_str("            }\n");
+    out.push_str("            while i < b.len() && b[i].is_ascii_digit() {\n");
+    out.push_str("                i += 1;\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("        Some(i)\n");
+    out.push_str("    }\n");
+    out.push_str("    fn scan_value(b: &[u8], i: usize, depth: usize) -> Option<usize> {\n");
+    out.push_str("        if depth > 64 {\n");
+    out.push_str("            return None;\n");
+    out.push_str("        }\n");
+    out.push_str("        let i = skip_ws(b, i);\n");
+    out.push_str("        match *b.get(i)? {\n");
+    out.push_str("            b'{' => scan_object(b, i, depth + 1),\n");
+    out.push_str("            b'[' => scan_array(b, i, depth + 1),\n");
+    out.push_str("            b'\"' => scan_string(b, i),\n");
+    out.push_str("            b't' if b[i..].starts_with(b\"true\") => Some(i + 4),\n");
+    out.push_str("            b'f' if b[i..].starts_with(b\"false\") => Some(i + 5),\n");
+    out.push_str("            b'n' if b[i..].starts_with(b\"null\") => Some(i + 4),\n");
+    out.push_str("            b'-' | b'0'..=b'9' => scan_number(b, i),\n");
+    out.push_str("            _ => None,\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    fn scan_array(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {\n");
+    out.push_str("        if b.get(i) != Some(&b'[') {\n");
+    out.push_str("            return None;\n");
+    out.push_str("        }\n");
+    out.push_str("        i = skip_ws(b, i + 1);\n");
+    out.push_str("        if b.get(i) == Some(&b']') {\n");
+    out.push_str("            return Some(i + 1);\n");
+    out.push_str("        }\n");
+    out.push_str("        loop {\n");
+    out.push_str("            i = scan_value(b, i, depth)?;\n");
+    out.push_str("            i = skip_ws(b, i);\n");
+    out.push_str("            match *b.get(i)? {\n");
+    out.push_str("                b',' => i += 1,\n");
+    out.push_str("                b']' => return Some(i + 1),\n");
+    out.push_str("                _ => return None,\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    fn scan_object(b: &[u8], mut i: usize, depth: usize) -> Option<usize> {\n");
+    out.push_str("        if b.get(i) != Some(&b'{') {\n");
+    out.push_str("            return None;\n");
+    out.push_str("        }\n");
+    out.push_str("        i = skip_ws(b, i + 1);\n");
+    out.push_str("        if b.get(i) == Some(&b'}') {\n");
+    out.push_str("            return Some(i + 1);\n");
+    out.push_str("        }\n");
+    out.push_str("        loop {\n");
+    out.push_str("            i = skip_ws(b, i);\n");
+    out.push_str("            i = scan_string(b, i)?;\n");
+    out.push_str("            i = skip_ws(b, i);\n");
+    out.push_str("            if b.get(i) != Some(&b':') {\n");
+    out.push_str("                return None;\n");
+    out.push_str("            }\n");
+    out.push_str("            i = scan_value(b, i + 1, depth)?;\n");
+    out.push_str("            i = skip_ws(b, i);\n");
+    out.push_str("            match *b.get(i)? {\n");
+    out.push_str("                b',' => i += 1,\n");
+    out.push_str("                b'}' => return Some(i + 1),\n");
+    out.push_str("                _ => return None,\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    let b = raw.as_bytes();\n");
+    out.push_str("    let start = skip_ws(b, 0);\n");
+    out.push_str("    let Some(end) = scan_object(b, start, 0) else {\n");
+    out.push_str("        return false;\n");
+    out.push_str("    };\n");
+    out.push_str("    skip_ws(b, end) == b.len()\n");
+    out.push_str("}\n\n");
 
     for e in &iface.enums {
         out.push_str("#[derive(Clone, Debug, PartialEq, Eq)]\n");
@@ -634,6 +1321,19 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
         for v in &e.variants {
             out.push_str(&format!("    {v},\n"));
         }
+        out.push_str("}\n\n");
+        out.push_str(&format!("impl {} {{\n", e.name));
+        out.push_str("    pub fn as_str(&self) -> &'static str {\n");
+        if e.variants.is_empty() {
+            out.push_str("        match *self {}\n");
+        } else {
+            out.push_str("        match self {\n");
+            for v in &e.variants {
+                out.push_str(&format!("            Self::{v} => \"{v}\",\n"));
+            }
+            out.push_str("        }\n");
+        }
+        out.push_str("    }\n");
         out.push_str("}\n\n");
     }
 
@@ -669,60 +1369,355 @@ fn generate_ipc_rust(iface: &InterfaceDef, source_sha256: &str) -> String {
     out
 }
 
+const NON_EMPTY_CLEAN_PATTERN: &str =
+    r"^[^\x00-\x1f\x7f-\x9f]*[^\s\x00-\x1f\x7f-\x9f][^\x00-\x1f\x7f-\x9f]*$";
+const NERVE_NAME_PATTERN: &str = "^[!-~]{1,256}$";
+const DURATION_PATTERN: &str = "^([1-9][0-9]{0,19}ms|[1-9][0-9]{0,16}s|[1-9][0-9]{0,14}m|[1-9][0-9]{0,12}h|[1-9][0-9]{0,11}d)$";
+const DURATION_DESCRIPTION: &str = "Positive canonical duration fitting in u64 milliseconds (1ms..=18446744073709551615ms; units ms, s, m, h, d).";
+const U64_PATTERN: &str = "^(0|[1-9][0-9]{0,19})$";
+const I64_PATTERN: &str = "^(0|-?[1-9][0-9]{0,18})$";
+const U128_PATTERN: &str = "^(0|[1-9][0-9]{0,38})$";
+const I128_PATTERN: &str = "^(0|-?[1-9][0-9]{0,38})$";
+const U64_DESCRIPTION: &str =
+    "Canonical unsigned 64-bit decimal integer string (0..=18446744073709551615).";
+const I64_DESCRIPTION: &str =
+    "Canonical signed 64-bit decimal integer string (-9223372036854775808..=9223372036854775807).";
+const U128_DESCRIPTION: &str = "Canonical unsigned 128-bit decimal integer string (0..=340282366920938463463374607431768211455).";
+const I128_DESCRIPTION: &str = "Canonical signed 128-bit decimal integer string (-170141183460469231731687303715884105728..=170141183460469231731687303715884105727).";
+
+fn non_empty_clean_schema() -> BTreeMap<String, JsonValue> {
+    let mut s = BTreeMap::new();
+    s.insert("type".to_string(), jstr("string"));
+    s.insert("minLength".to_string(), JsonValue::Int(1));
+    s.insert("pattern".to_string(), jstr(NON_EMPTY_CLEAN_PATTERN));
+    s
+}
+
+fn mcp_type_schema<'a>(
+    ty: &'a TypeExpr,
+    iface: &'a InterfaceDef,
+    depth: usize,
+    seen: &mut BTreeSet<&'a str>,
+) -> BTreeMap<String, JsonValue> {
+    let mut out = BTreeMap::new();
+    match ty {
+        TypeExpr::Option(inner) => {
+            let inner_schema = JsonValue::Object(mcp_type_schema(inner, iface, depth + 1, seen));
+            let null_schema = jobj(vec![("type", jstr("null"))]);
+            out.insert(
+                "anyOf".to_string(),
+                JsonValue::Array(vec![inner_schema, null_schema]),
+            );
+            if inner.is_secret() {
+                out.insert("writeOnly".to_string(), JsonValue::Bool(true));
+            }
+        }
+        TypeExpr::List(inner) => {
+            out.insert("type".to_string(), jstr("array"));
+            out.insert(
+                "items".to_string(),
+                JsonValue::Object(mcp_type_schema(inner, iface, depth + 1, seen)),
+            );
+        }
+        TypeExpr::Map(inner) => {
+            out.insert("type".to_string(), jstr("object"));
+            out.insert(
+                "propertyNames".to_string(),
+                jobj(vec![
+                    ("type", jstr("string")),
+                    ("minLength", JsonValue::Int(1)),
+                    ("maxLength", JsonValue::Int(256)),
+                    ("pattern", jstr(NERVE_NAME_PATTERN)),
+                ]),
+            );
+            out.insert(
+                "additionalProperties".to_string(),
+                JsonValue::Object(mcp_type_schema(inner, iface, depth + 1, seen)),
+            );
+        }
+        TypeExpr::Untrusted(inner) => {
+            let mut props = BTreeMap::new();
+            props.insert(
+                "label".to_string(),
+                JsonValue::Object(non_empty_clean_schema()),
+            );
+            props.insert(
+                "origin".to_string(),
+                JsonValue::Object(non_empty_clean_schema()),
+            );
+            props.insert(
+                "untrusted".to_string(),
+                JsonValue::Object(mcp_type_schema(inner, iface, depth + 1, seen)),
+            );
+            out.insert("type".to_string(), jstr("object"));
+            out.insert("additionalProperties".to_string(), JsonValue::Bool(false));
+            out.insert(
+                "required".to_string(),
+                JsonValue::Array(vec![jstr("label"), jstr("origin"), jstr("untrusted")]),
+            );
+            out.insert("properties".to_string(), JsonValue::Object(props));
+        }
+        TypeExpr::Epistemic(inner) => {
+            let inner_val = JsonValue::Object(mcp_type_schema(inner, iface, depth + 1, seen));
+            let tag = |name: &str| {
+                jobj(vec![
+                    ("type", jstr("string")),
+                    ("enum", JsonValue::Array(vec![jstr(name)])),
+                ])
+            };
+            let str_schema = jobj(vec![("type", jstr("string"))]);
+            let variant = |req: Vec<&str>, props: Vec<(&str, JsonValue)>| {
+                jobj(vec![
+                    ("type", jstr("object")),
+                    ("additionalProperties", JsonValue::Bool(false)),
+                    (
+                        "required",
+                        JsonValue::Array(req.into_iter().map(jstr).collect()),
+                    ),
+                    ("properties", jobj(props)),
+                ])
+            };
+            out.insert(
+                "anyOf".to_string(),
+                JsonValue::Array(vec![
+                    variant(
+                        vec!["state", "value"],
+                        vec![("state", tag("Known")), ("value", inner_val.clone())],
+                    ),
+                    variant(
+                        vec!["state", "how"],
+                        vec![("state", tag("Pending")), ("how", str_schema.clone())],
+                    ),
+                    variant(
+                        vec!["state", "reason"],
+                        vec![("state", tag("Unknown")), ("reason", str_schema.clone())],
+                    ),
+                    variant(
+                        vec!["state", "how"],
+                        vec![("state", tag("Withheld")), ("how", str_schema.clone())],
+                    ),
+                    variant(
+                        vec!["state", "value", "as_of"],
+                        vec![
+                            ("state", tag("Stale")),
+                            ("value", inner_val),
+                            ("as_of", str_schema),
+                        ],
+                    ),
+                    variant(vec!["state"], vec![("state", tag("Absent"))]),
+                ]),
+            );
+        }
+        TypeExpr::Page(inner) => {
+            let arr = jobj(vec![
+                ("type", jstr("array")),
+                (
+                    "items",
+                    JsonValue::Object(mcp_type_schema(inner, iface, depth + 1, seen)),
+                ),
+            ]);
+            let page_obj = jobj(vec![
+                ("type", jstr("object")),
+                ("required", JsonValue::Array(vec![jstr("items")])),
+                ("properties", jobj(vec![("items", arr.clone())])),
+            ]);
+            out.insert("anyOf".to_string(), JsonValue::Array(vec![arr, page_obj]));
+        }
+        TypeExpr::Named(n) => match n.as_str() {
+            "u8" => {
+                out.insert("type".to_string(), jstr("integer"));
+                out.insert("minimum".to_string(), JsonValue::Int(0));
+                out.insert("maximum".to_string(), JsonValue::Int(i64::from(u8::MAX)));
+            }
+            "u16" => {
+                out.insert("type".to_string(), jstr("integer"));
+                out.insert("minimum".to_string(), JsonValue::Int(0));
+                out.insert("maximum".to_string(), JsonValue::Int(i64::from(u16::MAX)));
+            }
+            "u32" => {
+                out.insert("type".to_string(), jstr("integer"));
+                out.insert("minimum".to_string(), JsonValue::Int(0));
+                out.insert("maximum".to_string(), JsonValue::Int(i64::from(u32::MAX)));
+            }
+            "i32" => {
+                out.insert("type".to_string(), jstr("integer"));
+                out.insert("minimum".to_string(), JsonValue::Int(i64::from(i32::MIN)));
+                out.insert("maximum".to_string(), JsonValue::Int(i64::from(i32::MAX)));
+            }
+            "u64" => {
+                out.insert("type".to_string(), jstr("string"));
+                out.insert("pattern".to_string(), jstr(U64_PATTERN));
+                out.insert("description".to_string(), jstr(U64_DESCRIPTION));
+            }
+            "i64" => {
+                out.insert("type".to_string(), jstr("string"));
+                out.insert("pattern".to_string(), jstr(I64_PATTERN));
+                out.insert("description".to_string(), jstr(I64_DESCRIPTION));
+            }
+            "u128" => {
+                out.insert("type".to_string(), jstr("string"));
+                out.insert("pattern".to_string(), jstr(U128_PATTERN));
+                out.insert("description".to_string(), jstr(U128_DESCRIPTION));
+            }
+            "i128" => {
+                out.insert("type".to_string(), jstr("string"));
+                out.insert("pattern".to_string(), jstr(I128_PATTERN));
+                out.insert("description".to_string(), jstr(I128_DESCRIPTION));
+            }
+            "bool" => {
+                out.insert("type".to_string(), jstr("boolean"));
+            }
+            "Duration" => {
+                out.insert("type".to_string(), jstr("string"));
+                out.insert("pattern".to_string(), jstr(DURATION_PATTERN));
+                out.insert("description".to_string(), jstr(DURATION_DESCRIPTION));
+            }
+            "Text" => {
+                out.insert("type".to_string(), jstr("string"));
+            }
+            "SecretText" => {
+                out.insert("type".to_string(), jstr("string"));
+                out.insert("minLength".to_string(), JsonValue::Int(1));
+                out.insert("writeOnly".to_string(), JsonValue::Bool(true));
+            }
+            "Name" | "Hash" | "PrincipalRef" | "LeaseId" | "FieldSet" => {
+                out.insert("type".to_string(), jstr("string"));
+                out.insert("minLength".to_string(), JsonValue::Int(1));
+                out.insert("maxLength".to_string(), JsonValue::Int(256));
+                out.insert("pattern".to_string(), jstr(NERVE_NAME_PATTERN));
+            }
+            "RelPath" | "DirHandle" => {
+                out.insert("type".to_string(), jstr("string"));
+                out.insert("minLength".to_string(), JsonValue::Int(1));
+            }
+            "Scalar" => {
+                out.insert(
+                    "anyOf".to_string(),
+                    JsonValue::Array(vec![
+                        jobj(vec![("type", jstr("boolean"))]),
+                        jobj(vec![
+                            ("type", jstr("integer")),
+                            ("minimum", JsonValue::Int(-MAX_SCALAR_ABS)),
+                            ("maximum", JsonValue::Int(MAX_SCALAR_ABS)),
+                        ]),
+                        jobj(vec![("type", jstr("string"))]),
+                    ]),
+                );
+            }
+            "WitnessPayload" => {
+                out.insert("type".to_string(), jstr("object"));
+            }
+            "Timestamp" | "ObjectAlias" | "LeaseAdminHandle" => {
+                return non_empty_clean_schema();
+            }
+            other => {
+                if let Some(en) = iface.enums.iter().find(|e| e.name == other) {
+                    out.insert("type".to_string(), jstr("string"));
+                    out.insert(
+                        "enum".to_string(),
+                        JsonValue::Array(en.variants.iter().map(|v| jstr(v)).collect()),
+                    );
+                } else if let Some(rec) = iface.records.iter().find(|r| r.name == other) {
+                    out.insert("type".to_string(), jstr("object"));
+                    if depth < 32 && seen.insert(rec.name.as_str()) {
+                        let mut props = BTreeMap::new();
+                        let mut req = Vec::new();
+                        for f in &rec.fields {
+                            props.insert(
+                                f.name.clone(),
+                                JsonValue::Object(mcp_type_schema(&f.ty, iface, depth + 1, seen)),
+                            );
+                            if !f.ty.is_optional() {
+                                req.push(jstr(&f.name));
+                            }
+                        }
+                        seen.remove(rec.name.as_str());
+                        out.insert("additionalProperties".to_string(), JsonValue::Bool(false));
+                        out.insert("properties".to_string(), JsonValue::Object(props));
+                        out.insert("required".to_string(), JsonValue::Array(req));
+                    }
+                } else if other.ends_with("Handle")
+                    || other.ends_with("Id")
+                    || other.ends_with("Alias")
+                    || other.ends_with("Ref")
+                {
+                    return non_empty_clean_schema();
+                } else {
+                    out.insert("type".to_string(), jstr("string"));
+                }
+            }
+        },
+    }
+    out
+}
+
 fn generate_mcp_tools(iface: &InterfaceDef) -> String {
-    let prefix = iface.name.replace('.', "_");
     let mut tools = Vec::new();
     for svc in &iface.services {
         for m in &svc.methods {
             let mut props = BTreeMap::new();
             let mut required = Vec::new();
             for p in &m.params {
-                let mut field_schema = BTreeMap::new();
+                let nullable = is_nullable_param(p);
+                let mut seen = BTreeSet::new();
+                let mut field_schema = mcp_type_schema(&p.ty, iface, 0, &mut seen);
+                if nullable && !p.ty.is_optional() {
+                    let inner = JsonValue::Object(field_schema);
+                    let null_schema = jobj(vec![("type", jstr("null"))]);
+                    field_schema = BTreeMap::new();
+                    field_schema.insert(
+                        "anyOf".to_string(),
+                        JsonValue::Array(vec![inner, null_schema]),
+                    );
+                }
+                if let Some(def) = &p.default_value {
+                    field_schema.insert("default".to_string(), mcp_default_json(&p.ty, def));
+                }
                 let wire = p.ty.wire_encoding();
                 field_schema.insert("nerve_type".to_string(), jstr(&p.ty.canonical_name()));
                 field_schema.insert("wire_encoding".to_string(), jstr(wire));
-                let json_ty = match wire {
-                    "u32-integer" | "i32-integer" => "integer",
-                    "boolean" => "boolean",
-                    "array" => "array",
-                    _ => "string",
-                };
-                field_schema.insert("type".to_string(), jstr(json_ty));
                 if p.ty.is_secret() {
                     field_schema.insert("writeOnly".to_string(), JsonValue::Bool(true));
                 }
-                if matches!(wire, "u64-decimal-string" | "u128-decimal-string") {
-                    field_schema.insert("pattern".to_string(), jstr("^(0|[1-9][0-9]*)$"));
-                } else if matches!(wire, "i64-decimal-string" | "i128-decimal-string") {
-                    field_schema.insert("pattern".to_string(), jstr("^(0|-?[1-9][0-9]*)$"));
-                }
                 props.insert(p.name.clone(), JsonValue::Object(field_schema));
-                if !p.ty.is_optional() && p.default_value.is_none() {
+                if !nullable {
                     required.push(jstr(&p.name));
                 }
             }
-            if m.dry_run {
+            if m.dry_run && !props.contains_key("dry_run") {
                 props.insert(
                     "dry_run".to_string(),
                     jobj(vec![
-                        ("type", jstr("boolean")),
+                        (
+                            "anyOf",
+                            JsonValue::Array(vec![
+                                jobj(vec![("type", jstr("boolean"))]),
+                                jobj(vec![("type", jstr("null"))]),
+                            ]),
+                        ),
                         ("nerve_type", jstr("bool")),
                         ("wire_encoding", jstr("boolean")),
                     ]),
                 );
             }
-            if m.idempotency_key {
+            if m.idempotency_key && !props.contains_key("idempotency_key") {
                 props.insert(
                     "idempotency_key".to_string(),
                     jobj(vec![
-                        ("type", jstr("string")),
+                        (
+                            "anyOf",
+                            JsonValue::Array(vec![
+                                jobj(vec![("type", jstr("string"))]),
+                                jobj(vec![("type", jstr("null"))]),
+                            ]),
+                        ),
                         ("nerve_type", jstr("Text")),
                         ("wire_encoding", jstr("utf8-string")),
                     ]),
                 );
             }
             tools.push(jobj(vec![
-                ("name", jstr(&format!("{prefix}_{}", m.name))),
+                ("name", jstr(&mcp_tool_name(iface, &svc.name, m))),
                 ("service", jstr(&svc.name)),
                 ("method", jstr(&m.name)),
                 (
@@ -749,6 +1744,7 @@ fn generate_mcp_tools(iface: &InterfaceDef) -> String {
             jstr(&format!("{}@{}", iface.name, iface.major)),
         ),
         ("tools", JsonValue::Array(tools)),
+        ("types", types_catalog_json(iface)),
     ])
     .to_canonical_string()
 }
@@ -765,13 +1761,11 @@ pub(crate) fn cli_commands(iface: &InterfaceDef) -> Vec<JsonValue> {
                     ("flag", jstr(&format!("--{}", p.name.replace('_', "-")))),
                     ("nerve_type", jstr(&p.ty.canonical_name())),
                     ("wire_encoding", jstr(p.ty.wire_encoding())),
-                    (
-                        "optional",
-                        JsonValue::Bool(p.ty.is_optional() || p.default_value.is_some()),
-                    ),
+                    ("optional", JsonValue::Bool(is_nullable_param(p))),
                 ]));
             }
-            if m.dry_run {
+            let has_param = |name: &str| m.params.iter().any(|p| p.name == name);
+            if m.dry_run && !has_param("dry_run") {
                 flags.push(jobj(vec![
                     ("name", jstr("dry_run")),
                     ("flag", jstr("--dry-run")),
@@ -780,7 +1774,7 @@ pub(crate) fn cli_commands(iface: &InterfaceDef) -> Vec<JsonValue> {
                     ("optional", JsonValue::Bool(true)),
                 ]));
             }
-            if m.idempotency_key {
+            if m.idempotency_key && !has_param("idempotency_key") {
                 flags.push(jobj(vec![
                     ("name", jstr("idempotency_key")),
                     ("flag", jstr("--idempotency-key")),
@@ -818,6 +1812,7 @@ fn generate_cli_surface(iface: &InterfaceDef) -> String {
             jstr(&format!("{}@{}", iface.name, iface.major)),
         ),
         ("commands", JsonValue::Array(commands)),
+        ("types", types_catalog_json(iface)),
     ])
     .to_canonical_string()
 }
@@ -951,10 +1946,11 @@ fn cli_synopsis(service: &str, method: &MethodDef) -> String {
             flag
         });
     }
-    if method.idempotency_key {
+    let has_param = |name: &str| method.params.iter().any(|p| p.name == name);
+    if method.idempotency_key && !has_param("idempotency_key") {
         parts.push("[--idempotency-key <Key>]".into());
     }
-    if method.dry_run {
+    if method.dry_run && !has_param("dry_run") {
         parts.push("[--dry-run]".into());
     }
     parts.push("[--format toon|json|human]".into());
@@ -1320,7 +2316,7 @@ pub(crate) fn duration_ms(s: &str) -> Option<u64> {
         };
         (std::str::from_utf8(digits).ok()?, scale)
     };
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     digits
@@ -1330,13 +2326,420 @@ pub(crate) fn duration_ms(s: &str) -> Option<u64> {
         .filter(|ms| *ms > 0)
 }
 
+pub(crate) fn is_valid_nerve_name(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic())
+}
+
+pub(crate) fn is_non_empty_clean_str(s: &str) -> bool {
+    !s.trim().is_empty() && !s.chars().any(char::is_control)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WireRecordField {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub nullable: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WireTypeCatalog {
+    pub enums: BTreeMap<String, Vec<String>>,
+    pub records: BTreeMap<String, Vec<WireRecordField>>,
+}
+
+impl WireTypeCatalog {
+    pub(crate) fn from_interface(iface: &InterfaceDef) -> Self {
+        let mut enums = BTreeMap::new();
+        for e in &iface.enums {
+            enums.insert(e.name.clone(), e.variants.clone());
+        }
+        let mut records = BTreeMap::new();
+        for r in &iface.records {
+            let fields = r
+                .fields
+                .iter()
+                .map(|f| WireRecordField {
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                    nullable: f.ty.is_optional(),
+                })
+                .collect();
+            records.insert(r.name.clone(), fields);
+        }
+        Self { enums, records }
+    }
+
+    fn from_artifact_root(root: &JsonValue) -> Result<Self, String> {
+        let mut out = Self::default();
+        let Some(types) = root.get("types").and_then(JsonValue::as_object) else {
+            return Ok(out);
+        };
+        if let Some(enums_obj) = types.get("enums").and_then(JsonValue::as_object) {
+            for (ename, variants_val) in enums_obj {
+                let arr = variants_val
+                    .as_array()
+                    .ok_or_else(|| format!("enum `{ename}` variants must be an array"))?;
+                let mut variants = Vec::with_capacity(arr.len());
+                for v in arr {
+                    variants.push(
+                        v.as_str()
+                            .ok_or_else(|| format!("enum `{ename}` variant must be a string"))?
+                            .to_string(),
+                    );
+                }
+                out.enums.insert(ename.clone(), variants);
+            }
+        }
+        if let Some(records_obj) = types.get("records").and_then(JsonValue::as_object) {
+            for (rname, fields_val) in records_obj {
+                let arr = fields_val
+                    .as_array()
+                    .ok_or_else(|| format!("record `{rname}` fields must be an array"))?;
+                let mut fields = Vec::with_capacity(arr.len());
+                for f in arr {
+                    let fname = f
+                        .get("name")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| format!("record `{rname}` field missing name"))?
+                        .to_string();
+                    let ftype_str = f
+                        .get("type")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| format!("record `{rname}` field `{fname}` missing type"))?;
+                    let ty = parse_canonical_type_expr(ftype_str)?;
+                    let nullable = f
+                        .get("nullable")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or_else(|| ty.is_optional());
+                    fields.push(WireRecordField {
+                        name: fname,
+                        ty,
+                        nullable,
+                    });
+                }
+                out.records.insert(rname.clone(), fields);
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn parse_canonical_type_expr(s: &str) -> Result<TypeExpr, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty type expression".into());
+    }
+    if let Some(inner) = s.strip_prefix("Option<").and_then(|r| r.strip_suffix('>')) {
+        return Ok(TypeExpr::Option(Box::new(parse_canonical_type_expr(
+            inner,
+        )?)));
+    }
+    if let Some(inner) = s.strip_prefix("page<").and_then(|r| r.strip_suffix('>')) {
+        return Ok(TypeExpr::Page(Box::new(parse_canonical_type_expr(inner)?)));
+    }
+    if let Some(inner) = s.strip_prefix("Map<").and_then(|r| r.strip_suffix('>')) {
+        return Ok(TypeExpr::Map(Box::new(parse_canonical_type_expr(inner)?)));
+    }
+    if let Some(inner) = s
+        .strip_prefix("Epistemic<")
+        .and_then(|r| r.strip_suffix('>'))
+    {
+        return Ok(TypeExpr::Epistemic(Box::new(parse_canonical_type_expr(
+            inner,
+        )?)));
+    }
+    if let Some(inner) = s
+        .strip_prefix("Untrusted<")
+        .and_then(|r| r.strip_suffix('>'))
+    {
+        return Ok(TypeExpr::Untrusted(Box::new(parse_canonical_type_expr(
+            inner,
+        )?)));
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+        return Ok(TypeExpr::List(Box::new(parse_canonical_type_expr(inner)?)));
+    }
+    Ok(TypeExpr::Named(s.to_string()))
+}
+
+pub(crate) fn validate_wire_type_value(
+    name: &str,
+    ty: &TypeExpr,
+    nullable: bool,
+    val: &JsonValue,
+    catalog: &WireTypeCatalog,
+) -> Result<(), String> {
+    validate_wire_type_value_depth(name, ty, nullable, val, catalog, 0)
+}
+
+fn validate_wire_type_value_depth(
+    name: &str,
+    ty: &TypeExpr,
+    nullable: bool,
+    val: &JsonValue,
+    catalog: &WireTypeCatalog,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 64 {
+        return Err(format!("argument `{name}` exceeds maximum nesting depth"));
+    }
+    if matches!(val, JsonValue::Null) {
+        if nullable || ty.is_optional() {
+            return Ok(());
+        }
+        return Err(format!(
+            "argument `{name}` does not allow null (not an Option<...> type)"
+        ));
+    }
+    match ty {
+        TypeExpr::Option(inner) => {
+            validate_wire_type_value_depth(name, inner, false, val, catalog, depth + 1)
+        }
+        TypeExpr::List(inner) => match val {
+            JsonValue::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    validate_wire_type_value_depth(
+                        &format!("{name}[{idx}]"),
+                        inner,
+                        inner.is_optional(),
+                        item,
+                        catalog,
+                        depth + 1,
+                    )?;
+                }
+                Ok(())
+            }
+            _ => Err(format!(
+                "argument `{name}` expected JSON array, got {val:?}"
+            )),
+        },
+        TypeExpr::Map(inner) => match val {
+            JsonValue::Object(map) => {
+                for (k, v) in map {
+                    if !is_valid_nerve_name(k) {
+                        return Err(format!(
+                            "argument `{name}` has invalid map key `{k}`: expected Name of 1..=256 visible ASCII chars without spaces"
+                        ));
+                    }
+                    validate_wire_type_value_depth(
+                        &format!("{name}.{k}"),
+                        inner,
+                        inner.is_optional(),
+                        v,
+                        catalog,
+                        depth + 1,
+                    )?;
+                }
+                Ok(())
+            }
+            _ => Err(format!(
+                "argument `{name}` expected JSON object, got {val:?}"
+            )),
+        },
+        TypeExpr::Untrusted(inner) => {
+            if matches!(inner.as_ref(), TypeExpr::Named(n) if n == "Text") {
+                if is_foreign_text_wrapper(val) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "argument `{name}` expected foreign-text wrapper {{label, origin, untrusted}}, got {val:?}"
+                    ))
+                }
+            } else {
+                let Some(map) = val.as_object() else {
+                    return Err(format!(
+                        "argument `{name}` expected foreign-text wrapper {{label, origin, untrusted}}, got {val:?}"
+                    ));
+                };
+                let label_ok = map
+                    .get("label")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(is_non_empty_clean_str);
+                let origin_ok = map
+                    .get("origin")
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(is_non_empty_clean_str);
+                let Some(inner_val) = map.get("untrusted") else {
+                    return Err(format!(
+                        "argument `{name}` missing `untrusted` wrapper field"
+                    ));
+                };
+                if map.len() != 3 || !label_ok || !origin_ok {
+                    return Err(format!(
+                        "argument `{name}` expected foreign-text wrapper {{label, origin, untrusted}}, got {val:?}"
+                    ));
+                }
+                validate_wire_type_value_depth(
+                    &format!("{name}.untrusted"),
+                    inner,
+                    inner.is_optional(),
+                    inner_val,
+                    catalog,
+                    depth + 1,
+                )
+            }
+        }
+        TypeExpr::Epistemic(inner) => match EpistemicValue::from_json(val) {
+            Ok(EpistemicValue::Known(v) | EpistemicValue::Stale { value: v, .. }) => {
+                validate_wire_type_value_depth(
+                    &format!("{name}.value"),
+                    inner,
+                    inner.is_optional(),
+                    &v,
+                    catalog,
+                    depth + 1,
+                )
+            }
+            Ok(
+                EpistemicValue::Pending { .. }
+                | EpistemicValue::Unknown { .. }
+                | EpistemicValue::Withheld { .. }
+                | EpistemicValue::Absent,
+            ) => Ok(()),
+            Err(why) => Err(format!("argument `{name}` invalid epistemic value: {why}")),
+        },
+        TypeExpr::Page(inner) => match val {
+            JsonValue::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    validate_wire_type_value_depth(
+                        &format!("{name}[{idx}]"),
+                        inner,
+                        inner.is_optional(),
+                        item,
+                        catalog,
+                        depth + 1,
+                    )?;
+                }
+                Ok(())
+            }
+            JsonValue::Object(map) => match map.get("items").and_then(JsonValue::as_array) {
+                Some(items) => {
+                    for (idx, item) in items.iter().enumerate() {
+                        validate_wire_type_value_depth(
+                            &format!("{name}.items[{idx}]"),
+                            inner,
+                            inner.is_optional(),
+                            item,
+                            catalog,
+                            depth + 1,
+                        )?;
+                    }
+                    Ok(())
+                }
+                None => Err(format!(
+                    "argument `{name}` expected page array or object with `items` array"
+                )),
+            },
+            _ => Err(format!("argument `{name}` expected page, got {val:?}")),
+        },
+        TypeExpr::Named(n) => match n.as_str() {
+            "u8" => check_wire_value(name, "u8-integer", false, val),
+            "u16" => check_wire_value(name, "u16-integer", false, val),
+            "u32" => check_wire_value(name, "u32-integer", false, val),
+            "i32" => check_wire_value(name, "i32-integer", false, val),
+            "u64" => check_wire_value(name, "u64-decimal-string", false, val),
+            "i64" => check_wire_value(name, "i64-decimal-string", false, val),
+            "u128" => check_wire_value(name, "u128-decimal-string", false, val),
+            "i128" => check_wire_value(name, "i128-decimal-string", false, val),
+            "bool" => check_wire_value(name, "boolean", false, val),
+            "Duration" => check_wire_value(name, "duration-string", false, val),
+            "Text" => check_wire_value(name, "utf8-string", false, val),
+            "SecretText" => match val {
+                JsonValue::Str(s) if !s.is_empty() => Ok(()),
+                _ => Err(format!(
+                    "argument `{name}` expected non-empty secret string, got {val:?}"
+                )),
+            },
+            "Name" | "Hash" | "PrincipalRef" | "LeaseId" | "FieldSet" => match val {
+                JsonValue::Str(s) if is_valid_nerve_name(s) => Ok(()),
+                _ => Err(format!(
+                    "argument `{name}` expected non-empty {n} of 1..=256 visible ASCII chars without spaces, got {val:?}"
+                )),
+            },
+            "RelPath" | "DirHandle" => match val {
+                JsonValue::Str(s) if !s.is_empty() => Ok(()),
+                _ => Err(format!(
+                    "argument `{name}` expected non-empty {n} string, got {val:?}"
+                )),
+            },
+            "Scalar" => check_wire_value(name, "scalar", false, val),
+            "WitnessPayload" => check_wire_value(name, "object", false, val),
+            "Timestamp" | "ObjectAlias" | "LeaseAdminHandle" => match val {
+                JsonValue::Str(s) if is_non_empty_clean_str(s) => Ok(()),
+                _ => Err(format!(
+                    "argument `{name}` expected non-empty control-free {n} string, got {val:?}"
+                )),
+            },
+            other => {
+                if let Some(variants) = catalog.enums.get(other) {
+                    match val {
+                        JsonValue::Str(s) if variants.iter().any(|v| v == s) => Ok(()),
+                        _ => Err(format!(
+                            "argument `{name}` expected declared variant of enum `{other}` ({:?}), got {val:?}",
+                            variants
+                        )),
+                    }
+                } else if let Some(fields) = catalog.records.get(other) {
+                    let Some(map) = val.as_object() else {
+                        return Err(format!(
+                            "argument `{name}` expected JSON object for record `{other}`, got {val:?}"
+                        ));
+                    };
+                    for k in map.keys() {
+                        if !fields.iter().any(|f| f.name == *k) {
+                            return Err(format!(
+                                "argument `{name}` record `{other}` rejected unknown field `{k}`"
+                            ));
+                        }
+                    }
+                    for f in fields {
+                        match map.get(&f.name) {
+                            Some(fval) => validate_wire_type_value_depth(
+                                &format!("{name}.{}", f.name),
+                                &f.ty,
+                                f.nullable,
+                                fval,
+                                catalog,
+                                depth + 1,
+                            )?,
+                            None if !f.nullable => {
+                                return Err(format!(
+                                    "argument `{name}` record `{other}` missing required field `{}`",
+                                    f.name
+                                ));
+                            }
+                            None => {}
+                        }
+                    }
+                    Ok(())
+                } else if other.ends_with("Handle")
+                    || other.ends_with("Id")
+                    || other.ends_with("Alias")
+                    || other.ends_with("Ref")
+                {
+                    match val {
+                        JsonValue::Str(s) if is_non_empty_clean_str(s) => Ok(()),
+                        _ => Err(format!(
+                            "argument `{name}` expected non-empty control-free {other} string, got {val:?}"
+                        )),
+                    }
+                } else {
+                    Err(format!(
+                        "argument `{name}` references undeclared type `{other}`"
+                    ))
+                }
+            }
+        },
+    }
+}
+
 fn check_wire_value(
     name: &str,
     encoding: &str,
-    optional: bool,
+    nullable: bool,
     val: &JsonValue,
 ) -> Result<(), String> {
-    if optional && matches!(val, JsonValue::Null) {
+    if nullable && matches!(val, JsonValue::Null) {
         return Ok(());
     }
     match encoding {
@@ -1364,6 +2767,18 @@ fn check_wire_value(
                 "argument `{name}` expected quoted canonical i128 decimal string, got {val:?}"
             )),
         },
+        "u8-integer" => match val {
+            JsonValue::Int(n) if *n >= 0 && *n <= i64::from(u8::MAX) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected unsigned u8 integer (0..=255), got {val:?}"
+            )),
+        },
+        "u16-integer" => match val {
+            JsonValue::Int(n) if *n >= 0 && *n <= i64::from(u16::MAX) => Ok(()),
+            _ => Err(format!(
+                "argument `{name}` expected unsigned u16 integer (0..=65535), got {val:?}"
+            )),
+        },
         "u32-integer" => match val {
             JsonValue::Int(n) if *n >= 0 && *n <= i64::from(u32::MAX) => Ok(()),
             _ => Err(format!(
@@ -1386,16 +2801,25 @@ fn check_wire_value(
                 "argument `{name}` expected positive duration string like \"30m\", got {val:?}"
             )),
         },
-        "utf8-string" | "untrusted-string" => match val {
+        "utf8-string" => match val {
             JsonValue::Str(_) => Ok(()),
             _ => Err(format!(
                 "argument `{name}` expected string ({encoding}), got {val:?}"
             )),
         },
+        "untrusted-string" => {
+            if is_foreign_text_wrapper(val) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "argument `{name}` expected foreign-text wrapper {{label, origin, untrusted}}, got {val:?}"
+                ))
+            }
+        }
         "identifier-string" | "capability-handle" | "rfc3339-timestamp" => match val {
-            JsonValue::Str(s) if !s.is_empty() => Ok(()),
+            JsonValue::Str(s) if is_non_empty_clean_str(s) => Ok(()),
             _ => Err(format!(
-                "argument `{name}` expected non-empty string ({encoding}), got {val:?}"
+                "argument `{name}` expected non-empty control-free string ({encoding}), got {val:?}"
             )),
         },
         "array" => match val {
@@ -1411,9 +2835,10 @@ fn check_wire_value(
             )),
         },
         "scalar" => match val {
-            JsonValue::Bool(_) | JsonValue::Int(_) | JsonValue::Str(_) => Ok(()),
+            JsonValue::Bool(_) | JsonValue::Str(_) => Ok(()),
+            JsonValue::Int(n) if is_valid_scalar_int(*n) => Ok(()),
             _ => Err(format!(
-                "argument `{name}` expected boolean, integer or string, got {val:?}"
+                "argument `{name}` expected boolean, integer in -{MAX_SCALAR_ABS}..={MAX_SCALAR_ABS}, or string, got {val:?}"
             )),
         },
         "record-or-enum" | "epistemic-tagged-record" | "page" => match val {
@@ -1428,26 +2853,204 @@ fn check_wire_value(
     }
 }
 
+struct ExtractedParam {
+    name: String,
+    ty: TypeExpr,
+    encoding: String,
+    optional: bool,
+    nullable: bool,
+}
+
 struct ExtractedMethodSchema {
-    params: Vec<(String, String, bool)>,
+    params: Vec<ExtractedParam>,
+    ret: TypeExpr,
     dry_run: bool,
     idempotency_key: bool,
 }
 
-/// Validate a wire payload against the generated artifact for `surface` (`ipc`, `mcp`, `cli`).
-/// Proves that changing an argument type in `.nerve` causes all three generated bindings
-/// to reject the old wire type (`fos-ixi`).
-pub fn verify_wire_against_generated(
+/// Keys that distinguish a generic replay wrapper (`ReplayFields`) from a method's own reply.
+pub(crate) const REPLAY_WRAPPER_TRIGGER_KEYS: [&str; 4] = [
+    "effect_repeated",
+    "request_compared",
+    "execution_count",
+    "receipt",
+];
+
+pub(crate) fn has_replay_wrapper(
+    data: &JsonValue,
+    ret: &TypeExpr,
+    catalog: &WireTypeCatalog,
+) -> bool {
+    let Some(map) = data.as_object() else {
+        return false;
+    };
+    if !catalog.records.contains_key("ReplayFields")
+        || matches!(ret, TypeExpr::Named(n) if n == "OperationReport")
+    {
+        return false;
+    }
+    REPLAY_WRAPPER_TRIGGER_KEYS
+        .iter()
+        .any(|k| map.contains_key(*k))
+}
+
+pub(crate) fn record_declares_field(
+    ty: &TypeExpr,
+    field_name: &str,
+    catalog: &WireTypeCatalog,
+) -> bool {
+    let TypeExpr::Named(rec_name) = ty else {
+        return false;
+    };
+    catalog
+        .records
+        .get(rec_name.as_str())
+        .is_some_and(|fields| fields.iter().any(|f| f.name == field_name))
+}
+
+/// Validate all six fields declared in `ReplayFields` on a repeated-call reply object.
+pub(crate) fn validate_replay_fields(
+    map: &BTreeMap<String, JsonValue>,
+    catalog: &WireTypeCatalog,
+) -> Result<(), String> {
+    let Some(fields) = catalog.records.get("ReplayFields") else {
+        return Err("interface does not declare `ReplayFields`".to_string());
+    };
+    for f in fields {
+        match map.get(&f.name) {
+            Some(val) => validate_wire_type_value(
+                &format!("data.{}", f.name),
+                &f.ty,
+                f.nullable,
+                val,
+                catalog,
+            )?,
+            None if !f.nullable => {
+                return Err(format!("replay reply missing required field `{}`", f.name));
+            }
+            None => {}
+        }
+    }
+    if map.get("replayed") != Some(&JsonValue::Bool(true)) {
+        return Err("replay reply must set `replayed` to true".to_string());
+    }
+    if map.get("effect_repeated") != Some(&JsonValue::Bool(false)) {
+        return Err("replay reply must set `effect_repeated` to false".to_string());
+    }
+    Ok(())
+}
+
+fn validate_reply_against_schema(
+    label: &str,
+    ret: &TypeExpr,
+    dry_run: bool,
+    method_dry_run: bool,
+    method_keyed: bool,
+    data: &JsonValue,
+    catalog: &WireTypeCatalog,
+) -> Result<(), String> {
+    if dry_run {
+        if !method_dry_run {
+            return Err(format!("{label}: method does not declare `dry_run`"));
+        }
+        if data.get("dry_run") != Some(&JsonValue::Bool(true)) {
+            return Err(format!("{label}: preview reply must set `dry_run` to true"));
+        }
+        if catalog.records.contains_key("PreviewReport")
+            && (data.get("effect").is_some() || !record_declares_field(ret, "dry_run", catalog))
+        {
+            return validate_wire_type_value(
+                "data",
+                &TypeExpr::Named("PreviewReport".to_string()),
+                false,
+                data,
+                catalog,
+            )
+            .map_err(|e| format!("{label}: preview reply mismatch: {e}"));
+        }
+        return validate_wire_type_value("data", ret, false, data, catalog)
+            .map_err(|e| format!("{label}: self-preview reply mismatch: {e}"));
+    }
+
+    if has_replay_wrapper(data, ret, catalog) {
+        if !method_keyed {
+            return Err(format!(
+                "{label}: non-keyed method returned replay wrapper fields"
+            ));
+        }
+        let map = data.as_object().expect("replay wrapper is object");
+        validate_replay_fields(map, catalog)
+            .map_err(|e| format!("{label}: replay fields mismatch: {e}"))?;
+        let receipt = map
+            .get("receipt")
+            .ok_or_else(|| format!("{label}: replay reply missing `receipt`"))?;
+        validate_wire_type_value("data.receipt", ret, false, receipt, catalog)
+            .map_err(|e| format!("{label}: replay `receipt` mismatch: {e}"))?;
+        let replay_names: BTreeSet<&str> = catalog
+            .records
+            .get("ReplayFields")
+            .map(|fs| fs.iter().map(|f| f.name.as_str()).collect())
+            .unwrap_or_default();
+        let ret_fields: BTreeSet<&str> = match ret {
+            TypeExpr::Named(name) => catalog
+                .records
+                .get(name.as_str())
+                .map(|fs| fs.iter().map(|f| f.name.as_str()).collect())
+                .unwrap_or_default(),
+            _ => BTreeSet::new(),
+        };
+        let stripped: BTreeMap<String, JsonValue> = map
+            .iter()
+            .filter(|(k, _)| !replay_names.contains(k.as_str()) || ret_fields.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        return validate_wire_type_value("data", ret, false, &JsonValue::Object(stripped), catalog)
+            .map_err(|e| format!("{label}: replay top-level reply mismatch: {e}"));
+    }
+
+    validate_wire_type_value("data", ret, false, data, catalog)
+        .map_err(|e| format!("{label}: reply mismatch: {e}"))
+}
+
+/// Strictly validate a reply `data` value against the declared interface record (including
+/// `PreviewReport` for previews and `ReplayFields` + `receipt` for repeated calls).
+pub fn validate_reply_data(
+    iface: &InterfaceDef,
+    method: &str,
+    dry_run: bool,
+    data: &JsonValue,
+) -> Result<(), String> {
+    let catalog = WireTypeCatalog::from_interface(iface);
+    let mut found = None;
+    for svc in &iface.services {
+        for m in &svc.methods {
+            let wire = m.wire_name(&svc.name);
+            let qualified = format!("{}.{}", svc.name, m.name);
+            if wire == method || qualified == method || m.name == method {
+                if found.is_some() {
+                    return Err(format!("ambiguous method `{method}`"));
+                }
+                found = Some(m);
+            }
+        }
+    }
+    let m = found.ok_or_else(|| format!("method `{method}` not found in `{}`", iface.name))?;
+    validate_reply_against_schema(
+        &format!("method `{method}`"),
+        &m.ret,
+        dry_run,
+        m.dry_run,
+        m.idempotency_key,
+        data,
+        &catalog,
+    )
+}
+
+fn load_surface_method_schema(
     out_dir: &Path,
     surface: &str,
     method: &str,
-    payload_json: &str,
-) -> Result<(), String> {
-    let payload = parse_json(payload_json).map_err(|e| format!("invalid payload JSON: {e}"))?;
-    let args_map = payload
-        .as_object()
-        .ok_or_else(|| "wire payload root must be a JSON object".to_string())?;
-
+) -> Result<(WireTypeCatalog, ExtractedMethodSchema), String> {
     let (_, files) = read_verified_bundle(out_dir).map_err(|report| {
         format!(
             "invalid generated bundle: {}",
@@ -1463,20 +3066,34 @@ pub fn verify_wire_against_generated(
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .ok_or_else(|| format!("invalid generated text in {name}"))
     };
-    let extracted = match surface {
+    match surface {
         "ipc" => {
             let src = artifact("ipc_binding.rs")?;
-            let marker = "pub const IPC_WIRE_SCHEMA_JSON: &str = r#\"";
-            let start = src
-                .find(marker)
+            let prefix = "pub const IPC_WIRE_SCHEMA_JSON: &str = r";
+            let after_r = src
+                .find(prefix)
                 .ok_or_else(|| "missing IPC_WIRE_SCHEMA_JSON in ipc_binding.rs".to_string())?
-                + marker.len();
-            let end = src[start..]
-                .find("\"#;")
+                + prefix.len();
+            let rest = &src[after_r..];
+            let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+            if hashes == 0 || !rest[hashes..].starts_with('"') {
+                return Err("malformed IPC_WIRE_SCHEMA_JSON raw string".to_string());
+            }
+            let body = &rest[hashes + 1..];
+            let close = format!("\"{};", "#".repeat(hashes));
+            let end = body
+                .find(&close)
                 .ok_or_else(|| "unterminated IPC_WIRE_SCHEMA_JSON".to_string())?;
-            let schema = parse_json(&src[start..start + end])
-                .map_err(|e| format!("invalid IPC schema JSON: {e}"))?;
-            extract_method_schema(&schema, "methods", method)?
+            let schema =
+                parse_json(&body[..end]).map_err(|e| format!("invalid IPC schema JSON: {e}"))?;
+            let arr = schema
+                .get("methods")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| "missing `methods` array".to_string())?;
+            let cat = WireTypeCatalog::from_artifact_root(&schema)?;
+            let ext =
+                extract_from_method_schema(select_method_schema(arr, "methods", method, None)?)?;
+            Ok((cat, ext))
         }
         "mcp" => {
             let schema = parse_json(artifact("mcp_tools.json")?)
@@ -1485,14 +3102,14 @@ pub fn verify_wire_against_generated(
                 .get("tools")
                 .and_then(JsonValue::as_array)
                 .ok_or_else(|| "missing tools array".to_string())?;
-            let tool = tools
-                .iter()
-                .find(|t| t.get("method").and_then(JsonValue::as_str) == Some(method))
-                .ok_or_else(|| format!("MCP tool for method `{method}` not found"))?;
-            let method_schema = tool
-                .get("schema")
-                .ok_or_else(|| "missing tool.schema".to_string())?;
-            extract_from_method_schema(method_schema)?
+            let cat = WireTypeCatalog::from_artifact_root(&schema)?;
+            let ext = extract_from_method_schema(select_method_schema(
+                tools,
+                "tools",
+                method,
+                Some("name"),
+            )?)?;
+            Ok((cat, ext))
         }
         "cli" => {
             let schema = parse_json(artifact("cli_surface.json")?)
@@ -1501,45 +3118,82 @@ pub fn verify_wire_against_generated(
                 .get("commands")
                 .and_then(JsonValue::as_array)
                 .ok_or_else(|| "missing commands array".to_string())?;
-            let cmd = cmds
-                .iter()
-                .find(|c| c.get("method").and_then(JsonValue::as_str) == Some(method))
-                .ok_or_else(|| format!("CLI command for method `{method}` not found"))?;
-            let method_schema = cmd
-                .get("schema")
-                .ok_or_else(|| "missing command.schema".to_string())?;
-            extract_from_method_schema(method_schema)?
+            let cat = WireTypeCatalog::from_artifact_root(&schema)?;
+            let ext = extract_from_method_schema(select_method_schema(
+                cmds,
+                "commands",
+                method,
+                Some("command"),
+            )?)?;
+            Ok((cat, ext))
         }
-        other => {
-            return Err(format!(
-                "unknown surface `{other}` (expected ipc, mcp, or cli)"
-            ));
-        }
-    };
+        other => Err(format!(
+            "unknown surface `{other}` (expected ipc, mcp, or cli)"
+        )),
+    }
+}
 
-    let mut allowed = BTreeMap::new();
-    for (pname, encoding, optional) in extracted.params {
-        allowed.insert(pname, (encoding, optional));
+/// Validate a reply `data` JSON payload strictly against the generated artifact for `surface`
+/// (`ipc`, `mcp`, `cli`), checking `PreviewReport`, `ReplayFields`, `Epistemic`, `Untrusted`,
+/// and exact wire types.
+pub fn verify_reply_against_generated(
+    out_dir: &Path,
+    surface: &str,
+    method: &str,
+    dry_run: bool,
+    payload_json: &str,
+) -> Result<(), String> {
+    let payload = parse_json(payload_json).map_err(|e| format!("invalid reply JSON: {e}"))?;
+    let (catalog, extracted) = load_surface_method_schema(out_dir, surface, method)?;
+    validate_reply_against_schema(
+        &format!("surface `{surface}` method `{method}`"),
+        &extracted.ret,
+        dry_run,
+        extracted.dry_run,
+        extracted.idempotency_key,
+        &payload,
+        &catalog,
+    )
+}
+
+/// Validate a wire payload against the generated artifact for `surface` (`ipc`, `mcp`, `cli`).
+/// Proves that changing an argument type in `.nerve` causes all three generated bindings
+/// to reject the old wire type (`fos-ixi`).
+pub fn verify_wire_against_generated(
+    out_dir: &Path,
+    surface: &str,
+    method: &str,
+    payload_json: &str,
+) -> Result<(), String> {
+    let payload = parse_json(payload_json).map_err(|e| format!("invalid payload JSON: {e}"))?;
+    let args_map = payload
+        .as_object()
+        .ok_or_else(|| "wire payload root must be a JSON object".to_string())?;
+    let (catalog, extracted) = load_surface_method_schema(out_dir, surface, method)?;
+
+    let mut allowed: BTreeMap<String, ExtractedParam> = BTreeMap::new();
+    for p in extracted.params {
+        allowed.insert(p.name.clone(), p);
     }
     for (k, val) in args_map {
-        if k == "dry_run" {
+        if k == "dry_run" && !allowed.contains_key(k) {
             if !extracted.dry_run {
                 return Err(format!(
                     "surface `{surface}` method `{method}` does not declare `dry_run`"
                 ));
             }
-            check_wire_value("dry_run", "boolean", false, val).map_err(|e| {
+            check_wire_value("dry_run", "boolean", true, val).map_err(|e| {
                 format!("surface `{surface}` method `{method}` wire type mismatch: {e}")
             })?;
             continue;
         }
-        if k == "idempotency_key" {
+        if k == "idempotency_key" && !allowed.contains_key(k) {
             if !extracted.idempotency_key {
                 return Err(format!(
                     "surface `{surface}` method `{method}` does not declare `idempotency key`"
                 ));
             }
-            check_wire_value("idempotency_key", "identifier-string", false, val).map_err(|e| {
+            check_wire_value("idempotency_key", "utf8-string", true, val).map_err(|e| {
                 format!("surface `{surface}` method `{method}` wire type mismatch: {e}")
             })?;
             continue;
@@ -1550,12 +3204,21 @@ pub fn verify_wire_against_generated(
             ));
         }
     }
-    for (pname, (encoding, optional)) in &allowed {
+    for (pname, param) in &allowed {
+        if param.ty.wire_encoding() != param.encoding {
+            return Err(format!(
+                "surface `{surface}` method `{method}` wire encoding mismatch for `{pname}`: schema says `{}` for `{}`",
+                param.encoding,
+                param.ty.canonical_name()
+            ));
+        }
         match args_map.get(pname) {
-            Some(val) => check_wire_value(pname, encoding, *optional, val).map_err(|e| {
-                format!("surface `{surface}` method `{method}` wire type mismatch: {e}")
-            })?,
-            None if !optional => {
+            Some(val) => {
+                validate_wire_type_value(pname, &param.ty, param.nullable, val, &catalog).map_err(
+                    |e| format!("surface `{surface}` method `{method}` wire type mismatch: {e}"),
+                )?;
+            }
+            None if !param.optional => {
                 return Err(format!(
                     "surface `{surface}` method `{method}` missing required argument `{pname}`"
                 ));
@@ -1566,20 +3229,77 @@ pub fn verify_wire_against_generated(
     Ok(())
 }
 
-fn extract_method_schema(
-    root: &JsonValue,
+pub fn wire_from_schema_id(schema_id: &str) -> Option<&str> {
+    let rest = schema_id.strip_prefix("fos.")?;
+    let (wire, ver) = rest.rsplit_once(".v")?;
+    if !wire.is_empty() && !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) {
+        Some(wire)
+    } else {
+        None
+    }
+}
+
+fn select_method_schema<'a>(
+    entries: &'a [JsonValue],
     list_key: &str,
     method: &str,
-) -> Result<ExtractedMethodSchema, String> {
-    let arr = root
-        .get(list_key)
-        .and_then(JsonValue::as_array)
-        .ok_or_else(|| format!("missing `{list_key}` array"))?;
-    let m = arr
-        .iter()
-        .find(|item| item.get("method").and_then(JsonValue::as_str) == Some(method))
-        .ok_or_else(|| format!("method `{method}` not found in `{list_key}`"))?;
-    extract_from_method_schema(m)
+    surface_name_key: Option<&str>,
+) -> Result<&'a JsonValue, String> {
+    let mut exact_matches: Vec<&JsonValue> = Vec::new();
+    let mut bare_matches: Vec<(&str, &JsonValue)> = Vec::new();
+    for entry in entries {
+        let schema = if surface_name_key.is_some() {
+            entry
+                .get("schema")
+                .ok_or_else(|| format!("missing entry schema in `{list_key}`"))?
+        } else {
+            entry
+        };
+        let m_name = schema
+            .get("method")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let svc_name = schema
+            .get("service")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        let wire_name = schema
+            .get("schema_id")
+            .and_then(JsonValue::as_str)
+            .and_then(wire_from_schema_id);
+        let surface_name = surface_name_key
+            .and_then(|k| entry.get(k))
+            .and_then(JsonValue::as_str);
+
+        let qualified = format!("{svc_name}.{m_name}");
+        let qualified_lower = format!("{}.{m_name}", svc_name.to_ascii_lowercase());
+        let is_qualified_match = (!svc_name.is_empty()
+            && (method == qualified || method == qualified_lower))
+            || wire_name == Some(method)
+            || surface_name == Some(method);
+        if is_qualified_match {
+            exact_matches.push(schema);
+        } else if m_name == method {
+            bare_matches.push((svc_name, schema));
+        }
+    }
+    if exact_matches.len() == 1 {
+        return Ok(exact_matches[0]);
+    }
+    if exact_matches.len() > 1 {
+        return Err(format!("ambiguous method `{method}` in `{list_key}`"));
+    }
+    match bare_matches.as_slice() {
+        [(_, only)] => Ok(only),
+        [] => Err(format!("method `{method}` not found in `{list_key}`")),
+        many => {
+            let services: Vec<&str> = many.iter().map(|(s, _)| *s).collect();
+            Err(format!(
+                "ambiguous method `{method}` in `{list_key}` (matches services: {}); qualify as `<Service>.<method>` or wire name",
+                services.join(", ")
+            ))
+        }
+    }
 }
 
 fn extract_from_method_schema(m: &JsonValue) -> Result<ExtractedMethodSchema, String> {
@@ -1594,6 +3314,11 @@ fn extract_from_method_schema(m: &JsonValue) -> Result<ExtractedMethodSchema, St
             .and_then(JsonValue::as_str)
             .ok_or_else(|| "param missing name".to_string())?
             .to_string();
+        let type_str = p
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "param missing type".to_string())?;
+        let ty = parse_canonical_type_expr(type_str)?;
         let encoding = p
             .get("wire_encoding")
             .and_then(JsonValue::as_str)
@@ -1603,8 +3328,23 @@ fn extract_from_method_schema(m: &JsonValue) -> Result<ExtractedMethodSchema, St
             .get("optional")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        out.push((name, encoding, optional));
+        let nullable = p
+            .get("nullable")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or_else(|| ty.is_optional());
+        out.push(ExtractedParam {
+            name,
+            ty,
+            encoding,
+            optional,
+            nullable,
+        });
     }
+    let ret_str = m
+        .get("returns")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "method missing returns type".to_string())?;
+    let ret = parse_canonical_type_expr(ret_str)?;
     let dry_run = m
         .get("dry_run")
         .and_then(JsonValue::as_bool)
@@ -1615,6 +3355,7 @@ fn extract_from_method_schema(m: &JsonValue) -> Result<ExtractedMethodSchema, St
         .unwrap_or(false);
     Ok(ExtractedMethodSchema {
         params: out,
+        ret,
         dry_run,
         idempotency_key,
     })

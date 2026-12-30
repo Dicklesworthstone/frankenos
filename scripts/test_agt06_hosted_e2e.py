@@ -55,6 +55,10 @@ EXPECTED = {
         "ann edits the other link without a lease on that name": "LEASE_REQUIRED",
         "ann edits it with one": "ok",
         "then the two names have nothing in common": ["first", "by ann"],
+        "bob takes that back once ann releases the other link": "ok",
+        "the undone file and its link": ["first", "by bob"],
+        "bob promotes a fork that changes a free file": "ok",
+        "the promoted free file": ["by fork", "by bob"],
     },
     # The sender is the principal of the session, and each letter comes once.
     "fos-s37n": {
@@ -94,14 +98,15 @@ EXPECTED = {
         # Here a lease outlives the server. Fresh authority after a reboot is for the native system.
         "the lease that ann took before all that": "held",
     },
-    # No refusal says why somebody holds a lease. Who asks for the list reads it as text that the holder chose.
+    # Nobody but its holder learns why somebody holds a lease. The list says that it keeps the reason back.
     "fos-rf41": {
         "ann leases a file and says why": "ok",
         "bob wants it": "LEASE_CONFLICT",
         "what bob is told": ["advisory_only", "expires_at_ms", "fence_token", "holder", "lease_id", "leased_path", "path"],
         "the log has the reason": True,
-        "a refusal, a check or the situation tells it to bob or carol": False,
-        "the list of leases gives it to bob": ["Known", "ann", True],
+        "the list of leases gives it to ann": ["Known", "ann", True],
+        "what the list says to bob": "Withheld",
+        "a refusal, a check, the list or the situation tells it to bob or carol": False,
     },
     # What the plane says about itself, and what an independent reader finds in its log.
     "fos-808v": {
@@ -212,8 +217,7 @@ class Scene(hst02.Plane):
         with self.lock:
             file = clients.session_file(self.sock, who)
             if not file.is_file():
-                file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_text(super().secret(who, channel) + "\n")
+                clients.keep_secret(file, super().secret(who, channel))
             return file.read_text().strip()
 
     def send(self, frame, sock="nerve.sock", timeout=60):
@@ -289,6 +293,15 @@ def second_names(at, saw):
     at.fos("ann", "lease acquire ann alt/link")
     saw("ann edits it with one", code(at.fos("ann", "edit ann alt/link 'by ann'")))
     saw("then the two names have nothing in common", files("src/file", "alt/link"))
+    if not at.fos("ann", "lease release ann src/again")["ok"]:
+        raise ValueError("lease release ann src/again")
+    saw("bob takes that back once ann releases the other link", code(at.fos("bob", "undo --actor bob --agent bob")))
+    saw("the undone file and its link", files("alt/free", "src/again"))
+    for command in ("fork b-free --actor bob", "fork-edit b-free bob alt/free 'by fork'"):
+        if not at.fos("bob", command)["ok"]:
+            raise ValueError(command)
+    saw("bob promotes a fork that changes a free file", code(at.fos("bob", "promote b-free --actor bob")))
+    saw("the promoted free file", files("alt/free", "src/again"))
 
 
 def one_sender(at, saw):
@@ -409,11 +422,17 @@ def the_reason(at, saw):
         at.ask(who, "lease.check", paths=["src/why"])
         at.ask(who, "workspace.situation")
     saw("the log has the reason", REASON in json.dumps(at.chain()[0]))
-    saw("a refusal, a check or the situation tells it to bob or carol",
+
+    def listed(who):
+        leases = at.ask(who, "workspace.lease.list")["data"]["leases"]
+        [reason] = [lease["reason"] for lease in leases if hst02.chosen(lease["path"]) == "src/why"]
+        return reason
+
+    own = listed("ann")
+    saw("the list of leases gives it to ann", [own["state"], own["value"]["origin"], hst02.chosen(own) == REASON])
+    saw("what the list says to bob", listed("bob")["state"])
+    saw("a refusal, a check, the list or the situation tells it to bob or carol",
         any(REASON in text for who in ("bob", "carol") for text in at.told[who]))
-    leases = at.ask("bob", "workspace.lease.list")["data"]["leases"]
-    [reason] = [lease["reason"] for lease in leases if hst02.chosen(lease["path"]) == "src/why"]
-    saw("the list of leases gives it to bob", [reason["state"], reason["value"]["origin"], hst02.chosen(reason) == REASON])
 
 
 def the_plane(at, saw):

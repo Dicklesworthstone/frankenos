@@ -863,10 +863,10 @@ observed_commit = "83e918637222a98bffc568ef29e1b6ec9a69722a"
 observed_lock_sha256 = "7a94ad25c27e409f1a467c9f61bbb0e297a876188dccb4fdda1f2facffc57463"
 asupersync_line = "0.6.2"
 raptorq_source = "asupersync-builtin"
-distance_from_target = "behind (diagnostic nightly-2026-08-31 selects 0.6.2 vs 0.7.0; UCR-16 open)"
+distance_from_target = "behind (diagnostic nightly-2026-08-31 selects 0.6.2 vs 0.7.0; UCR-16 verified at 3b0a64ee, newer than the observed commit)"
 unsafe_census_sha256 = "did-not-run-g0"
 c_census_sha256 = "did-not-run-g0"
-open_ucrs = ["UCR-16"]
+open_ucrs = []
 aliases = []
 nested_crates = []
 
@@ -2823,12 +2823,15 @@ fallback = "gate-blocked-unless-explicit-plan-fallback"
 
 [[ucr]]
 id = "UCR-16"
-state = "open"
+state = "verified"
 producers = ["fastmcp_rust"]
 consumers = ["AGT.04"]
 issue_urls = ["https://github.com/Dicklesworthstone/fastmcp_rust/issues/117"]
 summary = "A transport over Nerve channels; fix client-mode conformance"
 fallback = "gate-blocked-unless-explicit-plan-fallback"
+producer_commit = "3b0a64eeac62967f4563970df70f01feade96fdd"
+producer_lock_sha256 = "b7e84b0b9ced0fbde3a7f429bc28b6735b5890804a5708212f162b73d267e351"
+producer_evidence = "fos-vcejd, Hosted, 2026-12-28, all at producer_commit in a debug build on x86_64 Linux: fastmcp-rust channel_transport_ucr16 5/5 PASS (default features; versioned requests both ways over a caller-supplied channel, wrong reply IDs kept apart, cancel while the transport is lost). Client mode against @modelcontextprotocol/conformance 0.2.0-alpha.10 (index.js sha256 5e06bcdc0a80da1c...), protocol 2026-07-28, features default,tasks, 32 of 32 scenarios: outside auth/* 55 checks, 52 success, 0 failure, 1 warning, 2 skipped; with the OAuth bridge 907 checks, 350 success, 17 failure, all in auth/*. So its client is not conformant for OAuth, which the client-mode fallback of AGT.04 allows. The gateway links no fastmcp crate. The server suite over the gateway's own transport remains AGT.04's."
 
 [[ucr]]
 id = "UCR-17"

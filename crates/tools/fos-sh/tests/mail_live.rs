@@ -621,7 +621,16 @@ fn fos_lvb12_1_live_exchange_fos_and_mcp_survives_restart() {
     let ann_secret = fs::read_to_string(sock_dir.path().join("ann")).expect("read ann session");
     let wrong_sock_dir = wrong_sessions.join(sock_dir.file_name());
     fs::create_dir_all(&wrong_sock_dir).expect("create wrong session subdir");
-    fs::write(wrong_sock_dir.join("bob"), &ann_secret).expect("write ann secret as bob");
+    let as_bob = wrong_sock_dir.join("bob");
+    fs::write(&as_bob, &ann_secret).expect("write ann secret as bob");
+    for (path, mode) in [
+        (&wrong_sessions, 0o700),
+        (&wrong_sock_dir, 0o700),
+        (&as_bob, 0o600),
+    ] {
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .expect("only the owner writes there");
+    }
 
     let mismatch = plane.run_fos_on_sock(
         &plane.nerve_sock(),

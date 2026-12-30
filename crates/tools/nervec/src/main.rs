@@ -5,7 +5,7 @@
 use nervec::check::check_evolution;
 use nervec::codegen::{
     generate_bundle, method_table, verify_bundle_inventory, verify_wire_against_generated,
-    write_bundle,
+    wire_from_schema_id, write_bundle,
 };
 use nervec::contract_kit::{
     judge_replies, reply_exit, run_contract_kit, run_cross_transport_retry_matrix,
@@ -1394,17 +1394,36 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut method_name: Option<String> = None;
+    let bundle_interface = mcp_tools_doc
+        .get("interface")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let mut wire_method_name: Option<String> = None;
+    let mut schema_id_name: Option<String> = None;
     let mut declared_effect: Option<String> = None;
     let mut supports_dry_run = false;
     let mut is_declared_nerve_method = false;
     if let Some(tools) = mcp_tools_doc.get("tools").and_then(JsonValue::as_array) {
         for tool in tools {
             if tool.get("name").and_then(JsonValue::as_str) == Some(tool_name) {
-                method_name = tool
+                let bare_method = tool
                     .get("method")
                     .and_then(JsonValue::as_str)
                     .map(str::to_string);
+                schema_id_name = tool
+                    .get("schema")
+                    .and_then(|s| s.get("schema_id"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string);
+                wire_method_name = if bundle_interface == "fos.lease@1" {
+                    bare_method
+                } else {
+                    schema_id_name
+                        .as_deref()
+                        .and_then(wire_from_schema_id)
+                        .map(str::to_string)
+                        .or(bare_method)
+                };
                 declared_effect = tool
                     .get("effect")
                     .and_then(JsonValue::as_str)
@@ -1419,9 +1438,9 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
             }
         }
     }
-    let method = match method_name.as_deref() {
+    let method = match wire_method_name.as_deref() {
         Some(m) => m,
-        None => match tool_name {
+        None if bundle_interface == "fos.lease@1" => match tool_name {
             "fos_lease_status" => "status",
             "fos_lease_approve_challenge" => "approve_challenge",
             "fos_lease_batch" => "batch",
@@ -1445,12 +1464,29 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
                 );
             }
         },
+        None => {
+            return finish_json(
+                &jobj(vec![
+                    ("jsonrpc", jstr("2.0")),
+                    ("id", rpc_id),
+                    (
+                        "error",
+                        jobj(vec![
+                            ("code", JsonValue::Int(-32602)),
+                            ("message", jstr("unknown MCP tool name")),
+                        ]),
+                    ),
+                ]),
+                ExitCode::from(2),
+            );
+        }
     };
+    let schema_label = schema_id_name.unwrap_or_else(|| format!("fos.lease.{method}.v1"));
 
-    // Validate declared Nerve arguments strictly against the generated `mcp_tools.json` schema!
+    // Validate declared Nerve arguments strictly against the matched tool in `mcp_tools.json`.
     if is_declared_nerve_method {
         let arg_doc = JsonValue::Object(arguments.clone()).to_canonical_string();
-        if let Err(err) = verify_wire_against_generated(&bundle_dir, "mcp", method, &arg_doc) {
+        if let Err(err) = verify_wire_against_generated(&bundle_dir, "mcp", tool_name, &arg_doc) {
             let structured = jobj(vec![
                 ("ok", JsonValue::Bool(false)),
                 ("tool_version", jstr("nervec-mcp-surface/0.1.0")),
@@ -1458,7 +1494,7 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
                 (
                     "meta",
                     jobj(vec![
-                        ("schema", jstr(&format!("fos.lease.{method}.v1"))),
+                        ("schema", jstr(&schema_label)),
                         ("anchor", jstr("mcp-client-precheck")),
                         ("surface", jstr("mcp")),
                         ("embedding", jstr("Hosted")),
@@ -1594,7 +1630,7 @@ fn cmd_mcp_call(args: &[String]) -> ExitCode {
             (
                 "meta",
                 jobj(vec![
-                    ("schema", jstr(&format!("fos.lease.{method}.v1"))),
+                    ("schema", jstr(&schema_label)),
                     ("anchor", jstr("hosted-live-cut-1")),
                     ("surface", jstr("mcp")),
                     ("embedding", jstr("Hosted")),

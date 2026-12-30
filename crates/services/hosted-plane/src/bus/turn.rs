@@ -958,10 +958,15 @@ impl HostedState {
                 }
             }
             Method::ApprovalVote => {
-                let challenge = self.approvals.challenge(text("operation_id")?)?;
-                let proposer = &challenge.proposer_id;
                 let sessions = &self.sessions;
-                drop(sessions.dependence(proposer, caller, now_ms(), &self.look()));
+                // A repetition asks for a person before it looks at what the vote names.
+                if self.operation(op_id).is_some() {
+                    drop(sessions.nobody_asked(caller, now_ms(), &self.look()));
+                }
+                if let Some(challenge) = self.approvals.challenge(text("operation_id")?) {
+                    let proposer = &challenge.proposer_id;
+                    drop(sessions.dependence(proposer, caller, now_ms(), &self.look()));
+                }
             }
             Method::ServicePing => {
                 let service = self.services.get(text("name")?)?;

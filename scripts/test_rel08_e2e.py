@@ -9,7 +9,8 @@ Invocation:
   python3 -IB scripts/test_rel08_e2e.py --bin PATH_TO_NERVEC [--unit] [--e2e]
 
 Each attempt creates private scratch directories and a new service. Closing
-the lifetime pipe tears down the service. The scratch inputs remain for replay.
+the lifetime pipe tears down the service. A passing check removes its scratch
+directory; a failing check keeps it and names it in its report.
 The reference unit covers fos-hv4. The command and alias unit covers fos-v6r.
 The repeated subprocess matrix below joins both and includes missing inputs.
 """
@@ -41,6 +42,31 @@ MANUAL = ROOT / "docs" / "spec" / "nerve.md"
 README = ROOT / "README.md"
 NERVE_DIR = ROOT / "nerve"
 SOURCE = NERVE_DIR / "lease.nerve"
+
+
+def _strip_scratch_dirs(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _strip_scratch_dirs(v)
+            for k, v in obj.items()
+            if k not in ("scratch_dir", "parent_scratch_dir")
+        }
+    if isinstance(obj, list):
+        return [_strip_scratch_dirs(v) for v in obj]
+    return obj
+
+
+def _cleanup_scratch_dirs(obj: Any) -> None:
+    if isinstance(obj, dict):
+        for key in ("scratch_dir", "parent_scratch_dir"):
+            val = obj.get(key)
+            if isinstance(val, str) and val:
+                shutil.rmtree(val, ignore_errors=True)
+        for v in obj.values():
+            _cleanup_scratch_dirs(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            _cleanup_scratch_dirs(v)
 
 # Frozen fos-i8poc installed-reference & full-manual E2E matrix (separate from fos-rke9l 12-case matrix
 # so existing agt01.rs `cases_passed == 24` contract stays 100% intact while --suite installed|all runs all).
@@ -135,6 +161,7 @@ class Rel08UnitTests(unittest.TestCase):
         self.assertIn("reference.md", renamed["different"])
         self.assertIn("cli_surface.json", renamed["different"])
         self.assertEqual(renamed["drifts"][0]["missing_documented_flags"], ["--subtree-path"])
+        _cleanup_scratch_dirs(renamed)
 
     def test_fos_v6r_intent_correction_and_stale_manual_rejection(self) -> None:
         nerve_path = ROOT / "nerve" / "lease.nerve"
@@ -175,9 +202,10 @@ class Rel08UnitTests(unittest.TestCase):
         self.assertEqual(stale["code"], "StaleManualExample")
         self.assertEqual(stale["stale_failures"][0]["actual_exit_status"], 2)
         self.assertIn("--renamed-path", stale["stale_failures"][0]["stale_instruction"])
+        _cleanup_scratch_dirs(stale)
 
     def test_fos_i8poc_full_shipped_inventory_and_negative_controls(self) -> None:
-        # Discover and independently parse ALL shipped Nerve definitions (lease + workspace + plane = 104 methods).
+        # Discover and independently parse ALL shipped Nerve definitions (lease + workspace + plane = 114 methods).
         files = rel08.discover_shipped_nerve_files(NERVE_DIR)
         names = {p.name for p in files}
         self.assertTrue(rel08.SHIPPED_NERVE_MINIMUM.issubset(names))
@@ -185,8 +213,8 @@ class Rel08UnitTests(unittest.TestCase):
         by_iface = {p["interface_version"]: p for p in parsed}
         self.assertEqual(len(by_iface["fos.lease@1"]["methods"]), 4)
         self.assertEqual(len(by_iface["fos.workspace@3"]["methods"]), 39)
-        self.assertEqual(len(by_iface["fos.plane@1"]["methods"]), 61)
-        self.assertGreaterEqual(sum(len(p["methods"]) for p in parsed), 104)
+        self.assertEqual(len(by_iface["fos.plane@1"]["methods"]), 71)
+        self.assertGreaterEqual(sum(len(p["methods"]) for p in parsed), 114)
 
         # Clean full installed reference outside source checkout + broad/narrow toon/json/human discovery.
         clean = rel08.reconcile_installed_reference(self.binary, NERVE_DIR, mutate="none")
@@ -194,7 +222,7 @@ class Rel08UnitTests(unittest.TestCase):
         self.assertEqual(clean["code"], "InstalledReferenceVerified")
         self.assertEqual(clean["offline_check"], "InstalledBundleOfflineClean")
         self.assertGreaterEqual(clean["interfaces_verified"], 3)
-        self.assertGreaterEqual(clean["methods_verified"], 104)
+        self.assertGreaterEqual(clean["methods_verified"], 114)
         self.assertIs(clean["qualifies_g3_release"], False)
 
         # Planted negative controls required by fos-i8poc acceptance criteria.
@@ -210,6 +238,7 @@ class Rel08UnitTests(unittest.TestCase):
             bad = rel08.reconcile_installed_reference(self.binary, NERVE_DIR, mutate=mutation)
             self.assertEqual(bad["status"], "failed", f"{mutation} unexpectedly passed: {bad}")
             self.assertEqual(bad["code"], expected_code, f"{mutation} returned wrong code: {bad}")
+            _cleanup_scratch_dirs(bad)
 
         # Wave 11 offline security & fail-closed regressions on verify_installed_bundle_offline.
         with tempfile.TemporaryDirectory(prefix="fos-rel08-w11-") as td:
@@ -297,6 +326,192 @@ class Rel08UnitTests(unittest.TestCase):
             bad = rel08.check_full_manual(self.binary, SOURCE, MANUAL, README, mutate=mutation)
             self.assertEqual(bad["status"], "failed", f"{mutation} unexpectedly passed: {bad}")
             self.assertEqual(bad["code"], expected_code, f"{mutation} returned wrong code: {bad}")
+            _cleanup_scratch_dirs(bad)
+
+    def test_symlink_install_root_and_manual_probe_and_teardown_failures_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rel08-symlink-root-") as td:
+            root = Path(td)
+            real_target = root / "real_prefix"
+            real_target.mkdir()
+            link_prefix = root / "link_prefix"
+            link_prefix.symlink_to(real_target)
+
+            # Public CLI entry: check-installed against a symlink --install-root must fail closed.
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-IB",
+                    str(CHECKER),
+                    "check-installed",
+                    "--bin",
+                    str(self.binary),
+                    "--nerve-dir",
+                    str(NERVE_DIR),
+                    "--install-root",
+                    str(link_prefix),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, f"expected exit 1 for symlink install_root: {proc.stdout}\n{proc.stderr}")
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["status"], "failed", out)
+            self.assertEqual(out["code"], "SymlinkNotPermitted", out)
+            self.assertFalse((real_target / "share").exists(), "symlink install_root must not be written through")
+
+            # Direct reconcile_installed_reference with symlink install_root must also fail closed.
+            direct = rel08.reconcile_installed_reference(self.binary, NERVE_DIR, install_root=link_prefix)
+            self.assertEqual(direct["status"], "failed", direct)
+            self.assertEqual(direct["code"], "SymlinkNotPermitted", direct)
+
+            # verify_installed_bundle_offline early failures must carry non-empty drifts.
+            off_sym = rel08.verify_installed_bundle_offline(self.binary, link_prefix)
+            self.assertEqual(off_sym["code"], "SymlinkNotPermitted")
+            self.assertTrue(off_sym.get("drifts"), off_sym)
+            missing_dir = root / "empty_prefix"
+            missing_dir.mkdir()
+            off_miss = rel08.verify_installed_bundle_offline(self.binary, missing_dir)
+            self.assertEqual(off_miss["code"], "MissingInstalledReference")
+            self.assertTrue(off_miss.get("drifts"), off_miss)
+
+            # Public CLI entry: check-full-manual must fail when the postcondition lease list
+            # fails (nonzero exit + ok:false) OR when hosted-sample exits nonzero on teardown.
+            def make_fault_shim(tag: str, mode: str) -> Path:
+                state_file = root / f"{tag}.count"
+                shim = root / f"nervec_{tag}.py"
+                shim.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, subprocess, sys\n"
+                    "from pathlib import Path\n"
+                    f"REAL = {str(self.binary.resolve())!r}\n"
+                    f"STATE = Path({str(state_file)!r})\n"
+                    f"MODE = {mode!r}\n"
+                    "argv = sys.argv[1:]\n"
+                    "if argv[:2] == ['hosted-sample', '--serve']:\n"
+                    "    n = int(STATE.read_text()) + 1 if STATE.exists() else 1\n"
+                    "    STATE.write_text(str(n))\n"
+                    "    proc = subprocess.run([REAL, *argv], check=False)\n"
+                    "    if MODE == 'bad-teardown' and n == 2:\n"
+                    "        sys.stderr.write('simulated server teardown error\\n')\n"
+                    "        sys.exit(1)\n"
+                    "    sys.exit(proc.returncode)\n"
+                    "if MODE == 'bad-probe' and len(argv) >= 5 and argv[0] == 'fos' and argv[1] == '--socket' and argv[3:5] == ['lease', 'list']:\n"
+                    "    n = int(STATE.read_text()) if STATE.exists() else 0\n"
+                    "    if n == 2:\n"
+                    "        sys.stdout.write(json.dumps({'ok': False, 'data': {'leases': []}, 'meta': {'embedding': 'Hosted', 'schema': 'fos.lease.list.v1'}}))\n"
+                    "        sys.stdout.write('\\n')\n"
+                    "        sys.exit(1)\n"
+                    "proc = subprocess.run([REAL, *argv], check=False)\n"
+                    "sys.exit(proc.returncode)\n",
+                    encoding="utf-8",
+                )
+                shim.chmod(0o755)
+                return shim
+
+            for mode, exp_code in (
+                ("bad-probe", "PostconditionProbeFailed"),
+                ("bad-teardown", "SampleTeardownFailed"),
+            ):
+                shim = make_fault_shim(mode.replace("-", "_"), mode)
+                res_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-IB",
+                        str(CHECKER),
+                        "check-full-manual",
+                        "--bin",
+                        str(shim),
+                        "--nerve",
+                        str(SOURCE),
+                        "--manual",
+                        str(MANUAL),
+                        "--readme",
+                        str(README),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(res_proc.returncode, 1, f"{mode}: {res_proc.stdout}\n{res_proc.stderr}")
+                payload = json.loads(res_proc.stdout)
+                self.assertEqual(payload["status"], "failed", payload)
+                self.assertEqual(payload["code"], exp_code, payload)
+                _cleanup_scratch_dirs(payload)
+
+    def test_scratch_directories_removed_on_pass_and_retained_with_name_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rel08-scratch-lifecycle-") as td:
+            root = Path(td)
+
+            def run_isolated(label: str, cli_args: list[str]) -> tuple[subprocess.CompletedProcess[str], dict[str, Any], list[Path]]:
+                case_tmp = root / label
+                case_tmp.mkdir()
+                env = os.environ.copy()
+                env["TMPDIR"] = str(case_tmp)
+                env["TEMP"] = str(case_tmp)
+                env["TMP"] = str(case_tmp)
+                proc = subprocess.run(
+                    [sys.executable, "-IB", str(CHECKER), *cli_args, "--bin", str(self.binary)],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=60,
+                    check=False,
+                )
+                payload = rel08._strict_json_loads(proc.stdout)
+                leftovers = sorted(case_tmp.glob("rel08-*"))
+                return proc, payload, leftovers
+
+            pass_cases = (
+                ("pass-ref", ["check-ref", "--mutate", "none"], "ReferenceInSync"),
+                ("pass-manual", ["check-manual", "--mutate", "none"], "ManualExamplesVerified"),
+                ("pass-installed", ["check-installed", "--mutate", "none"], "InstalledReferenceVerified"),
+                ("pass-full-manual", ["check-full-manual", "--mutate", "none"], "FullManualVerified"),
+            )
+            for label, args, exp_code in pass_cases:
+                proc, payload, leftovers = run_isolated(label, args)
+                self.assertEqual(proc.returncode, 0, f"{label}: {proc.stdout}\n{proc.stderr}")
+                self.assertEqual(payload["code"], exp_code, payload)
+                self.assertNotIn("scratch_dir", payload, f"{label} should not report scratch_dir on pass")
+                self.assertEqual(leftovers, [], f"{label} left rel08-* folders in TMPDIR: {leftovers}")
+
+            fail_cases = (
+                ("fail-ref", ["check-ref", "--mutate", "rename-arg-stale-doc"], "ReferenceSyntaxDrift", "rel08-ref-"),
+                ("fail-manual", ["check-manual", "--mutate", "renamed-option"], "StaleManualExample", "rel08-profile-"),
+                ("fail-installed", ["check-installed", "--mutate", "missing-interface"], "MissingInterface", "rel08-installed-"),
+                ("fail-full-manual", ["check-full-manual", "--mutate", "noop-success"], "NoOpSuccessClaim", "rel08-fullman-"),
+            )
+            for label, args, exp_code, prefix in fail_cases:
+                proc, payload, leftovers = run_isolated(label, args)
+                self.assertEqual(proc.returncode, 1, f"{label}: {proc.stdout}\n{proc.stderr}")
+                self.assertEqual(payload["code"], exp_code, payload)
+                named = payload.get("scratch_dir")
+                self.assertIsInstance(named, str, f"{label} must name retained scratch_dir: {payload}")
+                named_path = Path(named)
+                self.assertTrue(named_path.is_dir(), f"{label} scratch_dir missing on disk: {named}")
+                self.assertTrue(named_path.name.startswith(prefix), f"{label} unexpected prefix: {named}")
+                self.assertEqual(
+                    [p.resolve() for p in leftovers],
+                    [named_path.resolve()],
+                    f"{label} expected exactly the named scratch folder, found {leftovers}",
+                )
+
+            # Early failure on symlink install_root must not create any rel08-* scratch dir.
+            real_target = root / "symlink-target"
+            real_target.mkdir()
+            link_prefix = root / "symlink-install-root"
+            link_prefix.symlink_to(real_target)
+            proc, payload, leftovers = run_isolated(
+                "fail-symlink-install-root",
+                ["check-installed", "--nerve-dir", str(NERVE_DIR), "--install-root", str(link_prefix)],
+            )
+            self.assertEqual(proc.returncode, 1, f"symlink: {proc.stdout}\n{proc.stderr}")
+            self.assertEqual(payload["code"], "SymlinkNotPermitted", payload)
+            self.assertNotIn("scratch_dir", payload, payload)
+            self.assertEqual(leftovers, [], f"symlink install_root left rel08-* folders: {leftovers}")
 
 
 def run_e2e(binary: Path, tree: str | None) -> int:
@@ -380,7 +595,18 @@ def run_e2e(binary: Path, tree: str | None) -> int:
                 ):
                     divergence = "missing stale instruction or exit status details"
 
-            step_digests.append(hashlib.sha256(proc.stdout).hexdigest())
+            if payload is not None:
+                norm = json.dumps(
+                    _strip_scratch_dirs(payload),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+                step_digests.append(hashlib.sha256(norm.encode("utf-8")).hexdigest())
+            else:
+                step_digests.append(hashlib.sha256(proc.stdout).hexdigest())
+            if divergence is None and payload is not None:
+                _cleanup_scratch_dirs(payload)
             events.append({
                 "run": run_id,
                 "attempt": f"attempt-{attempt}",
@@ -489,7 +715,7 @@ def run_installed_e2e(binary: Path, tree: str | None) -> int:
                 type(payload.get("interfaces_verified")) is not int
                 or payload["interfaces_verified"] < 3
                 or type(payload.get("methods_verified")) is not int
-                or payload["methods_verified"] < 104
+                or payload["methods_verified"] < 114
             ):
                 divergence = "incomplete installed interface or method coverage"
             elif exp_code == "FullManualVerified" and (
@@ -513,6 +739,8 @@ def run_installed_e2e(binary: Path, tree: str | None) -> int:
                 separators=(",", ":"),
             )
             step_digests.append(hashlib.sha256(det_basis.encode("utf-8")).hexdigest())
+            if divergence is None and payload is not None:
+                _cleanup_scratch_dirs(payload)
             events.append({
                 "run": run_id,
                 "attempt": f"attempt-{attempt}",

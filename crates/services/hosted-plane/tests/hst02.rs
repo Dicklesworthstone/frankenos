@@ -1030,13 +1030,13 @@ fn fos_go0s_interrupt_after_durable_intent_and_after_commit_reconcile_without_re
             .and_then(JsonValue::as_bool),
         Some(true)
     );
-    // The definition of a lease has no such field, so the client leaves the text.
+    // `ReplayFields` declares it, so the client makes a number of the text again.
     assert_eq!(
         replay_b
             .get("data")
             .and_then(|d| d.get("execution_count"))
-            .and_then(JsonValue::as_str),
-        Some("1")
+            .and_then(JsonValue::as_u64),
+        Some(1)
     );
 
     // Regression: another principal or different method reusing `op-cut-commit` MUST fail closed
@@ -2261,7 +2261,10 @@ fn verify_zckc7_1_epoch_session_dry_run_and_compaction() {
         Some(&JsonValue::Bool(true))
     );
     assert_eq!(
-        dry.get("data").and_then(|d| d.get("charged")),
+        dry.get("data")
+            .and_then(|d| d.get("effect"))
+            .and_then(|e| e.get("details"))
+            .and_then(|d| d.get("charged")),
         Some(&JsonValue::Int(0))
     );
     assert_eq!(fs::read(&journal).unwrap(), witness_before_dry);
@@ -3848,9 +3851,12 @@ fn verify_scoped_mcp(server: &HostedServer) {
         schema.get("additionalProperties"),
         Some(&JsonValue::Bool(false))
     );
-    assert_eq!(
-        schema.get("required").unwrap().as_array().unwrap(),
-        &[JsonValue::str_val("workspace")]
+    assert!(
+        schema
+            .get("required")
+            .and_then(JsonValue::as_array)
+            .is_some_and(<[JsonValue]>::is_empty),
+        "{schema:?}"
     );
     let mut second = connect(server);
     assert_eq!(error(&rpc(&mut second, CALL)), -32600);
@@ -7696,4 +7702,464 @@ fn fos_59528_socket_path_limit_exact_fit_and_one_byte_over() {
         exact_stdout.contains("\"event\":\"workspace.serve.ready\""),
         "expected ready event on exact-fit workspace-serve: {exact_stdout}"
     );
+}
+
+/// `fos-s37n`: catches a `session.renew` implementation whose real
+/// Witness-writing renewal path (`renewed: true`, `witness_seq` present, `expires_ms`
+/// extended by `>= 1h`, plus `SESSION_RENEW_LIMITED`, `oper.sock` refusal, and restart
+/// persistence) is broken on any of the three live surfaces: `nerve.sock`, `fos`
+/// (`nervec fos`), and `mcp.sock` (`hosted-plane mcp-stdio`).
+#[test]
+fn fos_s37n_session_renew_writes_record_over_nerve_fos_and_mcp() {
+    use depotd::blake3_hex;
+    use hosted_plane::session::{LIFETIME_MS, RENEW_MIN_ADVANCE_MS};
+    use hosted_plane::workflow::workspace_init;
+    use std::process::Stdio;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (plane_bin, repo_root) = bin_and_repo();
+    let root = CleanupDir(temp_profile_dir("s37n-3surf"));
+    let profile = root.0.join("prof");
+    let ws = root.0.join("ws");
+    let sess_dir = root.0.join("sessions");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&sess_dir).unwrap();
+    workspace_init(&profile, &ws, 1000, 2, 1).unwrap();
+
+    // Resolve or build the `nervec` CLI binary (exact same offline pattern as `fos_zckc7_2`).
+    let nervec_bin = if let Ok(path) = std::env::var("FOS_NERVEC_BIN")
+        && !path.is_empty()
+    {
+        PathBuf::from(path)
+    } else {
+        let target_dir = root.0.join("target");
+        let status = Command::new("cargo")
+            .args([
+                "build",
+                "-j",
+                "1",
+                "--locked",
+                "--offline",
+                "--manifest-path",
+                repo_root
+                    .join("crates/tools/nervec/Cargo.toml")
+                    .to_str()
+                    .expect("manifest utf8"),
+                "--bin",
+                "nervec",
+                "--target-dir",
+                target_dir.to_str().expect("target dir utf8"),
+            ])
+            .status()
+            .expect("build nervec");
+        assert!(status.success(), "cargo build nervec failed: {status}");
+        target_dir.join("debug").join("nervec")
+    };
+
+    let mk_secret = |n: u8| format!("fos-session-{}", format!("{n:02x}").repeat(32));
+    let digest_of = |sec: &str| blake3_hex(format!("fos-session-digest-v1\0{sec}").as_bytes());
+    let now_wall = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let two_hours_ago = now_wall.saturating_sub(2 * RENEW_MIN_ADVANCE_MS);
+    let old_end = two_hours_ago + LIFETIME_MS;
+
+    let sec_sock = mk_secret(0xa1);
+    let sec_fos = mk_secret(0xa2);
+    let sec_mcp = mk_secret(0xa3);
+    let sec_parent = mk_secret(0xa4);
+    let sec_child = mk_secret(0xa5);
+
+    {
+        let jail = ProfileJail::open(&profile).unwrap();
+        let mut witness = HostedWitness::open(&jail, "witness.log").unwrap();
+        for (op_id, who, sid, sec, spawner) in [
+            ("seed-sock", "ren-sock", "sess_100", &sec_sock, None),
+            ("seed-fos", "ren-fos", "sess_101", &sec_fos, None),
+            ("seed-mcp", "ren-mcp", "sess_102", &sec_mcp, None),
+            ("seed-parent", "ren-parent", "sess_103", &sec_parent, None),
+            (
+                "seed-child",
+                "ren-child",
+                "sess_104",
+                &sec_child,
+                Some("sess_103"),
+            ),
+        ] {
+            witness
+                .append(
+                    op_id,
+                    who,
+                    WitnessKind::SessionRegister,
+                    JsonValue::obj(vec![
+                        ("session_id", JsonValue::str_val(sid)),
+                        ("alias", JsonValue::str_val(who)),
+                        ("zone_id", JsonValue::str_val(format!("hosted_zone_{sid}"))),
+                        ("posture", JsonValue::str_val("COOPERATIVE_GATE")),
+                        ("secret_digest", JsonValue::str_val(digest_of(sec))),
+                        (
+                            "spawner",
+                            spawner.map_or(JsonValue::Null, JsonValue::str_val),
+                        ),
+                        ("channel", JsonValue::str_val("agent")),
+                        ("issued_at_ms", JsonValue::from(two_hours_ago)),
+                        ("expires_ms", JsonValue::from(old_end)),
+                        (
+                            "peer",
+                            JsonValue::obj(vec![
+                                ("uid", JsonValue::Null),
+                                ("processes", JsonValue::Null),
+                            ]),
+                        ),
+                    ]),
+                )
+                .unwrap();
+        }
+    }
+
+    let jail = ProfileJail::open(&profile).unwrap();
+    let server = HostedServer::start_with_workspace(jail.clone(), ws.clone()).unwrap();
+    let nerve_sock = server.nerve_socket().to_path_buf();
+    let oper_sock = profile.join("oper.sock");
+
+    let wire_u64 = |v: &JsonValue| -> Option<u64> { v.as_str()?.parse::<u64>().ok() };
+    let send_raw = |sock: &Path, frame: &JsonValue| -> JsonValue {
+        let mut stream = UnixStream::connect(sock).expect("connect socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(15)))
+            .unwrap();
+        let line = format!("{}\n", frame.to_canonical_string());
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut reply = String::new();
+        BufReader::new(stream).read_line(&mut reply).unwrap();
+        parse_json(reply.trim()).expect("parse socket reply JSON")
+    };
+    let renew_frame = |who: &str, sec: &str, op_id: &str| {
+        JsonValue::obj(vec![
+            ("request_id", JsonValue::str_val(op_id)),
+            ("op_id", JsonValue::str_val(op_id)),
+            ("surface", JsonValue::str_val("fos")),
+            ("principal", JsonValue::str_val(who)),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("session", JsonValue::str_val(sec)),
+            ("method", JsonValue::str_val("session.renew")),
+            ("args", JsonValue::obj(vec![])),
+        ])
+    };
+    let renew_count_for = |sid: &str| -> usize {
+        HostedWitness::verify_and_read_all(&jail, "witness.log")
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                r.kind == WitnessKind::SessionEvent
+                    && r.payload.get("event").and_then(JsonValue::as_str) == Some("session.renew")
+                    && r.payload.get("session_id").and_then(JsonValue::as_str) == Some(sid)
+            })
+            .count()
+    };
+    let mcp_stdio_renew = |who: &str, sec: &str, op_id: &str| -> JsonValue {
+        let mut child = Command::new(&plane_bin)
+            .args(["mcp-stdio", "--profile"])
+            .arg(&profile)
+            .env("FOS_MCP_PRINCIPAL", who)
+            .env("FOS_MCP_SESSION", sec)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hosted-plane mcp-stdio");
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let init = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::str_val("2.0")),
+            ("id", JsonValue::Int(1)),
+            ("method", JsonValue::str_val("initialize")),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("protocolVersion", JsonValue::str_val("2024-11-05")),
+                    ("capabilities", JsonValue::obj(vec![])),
+                    (
+                        "clientInfo",
+                        JsonValue::obj(vec![
+                            ("name", JsonValue::str_val("hst02")),
+                            ("version", JsonValue::str_val("1")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        let notif = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::str_val("2.0")),
+            ("method", JsonValue::str_val("notifications/initialized")),
+        ]);
+        let call = JsonValue::obj(vec![
+            ("jsonrpc", JsonValue::str_val("2.0")),
+            ("id", JsonValue::Int(2)),
+            ("method", JsonValue::str_val("tools/call")),
+            (
+                "params",
+                JsonValue::obj(vec![
+                    ("name", JsonValue::str_val("fos_catalogue_invoke")),
+                    (
+                        "arguments",
+                        JsonValue::obj(vec![
+                            ("name", JsonValue::str_val("fos_session_renew")),
+                            ("arguments", JsonValue::obj(vec![])),
+                        ]),
+                    ),
+                    (
+                        "_meta",
+                        JsonValue::obj(vec![("fos/op_id", JsonValue::str_val(op_id))]),
+                    ),
+                ]),
+            ),
+        ]);
+        writeln!(stdin, "{}", init.to_canonical_string()).unwrap();
+        stdin.flush().unwrap();
+        let mut line1 = String::new();
+        stdout.read_line(&mut line1).unwrap();
+        let init_rep = parse_json(line1.trim()).expect("mcp initialize reply");
+        assert!(
+            init_rep.get("result").is_some(),
+            "mcp init failed: {init_rep:?}"
+        );
+
+        writeln!(stdin, "{}", notif.to_canonical_string()).unwrap();
+        writeln!(stdin, "{}", call.to_canonical_string()).unwrap();
+        stdin.flush().unwrap();
+        let mut line2 = String::new();
+        stdout.read_line(&mut line2).unwrap();
+        drop(stdin);
+        let _ = child.wait();
+        let call_rep = parse_json(line2.trim()).expect("mcp tools/call reply");
+        let res = call_rep.get("result").expect("mcp result");
+        assert_eq!(
+            res.get("isError").and_then(JsonValue::as_bool),
+            Some(false),
+            "{call_rep:?}"
+        );
+        res.get("structuredContent")
+            .expect("structuredContent")
+            .clone()
+    };
+
+    // Surface 1: `nerve.sock` writes a real `session.renew` record, then throttles repeat.
+    let sock_rep = send_raw(
+        &nerve_sock,
+        &renew_frame("ren-sock", &sec_sock, "s37n-sock-1"),
+    );
+    assert_eq!(
+        sock_rep.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{sock_rep:?}"
+    );
+    let sock_data = sock_rep.get("data").unwrap();
+    assert_eq!(
+        sock_data.get("session_id").and_then(JsonValue::as_str),
+        Some("sess_100")
+    );
+    assert_eq!(sock_data.get("renewed"), Some(&JsonValue::Bool(true)));
+    assert!(sock_data.get("witness_seq").and_then(wire_u64).is_some());
+    let sock_new_end = sock_data.get("expires_ms").and_then(wire_u64).unwrap();
+    assert!(sock_new_end >= old_end + RENEW_MIN_ADVANCE_MS);
+    assert_eq!(renew_count_for("sess_100"), 1);
+
+    let sock_noop = send_raw(
+        &nerve_sock,
+        &renew_frame("ren-sock", &sec_sock, "s37n-sock-2"),
+    );
+    assert_eq!(
+        sock_noop.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{sock_noop:?}"
+    );
+    assert_eq!(
+        sock_noop.get("data").and_then(|d| d.get("renewed")),
+        Some(&JsonValue::Bool(false))
+    );
+    assert!(
+        sock_noop
+            .get("data")
+            .and_then(|d| d.get("witness_seq"))
+            .is_none()
+    );
+    assert_eq!(renew_count_for("sess_100"), 1);
+
+    // Surface 2: `fos` (`nervec fos`) writes a real `session.renew` record over `nerve.sock`.
+    let encode_session_component = |text: &str| -> String {
+        let mut out = String::new();
+        for (at, b) in text.bytes().enumerate() {
+            match b {
+                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(b.into()),
+                b'.' if at > 0 => out.push('.'),
+                _ => out.push_str(&format!("%{b:02x}")),
+            }
+        }
+        out
+    };
+    let canon_sock = fs::canonicalize(&nerve_sock).unwrap();
+    let fos_secret_dir = sess_dir.join(encode_session_component(&canon_sock.to_string_lossy()));
+    fs::create_dir_all(&fos_secret_dir).unwrap();
+    let fos_secret_file = fos_secret_dir.join(encode_session_component("ren-fos"));
+    fs::write(&fos_secret_file, format!("{sec_fos}\n")).unwrap();
+    for (path, mode) in [
+        (&sess_dir, 0o700),
+        (&fos_secret_dir, 0o700),
+        (&fos_secret_file, 0o600),
+    ] {
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+    }
+    let fos_out = Command::new(&nervec_bin)
+        .env("FOS_SESSION_DIR", &sess_dir)
+        .args(["fos", "--nerve"])
+        .arg(repo_root.join("nerve/plane.nerve"))
+        .args([
+            "session",
+            "renew",
+            "--principal",
+            "ren-fos",
+            "--plane-socket",
+        ])
+        .arg(&nerve_sock)
+        .args(["--format", "json"])
+        .output()
+        .expect("run nervec fos session renew");
+    let fos_stdout = String::from_utf8_lossy(&fos_out.stdout);
+    let fos_stderr = String::from_utf8_lossy(&fos_out.stderr);
+    assert_eq!(
+        fos_out.status.code(),
+        Some(0),
+        "nervec fos session renew failed: stdout={fos_stdout} stderr={fos_stderr}"
+    );
+    let fos_rep = parse_json(fos_stdout.trim()).expect("parse fos JSON");
+    assert_eq!(
+        fos_rep.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{fos_rep:?}"
+    );
+    let fos_data = fos_rep.get("data").unwrap();
+    assert_eq!(
+        fos_data.get("session_id").and_then(JsonValue::as_str),
+        Some("sess_101")
+    );
+    assert_eq!(fos_data.get("renewed"), Some(&JsonValue::Bool(true)));
+    assert!(fos_data.get("witness_seq").and_then(wire_u64).is_some());
+    assert!(
+        fos_data.get("expires_ms").and_then(wire_u64).unwrap() >= old_end + RENEW_MIN_ADVANCE_MS
+    );
+    assert_eq!(renew_count_for("sess_101"), 1);
+
+    // Surface 3: `mcp.sock` (`hosted-plane mcp-stdio`) writes a real `session.renew` record.
+    let mcp_rep = mcp_stdio_renew("ren-mcp", &sec_mcp, "s37n-mcp-1");
+    assert_eq!(
+        mcp_rep.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{mcp_rep:?}"
+    );
+    let mcp_data = mcp_rep.get("data").unwrap();
+    assert_eq!(
+        mcp_data.get("session_id").and_then(JsonValue::as_str),
+        Some("sess_102")
+    );
+    assert_eq!(mcp_data.get("renewed"), Some(&JsonValue::Bool(true)));
+    assert!(mcp_data.get("witness_seq").and_then(wire_u64).is_some());
+    assert!(
+        mcp_data.get("expires_ms").and_then(wire_u64).unwrap() >= old_end + RENEW_MIN_ADVANCE_MS
+    );
+    assert_eq!(renew_count_for("sess_102"), 1);
+
+    // Ancestor clamping (`SESSION_RENEW_LIMITED`) then parent -> child write over `mcp.sock`.
+    let child_clamped = send_raw(
+        &nerve_sock,
+        &renew_frame("ren-child", &sec_child, "s37n-child-clamped"),
+    );
+    assert_eq!(
+        child_clamped.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{child_clamped:?}"
+    );
+    assert_eq!(
+        child_clamped.get("data").and_then(|d| d.get("renewed")),
+        Some(&JsonValue::Bool(false))
+    );
+    assert!(
+        child_clamped
+            .get("warnings")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|ws| ws.iter().any(
+                |w| w.get("code").and_then(JsonValue::as_str) == Some("SESSION_RENEW_LIMITED")
+            )),
+        "{child_clamped:?}"
+    );
+    assert_eq!(renew_count_for("sess_104"), 0);
+
+    let parent_rep = send_raw(
+        &nerve_sock,
+        &renew_frame("ren-parent", &sec_parent, "s37n-parent-1"),
+    );
+    assert_eq!(
+        parent_rep.get("data").and_then(|d| d.get("renewed")),
+        Some(&JsonValue::Bool(true))
+    );
+    let parent_new_end = parent_rep
+        .get("data")
+        .and_then(|d| d.get("expires_ms"))
+        .and_then(wire_u64)
+        .unwrap();
+    let child_mcp = mcp_stdio_renew("ren-child", &sec_child, "s37n-child-mcp");
+    assert_eq!(
+        child_mcp.get("data").and_then(|d| d.get("renewed")),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        child_mcp
+            .get("data")
+            .and_then(|d| d.get("expires_ms"))
+            .and_then(wire_u64),
+        Some(parent_new_end)
+    );
+    assert_eq!(renew_count_for("sess_104"), 1);
+
+    // `oper.sock` refuses `session.renew` with `WRONG_CHANNEL`.
+    let oper_rep = send_raw(
+        &oper_sock,
+        &renew_frame("ren-sock", &sec_sock, "s37n-oper-1"),
+    );
+    assert_eq!(
+        oper_rep
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("WRONG_CHANNEL"),
+        "{oper_rep:?}"
+    );
+
+    // Restart preserves the renewed expiry.
+    assert!(server.shutdown().unwrap());
+    let restarted = HostedServer::start_with_workspace(jail, ws).unwrap();
+    let after_restart = send_raw(
+        restarted.nerve_socket(),
+        &renew_frame("ren-sock", &sec_sock, "s37n-sock-after-restart"),
+    );
+    assert_eq!(
+        after_restart.get("data").and_then(|d| d.get("renewed")),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        after_restart
+            .get("data")
+            .and_then(|d| d.get("expires_ms"))
+            .and_then(wire_u64),
+        Some(sock_new_end)
+    );
+    assert!(restarted.shutdown().unwrap());
 }

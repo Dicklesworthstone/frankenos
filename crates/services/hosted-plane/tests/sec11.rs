@@ -52,7 +52,7 @@ fn fos_apl0_fos_udx2_merkle_completeness_non_use_rebuild_and_gap_withholding() {
     );
     let ckpt = w.create_checkpoint();
     let v = WitnessAuditVerifier;
-    let base_cert = w.build_non_use_certificate("agent-a", "/vault/secrets");
+    let base_cert = w.build_non_use_certificate("agent-a", "/vault/secrets", &ckpt);
     assert!(matches!(
         v.verify_non_use(&base_cert, &ckpt),
         CertificateVerdict::Refuted(_)
@@ -70,7 +70,7 @@ fn fos_apl0_fos_udx2_merkle_completeness_non_use_rebuild_and_gap_withholding() {
     ));
 
     // Forgery 2: substitute unrelated principal `other-z`'s receipt for `agent-a`'s incriminating receipt!
-    let other_cert = w.build_non_use_certificate("other-z", "/vault/secrets");
+    let other_cert = w.build_non_use_certificate("other-z", "/vault/secrets", &ckpt);
     let mut foreign_forge = base_cert.clone();
     foreign_forge.receipts_in_scope = vec![
         base_cert.receipts_in_scope[0].clone(),
@@ -221,12 +221,13 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
         ckpt.checkpoint_digest,
         "swapping retired handle name must change checkpoint digest"
     );
-    let cert_ckpt = w_ckpt.build_non_use_certificate("agent-a", "/vault/secrets");
+    let cert_ckpt = w_ckpt.build_non_use_certificate("agent-a", "/vault/secrets", &ckpt);
     assert_eq!(
         WitnessAuditVerifier.verify_non_use(&cert_ckpt, &swapped_ckpt),
         CertificateVerdict::Refuted("tampered_checkpoint_digest".into())
     );
-    let use_ckpt = w_ckpt.build_use_certificate("agent-a", std::collections::BTreeSet::new());
+    let use_ckpt =
+        w_ckpt.build_use_certificate("agent-a", std::collections::BTreeSet::new(), &ckpt);
     assert_eq!(
         WitnessAuditVerifier.verify_use(&use_ckpt, &swapped_ckpt),
         CertificateVerdict::Refuted("tampered_checkpoint_digest".into())
@@ -260,7 +261,7 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
             AuditEffectKind::ReadSubtree,
         );
         let c = w_bad.create_checkpoint();
-        let nu = w_bad.build_non_use_certificate("agent-a", "/vault/secrets");
+        let nu = w_bad.build_non_use_certificate("agent-a", "/vault/secrets", &c);
         assert!(
             matches!(v.verify_non_use(&nu, &c), CertificateVerdict::Refuted(ref m) if m.starts_with(expected_prefix)),
             "case `{label}` ({bad_path}) must be refuted with `{expected_prefix}`"
@@ -277,7 +278,7 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
         AuditEffectKind::ReadSubtree,
     );
     let c_ok = w_ok.create_checkpoint();
-    let nu_ok = w_ok.build_non_use_certificate("agent-a", "/vault/secrets");
+    let nu_ok = w_ok.build_non_use_certificate("agent-a", "/vault/secrets", &c_ok);
     assert_eq!(
         v.verify_non_use(&nu_ok, &c_ok),
         CertificateVerdict::Verified
@@ -286,7 +287,8 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
     // 6. Forged `leaf_index` fails closed on both `verify_use` and `verify_non_use`,
     //    omitting a scoped handle from `accounted_handles` withholds `verify_non_use`,
     //    and unterminated / blank lines fail `rebuild_from_file`.
-    let mut bad_idx_use = w_ok.build_use_certificate("agent-a", std::collections::BTreeSet::new());
+    let mut bad_idx_use =
+        w_ok.build_use_certificate("agent-a", std::collections::BTreeSet::new(), &c_ok);
     bad_idx_use.receipts[0].leaf_index = 99;
     assert!(matches!(
         v.verify_use(&bad_idx_use, &c_ok),
@@ -346,9 +348,9 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
     let c_del = w_del.create_checkpoint();
     let allowed: std::collections::BTreeSet<String> =
         ["approved.sink".into()].into_iter().collect();
-    let use_del = w_del.build_use_certificate("root-delegator", allowed);
+    let use_del = w_del.build_use_certificate("root-delegator", allowed, &c_del);
     assert_eq!(v.verify_use(&use_del, &c_del), CertificateVerdict::Verified);
-    let nu_del = w_del.build_non_use_certificate("root-delegator", "/vault/secrets");
+    let nu_del = w_del.build_non_use_certificate("root-delegator", "/vault/secrets", &c_del);
     assert_eq!(
         v.verify_non_use(&nu_del, &c_del),
         CertificateVerdict::Verified
@@ -362,7 +364,7 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
         AuditEffectKind::ReadSubtree,
     );
     let c_del2 = w_del.create_checkpoint();
-    let nu_del2 = w_del.build_non_use_certificate("root-delegator", "/vault/secrets");
+    let nu_del2 = w_del.build_non_use_certificate("root-delegator", "/vault/secrets", &c_del2);
     assert!(matches!(
         v.verify_non_use(&nu_del2, &c_del2),
         CertificateVerdict::Refuted(ref m) if m.starts_with("subtree_touched:")
@@ -371,16 +373,63 @@ fn audit_hardening_leaf_digest_log_escape_merkle_odd_leaf_checkpoint_and_subtree
     // Batch N32:
     // (a) `verify_non_use` MUST withhold `truncated_history` whenever `checkpoint.start_seq > 1`,
     //     even if `cert.observed_history_start == checkpoint.start_seq`!
+    let mut trunc_nu = nu_del.clone();
+    trunc_nu.receipts_in_scope[0].record.seq = 2;
+    let trunc_root = compute_merkle_root(&[trunc_nu.receipts_in_scope[0].record.leaf_digest()]);
     let mut trunc_ckpt = c_del.clone();
     trunc_ckpt.start_seq = 2;
     trunc_ckpt.end_seq = 2;
+    trunc_ckpt.merkle_root = trunc_root.clone();
     trunc_ckpt.checkpoint_digest = trunc_ckpt.compute_digest();
-    let mut trunc_nu = nu_del.clone();
     trunc_nu.start_seq = 2;
     trunc_nu.end_seq = 2;
+    trunc_nu.merkle_root = trunc_root;
+    trunc_nu.checkpoint_digest = trunc_ckpt.checkpoint_digest.clone();
     trunc_nu.observed_history_start = 2;
     assert!(matches!(
         v.verify_non_use(&trunc_nu, &trunc_ckpt),
+        CertificateVerdict::Withheld(ref m) if m.starts_with("truncated_history:")
+    ));
+    // Proven violations (forged Merkle proof and direct protected-subtree touch) must
+    // still refute even on truncated history rather than withholding early.
+    let mut trunc_bad_proof = trunc_nu.clone();
+    trunc_bad_proof.receipts_in_scope[0].record.subtree = "/ws/forged".into();
+    assert!(matches!(
+        v.verify_non_use(&trunc_bad_proof, &trunc_ckpt),
+        CertificateVerdict::Refuted(ref m) if m.starts_with("bad_merkle_proof:")
+    ));
+    let mut trunc_touch_nu = trunc_nu;
+    trunc_touch_nu.receipts_in_scope[0].record.kind = AuditEffectKind::ReadSubtree;
+    trunc_touch_nu.receipts_in_scope[0].record.subtree = "/vault/secrets/key".into();
+    trunc_touch_nu.receipts_in_scope[0].record.sink = None;
+    let touch_root =
+        compute_merkle_root(&[trunc_touch_nu.receipts_in_scope[0].record.leaf_digest()]);
+    let mut touch_ckpt = trunc_ckpt;
+    touch_ckpt.merkle_root = touch_root.clone();
+    touch_ckpt.checkpoint_digest = touch_ckpt.compute_digest();
+    trunc_touch_nu.merkle_root = touch_root;
+    trunc_touch_nu.checkpoint_digest = touch_ckpt.checkpoint_digest.clone();
+    assert_eq!(
+        v.verify_non_use(&trunc_touch_nu, &touch_ckpt),
+        CertificateVerdict::Refuted(
+            "subtree_touched:seq=2,principal=worker-sub,handle=h-del-1".into()
+        )
+    );
+
+    // An unproven principal touching the protected subtree on truncated history must
+    // withhold rather than falsely refuting `root-delegator` (`allowed_principals.contains`).
+    let mut trunc_stranger_nu = trunc_touch_nu;
+    trunc_stranger_nu.receipts_in_scope[0].record.principal = "stranger".into();
+    trunc_stranger_nu.receipts_in_scope[0].record.delegated_from = None;
+    let stranger_root =
+        compute_merkle_root(&[trunc_stranger_nu.receipts_in_scope[0].record.leaf_digest()]);
+    let mut stranger_ckpt = touch_ckpt;
+    stranger_ckpt.merkle_root = stranger_root.clone();
+    stranger_ckpt.checkpoint_digest = stranger_ckpt.compute_digest();
+    trunc_stranger_nu.merkle_root = stranger_root;
+    trunc_stranger_nu.checkpoint_digest = stranger_ckpt.checkpoint_digest.clone();
+    assert!(matches!(
+        v.verify_non_use(&trunc_stranger_nu, &stranger_ckpt),
         CertificateVerdict::Withheld(ref m) if m.starts_with("truncated_history:")
     ));
 

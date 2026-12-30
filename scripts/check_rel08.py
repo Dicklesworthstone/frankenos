@@ -26,10 +26,63 @@ import re
 import secrets
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 from typing import Any
+
+
+def _finalize_scratch(scratch: Path, result: dict[str, Any]) -> dict[str, Any]:
+    """Remove scratch dir unless the check failed; on failure keep and name it."""
+    if result.get("status") == "failed":
+        if scratch.exists():
+            out = dict(result)
+            out["scratch_dir"] = str(scratch)
+            return out
+        return result
+    shutil.rmtree(scratch, ignore_errors=True)
+    return result
+
+
+def _attach_scratch(exc: BaseException, scratch: Path) -> None:
+    """Attach scratch_dir to an escaping exception if the directory still exists."""
+    if not scratch.exists():
+        return
+    if not getattr(exc, "scratch_dir", None):
+        setattr(exc, "scratch_dir", str(scratch))
+    elif getattr(exc, "scratch_dir", None) != str(scratch):
+        setattr(exc, "parent_scratch_dir", str(scratch))
+
+
+def _with_exc_scratch(result: dict[str, Any], exc: BaseException) -> dict[str, Any]:
+    out = dict(result)
+    for key in ("scratch_dir", "parent_scratch_dir"):
+        val = getattr(exc, key, None)
+        if isinstance(val, str) and val and Path(val).exists():
+            out[key] = val
+    return out
+
+
+def _discard_exc_scratch(exc: BaseException) -> None:
+    for key in ("scratch_dir", "parent_scratch_dir"):
+        val = getattr(exc, key, None)
+        if isinstance(val, str) and val:
+            shutil.rmtree(val, ignore_errors=True)
+
+
+def _run_with_scratch(prefix: str, fn: Any) -> dict[str, Any]:
+    """Run fn(scratch), removing scratch unless failed and naming it on failure."""
+    scratch = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        result = fn(scratch)
+    except Exception as exc:
+        _attach_scratch(exc, scratch)
+        raise
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+    return _finalize_scratch(scratch, result)
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -408,9 +461,10 @@ def parse_nerve_interface(text: str, source_name: str = "inline.nerve") -> dict[
             for p in params:
                 tok = f"{p['flag']} <{p['type']}>"
                 synopsis_parts.append(f"[{tok}]" if p["optional"] else tok)
-            if has_idem:
+            param_names = {p["name"] for p in params}
+            if has_idem and "idempotency_key" not in param_names:
                 synopsis_parts.append("[--idempotency-key <Key>]")
-            if has_dry_run:
+            if has_dry_run and "dry_run" not in param_names:
                 synopsis_parts.append("[--dry-run]")
             synopsis_parts.append("[--format toon|json|human]")
 
@@ -496,8 +550,6 @@ def install_reference_bundle(
     edition: str = "2024",
 ) -> dict[str, Any]:
     """Generate and install all shipped Nerve reference bundles + standalone binary copy."""
-    import shutil
-
     nerve_files = discover_shipped_nerve_files(nerve_dir)
     bin_dir = install_root / "bin"
     ref_root = install_root / "share" / "frankenos" / "reference"
@@ -733,16 +785,36 @@ def verify_installed_bundle_offline(installed_bin: Path, install_root: Path) -> 
     ref_root = install_root / "share" / "frankenos" / "reference"
     manifest_path = ref_root / "installed_manifest.json"
     err_dict_path = ref_root / "error_dictionary.json"
-    if any(p.is_symlink() for p in (install_root, ref_root, manifest_path, err_dict_path)):
+    symlink_paths = (
+        install_root,
+        install_root / "bin",
+        installed_bin,
+        install_root / "share",
+        install_root / "share" / "frankenos",
+        ref_root,
+        manifest_path,
+        err_dict_path,
+    )
+    if any(p.is_symlink() for p in symlink_paths):
+        detail = "symlink installed reference path not permitted"
         return {
             "status": "failed",
             "code": "SymlinkNotPermitted",
-            "detail": "symlink installed reference path not permitted",
+            "detail": detail,
+            "drifts": [{"code": "SymlinkNotPermitted", "detail": detail}],
             "evidence_class": "Hosted",
             "qualifies_g3_release": False,
         }
     if not installed_bin.is_file() or not manifest_path.is_file() or not err_dict_path.is_file():
-        return {"status": "did-not-run", "code": "MissingInstalledReference", "evidence_class": "Hosted", "qualifies_g3_release": False}
+        detail = "installed binary, manifest, or error dictionary is missing"
+        return {
+            "status": "did-not-run",
+            "code": "MissingInstalledReference",
+            "detail": detail,
+            "drifts": [{"code": "MissingInstalledReference", "detail": detail}],
+            "evidence_class": "Hosted",
+            "qualifies_g3_release": False,
+        }
 
     # Isolated environment with ZERO repository paths; cwd is the install prefix itself.
     offline_env = {"HOME": str(install_root), "TMPDIR": str(install_root), "LC_ALL": "C"}
@@ -751,13 +823,22 @@ def verify_installed_bundle_offline(installed_bin: Path, install_root: Path) -> 
         err_dict_raw = err_dict_path.read_text(encoding="utf-8")
         err_dict = _strict_json_loads(err_dict_raw)
     except (OSError, ValueError) as exc:
-        return {"status": "failed", "code": "MalformedInstalledManifest", "detail": str(exc),
-                "evidence_class": "Hosted", "qualifies_g3_release": False}
-    if not isinstance(manifest, dict) or not isinstance(err_dict, dict):
+        detail = str(exc)
         return {
             "status": "failed",
             "code": "MalformedInstalledManifest",
-            "detail": "installed_manifest.json and error_dictionary.json must be JSON objects",
+            "detail": detail,
+            "drifts": [{"code": "MalformedInstalledManifest", "detail": detail}],
+            "evidence_class": "Hosted",
+            "qualifies_g3_release": False,
+        }
+    if not isinstance(manifest, dict) or not isinstance(err_dict, dict):
+        detail = "installed_manifest.json and error_dictionary.json must be JSON objects"
+        return {
+            "status": "failed",
+            "code": "MalformedInstalledManifest",
+            "detail": detail,
+            "drifts": [{"code": "MalformedInstalledManifest", "detail": detail}],
             "evidence_class": "Hosted",
             "qualifies_g3_release": False,
         }
@@ -1127,156 +1208,186 @@ def reconcile_installed_reference(
         return dict(base, status="did-not-run", code="MissingExternalCliBinary")
     if not nerve_dir.is_dir():
         return dict(base, status="did-not-run", code="MissingNerveInput")
-
-    scratch = Path(tempfile.mkdtemp(prefix="rel08-installed-"))
-    prefix = install_root if install_root is not None else (scratch / "install")
-    effective_nerve_dir = nerve_dir
-
-    # Always install from the unmodified source directory first so stale-bundle tests
-    # prove an unchanged installed bundle fails after a source mutation.
-    installed = install_reference_bundle(binary, nerve_dir, prefix)
-    installed_bin: Path = installed["installed_bin"]
-    ref_root: Path = installed["ref_root"]
-
-    # Apply targeted planted mutations for negative-control testing.
-    if mutate == "missing-interface":
-        manifest_path = ref_root / "installed_manifest.json"
-        mdata = _strict_json_loads(manifest_path.read_bytes())
-        mdata["interfaces"] = [e for e in mdata["interfaces"] if e["stem"] != "plane"]
-        mdata["interfaces_count"] = len(mdata["interfaces"])
-        mdata["methods_total"] = sum(e["method_count"] for e in mdata["interfaces"])
-        manifest_path.write_text(json.dumps(mdata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    elif mutate == "stale-error-code":
-        ed_path = ref_root / "error_dictionary.json"
-        ed = _strict_json_loads(ed_path.read_bytes())
-        ed["appendix_d2"]["conflict"] = 99
-        ed_text = json.dumps(ed, indent=2, sort_keys=True) + "\n"
-        ed_path.write_text(ed_text, encoding="utf-8")
-        mp = ref_root / "installed_manifest.json"
-        mdata = _strict_json_loads(mp.read_bytes())
-        mdata["error_dictionary_sha256"] = sha256_text(ed_text)
-        mp.write_text(json.dumps(mdata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    elif mutate == "source-changed-stale-install":
-        import shutil
-        mutated_src = scratch / "mutated_nerve"
-        shutil.copytree(nerve_dir, mutated_src)
-        ws = mutated_src / "workspace.nerve"
-        old = ws.read_text(encoding="utf-8")
-        new = old.replace("ttl_ms: Option<u64>", "lease_window_ms: Option<u64>", 1)
-        if new == old:
-            new = old.replace("reason: Text", "audit_reason: Text", 1)
-        if new == old:
-            return dict(base, status="failed", code="MissingMutationTarget")
-        ws.write_text(new, encoding="utf-8")
-        effective_nerve_dir = mutated_src
-    elif mutate == "changed-default":
-        import shutil
-        mutated_src = scratch / "mutated_default_nerve"
-        shutil.copytree(nerve_dir, mutated_src)
-        pl = mutated_src / "plane.nerve"
-        old = pl.read_text(encoding="utf-8")
-        new = old.replace('domain: Name = "hosted_mvp"', 'domain: Name = "mutated_domain"', 1)
-        if new == old:
-            return dict(base, status="failed", code="MissingMutationTarget")
-        pl.write_text(new, encoding="utf-8")
-        effective_nerve_dir = mutated_src
-    elif mutate == "added-method":
-        cli_path = ref_root / "lease" / "cli_surface.json"
-        cli_obj = _strict_json_loads(cli_path.read_bytes())
-        cli_obj["commands"].append({
-            "command": "fos lease phantom_extra",
-            "service": "Lease",
-            "method": "phantom_extra",
-            "effect": "R0",
-            "formats": ["toon", "json", "human"],
-            "flags": [],
-            "schema": {"interface": "fos.lease@1", "service": "Lease", "method": "phantom_extra",
-                       "effect": "R0", "returns": "bool", "params": [], "requires": [], "errors": []},
-        })
-        cli_path.write_text(json.dumps(cli_obj, sort_keys=True, separators=(",", ":")), encoding="utf-8")
-
-    # 1. Verify installed bundle strictly outside generator checkout (no source dir access).
-    offline = verify_installed_bundle_offline(installed_bin, prefix)
-    drifts: list[dict[str, Any]] = list(offline.get("drifts", []))
-
-    # 2. Independently parse every shipped .nerve file and reconcile against installed package + live CLI.
-    nerve_files = discover_shipped_nerve_files(effective_nerve_dir)
-    present_names = {p.name for p in nerve_files}
-    missing_floor = sorted(SHIPPED_NERVE_MINIMUM - present_names)
-    if missing_floor:
-        drifts.append({"code": "MissingInterface", "missing_sources": missing_floor})
-
-    installed_manifest = _strict_json_loads((ref_root / "installed_manifest.json").read_bytes())
-    installed_by_stem = {e["stem"]: e for e in installed_manifest.get("interfaces", [])}
-    parsed_list: list[dict[str, Any]] = []
-    input_digests: dict[str, str] = {}
-    per_interface_counts: dict[str, int] = {}
-    discovery_reports: dict[str, Any] = {}
-
-    for nf in nerve_files:
-        text = nf.read_text(encoding="utf-8")
-        parsed = parse_nerve_interface(text, nf.name)
-        parsed_list.append(parsed)
-        input_digests[nf.name] = parsed["source_sha256"]
-        per_interface_counts[parsed["interface_version"]] = len(parsed["methods"])
-
-        entry = installed_by_stem.get(nf.stem)
-        if entry is None:
-            drifts.append({"code": "MissingInterface", "interface": parsed["interface_version"], "stem": nf.stem})
-            continue
-        if entry.get("source_sha256") != parsed["source_sha256"]:
-            drifts.append({
-                "code": "DefaultMismatch" if mutate == "changed-default" else "StaleInstalledBundle",
-                "interface": parsed["interface_version"],
-                "installed_source_sha256": entry.get("source_sha256"),
-                "current_source_sha256": parsed["source_sha256"],
-            })
-        drifts.extend(_verify_single_bundle_against_parsed(ref_root / nf.stem, parsed, installed_bin=installed_bin))
-
-        disc = check_cli_discovery_and_formats(
-            installed_bin,
-            nf.resolve(),
-            parsed,
-            work_dir=prefix,
-            inject_hidden_leak=(mutate == "hidden-leak" and nf.stem == "workspace"),
-            inject_renamed_alias=(mutate == "renamed-alias" and nf.stem == "lease"),
+    if install_root is not None and install_root.is_symlink():
+        drift = {"code": "SymlinkNotPermitted", "detail": "install_root symlink not permitted"}
+        return dict(
+            base,
+            status="failed",
+            code="SymlinkNotPermitted",
+            detail=drift["detail"],
+            offline_check="SymlinkNotPermitted",
+            first_divergence=drift,
+            drifts=[drift],
         )
-        discovery_reports[parsed["interface_version"]] = disc
-        drifts.extend(disc.get("drifts", []))
 
-    expected_err_dict = build_error_dictionary(parsed_list)
-    obs_err_dict = _strict_json_loads((ref_root / "error_dictionary.json").read_bytes())
-    try:
-        err_dict_same = isinstance(obs_err_dict, dict) and canonical(obs_err_dict) == canonical(expected_err_dict)
-    except (TypeError, ValueError):
-        err_dict_same = False
-    if not err_dict_same:
-        drifts.append({"code": "StaleErrorCode", "detail": "installed error dictionary disagrees with shipped Nerve interfaces"})
+    def _run(scratch: Path) -> dict[str, Any]:
+        prefix = install_root if install_root is not None else (scratch / "install")
+        effective_nerve_dir = nerve_dir
 
-    # Keep the most specific planted/detected code first.
-    if mutate == "added-method":
-        added_drifts = [d for d in drifts if d.get("code") == "AddedMethod"]
-        if not added_drifts:
-            # Verify raw cli_surface.json even when verify-bundle failed digest check first.
-            cli_obj = _strict_json_loads((ref_root / "lease" / "cli_surface.json").read_bytes())
-            if any(c.get("method") == "phantom_extra" for c in cli_obj.get("commands", [])):
-                drifts.insert(0, {"code": "AddedMethod", "interface": "fos.lease@1", "command": "fos lease phantom_extra"})
-    code = "InstalledReferenceVerified" if not drifts else drifts[0]["code"]
-    return dict(
-        base,
-        status="passed" if not drifts else "failed",
-        code=code,
-        edition=installed_manifest.get("edition", "2024"),
-        interfaces_verified=len(parsed_list),
-        methods_verified=sum(per_interface_counts.values()),
-        per_interface_counts=per_interface_counts,
-        input_digests=input_digests,
-        installed_manifest_sha256=installed["installed_manifest_sha256"],
-        offline_check=offline["code"],
-        discovery_audiences=discovery_reports,
-        first_divergence=drifts[0] if drifts else None,
-        drifts=drifts,
-    )
+        # Always install from the unmodified source directory first so stale-bundle tests
+        # prove an unchanged installed bundle fails after a source mutation.
+        installed = install_reference_bundle(binary, nerve_dir, prefix)
+        installed_bin: Path = installed["installed_bin"]
+        ref_root: Path = installed["ref_root"]
+
+        # Apply targeted planted mutations for negative-control testing.
+        if mutate == "missing-interface":
+            manifest_path = ref_root / "installed_manifest.json"
+            mdata = _strict_json_loads(manifest_path.read_bytes())
+            mdata["interfaces"] = [e for e in mdata["interfaces"] if e["stem"] != "plane"]
+            mdata["interfaces_count"] = len(mdata["interfaces"])
+            mdata["methods_total"] = sum(e["method_count"] for e in mdata["interfaces"])
+            manifest_path.write_text(json.dumps(mdata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        elif mutate == "stale-error-code":
+            ed_path = ref_root / "error_dictionary.json"
+            ed = _strict_json_loads(ed_path.read_bytes())
+            ed["appendix_d2"]["conflict"] = 99
+            ed_text = json.dumps(ed, indent=2, sort_keys=True) + "\n"
+            ed_path.write_text(ed_text, encoding="utf-8")
+            mp = ref_root / "installed_manifest.json"
+            mdata = _strict_json_loads(mp.read_bytes())
+            mdata["error_dictionary_sha256"] = sha256_text(ed_text)
+            mp.write_text(json.dumps(mdata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        elif mutate == "source-changed-stale-install":
+            mutated_src = scratch / "mutated_nerve"
+            shutil.copytree(nerve_dir, mutated_src)
+            ws = mutated_src / "workspace.nerve"
+            old = ws.read_text(encoding="utf-8")
+            new = old.replace("ttl_ms: Option<u64>", "lease_window_ms: Option<u64>", 1)
+            if new == old:
+                new = old.replace("reason: Text", "audit_reason: Text", 1)
+            if new == old:
+                return dict(base, status="failed", code="MissingMutationTarget")
+            ws.write_text(new, encoding="utf-8")
+            effective_nerve_dir = mutated_src
+        elif mutate == "changed-default":
+            mutated_src = scratch / "mutated_default_nerve"
+            shutil.copytree(nerve_dir, mutated_src)
+            pl = mutated_src / "plane.nerve"
+            old = pl.read_text(encoding="utf-8")
+            new = old.replace('domain: Name = "hosted_mvp"', 'domain: Name = "mutated_domain"', 1)
+            if new == old:
+                return dict(base, status="failed", code="MissingMutationTarget")
+            pl.write_text(new, encoding="utf-8")
+            effective_nerve_dir = mutated_src
+        elif mutate == "added-method":
+            cli_path = ref_root / "lease" / "cli_surface.json"
+            cli_obj = _strict_json_loads(cli_path.read_bytes())
+            cli_obj["commands"].append({
+                "command": "fos lease phantom_extra",
+                "service": "Lease",
+                "method": "phantom_extra",
+                "effect": "R0",
+                "formats": ["toon", "json", "human"],
+                "flags": [],
+                "schema": {"interface": "fos.lease@1", "service": "Lease", "method": "phantom_extra",
+                           "effect": "R0", "returns": "bool", "params": [], "requires": [], "errors": []},
+            })
+            cli_path.write_text(json.dumps(cli_obj, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+
+        # 1. Verify installed bundle strictly outside generator checkout (no source dir access).
+        offline = verify_installed_bundle_offline(installed_bin, prefix)
+        drifts: list[dict[str, Any]] = list(offline.get("drifts", []))
+        if offline.get("status") != "passed" and not drifts:
+            drifts.append({
+                "code": offline.get("code", "OfflineBundleFailed"),
+                "detail": offline.get("detail", f"offline check returned {offline.get('status')!r}"),
+            })
+        if offline.get("status") != "passed" and offline.get("code") in (
+            "SymlinkNotPermitted",
+            "MissingInstalledReference",
+            "MalformedInstalledManifest",
+        ):
+            return dict(
+                base,
+                status="failed",
+                code=drifts[0]["code"],
+                detail=offline.get("detail", ""),
+                offline_check=offline.get("code"),
+                first_divergence=drifts[0],
+                drifts=drifts,
+            )
+
+        # 2. Independently parse every shipped .nerve file and reconcile against installed package + live CLI.
+        nerve_files = discover_shipped_nerve_files(effective_nerve_dir)
+        present_names = {p.name for p in nerve_files}
+        missing_floor = sorted(SHIPPED_NERVE_MINIMUM - present_names)
+        if missing_floor:
+            drifts.append({"code": "MissingInterface", "missing_sources": missing_floor})
+
+        installed_manifest = _strict_json_loads((ref_root / "installed_manifest.json").read_bytes())
+        installed_by_stem = {e["stem"]: e for e in installed_manifest.get("interfaces", [])}
+        parsed_list: list[dict[str, Any]] = []
+        input_digests: dict[str, str] = {}
+        per_interface_counts: dict[str, int] = {}
+        discovery_reports: dict[str, Any] = {}
+
+        for nf in nerve_files:
+            text = nf.read_text(encoding="utf-8")
+            parsed = parse_nerve_interface(text, nf.name)
+            parsed_list.append(parsed)
+            input_digests[nf.name] = parsed["source_sha256"]
+            per_interface_counts[parsed["interface_version"]] = len(parsed["methods"])
+
+            entry = installed_by_stem.get(nf.stem)
+            if entry is None:
+                drifts.append({"code": "MissingInterface", "interface": parsed["interface_version"], "stem": nf.stem})
+                continue
+            if entry.get("source_sha256") != parsed["source_sha256"]:
+                drifts.append({
+                    "code": "DefaultMismatch" if mutate == "changed-default" else "StaleInstalledBundle",
+                    "interface": parsed["interface_version"],
+                    "installed_source_sha256": entry.get("source_sha256"),
+                    "current_source_sha256": parsed["source_sha256"],
+                })
+            drifts.extend(_verify_single_bundle_against_parsed(ref_root / nf.stem, parsed, installed_bin=installed_bin))
+
+            disc = check_cli_discovery_and_formats(
+                installed_bin,
+                nf.resolve(),
+                parsed,
+                work_dir=prefix,
+                inject_hidden_leak=(mutate == "hidden-leak" and nf.stem == "workspace"),
+                inject_renamed_alias=(mutate == "renamed-alias" and nf.stem == "lease"),
+            )
+            discovery_reports[parsed["interface_version"]] = disc
+            drifts.extend(disc.get("drifts", []))
+
+        expected_err_dict = build_error_dictionary(parsed_list)
+        obs_err_dict = _strict_json_loads((ref_root / "error_dictionary.json").read_bytes())
+        try:
+            err_dict_same = isinstance(obs_err_dict, dict) and canonical(obs_err_dict) == canonical(expected_err_dict)
+        except (TypeError, ValueError):
+            err_dict_same = False
+        if not err_dict_same:
+            drifts.append({"code": "StaleErrorCode", "detail": "installed error dictionary disagrees with shipped Nerve interfaces"})
+
+        # Keep the most specific planted/detected code first.
+        if mutate == "added-method":
+            added_drifts = [d for d in drifts if d.get("code") == "AddedMethod"]
+            if not added_drifts:
+                # Verify raw cli_surface.json even when verify-bundle failed digest check first.
+                cli_obj = _strict_json_loads((ref_root / "lease" / "cli_surface.json").read_bytes())
+                if any(c.get("method") == "phantom_extra" for c in cli_obj.get("commands", [])):
+                    drifts.insert(0, {"code": "AddedMethod", "interface": "fos.lease@1", "command": "fos lease phantom_extra"})
+        code = "InstalledReferenceVerified" if not drifts else drifts[0]["code"]
+        return dict(
+            base,
+            status="passed" if not drifts else "failed",
+            code=code,
+            edition=installed_manifest.get("edition", "2024"),
+            interfaces_verified=len(parsed_list),
+            methods_verified=sum(per_interface_counts.values()),
+            per_interface_counts=per_interface_counts,
+            input_digests=input_digests,
+            installed_manifest_sha256=installed["installed_manifest_sha256"],
+            offline_check=offline["code"],
+            discovery_audiences=discovery_reports,
+            first_divergence=drifts[0] if drifts else None,
+            drifts=drifts,
+        )
+
+    return _run_with_scratch("rel08-installed-", _run)
 
 
 def extract_manual_inventory(nerve_md: Path, readme_md: Path | None = None) -> dict[str, Any]:
@@ -1335,6 +1446,77 @@ def extract_manual_inventory(nerve_md: Path, readme_md: Path | None = None) -> d
     }
 
 
+def _verify_live_acquire_postcondition(
+    acq: subprocess.CompletedProcess[bytes],
+    probe: subprocess.CompletedProcess[bytes],
+) -> dict[str, Any] | None:
+    """Verify a live acquire's claimed success against an independent lease-list probe."""
+    try:
+        probe_reply = _strict_json_loads(probe.stdout)
+    except ValueError as exc:
+        return {"code": "PostconditionProbeFailed", "detail": f"malformed lease list JSON: {exc}"}
+    if (
+        probe.returncode != 0
+        or probe.stderr
+        or not isinstance(probe_reply, dict)
+        or probe_reply.get("ok") is not True
+        or not isinstance(probe_reply.get("meta"), dict)
+        or probe_reply["meta"].get("embedding") != "Hosted"
+        or not isinstance(probe_reply.get("data"), dict)
+        or not isinstance(probe_reply["data"].get("leases"), list)
+    ):
+        return {
+            "code": "PostconditionProbeFailed",
+            "detail": f"postcondition lease list failed (rc={probe.returncode})",
+            "stderr": probe.stderr.decode("utf-8", errors="replace"),
+        }
+
+    try:
+        acq_reply = _strict_json_loads(acq.stdout)
+    except ValueError as exc:
+        return {"code": "ManualControlFailed", "detail": f"malformed acquire JSON: {exc}"}
+    if (
+        acq.returncode != 0
+        or acq.stderr
+        or not isinstance(acq_reply, dict)
+        or acq_reply.get("ok") is not True
+        or not isinstance(acq_reply.get("data"), dict)
+    ):
+        return {
+            "code": "ManualControlFailed",
+            "detail": f"live acquire command failed (rc={acq.returncode})",
+            "stderr": acq.stderr.decode("utf-8", errors="replace"),
+        }
+
+    acq_data = acq_reply["data"]
+    claimed_id = acq_data.get("id")
+    claimed_token = acq_data.get("token")
+    claimed_expires = acq_data.get("expires")
+    observed_leases = probe_reply["data"]["leases"]
+    matched = (
+        type(claimed_id) is str
+        and bool(claimed_id)
+        and type(claimed_token) is str
+        and bool(claimed_token)
+        and type(claimed_expires) is str
+        and bool(claimed_expires)
+        and any(
+            isinstance(row, dict)
+            and row.get("id") == claimed_id
+            and row.get("token") == claimed_token
+            and row.get("expires") == claimed_expires
+            for row in observed_leases
+        )
+    )
+    if not matched:
+        return {
+            "code": "NoOpSuccessClaim",
+            "detail": "command reported ok=true but independent postcondition observed no matching live lease",
+            "observed_leases": len(observed_leases),
+        }
+    return None
+
+
 def check_full_manual(
     binary: Path,
     nerve_path: Path,
@@ -1356,165 +1538,260 @@ def check_full_manual(
     if not manual_path.is_file():
         return dict(base, status="did-not-run", code="MissingManual")
 
-    scratch = Path(tempfile.mkdtemp(prefix="rel08-fullman-"))
-    effective_manual = manual_path
-    if mutate == "hide-heading":
-        mut = scratch / "nerve_hidden.md"
-        mut.write_text(
-            manual_path.read_text(encoding="utf-8").replace(
-                "### Try a lease in a fresh Hosted sample",
-                "<!-- hidden heading -->",
-                1,
-            ),
-            encoding="utf-8",
+    def _run(scratch: Path) -> dict[str, Any]:
+        effective_manual = manual_path
+        if mutate == "hide-heading":
+            mut = scratch / "nerve_hidden.md"
+            mut.write_text(
+                manual_path.read_text(encoding="utf-8").replace(
+                    "### Try a lease in a fresh Hosted sample",
+                    "<!-- hidden heading -->",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            effective_manual = mut
+        elif mutate == "delete-example":
+            mut = scratch / "nerve_deleted.md"
+            lines = manual_path.read_text(encoding="utf-8").splitlines()
+            filtered = [ln for ln in lines if "lease revoke --lease lease-0001" not in ln]
+            mut.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+            effective_manual = mut
+
+        inv = extract_manual_inventory(effective_manual, readme_path)
+        if inv["status"] != "passed":
+            return dict(base, status="failed", code=inv["code"], manual_inventory=inv, first_divergence=inv["drifts"][0])
+
+        # 1. Execute the documented reference generation walkthrough.
+        bundle_dir = scratch / "walkthrough_bundle"
+        gen = subprocess.run(
+            [str(binary.resolve()), "generate", str(nerve_path.resolve()), "--out", str(bundle_dir)],
+            cwd=str(scratch),
+            env={"HOME": str(scratch), "TMPDIR": str(scratch), "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20,
+            check=False,
         )
-        effective_manual = mut
-    elif mutate == "delete-example":
-        mut = scratch / "nerve_deleted.md"
-        lines = manual_path.read_text(encoding="utf-8").splitlines()
-        filtered = [ln for ln in lines if "lease revoke --lease lease-0001" not in ln]
-        mut.write_text("\n".join(filtered) + "\n", encoding="utf-8")
-        effective_manual = mut
+        if gen.returncode != 0:
+            return dict(base, status="failed", code="ReferenceWalkthroughFailed", exit_code=gen.returncode)
 
-    inv = extract_manual_inventory(effective_manual, readme_path)
-    if inv["status"] != "passed":
-        return dict(base, status="failed", code=inv["code"], manual_inventory=inv, first_divergence=inv["drifts"][0])
+        # 2. Execute the 5-command Hosted lease walkthrough in an isolated profile.
+        examples = manual_examples(effective_manual)
+        walk = run_manual_examples_in_isolated_profile(nerve_path, examples, binary=binary)
+        if walk["status"] != "passed":
+            return dict(base, status="failed", code=walk["code"], walkthrough=walk)
 
-    # 1. Execute the documented reference generation walkthrough.
-    bundle_dir = scratch / "walkthrough_bundle"
-    gen = subprocess.run(
-        [str(binary.resolve()), "generate", str(nerve_path.resolve()), "--out", str(bundle_dir)],
-        cwd=str(scratch),
-        env={"HOME": str(scratch), "TMPDIR": str(scratch), "LC_ALL": "C"},
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        timeout=20,
-        check=False,
-    )
-    if gen.returncode != 0:
-        return dict(base, status="failed", code="ReferenceWalkthroughFailed", exit_code=gen.returncode)
-
-    # 2. Execute the 5-command Hosted lease walkthrough in an isolated profile.
-    examples = manual_examples(effective_manual)
-    walk = run_manual_examples_in_isolated_profile(nerve_path, examples, binary=binary)
-    if walk["status"] != "passed":
-        return dict(base, status="failed", code=walk["code"], walkthrough=walk)
-
-    # 3. Refused-command control: live acquire without --idempotency-key MUST fail with exit 2 (MISSING_KEY).
-    iso = {"cwd": scratch, "env": {"HOME": str(scratch), "TMPDIR": str(scratch), "LC_ALL": "C"}}
-    refused_ok = False
-    postcondition_ok = False
-    backend_bound_ok = False
-    with subprocess.Popen(
-        [str(binary.resolve()), "hosted-sample", "--serve"],
-        **iso,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    ) as server:
-        try:
-            if not select.select([server.stdout], [], [], 10)[0]:
-                raise ValueError("sample did not start")
-            ready = _strict_json_loads(server.stdout.readline())
-            ref = subprocess.run(
-                [
-                    str(binary.resolve()),
-                    "fos",
-                    "--nerve",
-                    str(nerve_path.resolve()),
-                    "--socket",
-                    ready["socket"],
-                    "lease",
-                    "acquire",
-                    "--dir",
-                    "workspace",
-                    "--rel-path",
-                    "src/refused",
-                    "--reason",
-                    "FOS-REFUSE",
-                    "--format",
-                    "json",
-                ],
-                **iso,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            ref_reply = _strict_json_loads(ref.stdout)
-            ref_err = ref_reply.get("error") if isinstance(ref_reply, dict) else None
-            refused_ok = (
-                ref.returncode == 2
-                and isinstance(ref_reply, dict)
-                and ref_reply.get("ok") is False
-                and isinstance(ref_err, dict)
-                and ref_err.get("code") == "MISSING_KEY"
-                and ref_err.get("wrote") == "none"
-            )
-            # Independent postcondition probe: refused write left 0 leases.
-            after_ref = subprocess.run(
-                [str(binary.resolve()), "fos", "--socket", ready["socket"], "lease", "list", "--format", "json"],
-                **iso,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            after_reply = _strict_json_loads(after_ref.stdout)
-            if not isinstance(after_reply, dict) or not isinstance(after_reply.get("data"), dict):
-                raise ValueError("malformed lease list reply")
-            observed_leases = after_reply["data"].get("leases")
-            if not isinstance(observed_leases, list):
-                raise ValueError("malformed leases list")
-
-            # Planted NoOpSuccessClaim control: if an acquire claims ok:true while store still has 0 leases.
-            if mutate == "noop-success":
-                fake_claim_ok = True
-                if fake_claim_ok and len(observed_leases) == 0:
-                    return dict(base, status="failed", code="NoOpSuccessClaim",
-                                detail="command reported ok=true but independent postcondition observed 0 leases")
-
-            # Planted SilentBackendSubstitution control: a workspace.nerve manual command must NOT
-            # silently resolve against the G1 fos.lease@1 single-session-fixture sample!
-            expected_backend_interface = "fos.workspace@3" if mutate == "silent-g1-substitution" else "fos.lease@1"
-            after_meta = after_reply.get("meta")
-            observed_schema = after_meta.get("schema", "") if isinstance(after_meta, dict) else ""
-            observed_backend_interface = "fos.lease@1" if isinstance(observed_schema, str) and observed_schema.startswith("fos.lease.") else "unknown"
-            if expected_backend_interface != observed_backend_interface:
+        # 3. Refused-command control + independent postcondition + live acquire verification.
+        iso = {"cwd": scratch, "env": {"HOME": str(scratch), "TMPDIR": str(scratch), "LC_ALL": "C"}}
+        refused_ok = False
+        postcondition_ok = False
+        backend_bound_ok = False
+        early_result: dict[str, Any] | None = None
+        with subprocess.Popen(
+            [str(binary.resolve()), "hosted-sample", "--serve"],
+            **iso,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as server:
+            try:
+                if not select.select([server.stdout], [], [], 10)[0]:
+                    raise ValueError("sample did not start")
+                ready = _strict_json_loads(server.stdout.readline())
+                ref = subprocess.run(
+                    [
+                        str(binary.resolve()),
+                        "fos",
+                        "--nerve",
+                        str(nerve_path.resolve()),
+                        "--socket",
+                        ready["socket"],
+                        "lease",
+                        "acquire",
+                        "--dir",
+                        "workspace",
+                        "--rel-path",
+                        "src/refused",
+                        "--reason",
+                        "FOS-REFUSE",
+                        "--format",
+                        "json",
+                    ],
+                    **iso,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=20,
+                    check=False,
+                )
+                ref_reply = _strict_json_loads(ref.stdout)
+                ref_err = ref_reply.get("error") if isinstance(ref_reply, dict) else None
+                refused_ok = (
+                    ref.returncode == 2
+                    and not ref.stderr
+                    and isinstance(ref_reply, dict)
+                    and ref_reply.get("ok") is False
+                    and isinstance(ref_err, dict)
+                    and ref_err.get("code") == "MISSING_KEY"
+                    and ref_err.get("wrote") == "none"
+                )
+                # Independent postcondition probe: refused write left 0 leases.
+                after_ref = subprocess.run(
+                    [str(binary.resolve()), "fos", "--socket", ready["socket"], "lease", "list", "--format", "json"],
+                    **iso,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=20,
+                    check=False,
+                )
+                try:
+                    after_reply = _strict_json_loads(after_ref.stdout)
+                except ValueError as exc:
+                    after_reply = None
+                    early_result = dict(
+                        base,
+                        status="failed",
+                        code="PostconditionProbeFailed",
+                        detail=f"malformed lease list reply: {exc}",
+                        exit_code=after_ref.returncode,
+                    )
+                if early_result is None:
+                    after_meta = after_reply.get("meta") if isinstance(after_reply, dict) else None
+                    if (
+                        after_ref.returncode != 0
+                        or after_ref.stderr
+                        or not isinstance(after_reply, dict)
+                        or after_reply.get("ok") is not True
+                        or not isinstance(after_meta, dict)
+                        or after_meta.get("embedding") != "Hosted"
+                        or not isinstance(after_reply.get("data"), dict)
+                        or not isinstance(after_reply["data"].get("leases"), list)
+                    ):
+                        early_result = dict(
+                            base,
+                            status="failed",
+                            code="PostconditionProbeFailed",
+                            detail=f"postcondition lease list failed (rc={after_ref.returncode})",
+                            exit_code=after_ref.returncode,
+                            stderr=after_ref.stderr.decode("utf-8", errors="replace"),
+                        )
+                    else:
+                        observed_leases = after_reply["data"]["leases"]
+                        expected_backend_interface = (
+                            "fos.workspace@3" if mutate == "silent-g1-substitution" else "fos.lease@1"
+                        )
+                        observed_schema = after_meta.get("schema", "")
+                        observed_backend_interface = (
+                            "fos.lease@1"
+                            if isinstance(observed_schema, str) and observed_schema.startswith("fos.lease.")
+                            else "unknown"
+                        )
+                        if expected_backend_interface != observed_backend_interface:
+                            early_result = dict(
+                                base,
+                                status="failed",
+                                code="SilentBackendSubstitution",
+                                expected_interface=expected_backend_interface,
+                                observed_interface=observed_backend_interface,
+                                observed_scope=ready.get("scope"),
+                            )
+                        else:
+                            backend_bound_ok = True
+                            live_key = secrets.token_hex(16)
+                            live_argv = [
+                                str(binary.resolve()),
+                                "fos",
+                                "--nerve",
+                                str(nerve_path.resolve()),
+                                "--socket",
+                                ready["socket"],
+                                "lease",
+                                "acquire",
+                                "--dir",
+                                "workspace",
+                                "--rel-path",
+                                "src/postcond",
+                                "--ttl",
+                                "30m",
+                                "--reason",
+                                "FOS-POSTCOND",
+                                "--dry-run" if mutate == "noop-success" else "--idempotency-key",
+                                *([] if mutate == "noop-success" else [live_key]),
+                                "--format",
+                                "json",
+                            ]
+                            live_acq = subprocess.run(
+                                live_argv,
+                                **iso,
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                timeout=20,
+                                check=False,
+                            )
+                            after_live = subprocess.run(
+                                [str(binary.resolve()), "fos", "--socket", ready["socket"], "lease", "list", "--format", "json"],
+                                **iso,
+                                stdin=subprocess.DEVNULL,
+                                capture_output=True,
+                                timeout=20,
+                                check=False,
+                            )
+                            if (
+                                _secret_leaked(live_acq.stdout, live_key)
+                                or _secret_leaked(live_acq.stderr, live_key)
+                                or _secret_leaked(after_live.stdout, live_key)
+                                or _secret_leaked(after_live.stderr, live_key)
+                            ):
+                                early_result = dict(
+                                    base,
+                                    status="failed",
+                                    code="PrivateKeyDisclosed",
+                                    detail="idempotency key disclosed in manual postcondition output",
+                                )
+                            else:
+                                post_err = _verify_live_acquire_postcondition(live_acq, after_live)
+                                if post_err is not None:
+                                    early_result = dict(base, status="failed", **post_err)
+                                else:
+                                    postcondition_ok = len(observed_leases) == 0
+            finally:
+                if server.stdin is not None:
+                    server.stdin.close()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
+            teardown_out = server.stdout.read() if server.stdout is not None else b""
+            teardown_err = server.stderr.read() if server.stderr is not None else b""
+            if early_result is not None:
+                return early_result
+            if server.returncode or teardown_out or teardown_err:
                 return dict(
                     base,
                     status="failed",
-                    code="SilentBackendSubstitution",
-                    expected_interface=expected_backend_interface,
-                    observed_interface=observed_backend_interface,
-                    observed_scope=ready.get("scope"),
+                    code="SampleTeardownFailed",
+                    exit_code=server.returncode,
+                    stderr=teardown_err.decode("utf-8", errors="replace"),
                 )
-            postcondition_ok = len(observed_leases) == 0
-            backend_bound_ok = True
-        finally:
-            if server.stdin is not None:
-                server.stdin.close()
-            try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait(timeout=5)
 
-    if not (refused_ok and postcondition_ok and backend_bound_ok):
-        return dict(base, status="failed", code="ManualControlFailed",
-                    refused_ok=refused_ok, postcondition_ok=postcondition_ok, backend_bound_ok=backend_bound_ok)
+        if not (refused_ok and postcondition_ok and backend_bound_ok):
+            return dict(base, status="failed", code="ManualControlFailed",
+                        refused_ok=refused_ok, postcondition_ok=postcondition_ok, backend_bound_ok=backend_bound_ok)
 
-    return dict(
-        base,
-        status="passed",
-        code="FullManualVerified",
-        manual_sections_verified=len(inv["sections"]),
-        examples_passed=walk["examples_passed"] + 2,  # 5 lease + generate + refused control
-        refused_example_verified=True,
-        independent_postcondition_verified=True,
-        backend_binding_verified=True,
-        readme_classifications=inv["readme_classifications"],
-    )
+        return dict(
+            base,
+            status="passed",
+            code="FullManualVerified",
+            manual_sections_verified=len(inv["sections"]),
+            examples_passed=walk["examples_passed"] + 2,  # 5 lease + generate + refused control
+            refused_example_verified=True,
+            independent_postcondition_verified=True,
+            backend_binding_verified=True,
+            readme_classifications=inv["readme_classifications"],
+        )
+
+    return _run_with_scratch("rel08-fullman-", _run)
 
 
 def parse_nerve_text(text: str, source_name: str = "inline.nerve") -> dict[str, Any]:
@@ -1559,9 +1836,10 @@ def parse_nerve_text(text: str, source_name: str = "inline.nerve") -> dict[str, 
         for p in params:
             tok = f"{p['flag']} <{p['type']}>"
             synopsis_parts.append(f"[{tok}]" if p["optional"] else tok)
-        if has_idem:
+        param_names = {p["name"] for p in params}
+        if has_idem and "idempotency_key" not in param_names:
             synopsis_parts.append("[--idempotency-key <Key>]")
-        if has_dry_run:
+        if has_dry_run and "dry_run" not in param_names:
             synopsis_parts.append("[--dry-run]")
         synopsis_parts.append("[--format toon|json|human]")
 
@@ -1742,98 +2020,103 @@ def verify_reference_matches_nerve(
 
 def check_generated_reference(binary: Path, source: Path, directory: Path | None, rename: bool) -> dict[str, Any]:
     """Check published bytes, the compiler output and the independently parsed source."""
-    text = source.read_text(encoding="utf-8")
-    parsed = parse_nerve_text(text, source.name)
-    expected = render_command_reference(parsed)
-    scratch = Path(tempfile.mkdtemp(prefix="rel08-ref-"))
-    fresh = scratch / "bundle"
+    orig_text = source.read_text(encoding="utf-8")
+    orig_parsed = parse_nerve_text(orig_text, source.name)
+    expected = render_command_reference(orig_parsed)
 
-    def compile_bundle(src: Path, dest: Path) -> None:
-        proc = subprocess.run([str(binary), "generate", str(src), "--out", str(dest)],
-                              capture_output=True, timeout=20, check=False)
-        if proc.returncode or _strict_json_loads(proc.stdout).get("status") != "passed":
-            raise ValueError("Nerve compiler rejected the input")
+    def _run(scratch: Path) -> dict[str, Any]:
+        cur_text = orig_text
+        cur_parsed = orig_parsed
+        fresh = scratch / "bundle"
 
-    compile_bundle(source, fresh)
-    published = directory if directory is not None else fresh
-    if published.is_symlink():
-        return {"status": "failed", "code": "SymlinkNotPermitted"}
-    if not published.is_dir():
-        return {"status": "did-not-run", "code": "MissingBundle"}
-    for req_name in ("reference.md", "cli_surface.json", "manifest.json"):
-        if (published / req_name).is_symlink():
+        def compile_bundle(src: Path, dest: Path) -> None:
+            proc = subprocess.run([str(binary), "generate", str(src), "--out", str(dest)],
+                                  capture_output=True, timeout=20, check=False)
+            if proc.returncode or _strict_json_loads(proc.stdout).get("status") != "passed":
+                raise ValueError("Nerve compiler rejected the input")
+
+        compile_bundle(source, fresh)
+        published = directory if directory is not None else fresh
+        if published.is_symlink():
             return {"status": "failed", "code": "SymlinkNotPermitted"}
-    inventory = subprocess.run([str(binary), "verify-bundle", "--dir", str(published)],
-                               capture_output=True, timeout=20, check=False)
-    try:
-        inv_json = _strict_json_loads(inventory.stdout) if inventory.returncode == 0 else None
-    except ValueError:
-        inv_json = None
-    if inventory.returncode or not isinstance(inv_json, dict) or inv_json.get("status") != "passed":
-        return {"status": "failed", "code": "InvalidBundle"}
-    if rename:
-        changed = text.replace("rel_path: RelPath", "subtree_path: RelPath", 1)
-        if changed == text:
-            return {"status": "failed", "code": "MissingMutationTarget"}
-        altered = scratch / "changed.nerve"
-        altered.write_text(changed, encoding="utf-8")
-        fresh = scratch / "changed"
-        compile_bundle(altered, fresh)
-        parsed = parse_nerve_text(changed, source.name)
-        text = changed
+        if not published.is_dir():
+            return {"status": "did-not-run", "code": "MissingBundle"}
+        for req_name in ("reference.md", "cli_surface.json", "manifest.json"):
+            if (published / req_name).is_symlink():
+                return {"status": "failed", "code": "SymlinkNotPermitted"}
+        inventory = subprocess.run([str(binary), "verify-bundle", "--dir", str(published)],
+                                   capture_output=True, timeout=20, check=False)
+        try:
+            inv_json = _strict_json_loads(inventory.stdout) if inventory.returncode == 0 else None
+        except ValueError:
+            inv_json = None
+        if inventory.returncode or not isinstance(inv_json, dict) or inv_json.get("status") != "passed":
+            return {"status": "failed", "code": "InvalidBundle"}
+        if rename:
+            changed = cur_text.replace("rel_path: RelPath", "subtree_path: RelPath", 1)
+            if changed == cur_text:
+                return {"status": "failed", "code": "MissingMutationTarget"}
+            altered = scratch / "changed.nerve"
+            altered.write_text(changed, encoding="utf-8")
+            fresh = scratch / "changed"
+            compile_bundle(altered, fresh)
+            cur_parsed = parse_nerve_text(changed, source.name)
+            cur_text = changed
 
-    def inspect_bundle(dirname: Path, contract: dict[str, Any]) -> str:
-        md = (dirname / "reference.md").read_text(encoding="utf-8")
-        cli = _strict_json_loads((dirname / "cli_surface.json").read_bytes())
-        rows = cli["commands"]
-        signatures = [line[1:-1] for line in md.splitlines() if line.startswith("`fos ") and line.endswith("`")]
-        methods = contract["methods"]
-        version = f"{contract['interface']}@{contract['version']}"
-        if (not rows or cli["interface"] != version or len(rows) != len(methods)
-                or sorted(signatures) != sorted(m["synopsis"] for m in methods)):
-            raise ValueError("command count, version or synopsis mismatch")
-        for method, row in zip(methods, sorted(rows, key=lambda r: r["command"]), strict=True):
-            flags = [p["flag"] for p in row["flags"]]
-            schema = row["schema"]
-            params = [{k: p[k] for k in ("name", "type", "optional", "default")} for p in schema["params"]]
-            expected_params = [{k: p[k] for k in ("name", "type", "optional", "default")} for p in method["params"]]
-            if (schema["interface"] != version or schema["service"] != contract["service"]
-                    or schema["method"] != method["method"] or schema["effect"] != method["effect"]
-                    or schema["idempotency_key"] is not method["idempotency"] or schema["dry_run"] is not method["dry_run"]
-                    or schema["tier"] != method["tier"] or canonical(params) != canonical(expected_params)):
-                raise ValueError("machine schema differs from Nerve")
-            heading = f"### `{method['method']}` (`{method['effect']}`)\n"
-            if md.count(heading) != 1:
-                raise ValueError("missing or duplicate method heading")
-            section = md.partition(heading)[2].split("\n### ", 1)[0]
-            for param, flag, wire in zip(method["params"], row["flags"][:len(params)], schema["params"], strict=True):
-                line = f"  - `{param['name']}` uses `{param['type']}` (`{wire['wire_encoding']}`)"
-                if param["default"] is not None:
-                    line += f", default `{param['default']}`"
-                if (line not in section.splitlines() or flag["name"] != param["name"]
-                        or flag["flag"] != param["flag"] or flag["nerve_type"] != param["type"]
-                        or flag["wire_encoding"] != wire["wire_encoding"] or flag["optional"] is not param["optional"]):
-                    raise ValueError("incorrect flag or parameter documentation")
-            if (row["command"] != method["command"] or row["effect"] != method["effect"]
-                    or sorted([*flags, "--format"]) != method["flags"]
-                    or row["schema"]["returns"] != method["return_type"]
-                    or sorted(p["flag"] for p in row["flags"] if not p["optional"])
-                    != sorted(p["flag"] for p in method["params"] if not p["optional"])):
-                raise ValueError("inconsistent machine command")
-        return sha256_text(md)
+        def inspect_bundle(dirname: Path, contract: dict[str, Any]) -> str:
+            md = (dirname / "reference.md").read_text(encoding="utf-8")
+            cli = _strict_json_loads((dirname / "cli_surface.json").read_bytes())
+            rows = cli["commands"]
+            signatures = [line[1:-1] for line in md.splitlines() if line.startswith("`fos ") and line.endswith("`")]
+            methods = contract["methods"]
+            version = f"{contract['interface']}@{contract['version']}"
+            if (not rows or cli["interface"] != version or len(rows) != len(methods)
+                    or sorted(signatures) != sorted(m["synopsis"] for m in methods)):
+                raise ValueError("command count, version or synopsis mismatch")
+            for method, row in zip(methods, sorted(rows, key=lambda r: r["command"]), strict=True):
+                flags = [p["flag"] for p in row["flags"]]
+                schema = row["schema"]
+                params = [{k: p[k] for k in ("name", "type", "optional", "default")} for p in schema["params"]]
+                expected_params = [{k: p[k] for k in ("name", "type", "optional", "default")} for p in method["params"]]
+                if (schema["interface"] != version or schema["service"] != contract["service"]
+                        or schema["method"] != method["method"] or schema["effect"] != method["effect"]
+                        or schema["idempotency_key"] is not method["idempotency"] or schema["dry_run"] is not method["dry_run"]
+                        or schema["tier"] != method["tier"] or canonical(params) != canonical(expected_params)):
+                    raise ValueError("machine schema differs from Nerve")
+                heading = f"### `{method['method']}` (`{method['effect']}`)\n"
+                if md.count(heading) != 1:
+                    raise ValueError("missing or duplicate method heading")
+                section = md.partition(heading)[2].split("\n### ", 1)[0]
+                for param, flag, wire in zip(method["params"], row["flags"][:len(params)], schema["params"], strict=True):
+                    line = f"  - `{param['name']}` uses `{param['type']}` (`{wire['wire_encoding']}`)"
+                    if param["default"] is not None:
+                        line += f", default `{param['default']}`"
+                    if (line not in section.splitlines() or flag["name"] != param["name"]
+                            or flag["flag"] != param["flag"] or flag["nerve_type"] != param["type"]
+                            or flag["wire_encoding"] != wire["wire_encoding"] or flag["optional"] is not param["optional"]):
+                        raise ValueError("incorrect flag or parameter documentation")
+                if (row["command"] != method["command"] or row["effect"] != method["effect"]
+                        or sorted([*flags, "--format"]) != method["flags"]
+                        or row["schema"]["returns"] != method["return_type"]
+                        or sorted(p["flag"] for p in row["flags"] if not p["optional"])
+                        != sorted(p["flag"] for p in method["params"] if not p["optional"])):
+                    raise ValueError("inconsistent machine command")
+            return sha256_text(md)
 
-    live_digest = inspect_bundle(fresh, parsed)
-    drift = verify_reference_matches_nerve(text, expected, source.name)
-    for name in ("reference.md", "cli_surface.json", "manifest.json"):
-        if not (published / name).is_file():
-            raise ValueError(f"published reference bundle missing {name}")
-    unequal = [name for name in ("reference.md", "cli_surface.json", "manifest.json")
-               if (published / name).read_bytes() != (fresh / name).read_bytes()]
-    if unequal or drift["status"] != "passed":
-        return {"status": "failed", "code": "ReferenceSyntaxDrift", "different": unequal,
-                "drifts": drift.get("drifts", []), "expected_digest": live_digest,
-                "documented_digest": sha256_text((published / "reference.md").read_text(encoding="utf-8"))}
-    return dict(drift, reference_digest=live_digest)
+        live_digest = inspect_bundle(fresh, cur_parsed)
+        drift = verify_reference_matches_nerve(cur_text, expected, source.name)
+        for name in ("reference.md", "cli_surface.json", "manifest.json"):
+            if not (published / name).is_file():
+                raise ValueError(f"published reference bundle missing {name}")
+        unequal = [name for name in ("reference.md", "cli_surface.json", "manifest.json")
+                   if (published / name).read_bytes() != (fresh / name).read_bytes()]
+        if unequal or drift["status"] != "passed":
+            return {"status": "failed", "code": "ReferenceSyntaxDrift", "different": unequal,
+                    "drifts": drift.get("drifts", []), "expected_digest": live_digest,
+                    "documented_digest": sha256_text((published / "reference.md").read_text(encoding="utf-8"))}
+        return dict(drift, reference_digest=live_digest)
+
+    return _run_with_scratch("rel08-ref-", _run)
 
 
 def _edit_distance_one(a: str, b: str) -> bool:
@@ -1951,106 +2234,112 @@ def run_manual_examples_in_isolated_profile(
                 or (uses_key and words[words.index('"$KEY"') - 1] != "--idempotency-key")):
             return dict(base, status="failed", code="InvalidManualBinding", step=index)
         commands.append(shlex.split(line))
-    root = Path(tempfile.mkdtemp(prefix="rel08-profile-"))
-    binary = binary.resolve()
-    isolated = {"cwd": root, "env": {"HOME": str(root), "TMPDIR": str(root), "LC_ALL": "C"}}
-    results: list[dict[str, Any]] = []
-    stale: list[dict[str, Any]] = []
-    key = secrets.token_hex(16)
-    checks = [
-        lambda p: p.get("empty") is True,
-        lambda p: p["dry_run"] is True and type(p["mutations"]) is int and p["mutations"] == 0 and p["planned_path"]["text"] == "src/net",
-        lambda p: p["id"] == "lease-0001" and p["token"] == str((1 << 53) + 1) and p["replayed"] is False,
-        lambda p: p["id"] == "lease-0001" and p["path"]["value"]["untrusted"] == "src/net" and "reason" not in p,
-        lambda p: p["lease"] == "lease-0001" and p["dry_run"] is True and p["handoff"] == "SyncPending"
-                  and p["previous"] == str((1 << 53) + 1) and p["advanced"] == str((1 << 53) + 2),
-    ]
-    with subprocess.Popen([str(binary), "hosted-sample", "--serve"], **isolated, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as server:
-        try:
-            if not select.select([server.stdout], [], [], 10)[0]:
-                raise ValueError("sample did not start within timeout")
-            ready = _strict_json_loads(server.stdout.readline())
-            if (ready["status"] != "ready" or ready["embedding"] != "Hosted"
-                    or ready["scope"] != "single-session-fixture"):
-                raise ValueError("invalid sample identity")
-            for index, (parts, check) in enumerate(zip(commands, checks, strict=True), 1):
-                # Untrusted documentation cannot select a binary, endpoint or input stream.
-                argv = [str(binary), "fos", "--nerve", str(nerve_path.resolve()), "--socket", ready["socket"],
-                        *(key if word == "$KEY" else word for word in parts[4:])]
-                try:
-                    proc = subprocess.run(argv, **isolated, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-                except subprocess.TimeoutExpired as exc:
-                    raise ValueError(f"manual step {index} timed out") from exc
-                if _secret_leaked(proc.stdout, key) or _secret_leaked(proc.stderr, key):
-                    raise ValueError("private key disclosed")
-                ok = False
-                error = "UnexpectedResult"
-                try:
-                    if index == 1 and proc.returncode == 0:
-                        lines = proc.stdout.decode().splitlines()
-                        data = {"empty": (lines[:1] == ["ok: true"] and "  leases[0]:" in lines
-                                          and "  embedding: Hosted" in lines and "  schema: fos.lease.list.v1" in lines)}
-                    else:
-                        reply = _strict_json_loads(proc.stdout)
-                        if proc.returncode or reply["ok"] is not True or reply["meta"]["embedding"] != "Hosted":
-                            error = reply.get("error", {}).get("code", error)
-                            raise ValueError("failed invocation")
-                        data = reply["data"]
-                    ok = not proc.stderr and check(data)
-                except (ValueError, TypeError, KeyError, AttributeError):
+    resolved_binary = binary.resolve()
+
+    def _run(root: Path) -> dict[str, Any]:
+        isolated = {"cwd": root, "env": {"HOME": str(root), "TMPDIR": str(root), "LC_ALL": "C"}}
+        results: list[dict[str, Any]] = []
+        stale: list[dict[str, Any]] = []
+        key = secrets.token_hex(16)
+        checks = [
+            lambda p: p.get("empty") is True,
+            lambda p: p["dry_run"] is True and type(p["mutations"]) is int and p["mutations"] == 0
+                      and p["planned_path"]["label"] == "foreign-text"
+                      and isinstance(p["planned_path"].get("origin"), str) and bool(p["planned_path"]["origin"])
+                      and p["planned_path"]["untrusted"] == "src/net",
+            lambda p: p["id"] == "lease-0001" and p["token"] == str((1 << 53) + 1) and p["replayed"] is False,
+            lambda p: p["id"] == "lease-0001" and p["path"]["value"]["untrusted"] == "src/net" and "reason" not in p,
+            lambda p: p["lease"] == "lease-0001" and p["dry_run"] is True and p["handoff"] == "SyncPending"
+                      and p["previous"] == str((1 << 53) + 1) and p["advanced"] == str((1 << 53) + 2),
+        ]
+        with subprocess.Popen([str(resolved_binary), "hosted-sample", "--serve"], **isolated, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as server:
+            try:
+                if not select.select([server.stdout], [], [], 10)[0]:
+                    raise ValueError("sample did not start within timeout")
+                ready = _strict_json_loads(server.stdout.readline())
+                if (ready["status"] != "ready" or ready["embedding"] != "Hosted"
+                        or ready["scope"] != "single-session-fixture"):
+                    raise ValueError("invalid sample identity")
+                for index, (parts, check) in enumerate(zip(commands, checks, strict=True), 1):
+                    # Untrusted documentation cannot select a binary, endpoint or input stream.
+                    argv = [str(resolved_binary), "fos", "--nerve", str(nerve_path.resolve()), "--socket", ready["socket"],
+                            *(key if word == "$KEY" else word for word in parts[4:])]
+                    try:
+                        proc = subprocess.run(argv, **isolated, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                    except subprocess.TimeoutExpired as exc:
+                        raise ValueError(f"manual step {index} timed out") from exc
+                    if _secret_leaked(proc.stdout, key) or _secret_leaked(proc.stderr, key):
+                        raise ValueError("private key disclosed")
                     ok = False
-                # Keep option spellings, never literal keys, paths, or reason text.
-                safe = " ".join(word if re.fullmatch(r"--[a-z][a-z0-9-]*", word) or word in
-                                ("nervec", "fos", "lease", "list", "acquire", "show", "revoke", "acquir", "lst",
-                                 "$SOCKET", "$KEY", "toon", "json") else "<value>" for word in parts)
-                results.append({"step": index, "instruction": safe, "exit_code": proc.returncode, "ok": ok})
-                if not ok:
-                    stale.append({"step": index, "stale_instruction": safe,
-                                  "actual_exit_status": proc.returncode, "error_code": error})
-            try:
-                before_close = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "list",
-                                               "--format", "json"], **isolated, stdin=subprocess.DEVNULL,
-                                              capture_output=True, timeout=20)
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError("before_close lease list timed out") from exc
-            if _secret_leaked(before_close.stdout, key) or _secret_leaked(before_close.stderr, key):
-                raise ValueError("private key disclosed in before_close")
-            before_close_reply = _strict_json_loads(before_close.stdout)
-            rows = before_close_reply["data"]["leases"]
-            if (before_close.returncode or before_close.stderr
-                    or before_close_reply.get("ok") is not True
-                    or before_close_reply.get("meta", {}).get("embedding") != "Hosted"
-                    or len(rows) != 1
-                    or rows[0]["id"] != "lease-0001" or rows[0]["token"] != str((1 << 53) + 1)):
-                raise ValueError("preview changed the live lease")
-            try:
-                recovered = subprocess.run([str(binary), "fos", "--socket", ready["socket"], "lease", "status",
-                                            "--idempotency-key", key, "--format", "json"], **isolated,
-                                           stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-            except subprocess.TimeoutExpired as exc:
-                raise ValueError("recovered lease status timed out") from exc
-            receipt = _strict_json_loads(recovered.stdout)
-            if (recovered.returncode or recovered.stderr
-                    or _secret_leaked(recovered.stdout, key) or _secret_leaked(recovered.stderr, key)
-                    or receipt["ok"] is not True or receipt["meta"]["embedding"] != "Hosted"
-                    or receipt["data"]["replayed"] is not True or receipt["data"]["live_binding"] is not True
-                    or any(receipt["data"][k] != rows[0][k] for k in ("id", "token", "expires"))):
-                raise ValueError("saved key did not recover the original lease")
-        finally:
-            if server.stdin is not None:
-                server.stdin.close()
-            try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait(timeout=5)
-        if server.returncode or server.stdout.read() or server.stderr.read():
-            raise ValueError("sample teardown failed")
-    return dict(base, status="failed" if stale else "passed",
-                code="StaleManualExample" if stale else "ManualExamplesVerified",
-                examples_total=len(results), examples_passed=len(results) - len(stale),
-                stale_failures=stale, results=results)
+                    error = "UnexpectedResult"
+                    try:
+                        if index == 1 and proc.returncode == 0:
+                            lines = proc.stdout.decode().splitlines()
+                            data = {"empty": (lines[:1] == ["ok: true"] and "  leases[0]:" in lines
+                                              and "  embedding: Hosted" in lines and "  schema: fos.lease.list.v1" in lines)}
+                        else:
+                            reply = _strict_json_loads(proc.stdout)
+                            if proc.returncode or reply["ok"] is not True or reply["meta"]["embedding"] != "Hosted":
+                                error = reply.get("error", {}).get("code", error)
+                                raise ValueError("failed invocation")
+                            data = reply["data"]
+                        ok = not proc.stderr and check(data)
+                    except (ValueError, TypeError, KeyError, AttributeError):
+                        ok = False
+                    # Keep option spellings, never literal keys, paths, or reason text.
+                    safe = " ".join(word if re.fullmatch(r"--[a-z][a-z0-9-]*", word) or word in
+                                    ("nervec", "fos", "lease", "list", "acquire", "show", "revoke", "acquir", "lst",
+                                     "$SOCKET", "$KEY", "toon", "json") else "<value>" for word in parts)
+                    results.append({"step": index, "instruction": safe, "exit_code": proc.returncode, "ok": ok})
+                    if not ok:
+                        stale.append({"step": index, "stale_instruction": safe,
+                                      "actual_exit_status": proc.returncode, "error_code": error})
+                try:
+                    before_close = subprocess.run([str(resolved_binary), "fos", "--socket", ready["socket"], "lease", "list",
+                                                   "--format", "json"], **isolated, stdin=subprocess.DEVNULL,
+                                                  capture_output=True, timeout=20)
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError("before_close lease list timed out") from exc
+                if _secret_leaked(before_close.stdout, key) or _secret_leaked(before_close.stderr, key):
+                    raise ValueError("private key disclosed in before_close")
+                before_close_reply = _strict_json_loads(before_close.stdout)
+                rows = before_close_reply["data"]["leases"]
+                if (before_close.returncode or before_close.stderr
+                        or before_close_reply.get("ok") is not True
+                        or before_close_reply.get("meta", {}).get("embedding") != "Hosted"
+                        or len(rows) != 1
+                        or rows[0]["id"] != "lease-0001" or rows[0]["token"] != str((1 << 53) + 1)):
+                    raise ValueError("preview changed the live lease")
+                try:
+                    recovered = subprocess.run([str(resolved_binary), "fos", "--socket", ready["socket"], "lease", "status",
+                                                "--idempotency-key", key, "--format", "json"], **isolated,
+                                               stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError("recovered lease status timed out") from exc
+                receipt = _strict_json_loads(recovered.stdout)
+                if (recovered.returncode or recovered.stderr
+                        or _secret_leaked(recovered.stdout, key) or _secret_leaked(recovered.stderr, key)
+                        or receipt["ok"] is not True or receipt["meta"]["embedding"] != "Hosted"
+                        or receipt["data"]["replayed"] is not True or receipt["data"]["live_binding"] is not True
+                        or any(receipt["data"][k] != rows[0][k] for k in ("id", "token", "expires"))):
+                    raise ValueError("saved key did not recover the original lease")
+            finally:
+                if server.stdin is not None:
+                    server.stdin.close()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
+            if server.returncode or server.stdout.read() or server.stderr.read():
+                raise ValueError("sample teardown failed")
+        return dict(base, status="failed" if stale else "passed",
+                    code="StaleManualExample" if stale else "ManualExamplesVerified",
+                    examples_total=len(results), examples_passed=len(results) - len(stale),
+                    stale_failures=stale, results=results)
+
+    return _run_with_scratch("rel08-profile-", _run)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2076,6 +2365,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_inst.add_argument("--nerve-dir", type=Path, default=ROOT / "nerve")
     p_inst.add_argument("--bin", type=Path)
+    p_inst.add_argument("--install-root", type=Path, default=None)
     p_inst.add_argument(
         "--mutate",
         default="none",
@@ -2116,11 +2406,20 @@ def main(argv: list[str] | None = None) -> int:
                    "evidence_class": "Hosted", "qualifies_g3_release": False}
         else:
             try:
-                res = reconcile_installed_reference(args.bin.resolve(), args.nerve_dir.resolve(), mutate=args.mutate)
+                res = reconcile_installed_reference(
+                    args.bin.resolve(),
+                    args.nerve_dir.resolve(),
+                    install_root=args.install_root,
+                    mutate=args.mutate,
+                )
             except (ValueError, TypeError, KeyError, AttributeError) as exc:
-                res = {"status": "failed", "code": "InvalidInstalledReference", "detail": str(exc),
-                       "evidence_class": "Hosted", "qualifies_g3_release": False}
+                res = _with_exc_scratch(
+                    {"status": "failed", "code": "InvalidInstalledReference", "detail": str(exc),
+                     "evidence_class": "Hosted", "qualifies_g3_release": False},
+                    exc,
+                )
             except (OSError, subprocess.TimeoutExpired) as exc:
+                _discard_exc_scratch(exc)
                 res = {"status": "did-not-run", "code": "CompilerUnavailable", "detail": str(exc),
                        "evidence_class": "Hosted", "qualifies_g3_release": False}
         print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
@@ -2140,9 +2439,13 @@ def main(argv: list[str] | None = None) -> int:
                     mutate=args.mutate,
                 )
             except (ValueError, IndexError, TypeError, KeyError, AttributeError) as exc:
-                res = {"status": "failed", "code": "InvalidManualOrSample", "detail": str(exc),
-                       "evidence_class": "Hosted", "qualifies_g3_release": False}
+                res = _with_exc_scratch(
+                    {"status": "failed", "code": "InvalidManualOrSample", "detail": str(exc),
+                     "evidence_class": "Hosted", "qualifies_g3_release": False},
+                    exc,
+                )
             except (OSError, subprocess.TimeoutExpired) as exc:
+                _discard_exc_scratch(exc)
                 res = {"status": "did-not-run", "code": "SampleUnavailable", "detail": str(exc),
                        "evidence_class": "Hosted", "qualifies_g3_release": False}
         print(json.dumps(res, indent=2, sort_keys=True, allow_nan=False))
@@ -2178,9 +2481,10 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     res = check_generated_reference(args.bin.resolve(), nerve_path.resolve(), args.dir,
                                                     args.mutate == "rename-arg-stale-doc")
-                except (ValueError, TypeError, KeyError, AttributeError):
-                    res = {"status": "failed", "code": "InvalidGeneratedReference"}
-                except (OSError, subprocess.TimeoutExpired):
+                except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                    res = _with_exc_scratch({"status": "failed", "code": "InvalidGeneratedReference"}, exc)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    _discard_exc_scratch(exc)
                     res = {"status": "did-not-run", "code": "CompilerUnavailable"}
         res["evidence_class"] = "Hosted"
         res["qualifies_g3_release"] = False
@@ -2201,9 +2505,10 @@ def main(argv: list[str] | None = None) -> int:
                 elif args.mutate == "live-revoke":
                     examples[4] = examples[4].replace("--dry-run", '--idempotency-key "$KEY"')
                 res = run_manual_examples_in_isolated_profile(nerve_path, examples, binary=args.bin)
-            except (ValueError, IndexError, TypeError, KeyError, AttributeError):
-                res = {"status": "failed", "code": "InvalidManualOrSample"}
-            except (OSError, subprocess.TimeoutExpired):
+            except (ValueError, IndexError, TypeError, KeyError, AttributeError) as exc:
+                res = _with_exc_scratch({"status": "failed", "code": "InvalidManualOrSample"}, exc)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                _discard_exc_scratch(exc)
                 res = {"status": "did-not-run", "code": "SampleUnavailable"}
         res["evidence_class"] = "Hosted"
         res["qualifies_g3_release"] = False

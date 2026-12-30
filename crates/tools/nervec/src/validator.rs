@@ -614,7 +614,9 @@ fn value_contains_str(val: &JsonValue, needle: &str) -> bool {
     match val {
         JsonValue::Str(s) => s.contains(needle),
         JsonValue::Array(items) => items.iter().any(|item| value_contains_str(item, needle)),
-        JsonValue::Object(map) => map.values().any(|item| value_contains_str(item, needle)),
+        JsonValue::Object(map) => map
+            .iter()
+            .any(|(k, item)| k.contains(needle) || value_contains_str(item, needle)),
         _ => false,
     }
 }

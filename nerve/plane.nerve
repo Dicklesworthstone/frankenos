@@ -2,10 +2,10 @@ interface fos.plane@1;
 
 // What the hosted plane serves besides fos.workspace@3 (fos-zckc7.6). hosted-plane is built
 // from the table that `nervec method-table` makes of both files, so it can serve nothing else.
-// A repeated call of a method with `idempotency key` may get the stored receipt. Its data then
-// also has `replayed`, `receipt`, `op_id`, `execution_count`, `effect_repeated` and
-// `request_compared`. A repeated `lease.acquire` or `lease.renew` also has `still_live`: whether
-// the lease of that receipt is the one in force now.
+// A preview (`dry_run: true`) is answered with `PreviewReport` (except `atlas.rebuild`, which
+// declares `dry_run` on `AtlasRebuildReport`). A repeated call of a method with `idempotency key`
+// may return the stored receipt merged with `ReplayFields`. A repeated `lease.acquire` or
+// `lease.renew` also has `still_live`: whether the lease of that receipt is the one in force now.
 
 /// `alias` is what the principal calls itself. The secret of the session is never in a reply.
 record SessionReport {
@@ -13,7 +13,7 @@ record SessionReport {
   principal: PrincipalRef,
   alias: Text,
   zone_id: Name,
-  expires_ms: u64,
+  expires_ms: Option<u64>,
   replayed: bool,
   witness_seq: u64,
 }
@@ -21,6 +21,14 @@ record SessionReport {
 record SessionEndReceipt {
   session_id: Name,
   witness_seq: u64,
+}
+
+record SessionRenewReceipt {
+  session_id: Name,
+  expires_ms: u64,
+  renewed: bool,
+  /// Absent when nothing was written.
+  witness_seq: Option<u64>,
 }
 
 record ReplayedEvent {
@@ -57,8 +65,9 @@ record LeaseReceipt {
   path: RelPath,
   holder: PrincipalRef,
   fence_token: u64,
-  expires_at_ms: u64,
+  expires_at_ms: Option<u64>,
   advisory_only: bool,
+  still_live: Option<bool>,
 }
 
 record LeaseReleasedReceipt {
@@ -67,6 +76,16 @@ record LeaseReleasedReceipt {
   holder: PrincipalRef,
   fence_token: u64,
   released: bool,
+}
+
+record LeaseRevokedReceipt {
+  lease_id: LeaseId,
+  path: RelPath,
+  holder: PrincipalRef,
+  revoked_by: PrincipalRef,
+  fence_token: u64,
+  revoked: bool,
+  undo: Text,
 }
 
 record LeaseCheckEntry {
@@ -89,7 +108,7 @@ record WorkspaceLeaseReceipt {
   path: RelPath,
   holder: PrincipalRef,
   fence_token: u64,
-  expires_at_ms: u64,
+  expires_at_ms: Option<u64>,
   advisory_only: bool,
   atlas_cut_digest: Option<Hash>,
   /// The caller had this lease already. Only `acquire` says so.
@@ -113,7 +132,7 @@ record HeldLease {
   reason: Epistemic<Untrusted<Text>>,
   fence_token: u64,
   acquired_seq: u64,
-  expires_at_ms: u64,
+  expires_at_ms: Option<u64>,
 }
 
 record LeaseListReport {
@@ -142,7 +161,7 @@ record MailReceipt {
   recipient: PrincipalRef,
   idempotency_key: Text,
   body_digest: Hash,
-  acked: bool,
+  acked: Option<bool>,
   delivered_count: u64,
   replayed: bool,
 }
@@ -210,7 +229,7 @@ record MailReplyReceipt {
   body_digest: Hash,
   delivered_count: u64,
   replayed: bool,
-  acked: bool,
+  acked: Option<bool>,
 }
 
 record MailAckReceipt {
@@ -228,6 +247,46 @@ record MailReadReceipt {
   acked_cursor: u64,
 }
 
+record MailContactPolicyReceipt {
+  principal: PrincipalRef,
+  policy: Name,
+  previous_policy: Name,
+  changed: bool,
+}
+
+record MailContactRequestReceipt {
+  from: PrincipalRef,
+  to: PrincipalRef,
+  status: Name,
+  reason: Text,
+  changed: bool,
+}
+
+record MailContactRespondReceipt {
+  from: PrincipalRef,
+  to: PrincipalRef,
+  status: Name,
+  approved: bool,
+  changed: bool,
+}
+
+record MailContactLink {
+  from: PrincipalRef,
+  to: PrincipalRef,
+  status: Name,
+  reason: Epistemic<Untrusted<Text>>,
+}
+
+record MailContactListReport {
+  principal: PrincipalRef,
+  policy: Name,
+  outgoing: [MailContactLink],
+  incoming: [MailContactLink],
+  count: u64,
+  truncated: bool,
+  next_cursor: u64,
+}
+
 record AtlasRoot {
   root_name: Text,
   domain: Text,
@@ -241,8 +300,32 @@ record AtlasLease {
   path: Epistemic<Untrusted<Text>>,
   holder: PrincipalRef,
   fence_token: u64,
-  expires_at_ms: u64,
+  expires_at_ms: Option<u64>,
   conflicts: u64,
+}
+
+record AtlasSlot {
+  slot_id: LeaseId,
+  pool: Name,
+  holder: PrincipalRef,
+  session_id: Option<Name>,
+  fence_token: u64,
+  expires_at_ms: u64,
+}
+
+record ImportedMail {
+  archive_kind: Name,
+  project_slug: Name,
+  archive_message_id: u64,
+  created: Text,
+  path: Epistemic<Untrusted<Text>>,
+  file_digest: Hash,
+  claimed_sender: Text,
+  recipient_kind: Name,
+  thread_id: Option<Text>,
+  topic: Option<Text>,
+  importance: Name,
+  ack_required: bool,
 }
 
 record AtlasMail {
@@ -254,6 +337,7 @@ record AtlasMail {
   body_digest: Hash,
   acked: bool,
   delivered_count: u64,
+  imported: Option<ImportedMail>,
 }
 
 record AtlasOperation {
@@ -275,6 +359,18 @@ record AtlasSession {
   event_seqs: [u64],
 }
 
+record AtlasContactPolicy {
+  principal: PrincipalRef,
+  policy: Name,
+}
+
+record AtlasContactLink {
+  from: PrincipalRef,
+  to: PrincipalRef,
+  status: Name,
+  reason_digest: Hash,
+}
+
 record AtlasReport {
   applied_seq: u64,
   /// Absent on scoped replies that may withhold other sessions' mail.
@@ -282,19 +378,26 @@ record AtlasReport {
   cut_digest: Hash,
   sessions: [AtlasSession],
   leases: [AtlasLease],
+  slots: [AtlasSlot],
   mail: [AtlasMail],
   operations: [AtlasOperation],
   depot_roots: [AtlasRoot],
+  /// Present on operator views only; absent on agent-scoped replies.
+  contact_policies: Option<[AtlasContactPolicy]>,
+  /// Present on operator views only; absent on agent-scoped replies.
+  contact_links: Option<[AtlasContactLink]>,
 }
 
-/// `replaced_seq` is the last record in the saved view that this one replaces. Without it there was
-/// no view that could be read.
+/// `replaced_seq` is the last record in the saved view that this one replaces. It is present only
+/// for operators when a readable saved view existed, and is omitted for non-operator callers or
+/// when no saved view could be read.
 record AtlasRebuildReport {
   applied_seq: u64,
   cut_digest: Hash,
   matched_live_cut: bool,
   replaced_seq: Option<u64>,
   isolated_only: bool,
+  dry_run: Option<bool>,
 }
 
 /// An operation that the log does not have gets only the first four fields. `receipt` is what
@@ -377,24 +480,26 @@ record ServiceStopReceipt {
 
 record SettingChange {
   from: Option<Scalar>,
-  to: Scalar,
+  to: Option<Scalar>,
 }
 
 record ChangedFile {
   path: Epistemic<Untrusted<Text>>,
   before: Option<Hash>,
   after: Option<Hash>,
+  agent: Option<PrincipalRef>,
+  edit: Option<Name>,
 }
 
 record OverriddenLease {
   lease_id: LeaseId,
-  leased_path: RelPath,
+  leased_path: Epistemic<Untrusted<Text>>,
   holder: PrincipalRef,
   fence_token: u64,
 }
 
-/// What the server worked out about a request. A promotion has the fields about files, a change of
-/// settings `changes`, a rollback also `authority_head`, and a stop of a service names its process.
+/// What the server worked out about a request, both for an approval challenge and for a
+/// `dry_run: true` preview. Each method populates only the optional fields relevant to its effect.
 record EffectDetails {
   agent: Option<PrincipalRef>,
   force: Option<bool>,
@@ -407,12 +512,92 @@ record EffectDetails {
   changes: Option<Map<SettingChange>>,
   region_id: Option<u64>,
   generation: Option<u32>,
+  path: Option<Epistemic<Untrusted<Text>>>,
+  lease_id: Option<LeaseId>,
+  fence_token: Option<u64>,
+  holder: Option<PrincipalRef>,
+  by: Option<PrincipalRef>,
+  workspace: Option<DirHandle>,
+  base_tree_digest: Option<Hash>,
+  fork_id: Option<Hash>,
+  edits: Option<u64>,
+  state: Option<Name>,
+  window_ms: Option<u64>,
+  expected_head: Option<Hash>,
+  trial_head: Option<Hash>,
+  health_credited: Option<bool>,
+  keys_forgotten: Option<u64>,
+  keys_digest: Option<Hash>,
+  last_edit: Option<Name>,
+  retained_unresolved: Option<u64>,
+  amount: Option<u64>,
+  session_id: Option<Name>,
+  ref_id: Option<Name>,
+  client_id: Option<PrincipalRef>,
+  secret_id: Option<Name>,
+  allowed_destination: Option<Name>,
+  adapter: Option<Name>,
+  ops: Option<[Name]>,
+  remaining_uses: Option<u64>,
+  value: Option<Text>,
+  expected_version: Option<u64>,
+  passphrase: Option<Text>,
+  clearance: Option<Name>,
+  expected_capture_seq: Option<u64>,
+  crash_id: Option<Name>,
+  key: Option<Text>,
+  vault_key: Option<Text>,
+  lock: Option<bool>,
+  delegator_key_id: Option<Name>,
+  new_key_id: Option<Name>,
+  agent_principal: Option<PrincipalRef>,
+  pubkey_fp: Option<Name>,
+  enrollment_id: Option<Name>,
+  login_key_id: Option<Name>,
+  login_fp: Option<Name>,
+  approval_key_id: Option<Name>,
+  approval_fp: Option<Name>,
+  recovery_key_id: Option<Name>,
+  recovery_fp: Option<Name>,
+  host_id: Option<Name>,
+  host_challenge: Option<Name>,
+  measured_image_digest: Option<Hash>,
+  key_id: Option<Name>,
+  epoch: Option<u64>,
+  cost: Option<u64>,
+  charged: Option<u64>,
+  would_spend: Option<u64>,
+  budget_available_after: Option<u64>,
+  post_digest: Option<Hash>,
+  edit_args_digest: Option<Hash>,
+  idempotency_epoch: Option<u64>,
+  session: Option<Name>,
+  witness_seq: Option<u64>,
 }
 
 record RequestedEffect {
   method: Name,
   target: Text,
   details: EffectDetails,
+}
+
+/// Reply returned by a `dry_run: true` preview (except `atlas.rebuild`, which returns
+/// `AtlasRebuildReport` with `dry_run: true`).
+record PreviewReport {
+  dry_run: bool,
+  effect: RequestedEffect,
+  needs_approval: bool,
+}
+
+/// Wrapper fields merged onto the stored receipt when a keyed operation is repeated with the
+/// same `op_id` or `idempotency_key`.
+record ReplayFields {
+  op_id: Name,
+  replayed: bool,
+  effect_repeated: bool,
+  request_compared: bool,
+  execution_count: u64,
+  receipt: WitnessPayload,
 }
 
 /// The call that used an approval up, and what the log says about its effect.
@@ -498,7 +683,7 @@ record SecretRefReceipt {
 record SettingRow {
   key: Name,
   kind: Name,
-  value: Scalar,
+  value: Option<Scalar>,
   owner: PrincipalRef,
   guarded: bool,
   requires_restart: bool,
@@ -556,7 +741,7 @@ record AuditRecordReceipt {
   handle_id: Name,
   kind: Name,
   subtree: Text,
-  sink: Name,
+  sink: Option<Name>,
   leaf_digest: Hash,
   merkle_root: Hash,
 }
@@ -594,13 +779,15 @@ record CrashReport {
   exit_code: Option<u32>,
   trap_or_signal: Text,
   region_id: Option<u64>,
-  backtrace_state: Name,
+  backtrace_state: Option<Name>,
   nested_fault_metadata_only: bool,
   record_digest: Hash,
   viewer_clearance: Name,
   witness_seq: Option<u64>,
   /// Only for the clearance `private_secret`, after the vault was opened.
   private_payload: Option<Text>,
+  boot_slot: Option<Name>,
+  symbolized_frames: Option<[Text]>,
 }
 
 record CrashHarvestReceipt {
@@ -723,6 +910,72 @@ record ExposureCancelReceipt {
   live_capture_seq: u64,
 }
 
+record SlotReceipt {
+  slot_id: LeaseId,
+  pool: Name,
+  holder: PrincipalRef,
+  fence_token: u64,
+  expires_at_ms: u64,
+  capacity: u64,
+  in_use: u64,
+  advisory_only: bool,
+  budget_charged: bool,
+  /// Present on replayed responses: whether this exact grant is still live now.
+  still_live: Option<bool>,
+}
+
+record SlotReleaseReceipt {
+  slot_id: LeaseId,
+  pool: Name,
+  holder: PrincipalRef,
+  fence_token: u64,
+  released: bool,
+  in_use: u64,
+  advisory_only: bool,
+  budget_charged: bool,
+}
+
+record AgentSession {
+  session_id: Name,
+  alias: Epistemic<Untrusted<Text>>,
+  zone_id: Name,
+  posture: Name,
+}
+
+record AgentLease {
+  path: Epistemic<Untrusted<Text>>,
+  lease_id: LeaseId,
+  fence_token: u64,
+  expires_at_ms: Option<u64>,
+}
+
+record AgentLeaseList {
+  shown: u64,
+  total: u64,
+  items: [AgentLease],
+}
+
+record AgentSlot {
+  pool: Name,
+  slot_id: LeaseId,
+  fence_token: u64,
+  expires_at_ms: u64,
+}
+
+record AgentSlotList {
+  shown: u64,
+  total: u64,
+  items: [AgentSlot],
+}
+
+record AgentReport {
+  name: PrincipalRef,
+  live: bool,
+  session: AgentSession,
+  leases: AgentLeaseList,
+  slots: AgentSlotList,
+}
+
 service Session {
   /// Introduce a session. Its secret stands beside the arguments, and the log keeps only a digest.
   method register(alias: Option<Text>) -> SessionReport {
@@ -735,6 +988,13 @@ service Session {
   method end(name: Option<PrincipalRef>) -> SessionEndReceipt {
     effect R1;
     errors NotFound, PermissionDenied;
+    tier extended;
+  }
+
+  /// Extend the caller's live session on the agent channel without changing its secret or mailbox. Writes nothing if the end moves by less than an hour.
+  method renew() -> SessionRenewReceipt {
+    effect R1;
+    errors PermissionDenied;
     tier extended;
   }
 
@@ -778,6 +1038,16 @@ service Lease {
     effect R1;
     idempotency key;
     errors InvalidArgument, PermissionDenied, IdempotencyConflict;
+    tier extended;
+  }
+
+  /// Revoke a live lease. The holder may revoke its own lease; revoking another agent's lease requires a person's approval for that exact lease and fence token.
+  method revoke(path: RelPath, lease_id: LeaseId, approval_op_id: Option<Name>) -> LeaseRevokedReceipt {
+    effect R2;
+    requires approval_op_id: approval(others);
+    idempotency key;
+    dry_run;
+    errors InvalidArgument, NotFound, PermissionDenied, IdempotencyConflict;
     tier extended;
   }
 
@@ -855,7 +1125,7 @@ service Mail {
     effect R2;
     requires recipient: session(send);
     idempotency key;
-    errors InvalidArgument, IdempotencyConflict;
+    errors InvalidArgument, IdempotencyConflict, PermissionDenied;
     tier core;
   }
 
@@ -889,7 +1159,7 @@ service Mail {
     effect R2;
     requires message_id: session(send);
     idempotency key;
-    errors NotFound, InvalidArgument, IdempotencyConflict;
+    errors NotFound, InvalidArgument, IdempotencyConflict, PermissionDenied;
     tier core;
   }
 
@@ -919,6 +1189,43 @@ service Mail {
     effect R0;
     errors InvalidArgument;
     tier extended;
+  }
+}
+
+service MailContact {
+  /// Set the calling principal's contact policy (`open`, `auto`, `contacts_only`, or `block_all`). Default is `open`.
+  method policy(policy: Name) -> MailContactPolicyReceipt {
+    effect R1;
+    idempotency key;
+    errors InvalidArgument, IdempotencyConflict;
+    tier extended;
+    wire "mail.contact.policy";
+  }
+
+  /// Request permission to send mail to `to` with an optional bounded untrusted `reason`.
+  method request(to: PrincipalRef, reason: Text = "") -> MailContactRequestReceipt {
+    effect R1;
+    idempotency key;
+    errors InvalidArgument, PermissionDenied, IdempotencyConflict;
+    tier extended;
+    wire "mail.contact.request";
+  }
+
+  /// Approve (`accept=true`) an incoming link from `from`, or block/revoke (`accept=false`) mail from `from`.
+  method respond(from: PrincipalRef, accept: bool) -> MailContactRespondReceipt {
+    effect R1;
+    idempotency key;
+    errors NotFound, InvalidArgument, IdempotencyConflict;
+    tier extended;
+    wire "mail.contact.respond";
+  }
+
+  /// List the calling principal's contact policy and bounded pages of outgoing and incoming contact links.
+  method list(cursor: Option<u64>, limit: u32 = 50) -> MailContactListReport {
+    effect R0;
+    errors InvalidArgument;
+    tier extended;
+    wire "mail.contact.list";
   }
 }
 
@@ -1305,6 +1612,41 @@ service Exposure {
     effect R1;
     idempotency key;
     errors NotFound, InvalidArgument, IdempotencyConflict;
+    tier extended;
+  }
+}
+
+service Slot {
+  /// Acquire one advisory counted slot from a configured pool (`slots.<pool>`).
+  method acquire(pool: Name, ttl_ms: Option<u64>) -> SlotReceipt {
+    effect R1;
+    idempotency key;
+    errors InvalidArgument, NotFound, PermissionDenied, IdempotencyConflict;
+    tier extended;
+  }
+
+  /// Extend a live slot grant held by the calling session. Refused after it has ended or while the pool is over capacity.
+  method renew(pool: Name, slot_id: Option<Name>, ttl_ms: Option<u64>) -> SlotReceipt {
+    effect R1;
+    idempotency key;
+    errors InvalidArgument, NotFound, PermissionDenied, IdempotencyConflict;
+    tier extended;
+  }
+
+  /// Release a live slot grant held by the calling session.
+  method release(pool: Name, slot_id: Option<Name>) -> SlotReleaseReceipt {
+    effect R1;
+    idempotency key;
+    errors InvalidArgument, NotFound, PermissionDenied, IdempotencyConflict;
+    tier extended;
+  }
+}
+
+service Agent {
+  /// Public profile of a principal: whether its session is live, its newest session, and bounded lists of its live leases and live build slots.
+  method show(name: PrincipalRef) -> AgentReport {
+    effect R0;
+    errors NotFound, InvalidArgument;
     tier extended;
   }
 }

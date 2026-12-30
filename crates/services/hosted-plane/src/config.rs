@@ -11,12 +11,38 @@ use crate::witness::{
     GENESIS_HASH, HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord,
 };
 use depotd::blake3_hex;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::Path;
 
 /// Maximum configurable `service.ffsd.max_dirty_mb` dirty-cache ceiling (in MiB, not a page size).
 const MAX_FFSD_DIRTY_MB: u64 = 4096;
+
+/// Prefix of dynamic build-slot pool capacity settings (`slots.<pool> = <size>`).
+pub const SLOT_CONFIG_PREFIX: &str = "slots.";
+/// Maximum allowed capacity for a configured build-slot pool (`0..=1024`).
+pub const MAX_SLOT_POOL_SIZE: u64 = 1024;
+/// Maximum byte length of a build-slot pool name (`<pool>` in `slots.<pool>`).
+pub const MAX_SLOT_POOL_NAME_LEN: usize = 64;
+
+/// Whether `pool` is a valid build-slot pool name: 1..=64 ASCII `[a-z0-9_-]`
+/// starting with `[a-z0-9]`.
+pub fn is_valid_slot_pool_name(pool: &str) -> bool {
+    let bytes = pool.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_SLOT_POOL_NAME_LEN
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// Whether `key` is a valid dynamic build-slot pool capacity key (`slots.<pool>`).
+pub fn is_slot_pool_key(key: &str) -> bool {
+    key.strip_prefix(SLOT_CONFIG_PREFIX)
+        .is_some_and(is_valid_slot_pool_name)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigScope {
@@ -461,7 +487,17 @@ impl ConfigTransactor {
             if kind == BatchKind::Rollback && rec.principal != "admin:sys" {
                 for (k, v) in &changes {
                     if self.effective.get(k) != Some(v)
-                        && let Some(spec) = self.schema.get(k)
+                        && let Some(spec) = self.key_spec(k)
+                        && spec.owner_principal != "*"
+                        && spec.owner_principal != rec.principal
+                    {
+                        return Err(damaged(rec, &format!("unauthorized rollback of `{k}`")));
+                    }
+                }
+                for k in self.effective.keys() {
+                    if !self.schema.contains_key(k)
+                        && !changes.contains_key(k)
+                        && let Some(spec) = self.key_spec(k)
                         && spec.owner_principal != "*"
                         && spec.owner_principal != rec.principal
                     {
@@ -528,6 +564,10 @@ impl ConfigTransactor {
             let trial = trial.transpose()?;
             if let Some(t) = &trial {
                 self.used_trial_ids.insert(t.trial_id.clone());
+            }
+            if matches!(kind, BatchKind::Rollback | BatchKind::GuardedTrialRevert) {
+                self.effective
+                    .retain(|k, _| self.schema.contains_key(k) || changes.contains_key(k));
             }
             self.effective.extend(changes.clone());
             self.push_batch(rec, kind, new_head, Some(changes));
@@ -731,6 +771,36 @@ impl ConfigTransactor {
         &self.schema
     }
 
+    /// Schema specification for a static config key or a dynamic `slots.<pool>` key.
+    pub fn key_spec(&self, key: &str) -> Option<Cow<'_, ConfigKeySpec>> {
+        if let Some(spec) = self.schema.get(key) {
+            return Some(Cow::Borrowed(spec));
+        }
+        if is_slot_pool_key(key) {
+            return Some(Cow::Owned(ConfigKeySpec {
+                key: key.to_owned(),
+                scope: ConfigScope::System,
+                owner_principal: "admin:sys".into(),
+                default: ConfigValue::Uint(0),
+                min_uint: Some(0),
+                max_uint: Some(MAX_SLOT_POOL_SIZE),
+                requires_restart: false,
+                guarded: false,
+                early_boot_shared: false,
+            }));
+        }
+        None
+    }
+
+    /// Committed capacity for build-slot pool `pool`, or `None` if `slots.<pool>` is unset.
+    pub fn slot_pool_capacity(&self, pool: &str) -> Option<u64> {
+        if !is_valid_slot_pool_name(pool) {
+            return None;
+        }
+        let key = format!("{SLOT_CONFIG_PREFIX}{pool}");
+        self.effective.get(&key).and_then(ConfigValue::as_u64)
+    }
+
     pub fn generated_views(&self) -> &GeneratedZoneViews {
         &self.generated_views
     }
@@ -821,8 +891,7 @@ impl ConfigTransactor {
         }
         for (k, val) in changes {
             let spec = self
-                .schema
-                .get(k)
+                .key_spec(k)
                 .ok_or_else(|| ConfigError::UnknownKey(k.clone()))?;
             if val.kind_name() != spec.default.kind_name() {
                 return Err(ConfigError::SchemaViolation(format!(
@@ -1028,7 +1097,16 @@ impl ConfigTransactor {
             .collect();
         for rev in self.history.iter().take(target_revision as usize) {
             match &rev.changes {
-                Some(changes) => target_state.extend(changes.clone()),
+                Some(changes) => {
+                    if matches!(
+                        rev.kind,
+                        BatchKind::Rollback | BatchKind::GuardedTrialRevert
+                    ) {
+                        target_state
+                            .retain(|k, _| self.schema.contains_key(k) || changes.contains_key(k));
+                    }
+                    target_state.extend(changes.clone());
+                }
                 None => target_state.clear(),
             }
         }
@@ -1044,7 +1122,21 @@ impl ConfigTransactor {
         if principal != "admin:sys" {
             for (k, v) in &target_state {
                 if self.effective.get(k) != Some(v)
-                    && let Some(spec) = self.schema.get(k)
+                    && let Some(spec) = self.key_spec(k)
+                    && spec.owner_principal != "*"
+                    && spec.owner_principal != principal
+                {
+                    return Err(ConfigError::OwnerPermissionDenied {
+                        key: k.clone(),
+                        caller: principal.to_string(),
+                        owner: spec.owner_principal.clone(),
+                    });
+                }
+            }
+            for k in self.effective.keys() {
+                if !self.schema.contains_key(k)
+                    && !target_state.contains_key(k)
+                    && let Some(spec) = self.key_spec(k)
                     && spec.owner_principal != "*"
                     && spec.owner_principal != principal
                 {
@@ -2209,6 +2301,360 @@ mod tests {
             ),
             "unauthorized non-owner config.rollback must be refused on full replay"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `fos-lvb12` (`#59962`): catches a `ConfigTransactor` that rejects valid dynamic
+    /// `slots.<pool>` keys (`0..=1024`), accepts invalid pool names or out-of-range sizes,
+    /// allows a non-`admin:sys` caller to commit or roll back a `slots.*` key, leaves stale
+    /// dynamic `slots.*` entries behind after `rollback_to_revision(0)`, or loses
+    /// `slot_pool_capacity` on Witness replay.
+    #[test]
+    fn fos_lvb12_slot_pool_config_validation_ownership_and_rollback() {
+        let (root, jail) = profile("cfg-lvb12-slots");
+        let mut log = HostedWitness::open(&jail, "slots-cfg.log").unwrap();
+        let mut tx = config_from(&[]).unwrap();
+        let head = |tx: &ConfigTransactor| tx.authority_head().to_owned();
+
+        assert_eq!(tx.slot_pool_capacity("build"), None);
+        let max_name = "a".repeat(MAX_SLOT_POOL_NAME_LEN);
+        let too_long_name = "a".repeat(MAX_SLOT_POOL_NAME_LEN + 1);
+        assert!(is_valid_slot_pool_name("a"));
+        assert!(is_valid_slot_pool_name("gpu_0-a"));
+        assert!(is_valid_slot_pool_name(&max_name));
+        for bad in [
+            "",
+            "Build",
+            "a.b",
+            "-bad",
+            "_bad",
+            "bad space",
+            too_long_name.as_str(),
+        ] {
+            assert!(!is_valid_slot_pool_name(bad), "must reject `{bad}`");
+            let key = format!("{SLOT_CONFIG_PREFIX}{bad}");
+            assert!(!is_slot_pool_key(&key), "must reject key `{key}`");
+            let err = tx
+                .commit_batch(
+                    &mut log,
+                    "op-bad-name",
+                    "admin:sys",
+                    &head(&tx),
+                    BTreeMap::from([(key, ConfigValue::Uint(1))]),
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::UnknownKey(_)),
+                "invalid pool `{bad}` must fail with UnknownKey, got {err:?}"
+            );
+        }
+
+        // Out-of-range (> 1024) and wrong-type values must be refused.
+        let over_err = tx
+            .commit_batch(
+                &mut log,
+                "op-over",
+                "admin:sys",
+                &head(&tx),
+                BTreeMap::from([(
+                    "slots.build".into(),
+                    ConfigValue::Uint(MAX_SLOT_POOL_SIZE + 1),
+                )]),
+            )
+            .unwrap_err();
+        assert!(matches!(over_err, ConfigError::SchemaViolation(_)));
+
+        let type_err = tx
+            .commit_batch(
+                &mut log,
+                "op-bool",
+                "admin:sys",
+                &head(&tx),
+                BTreeMap::from([("slots.build".into(), ConfigValue::Bool(true))]),
+            )
+            .unwrap_err();
+        assert!(matches!(type_err, ConfigError::SchemaViolation(_)));
+
+        // Non-`admin:sys` cannot commit a build-slot pool.
+        let non_owner = tx
+            .commit_batch(
+                &mut log,
+                "op-net-slot",
+                NET,
+                &head(&tx),
+                BTreeMap::from([("slots.build".into(), ConfigValue::Uint(2))]),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            non_owner,
+            ConfigError::OwnerPermissionDenied { ref owner, .. } if owner == "admin:sys"
+        ));
+
+        // `admin:sys` commits boundary capacities (0, 2, 1024).
+        let h0 = head(&tx);
+        tx.commit_batch(
+            &mut log,
+            "op-sys-pools",
+            "admin:sys",
+            &h0,
+            BTreeMap::from([
+                ("slots.build".into(), ConfigValue::Uint(2)),
+                ("slots.zero".into(), ConfigValue::Uint(0)),
+                ("slots.max".into(), ConfigValue::Uint(MAX_SLOT_POOL_SIZE)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(tx.slot_pool_capacity("build"), Some(2));
+        assert_eq!(tx.slot_pool_capacity("zero"), Some(0));
+        assert_eq!(tx.slot_pool_capacity("max"), Some(MAX_SLOT_POOL_SIZE));
+        assert_eq!(config_from(log.records()).unwrap(), tx);
+
+        // `admin:net` cannot roll back across a revision that created `slots.*`.
+        let net_rb = tx
+            .rollback_to_revision(&mut log, "op-net-rb", NET, 0)
+            .unwrap_err();
+        assert!(matches!(
+            net_rb,
+            ConfigError::OwnerPermissionDenied { ref owner, .. } if owner == "admin:sys"
+        ));
+        assert_eq!(tx.slot_pool_capacity("build"), Some(2));
+
+        // Even a forged `admin:net` rollback Witness record omitting `slots.*` must be
+        // rejected on replay with `ChainTampered`.
+        let base_only: BTreeMap<String, ConfigValue> = tx
+            .schema()
+            .iter()
+            .map(|(k, s)| (k.clone(), s.default.clone()))
+            .collect();
+        let forged_head = batch_head(
+            tx.authority_head(),
+            tx.revision() + 1,
+            NET,
+            BatchKind::Rollback,
+            &base_only,
+        );
+        let forged_changes = JsonValue::obj(
+            base_only
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.to_json()))
+                .collect(),
+        );
+        let prev_hash = log.records().last().unwrap().record_hash.clone();
+        let seq = (log.records().len() as u64) + 1;
+        let payload = JsonValue::obj(vec![
+            ("method", JsonValue::str_val("config.rollback")),
+            ("batch_kind", JsonValue::str_val("rollback")),
+            ("revision", JsonValue::from(tx.revision() + 1)),
+            ("prev_head", JsonValue::str_val(tx.authority_head())),
+            ("new_head", JsonValue::str_val(&forged_head)),
+            ("changes", forged_changes),
+        ]);
+        let forged_rec = WitnessRecord {
+            seq,
+            prev_hash: prev_hash.clone(),
+            op_id: "op-forged-net-rb".into(),
+            principal: NET.into(),
+            kind: WitnessKind::OpCommit,
+            record_hash: WitnessRecord::compute_hash(
+                seq,
+                &prev_hash,
+                "op-forged-net-rb",
+                NET,
+                WitnessKind::OpCommit,
+                &payload,
+            ),
+            payload,
+        };
+        assert!(matches!(
+            tx.clone().apply(&forged_rec),
+            Err(PlaneError::ChainTampered(_))
+        ));
+
+        // Forged `config.commit` Witness records with out-of-range `slots.*`, invalid pool
+        // names, wrong types, or non-`admin:sys` owner must also fail closed on replay, while
+        // a valid `admin:sys` boundary commit replays cleanly.
+        let forged_commit =
+            |op_id: &str, principal: &str, changes: BTreeMap<String, ConfigValue>| {
+                let commit_head = batch_head(
+                    tx.authority_head(),
+                    tx.revision() + 1,
+                    principal,
+                    BatchKind::Commit,
+                    &changes,
+                );
+                let changes_json = JsonValue::obj(
+                    changes
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.to_json()))
+                        .collect(),
+                );
+                let commit_payload = JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("config.commit")),
+                    ("batch_kind", JsonValue::str_val("commit")),
+                    ("revision", JsonValue::from(tx.revision() + 1)),
+                    ("prev_head", JsonValue::str_val(tx.authority_head())),
+                    ("new_head", JsonValue::str_val(&commit_head)),
+                    ("changes", changes_json),
+                ]);
+                WitnessRecord {
+                    seq,
+                    prev_hash: prev_hash.clone(),
+                    op_id: op_id.into(),
+                    principal: principal.into(),
+                    kind: WitnessKind::OpCommit,
+                    record_hash: WitnessRecord::compute_hash(
+                        seq,
+                        &prev_hash,
+                        op_id,
+                        principal,
+                        WitnessKind::OpCommit,
+                        &commit_payload,
+                    ),
+                    payload: commit_payload,
+                }
+            };
+        for (label, op_id, principal, changes) in [
+            (
+                "forged admin:sys slots.build = 1025",
+                "op-forged-sys-over",
+                "admin:sys",
+                BTreeMap::from([(
+                    "slots.build".into(),
+                    ConfigValue::Uint(MAX_SLOT_POOL_SIZE + 1),
+                )]),
+            ),
+            (
+                "forged admin:sys invalid pool name Bad.Pool",
+                "op-forged-sys-bad-name",
+                "admin:sys",
+                BTreeMap::from([("slots.Bad.Pool".into(), ConfigValue::Uint(1))]),
+            ),
+            (
+                "forged admin:sys empty pool name",
+                "op-forged-sys-empty-name",
+                "admin:sys",
+                BTreeMap::from([("slots.".into(), ConfigValue::Uint(1))]),
+            ),
+            (
+                "forged admin:sys leading-dash pool name",
+                "op-forged-sys-dash-name",
+                "admin:sys",
+                BTreeMap::from([("slots.-bad".into(), ConfigValue::Uint(1))]),
+            ),
+            (
+                "forged admin:sys bool slots.build",
+                "op-forged-sys-bool",
+                "admin:sys",
+                BTreeMap::from([("slots.build".into(), ConfigValue::Bool(true))]),
+            ),
+            (
+                "forged admin:net slots.build = 2",
+                "op-forged-net-commit",
+                NET,
+                BTreeMap::from([("slots.build".into(), ConfigValue::Uint(2))]),
+            ),
+        ] {
+            let bad_commit = forged_commit(op_id, principal, changes);
+            assert!(
+                matches!(
+                    tx.clone().apply(&bad_commit),
+                    Err(PlaneError::ChainTampered(_))
+                ),
+                "{label}: apply must fail closed with ChainTampered"
+            );
+            let mut bad_log = log.records().to_vec();
+            bad_log.push(bad_commit);
+            assert!(
+                matches!(config_from(&bad_log), Err(PlaneError::ChainTampered(_))),
+                "{label}: full replay must fail closed with ChainTampered"
+            );
+        }
+
+        let valid_commit = forged_commit(
+            "op-valid-sys-slot-replay",
+            "admin:sys",
+            BTreeMap::from([
+                ("slots.build".into(), ConfigValue::Uint(MAX_SLOT_POOL_SIZE)),
+                ("slots.ok_1".into(), ConfigValue::Uint(4)),
+            ]),
+        );
+        let mut replay_ok = tx.clone();
+        replay_ok
+            .apply(&valid_commit)
+            .expect("valid admin:sys slots commit must replay cleanly");
+        assert_eq!(
+            replay_ok.slot_pool_capacity("build"),
+            Some(MAX_SLOT_POOL_SIZE)
+        );
+        assert_eq!(replay_ok.slot_pool_capacity("ok_1"), Some(4));
+        let mut ok_log = log.records().to_vec();
+        ok_log.push(valid_commit);
+        assert_eq!(config_from(&ok_log).unwrap(), replay_ok);
+
+        // `admin:sys` shrinks `slots.build` (`2 -> 1`), then rolls back to revision 0
+        // which removes all dynamic `slots.*` keys cleanly in memory and on replay.
+        let h1 = head(&tx);
+        tx.commit_batch(
+            &mut log,
+            "op-sys-shrink",
+            "admin:sys",
+            &h1,
+            BTreeMap::from([("slots.build".into(), ConfigValue::Uint(1))]),
+        )
+        .unwrap();
+        assert_eq!(tx.slot_pool_capacity("build"), Some(1));
+
+        tx.rollback_to_revision(&mut log, "op-sys-rb0", "admin:sys", 0)
+            .unwrap();
+        assert_eq!(tx.slot_pool_capacity("build"), None);
+        assert_eq!(tx.slot_pool_capacity("zero"), None);
+        assert_eq!(tx.slot_pool_capacity("max"), None);
+        assert_eq!(tx.effective("slots.build"), None);
+        assert_eq!(config_from(log.records()).unwrap(), tx);
+        let rb0_rev = tx.revision();
+        assert!(rb0_rev > 0);
+
+        // Commit `slots.later = 5` AFTER the rollback, then roll back to `rb0_rev > 0`:
+        // `check_rollback` must replay the earlier `Rollback` via `target_state.retain`
+        // so neither `slots.build` nor `slots.later` leaks back.
+        let h_rb0 = head(&tx);
+        tx.commit_batch(
+            &mut log,
+            "op-sys-later",
+            "admin:sys",
+            &h_rb0,
+            BTreeMap::from([("slots.later".into(), ConfigValue::Uint(5))]),
+        )
+        .unwrap();
+        assert_eq!(tx.slot_pool_capacity("later"), Some(5));
+        tx.rollback_to_revision(&mut log, "op-sys-rb-nonzero", "admin:sys", rb0_rev)
+            .unwrap();
+        assert_eq!(tx.slot_pool_capacity("later"), None);
+        assert_eq!(tx.slot_pool_capacity("build"), None);
+        assert_eq!(config_from(log.records()).unwrap(), tx);
+
+        // A `GuardedTrial` that introduces `slots.trial = 4` followed by `GuardedTrialRevert`
+        // must remove the trial-added `slots.trial` key both in memory and on Witness replay.
+        let h_pre_trial = head(&tx);
+        tx.start_config_trial(
+            &mut log,
+            "trial-slots-1",
+            "admin:sys",
+            &h_pre_trial,
+            BTreeMap::from([("slots.trial".into(), ConfigValue::Uint(4))]),
+            1_000_000,
+            60_000,
+        )
+        .unwrap();
+        assert_eq!(tx.slot_pool_capacity("trial"), Some(4));
+        let outcome = tx
+            .evaluate_trial_cut(&mut log, "op-trial-revert", "admin:sys", 1_005_000, false)
+            .unwrap();
+        assert_eq!(outcome, TrialOutcome::Reverted);
+        assert_eq!(tx.slot_pool_capacity("trial"), None);
+        assert_eq!(tx.effective("slots.trial"), None);
+        assert_eq!(config_from(log.records()).unwrap(), tx);
+
         fs::remove_dir_all(&root).unwrap();
     }
 }

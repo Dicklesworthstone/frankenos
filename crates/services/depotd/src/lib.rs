@@ -1031,27 +1031,10 @@ impl Backing {
         };
         let mut file = File::open(path).map_err(|e| DepotError::IoError(e.to_string()))?;
         Self::verify_opened_regular(path, &file, Some(&path_meta), "Depot journal")?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw)
             .map_err(|e| DepotError::IoError(e.to_string()))?;
-        if text.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Even a complete checksum and body need the record delimiter.
-        // Otherwise the next append would be absorbed into this record.
-        if !text.ends_with('\n') {
-            return Err(DepotError::IoError("incomplete Depot log frame".into()));
-        }
-        let mut lines = Vec::new();
-        for line in text[..text.len() - 1].split('\n') {
-            if line.contains('\r') {
-                return Err(DepotError::IoError(
-                    "non-canonical CR in Depot log frame".into(),
-                ));
-            }
-            lines.push(line.to_string());
-        }
-        Ok(lines)
+        split_journal_lines(&raw)
     }
 
     fn verify_frames(raw: Vec<String>) -> Result<Vec<String>, DepotError> {
@@ -1118,6 +1101,426 @@ enum Collector {
     ReplayRequired,
     // Opened without an opening record, see `read_hosted`.
     ReadOnly,
+}
+
+type MetadataMap = BTreeMap<(String, String), (ObjectKind, Vec<String>)>;
+
+fn split_journal_lines(raw: &[u8]) -> Result<Vec<String>, DepotError> {
+    let text = std::str::from_utf8(raw).map_err(|e| DepotError::IoError(e.to_string()))?;
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Even a complete checksum and body need the record delimiter.
+    // Otherwise the next append would be absorbed into this record.
+    if !text.ends_with('\n') {
+        return Err(DepotError::IoError("incomplete Depot log frame".into()));
+    }
+    let mut lines = Vec::new();
+    for line in text[..text.len() - 1].split('\n') {
+        if line.contains('\r') {
+            return Err(DepotError::IoError(
+                "non-canonical CR in Depot log frame".into(),
+            ));
+        }
+        lines.push(line.to_string());
+    }
+    Ok(lines)
+}
+
+fn expand_metadata_closure_in(
+    metadata: &MetadataMap,
+    mut live: BTreeSet<(String, String)>,
+) -> BTreeSet<(String, String)> {
+    let mut stack: Vec<(String, String)> = live.iter().cloned().collect();
+    while let Some(cur) = stack.pop() {
+        if let Some((_, children)) = metadata.get(&cur) {
+            for child in children {
+                let ck = (cur.0.clone(), child.clone());
+                if live.insert(ck.clone()) {
+                    stack.push(ck);
+                }
+            }
+        }
+    }
+    live
+}
+
+struct ReplayedPut {
+    domain: String,
+    digest: String,
+    kind: ObjectKind,
+    generation: u64,
+    gc_epoch: u64,
+    children: Vec<String>,
+}
+
+struct ReplayedWal {
+    gc_epoch: u64,
+    collector_gen: u64,
+    next_pub_seq: u64,
+    generations: BTreeMap<(String, String), u64>,
+    metadata: MetadataMap,
+    provisional_pins: BTreeMap<String, ProvisionalPin>,
+    transfers: BTreeSet<String>,
+    puts: Vec<ReplayedPut>,
+    frames_verified: usize,
+}
+
+fn replay_wal_frames(wal: &[String]) -> Result<ReplayedWal, DepotError> {
+    let mut state = ReplayedWal {
+        gc_epoch: 1,
+        collector_gen: 1,
+        next_pub_seq: 1,
+        generations: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+        provisional_pins: BTreeMap::new(),
+        transfers: BTreeSet::new(),
+        puts: Vec::new(),
+        frames_verified: 0,
+    };
+    let mut last_collector = 1u64;
+    let mut last_seq = 0u64;
+    let mut last_gc_epoch = 1u64;
+    for rec in wal {
+        let parts: Vec<&str> = rec.split('\t').collect();
+        match parts.first().copied() {
+            Some("COLLECTOR_GEN") if parts.len() == 2 => {
+                let cg: u64 = parts[1].parse().map_err(|_| DepotError::InvalidManifest)?;
+                if cg <= last_collector || cg == u64::MAX {
+                    return Err(DepotError::InvalidManifest);
+                }
+                last_collector = cg;
+                state.collector_gen = state.collector_gen.max(cg);
+            }
+            Some("PUT") if parts.len() == 10 => {
+                let pub_id = parts[1].to_string();
+                let seq = pub_id
+                    .strip_prefix("pub_")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or(DepotError::InvalidManifest)?;
+                if seq <= last_seq || pub_id != format!("pub_{seq}") {
+                    return Err(DepotError::InvalidManifest);
+                }
+                last_seq = seq;
+                state.next_pub_seq = state
+                    .next_pub_seq
+                    .max(seq.checked_add(1).ok_or(DepotError::InvalidManifest)?);
+                validate_token("tx_id", parts[2])?;
+                validate_token("owner", parts[3])?;
+                let tx_id = parts[2].to_string();
+                let owner = parts[3].to_string();
+                let domain = parts[4].to_string();
+                let digest = parts[5].to_string();
+                validate_domain(&domain)?;
+                validate_digest(&digest)?;
+                let kind = ObjectKind::parse(parts[6]).ok_or(DepotError::InvalidManifest)?;
+                let generation: u64 = parts[7].parse().map_err(|_| DepotError::InvalidManifest)?;
+                let gc_epoch: u64 = parts[8].parse().map_err(|_| DepotError::InvalidManifest)?;
+                if gc_epoch <= last_gc_epoch {
+                    return Err(DepotError::InvalidManifest);
+                }
+                last_gc_epoch = gc_epoch;
+                let children: Vec<String> = if parts[9].is_empty() {
+                    vec![]
+                } else {
+                    parts[9].split(',').map(String::from).collect()
+                };
+                for child in &children {
+                    validate_digest(child)?;
+                    if child == &digest
+                        || !state
+                            .generations
+                            .contains_key(&(domain.clone(), child.clone()))
+                    {
+                        return Err(DepotError::InvalidManifest);
+                    }
+                }
+                let key = (domain.clone(), digest.clone());
+                if state
+                    .metadata
+                    .get(&key)
+                    .is_some_and(|(k, c)| *k != kind || c != &children)
+                {
+                    return Err(DepotError::InvalidManifest);
+                }
+                if !children.is_empty() {
+                    let descendants = expand_metadata_closure_in(
+                        &state.metadata,
+                        children
+                            .iter()
+                            .map(|child| (domain.clone(), child.clone()))
+                            .collect(),
+                    );
+                    if descendants.contains(&key) {
+                        return Err(DepotError::InvalidManifest);
+                    }
+                }
+                state.gc_epoch = state.gc_epoch.max(gc_epoch);
+                let previous = state.generations.insert(key.clone(), generation);
+                if generation == 0 || previous.is_some_and(|g| g >= generation) {
+                    return Err(DepotError::InvalidManifest);
+                }
+                state
+                    .metadata
+                    .entry(key)
+                    .or_insert_with(|| (kind, children.clone()));
+                state.puts.push(ReplayedPut {
+                    domain: domain.clone(),
+                    digest: digest.clone(),
+                    kind,
+                    generation,
+                    gc_epoch,
+                    children: children.clone(),
+                });
+                let mut closure = vec![digest.clone()];
+                closure.extend(children);
+                state.provisional_pins.insert(
+                    pub_id.clone(),
+                    ProvisionalPin {
+                        pub_id,
+                        tx_id,
+                        owner,
+                        domain,
+                        root_digest: digest,
+                        closure,
+                        generation,
+                        gc_epoch,
+                        state: PinState::Provisional,
+                    },
+                );
+            }
+            Some("TRANSFER") if parts.len() == 2 => {
+                // A WAL acknowledgement alone cannot release a hold, and a cancelled
+                // publication can never be transferred afterward.
+                let pin = state
+                    .provisional_pins
+                    .get(parts[1])
+                    .ok_or(DepotError::InvalidManifest)?;
+                if pin.state == PinState::Aborted || !state.transfers.insert(parts[1].to_owned()) {
+                    return Err(DepotError::InvalidManifest);
+                }
+            }
+            Some("ABORT") if parts.len() == 2 => {
+                if state.transfers.contains(parts[1]) {
+                    return Err(DepotError::InvalidManifest);
+                }
+                let pin = state
+                    .provisional_pins
+                    .get_mut(parts[1])
+                    .ok_or(DepotError::InvalidManifest)?;
+                if pin.state == PinState::Aborted {
+                    return Err(DepotError::InvalidManifest);
+                }
+                pin.state = PinState::Aborted;
+            }
+            _ => return Err(DepotError::InvalidManifest),
+        }
+    }
+    state.frames_verified = wal.len();
+    Ok(state)
+}
+
+type RootPublicationKey = (String, String, String, u64);
+
+struct ReplayedRoots {
+    roots: BTreeMap<(String, String), RootRecord>,
+    seen_publications: BTreeSet<RootPublicationKey>,
+    frames_verified: usize,
+}
+
+fn replay_root_frames(
+    wal: Option<&mut ReplayedWal>,
+    root_log: &[String],
+) -> Result<ReplayedRoots, DepotError> {
+    // Each publication can authorize exactly one ADD_ROOT, even if
+    // that root is subsequently replaced or removed.
+    let check_offers = wal.is_some();
+    let mut offers = BTreeMap::new();
+    let mut transfers = if let Some(wal_state) = wal {
+        for pin in wal_state.provisional_pins.values_mut() {
+            if pin.state == PinState::Provisional {
+                offers.insert(
+                    (pin.domain.clone(), pin.root_digest.clone(), pin.generation),
+                    pin,
+                );
+            }
+        }
+        std::mem::take(&mut wal_state.transfers)
+    } else {
+        BTreeSet::new()
+    };
+    let mut roots = BTreeMap::new();
+    let mut seen_publications: BTreeSet<RootPublicationKey> = BTreeSet::new();
+    for rec in root_log {
+        let parts: Vec<&str> = rec.split('\t').collect();
+        match parts.first().copied() {
+            Some("ADD_ROOT") if parts.len() == 7 => {
+                let domain = parts[1].to_string();
+                let root_name = parts[2].to_string();
+                let digest = parts[3].to_string();
+                validate_domain(&domain)?;
+                validate_token("root_name", &root_name)?;
+                validate_digest(&digest)?;
+                let generation: u64 = parts[4].parse().map_err(|_| DepotError::InvalidManifest)?;
+                if generation == 0 {
+                    return Err(DepotError::InvalidManifest);
+                }
+                let (owner, closure) = if check_offers {
+                    let pin = offers
+                        .remove(&(domain.clone(), digest.clone(), generation))
+                        .ok_or(DepotError::InvalidManifest)?;
+                    if pin.owner != parts[5] || pin.closure.join(",") != parts[6] {
+                        return Err(DepotError::InvalidManifest);
+                    }
+                    // A crash can leave the root durable before the WAL
+                    // acknowledgement. The root is the authoritative decision.
+                    pin.state = PinState::Transferred;
+                    transfers.remove(&pin.pub_id);
+                    (pin.owner.clone(), pin.closure.clone())
+                } else {
+                    validate_token("owner", parts[5])?;
+                    if parts[6].is_empty() {
+                        return Err(DepotError::InvalidManifest);
+                    }
+                    let closure: Vec<String> = parts[6].split(',').map(String::from).collect();
+                    for item in &closure {
+                        validate_digest(item)?;
+                    }
+                    if closure.first().map(String::as_str) != Some(digest.as_str())
+                        || closure[1..].iter().any(|item| item == &digest)
+                    {
+                        return Err(DepotError::InvalidManifest);
+                    }
+                    (parts[5].to_string(), closure)
+                };
+                let key = (domain.clone(), root_name.clone());
+                seen_publications.insert((
+                    domain.clone(),
+                    root_name.clone(),
+                    digest.clone(),
+                    generation,
+                ));
+                roots.insert(
+                    key,
+                    RootRecord {
+                        domain,
+                        root_name,
+                        digest,
+                        closure,
+                        generation,
+                        owner,
+                    },
+                );
+            }
+            Some("REMOVE_ROOT") if parts.len() == 3 => {
+                validate_domain(parts[1])?;
+                validate_token("root_name", parts[2])?;
+                let key = (parts[1].to_string(), parts[2].to_string());
+                roots.remove(&key);
+            }
+            _ => return Err(DepotError::InvalidManifest),
+        }
+    }
+    if check_offers && !transfers.is_empty() {
+        return Err(DepotError::InvalidManifest);
+    }
+    Ok(ReplayedRoots {
+        roots,
+        seen_publications,
+        frames_verified: root_log.len(),
+    })
+}
+
+/// Verified Depot pin-WAL and root-log state replayed from raw journal bytes without filesystem I/O.
+#[derive(Clone, Debug)]
+pub struct VerifiedDepotJournals {
+    frames_verified: usize,
+    metadata: MetadataMap,
+    roots: BTreeMap<(String, String), RootRecord>,
+    seen_publications: BTreeSet<RootPublicationKey>,
+}
+
+impl VerifiedDepotJournals {
+    /// Verify checksums and replay Depot pin-WAL and root-log state from raw file bytes (`None` skips an unreadable journal).
+    pub fn replay_bytes(pin_wal: Option<&[u8]>, roots: Option<&[u8]>) -> Result<Self, DepotError> {
+        let mut wal_state = match pin_wal {
+            Some(raw) => {
+                let frames = Backing::verify_frames(split_journal_lines(raw)?)?;
+                Some(replay_wal_frames(&frames)?)
+            }
+            None => None,
+        };
+        let roots_state = match roots {
+            Some(raw) => {
+                let frames = Backing::verify_frames(split_journal_lines(raw)?)?;
+                Some(replay_root_frames(wal_state.as_mut(), &frames)?)
+            }
+            None => None,
+        };
+        let mut frames_verified = 0usize;
+        let mut metadata = BTreeMap::new();
+        if let Some(wal) = wal_state {
+            frames_verified += wal.frames_verified;
+            metadata = wal.metadata;
+        }
+        let (active_roots, seen_publications) = match roots_state {
+            Some(r) => {
+                frames_verified += r.frames_verified;
+                (r.roots, r.seen_publications)
+            }
+            None => (BTreeMap::new(), BTreeSet::new()),
+        };
+        Ok(Self {
+            frames_verified,
+            metadata,
+            roots: active_roots,
+            seen_publications,
+        })
+    }
+
+    /// Return the total number of verified journal frames replayed across the provided journals.
+    pub fn frames_verified(&self) -> usize {
+        self.frames_verified
+    }
+
+    /// Iterate over all active published roots remaining after journal replay.
+    pub fn active_roots(&self) -> impl Iterator<Item = &RootRecord> {
+        self.roots.values()
+    }
+
+    /// Return whether `roots.log` recorded an `ADD_ROOT` frame for `(domain, root_name, digest, generation)`.
+    pub fn covers_published_root(
+        &self,
+        domain: &str,
+        root_name: &str,
+        digest: &str,
+        generation: u64,
+    ) -> bool {
+        self.seen_publications.contains(&(
+            domain.to_string(),
+            root_name.to_string(),
+            digest.to_string(),
+            generation,
+        ))
+    }
+
+    /// Return a root's digest followed by all transitively referenced child digests known from the pin WAL.
+    pub fn transitive_closure(&self, root: &RootRecord) -> Vec<String> {
+        let mut expanded = vec![root.digest.clone()];
+        let reachable = expand_metadata_closure_in(
+            &self.metadata,
+            root.closure
+                .iter()
+                .map(|d| (root.domain.clone(), d.clone()))
+                .collect(),
+        );
+        for (_, d) in reachable {
+            if d != root.digest {
+                expanded.push(d);
+            }
+        }
+        expanded
+    }
 }
 
 #[derive(Debug)]
@@ -1360,232 +1763,51 @@ impl Depot {
 
     fn replay_durable_state(&mut self) -> Result<(), DepotError> {
         // 1. Replay checksummed pin WAL (`PUT`, `TRANSFER`, `ABORT`, `COLLECTOR_GEN`).
-        let mut transfers = BTreeSet::new();
-        let mut last_collector = 1;
-        let mut last_seq = 0;
-        let mut last_gc_epoch = 1u64;
         let wal = self.backing.read_wal()?;
-        for rec in wal {
-            let parts: Vec<&str> = rec.split('\t').collect();
-            match parts.first().copied() {
-                Some("COLLECTOR_GEN") if parts.len() == 2 => {
-                    let cg = parts[1].parse().map_err(|_| DepotError::InvalidManifest)?;
-                    if cg <= last_collector {
-                        return Err(DepotError::InvalidManifest);
-                    }
-                    last_collector = cg;
-                    self.collector_gen = self.collector_gen.max(cg);
-                }
-                Some("PUT") if parts.len() == 10 => {
-                    let pub_id = parts[1].to_string();
-                    let seq = pub_id
-                        .strip_prefix("pub_")
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .ok_or(DepotError::InvalidManifest)?;
-                    if seq <= last_seq || pub_id != format!("pub_{seq}") {
-                        return Err(DepotError::InvalidManifest);
-                    }
-                    last_seq = seq;
-                    self.next_pub_seq = self
-                        .next_pub_seq
-                        .max(seq.checked_add(1).ok_or(DepotError::InvalidManifest)?);
-                    validate_token("tx_id", parts[2])?;
-                    validate_token("owner", parts[3])?;
-                    let tx_id = parts[2].to_string();
-                    let owner = parts[3].to_string();
-                    let domain = parts[4].to_string();
-                    let digest = parts[5].to_string();
-                    validate_domain(&domain)?;
-                    validate_digest(&digest)?;
-                    let kind = ObjectKind::parse(parts[6]).ok_or(DepotError::InvalidManifest)?;
-                    let generation: u64 =
-                        parts[7].parse().map_err(|_| DepotError::InvalidManifest)?;
-                    let gc_epoch: u64 =
-                        parts[8].parse().map_err(|_| DepotError::InvalidManifest)?;
-                    if gc_epoch <= last_gc_epoch {
-                        return Err(DepotError::InvalidManifest);
-                    }
-                    last_gc_epoch = gc_epoch;
-                    let children: Vec<String> = if parts[9].is_empty() {
-                        vec![]
-                    } else {
-                        parts[9].split(',').map(String::from).collect()
-                    };
-                    for child in &children {
-                        validate_digest(child)?;
-                        if child == &digest
-                            || !self
-                                .generations
-                                .contains_key(&(domain.clone(), child.clone()))
-                        {
-                            return Err(DepotError::InvalidManifest);
-                        }
-                    }
-                    let key = (domain.clone(), digest.clone());
-                    if self
-                        .metadata
-                        .get(&key)
-                        .is_some_and(|(k, c)| *k != kind || c != &children)
-                    {
-                        return Err(DepotError::InvalidManifest);
-                    }
-                    if !children.is_empty() {
-                        let descendants = self.expand_metadata_closure(
-                            children
-                                .iter()
-                                .map(|child| (domain.clone(), child.clone()))
-                                .collect(),
-                        );
-                        if descendants.contains(&key) {
-                            return Err(DepotError::InvalidManifest);
-                        }
-                    }
-                    self.gc_epoch = self.gc_epoch.max(gc_epoch);
-                    let previous = self.generations.insert(key.clone(), generation);
-                    if generation == 0 || previous.is_some_and(|g| g >= generation) {
-                        return Err(DepotError::InvalidManifest);
-                    }
-                    self.metadata
-                        .entry(key.clone())
-                        .or_insert_with(|| (kind, children.clone()));
-                    // A swept incarnation may legitimately be absent. Recovery
-                    // checks all surviving holds before it enables collection.
-                    let surviving = match self.backing.read_object(&domain, &digest) {
-                        Ok(bytes) => Some(bytes),
-                        Err(DepotError::NotFound(_)) => None,
-                        Err(err) => return Err(err),
-                    };
-                    if let Some(bytes) = surviving {
-                        let quarantined = !fos_kernel_crypto::sha256::ct_eq(
-                            blake3_hex(&bytes).as_bytes(),
-                            digest.as_bytes(),
-                        );
-                        let ph = if quarantined {
-                            Vec::new()
-                        } else {
-                            page_hashes(&bytes)
-                        };
-                        self.objects.insert(
-                            key,
-                            ObjectMeta {
-                                domain: domain.clone(),
-                                digest: digest.clone(),
-                                kind,
-                                generation,
-                                last_touched_gc_epoch: gc_epoch,
-                                byte_len: bytes.len(),
-                                page_hashes: ph,
-                                children: children.clone(),
-                                quarantined,
-                            },
-                        );
-                    }
-                    let mut closure = vec![digest.clone()];
-                    closure.extend(children);
-                    self.provisional_pins.insert(
-                        pub_id.clone(),
-                        ProvisionalPin {
-                            pub_id,
-                            tx_id,
-                            owner,
-                            domain,
-                            root_digest: digest,
-                            closure,
-                            generation,
-                            gc_epoch,
-                            state: PinState::Provisional,
-                        },
-                    );
-                }
-                Some("TRANSFER") if parts.len() == 2 => {
-                    // A WAL acknowledgement alone cannot release a hold, and a cancelled
-                    // publication can never be transferred afterward.
-                    let pin = self
-                        .provisional_pins
-                        .get(parts[1])
-                        .ok_or(DepotError::InvalidManifest)?;
-                    if pin.state == PinState::Aborted || !transfers.insert(parts[1].to_owned()) {
-                        return Err(DepotError::InvalidManifest);
-                    }
-                }
-                Some("ABORT") if parts.len() == 2 => {
-                    if transfers.contains(parts[1]) {
-                        return Err(DepotError::InvalidManifest);
-                    }
-                    let pin = self
-                        .provisional_pins
-                        .get_mut(parts[1])
-                        .ok_or(DepotError::InvalidManifest)?;
-                    if pin.state == PinState::Aborted {
-                        return Err(DepotError::InvalidManifest);
-                    }
-                    pin.state = PinState::Aborted;
-                }
-                _ => return Err(DepotError::InvalidManifest),
-            }
-        }
-        self.replay_roots(transfers)
-    }
-
-    fn replay_roots(&mut self, mut transfers: BTreeSet<String>) -> Result<(), DepotError> {
-        // Each publication can authorize exactly one ADD_ROOT, even if
-        // that root is subsequently replaced or removed.
-        let mut offers = BTreeMap::new();
-        for pin in self.provisional_pins.values_mut() {
-            if pin.state == PinState::Provisional {
-                offers.insert(
-                    (pin.domain.clone(), pin.root_digest.clone(), pin.generation),
-                    pin,
+        let mut wal_state = replay_wal_frames(&wal)?;
+        self.collector_gen = self.collector_gen.max(wal_state.collector_gen);
+        self.next_pub_seq = self.next_pub_seq.max(wal_state.next_pub_seq);
+        self.gc_epoch = self.gc_epoch.max(wal_state.gc_epoch);
+        self.generations = std::mem::take(&mut wal_state.generations);
+        self.metadata = std::mem::take(&mut wal_state.metadata);
+        for put in &wal_state.puts {
+            // A swept incarnation may legitimately be absent. Recovery
+            // checks all surviving holds before it enables collection.
+            let surviving = match self.backing.read_object(&put.domain, &put.digest) {
+                Ok(bytes) => Some(bytes),
+                Err(DepotError::NotFound(_)) => None,
+                Err(err) => return Err(err),
+            };
+            if let Some(bytes) = surviving {
+                let quarantined = !fos_kernel_crypto::sha256::ct_eq(
+                    blake3_hex(&bytes).as_bytes(),
+                    put.digest.as_bytes(),
+                );
+                let ph = if quarantined {
+                    Vec::new()
+                } else {
+                    page_hashes(&bytes)
+                };
+                self.objects.insert(
+                    (put.domain.clone(), put.digest.clone()),
+                    ObjectMeta {
+                        domain: put.domain.clone(),
+                        digest: put.digest.clone(),
+                        kind: put.kind,
+                        generation: put.generation,
+                        last_touched_gc_epoch: put.gc_epoch,
+                        byte_len: bytes.len(),
+                        page_hashes: ph,
+                        children: put.children.clone(),
+                        quarantined,
+                    },
                 );
             }
         }
         let root_log = self.backing.read_root_log()?;
-        for rec in root_log {
-            let parts: Vec<&str> = rec.split('\t').collect();
-            match parts.first().copied() {
-                Some("ADD_ROOT") if parts.len() == 7 => {
-                    let domain = parts[1].to_string();
-                    let root_name = parts[2].to_string();
-                    let digest = parts[3].to_string();
-                    validate_domain(&domain)?;
-                    validate_token("root_name", &root_name)?;
-                    validate_digest(&digest)?;
-                    let generation: u64 =
-                        parts[4].parse().map_err(|_| DepotError::InvalidManifest)?;
-                    let pin = offers
-                        .remove(&(domain.clone(), digest.clone(), generation))
-                        .ok_or(DepotError::InvalidManifest)?;
-                    if pin.owner != parts[5] || pin.closure.join(",") != parts[6] {
-                        return Err(DepotError::InvalidManifest);
-                    }
-                    // A crash can leave the root durable before the WAL
-                    // acknowledgement. The root is the authoritative decision.
-                    pin.state = PinState::Transferred;
-                    transfers.remove(&pin.pub_id);
-                    self.roots.insert(
-                        (domain.clone(), root_name.clone()),
-                        RootRecord {
-                            domain,
-                            root_name,
-                            digest,
-                            closure: pin.closure.clone(),
-                            generation,
-                            owner: pin.owner.clone(),
-                        },
-                    );
-                }
-                Some("REMOVE_ROOT") if parts.len() == 3 => {
-                    validate_domain(parts[1])?;
-                    validate_token("root_name", parts[2])?;
-                    self.roots
-                        .remove(&(parts[1].to_string(), parts[2].to_string()));
-                }
-                _ => return Err(DepotError::InvalidManifest),
-            }
-        }
-        if !transfers.is_empty() {
-            return Err(DepotError::InvalidManifest);
-        }
+        let roots_state = replay_root_frames(Some(&mut wal_state), &root_log)?;
+        self.provisional_pins = wal_state.provisional_pins;
+        self.roots = roots_state.roots;
         Ok(())
     }
 
@@ -2352,24 +2574,6 @@ impl Depot {
         while let Some(cur) = stack.pop() {
             if let Some(meta) = self.objects.get(&cur) {
                 for child in &meta.children {
-                    let ck = (cur.0.clone(), child.clone());
-                    if live.insert(ck.clone()) {
-                        stack.push(ck);
-                    }
-                }
-            }
-        }
-        live
-    }
-
-    fn expand_metadata_closure(
-        &self,
-        mut live: BTreeSet<(String, String)>,
-    ) -> BTreeSet<(String, String)> {
-        let mut stack: Vec<(String, String)> = live.iter().cloned().collect();
-        while let Some(cur) = stack.pop() {
-            if let Some((_, children)) = self.metadata.get(&cur) {
-                for child in children {
                     let ck = (cur.0.clone(), child.clone());
                     if live.insert(ck.clone()) {
                         stack.push(ck);

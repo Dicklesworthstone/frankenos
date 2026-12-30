@@ -356,6 +356,24 @@ fn json_contains_substring(val: &JsonValue, needle: &str) -> bool {
     }
 }
 
+/// Appendix D.3 foreign-text wrapper: exactly `{label, origin, untrusted}`
+/// with non-empty control-free `label` and `origin` and string `untrusted`.
+pub fn is_foreign_text_wrapper(val: &JsonValue) -> bool {
+    val.as_object().is_some_and(is_foreign_text_wrapper_map)
+}
+
+fn is_foreign_text_wrapper_map(map: &BTreeMap<String, JsonValue>) -> bool {
+    let non_empty_clean = |key: &str| {
+        map.get(key)
+            .and_then(JsonValue::as_str)
+            .is_some_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+    };
+    map.len() == 3
+        && map.get("untrusted").and_then(JsonValue::as_str).is_some()
+        && non_empty_clean("origin")
+        && non_empty_clean("label")
+}
+
 fn check_foreign_wrappers_in_data(
     val: &JsonValue,
     canaries: &[&str],
@@ -381,9 +399,7 @@ fn check_foreign_wrappers_in_data(
             Ok(())
         }
         JsonValue::Object(map) => {
-            let is_d3_wrapper = map.contains_key("untrusted")
-                && map.get("origin").and_then(JsonValue::as_str).is_some()
-                && map.get("label").and_then(JsonValue::as_str).is_some();
+            let is_d3_wrapper = is_foreign_text_wrapper_map(map);
             for (k, v) in map {
                 if !inside_untrusted && canaries.iter().any(|c| !c.is_empty() && k.contains(c)) {
                     return Err("foreign text is the name of a field".into());

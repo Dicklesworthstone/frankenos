@@ -188,10 +188,27 @@ pub fn receipt_of_request(rec: &WitnessRecord) -> Option<JsonValue> {
     Some(JsonValue::obj(receipt))
 }
 
+/// The canonical Warden effect for revoking a live lease (`fos-lvb12`).
+/// Binds the exact `lease_id` and `fence_token` and shows `path` and `holder`,
+/// omitting the lease's `reason` (`fos-rf41`).
+pub fn lease_revoke_effect(path: &str, lease_id: &str, fence_token: u64, holder: &str) -> Effect {
+    Effect {
+        method: LEASE_REVOKE.into(),
+        target: path.to_owned(),
+        details: JsonValue::obj(vec![
+            ("path", JsonValue::str_val(path)),
+            ("lease_id", JsonValue::str_val(lease_id)),
+            ("fence_token", JsonValue::from(fence_token)),
+            ("holder", JsonValue::str_val(holder)),
+        ]),
+    }
+}
+
 const CHALLENGE: &str = "approval.challenge";
 const VOTE: &str = "approval.vote";
 const SPEND: &str = "approval.spend";
 const RETURN: &str = "approval.return";
+const LEASE_REVOKE: &str = "lease.revoke";
 
 /// The request that used an approval up. It is recorded before the effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,6 +379,9 @@ pub struct ApprovalBroker {
     unexpired_by_end: BTreeSet<(u64, String)>,
     neutral_spawners: BTreeSet<String>,
     spends: BTreeMap<String, Spend>,
+    /// Spent approvals already bound to a recorded `lease.revoke` event so one
+    /// approval can never justify a second revocation or be returned afterwards.
+    used_revoke_approvals: BTreeSet<String>,
     /// The last record of the log that this broker took in.
     applied_seq: u64,
     #[cfg(test)]
@@ -373,10 +393,16 @@ impl ApprovalBroker {
         Self::default()
     }
 
-    /// The approvals that the log of a hosted server holds.
-    pub fn from_records(records: &[WitnessRecord]) -> Result<Self, PlaneError> {
+    /// Broker initialized with the hosted plane's neutral spawner (`init.supervisor`).
+    pub fn for_hosted() -> Self {
         let mut broker = Self::new();
         broker.register_neutral_spawner("init.supervisor");
+        broker
+    }
+
+    /// The approvals that the log of a hosted server holds.
+    pub fn from_records(records: &[WitnessRecord]) -> Result<Self, PlaneError> {
+        let mut broker = Self::for_hosted();
         for rec in records {
             broker.apply(rec)?;
         }
@@ -400,6 +426,138 @@ impl ApprovalBroker {
         self.replay_steps.bump();
         self.take_in(rec)?;
         self.applied_seq = rec.seq;
+        Ok(())
+    }
+
+    /// Apply every approval and `SessionEvent("lease.revoke")` record strictly alongside
+    /// Atlas, workspace, and store replay. A refused record leaves the broker unchanged,
+    /// `applied_seq` included.
+    pub fn apply_for_revoke_check(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        if self.applied_seq > 0 && rec.seq <= self.applied_seq {
+            return Err(PlaneError::ChainTampered(format!(
+                "approval record seq {} is not after applied_seq {}",
+                rec.seq, self.applied_seq
+            )));
+        }
+        #[cfg(test)]
+        self.replay_steps.bump();
+        self.take_in(rec)?;
+        self.applied_seq = rec.seq;
+        Ok(())
+    }
+
+    /// Read-only check that a `SessionEvent("lease.revoke")` record has valid fields,
+    /// carries no `leased_path`, and — whenever `revoked_by != holder` (or `approval_op_id`
+    /// is supplied) — is backed by an unexpired, spent, voted, unused approval challenge for
+    /// that exact `(path, lease_id, fence_token, holder)` proposed by `rec.principal` under
+    /// the same `rec.op_id`. Mutates nothing so failed records leave the broker unchanged.
+    pub(crate) fn check_lease_revoke_record(&self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        self.check_lease_revoke_record_id(rec).map(|_| ())
+    }
+
+    fn check_lease_revoke_record_id(
+        &self,
+        rec: &WitnessRecord,
+    ) -> Result<Option<String>, PlaneError> {
+        let damaged = |why: String| {
+            PlaneError::ChainTampered(format!("lease.revoke record at seq {}: {why}", rec.seq))
+        };
+        if rec.payload.get("leased_path").is_some() {
+            return Err(damaged(
+                "lease.revoke record must not carry `leased_path`".into(),
+            ));
+        }
+        let text = |key: &str| {
+            rec.payload
+                .get(key)
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .ok_or_else(|| damaged(format!("missing non-empty `{key}`")))
+        };
+        let raw_path = text("path")?;
+        let path = crate::atlas::workspace_path(&raw_path).map_err(|why| damaged(why.into()))?;
+        let lease_id = text("lease_id")?;
+        let fence_token = rec
+            .payload
+            .get("fence_token")
+            .and_then(JsonValue::as_u64)
+            .filter(|&n| i64::try_from(n).is_ok())
+            .ok_or_else(|| damaged("missing nonnegative `fence_token`".into()))?;
+        let holder = text("holder")?;
+        let revoked_by = text("revoked_by")?;
+        if revoked_by != rec.principal {
+            return Err(damaged(format!(
+                "revoked_by `{revoked_by}` does not match principal `{}`",
+                rec.principal
+            )));
+        }
+        let approval_op_id = match rec.payload.get("approval_op_id") {
+            None | Some(JsonValue::Null) => None,
+            Some(JsonValue::Str(id)) if !id.is_empty() => Some(id.clone()),
+            Some(_) => return Err(damaged("invalid `approval_op_id`".into())),
+        };
+        let foreign = rec.principal != holder;
+        if !foreign && approval_op_id.is_none() {
+            return Ok(None);
+        }
+        let Some(aid) = approval_op_id else {
+            return Err(damaged(
+                "revoking another principal's lease requires a spent approval".into(),
+            ));
+        };
+        let Some(spend) = self.spends.get(&aid) else {
+            return Err(damaged(format!("approval `{aid}` was not spent")));
+        };
+        if spend.op_id != rec.op_id
+            || spend.principal != rec.principal
+            || spend.method != LEASE_REVOKE
+            || spend.target != path
+        {
+            return Err(damaged(format!(
+                "spent approval `{aid}` does not match this lease.revoke operation"
+            )));
+        }
+        let Some(ch) = self.challenges.get(&aid) else {
+            return Err(damaged(format!("missing approval challenge `{aid}`")));
+        };
+        if ch.proposer_id != rec.principal {
+            return Err(damaged(format!(
+                "approval `{aid}` was requested by `{}` rather than `{}`",
+                ch.proposer_id, rec.principal
+            )));
+        }
+        if self.expired.contains(&aid) {
+            return Err(damaged(format!("approval `{aid}` had already expired")));
+        }
+        let has_vote = self
+            .admitted_votes
+            .get(&aid)
+            .is_some_and(|votes| !votes.is_empty());
+        if !has_vote {
+            return Err(damaged(format!(
+                "approval `{aid}` has no admitted independent vote"
+            )));
+        }
+        let expected = lease_revoke_effect(&path, &lease_id, fence_token, &holder);
+        if ch.effect.as_ref() != Some(&expected) {
+            return Err(damaged(format!(
+                "approval `{aid}` does not bind this exact lease, fence token, path, and holder"
+            )));
+        }
+        if self.used_revoke_approvals.contains(&aid) {
+            return Err(damaged(format!(
+                "approval `{aid}` was already used to revoke a lease"
+            )));
+        }
+        Ok(Some(aid))
+    }
+
+    /// Verify and record a `SessionEvent("lease.revoke")` approval use.
+    fn verify_lease_revoke_record(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
+        if let Some(aid) = self.check_lease_revoke_record_id(rec)? {
+            self.used_revoke_approvals.insert(aid);
+        }
         Ok(())
     }
 
@@ -619,12 +777,6 @@ impl ApprovalBroker {
     }
 
     fn take_in(&mut self, rec: &WitnessRecord) -> Result<(), PlaneError> {
-        if rec.kind == WitnessKind::SessionRegister {
-            if let Some(proven_ms) = crate::session::proven_time_ms(rec) {
-                self.expire_through(proven_ms);
-            }
-            return Ok(());
-        }
         let damaged = |why: String| {
             PlaneError::ChainTampered(format!("approval record at seq {}: {why}", rec.seq))
         };
@@ -768,20 +920,30 @@ impl ApprovalBroker {
                 if !has_vote {
                     return Err(damaged("spend for unapproved challenge".into()));
                 }
+                let method = text("method")?;
+                let target = text("target")?;
+                if method == LEASE_REVOKE && self.expired.contains(&operation_id) {
+                    return Err(damaged("spend for expired lease.revoke approval".into()));
+                }
                 // Older `main` logs wrote normal spends before `effect` binding (`06ad8854`)
                 // and before proposer matching (`50c682e5`). Take them in so the approval
                 // stays spent and cannot be reused.
                 let spend = Spend {
                     op_id: rec.op_id.clone(),
                     principal: rec.principal.clone(),
-                    method: text("method")?,
-                    target: text("target")?,
+                    method,
+                    target,
                     seq: rec.seq,
                 };
                 self.spends.insert(operation_id, spend);
             }
             (WitnessKind::SessionEvent, Some(RETURN)) => {
                 let operation_id = text("operation_id")?;
+                if self.used_revoke_approvals.contains(&operation_id) {
+                    return Err(damaged(
+                        "cannot return an approval that already revoked a lease".into(),
+                    ));
+                }
                 let Some(spent) = self.spends.get(&operation_id) else {
                     return Err(damaged("return for an approval that was not spent".into()));
                 };
@@ -790,7 +952,14 @@ impl ApprovalBroker {
                 }
                 self.spends.remove(&operation_id);
             }
-            _ => {}
+            (WitnessKind::SessionEvent, Some(LEASE_REVOKE)) => {
+                self.verify_lease_revoke_record(rec)?;
+            }
+            _ => {
+                if let Some(proven_ms) = crate::session::proven_time_ms(rec) {
+                    self.expire_through(proven_ms);
+                }
+            }
         }
         Ok(())
     }

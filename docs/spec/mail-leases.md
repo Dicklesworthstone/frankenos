@@ -24,6 +24,12 @@ This specification covers work item `AGT.06`, no design decision of its own (`DE
   * `validate_mutation(path_hash, presented_boot_gen, presented_token)` resolves `path_hash -> object_id` and enforces active lease token and `boot_gen` (`FOS-INV-18`).
   * `force_revoke_lease(object_id)` returns a fence receipt advancing `fence_token` without granting a live lease to the revoker.
   * `reboot()` increments `boot_gen`, invalidating every pre-reboot lease token and requiring fresh acquisition.
+* **Hosted `lease.revoke(path, lease_id, approval_op_id)` (`fos-lvb12`):**
+  * Declared beside `lease.release` in `nerve/plane.nerve` as an `R2` keyed method with `dry_run` and `approval(others)` (also served via the `force_release_file_reservation` compatibility alias).
+  * A holder may revoke its own live lease without approval (leaving no revocation mark, like a release); revoking any other agent's lease requires a person's vote bound to that exact `(path, lease_id, fence_token, holder)` without disclosing any lease's `reason` (`fos-rf41`). If the lease has already ended or another lease stands on `path`, the call is refused and ends nothing. A renewal of that same lease between the vote and the call does not invalidate the approval because `lease_id` and `fence_token` are unchanged.
+  * Writes `OpIntent("lease.revoke")` before `SessionEvent("lease.revoke")` (recording `holder`, `revoked_by`, and `approval_op_id`, never disguised as `lease.release`, and never carrying `leased_path`) and `OpCommit("lease.revoke")` carrying an `undo` statement explaining that the former holder may acquire a new lease if the path is free. After a crash between `SessionEvent("lease.revoke")` and `OpCommit`, `op.reconcile` reports `Committed` with the event sequence and receipt.
+  * Afterwards the former holder is refused with `LEASE_REVOKED` (naming who revoked the lease and what to do next, omitting every `reason`) on `lease.renew`, `workspace.lease.renew`, `lease.release`, `workspace.lease.release`, `workspace.edit` (including with the old `fence_token`, even after taking a newer lease; any other wrong `fence_token` returns `STALE_FENCE`; a live covering lease of the caller beats an older revocation on `workspace.edit` and `workspace.promote` when no old token is presented), and `workspace.promote`. Like hosted leases themselves, the revocation mark follows the holder's principal name rather than its session. Others see in the log who ended which lease, and are told neither the approval (`approval_op_id`) nor any lease's `reason`; the writer's own records and operator views stay whole.
+  * The next lease on the same path, below it, or above it mints a strictly higher `fence_token`, preserved across restart and Atlas rebuild. Both `hosted-plane` (`HostedAtlas`, `ApprovalBroker`, `WorkspaceProjection`) and `atlasd` (`atlasd::hosted::project`) refuse forged `lease.revoke` Witness events (unknown lease, `leased_path` present, wrong `lease_id`/`fence_token`/`holder`/`revoked_by`, or missing/expired/mismatched/reused approval).
 
 ## Invariants
 
@@ -34,7 +40,7 @@ This specification covers work item `AGT.06`, no design decision of its own (`DE
 
 * **Forged sender (`ForgedSenderDenied`):** Any send where `claimed_sender != cx_principal` fails closed with zero event emission.
 * **Lease held / alias conflict (`LeaseHeld(LeaseConflict)`):** Conflicting mutation or lease contention through an aliased path fails closed with reason omitted and out-of-clearance metadata redacted.
-* **Stale token or post-reboot token (`StaleLeaseToken` / `StaleBootGeneration`):** Old fence tokens and pre-reboot leases fail closed until re-acquired under the current `boot_gen`.
+* **Stale token or post-reboot token (`StaleLeaseToken` / `StaleBootGeneration` / hosted `LEASE_REVOKED` / `STALE_FENCE`):** Old fence tokens, revoked leases, and pre-reboot leases fail closed until re-acquired under the current `boot_gen` (and hosted `LEASE_REVOKED` tells only the former holder who revoked it and what to do next, omitting `reason`).
 * **Contact policy denial (`ContactBlocked`):** Messages violating recipient contact policy fail closed.
 
 ## Nerve interface

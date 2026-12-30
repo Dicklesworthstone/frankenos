@@ -70,18 +70,31 @@ pub(crate) fn sync_dir_of(path: &Path) -> io::Result<()> {
     sync_dir(dir)
 }
 
+/// Remove a leftover file or directory created by this process, reporting I/O errors.
+fn remove_entry(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove a settled leftover entry in `zones/`, checking the injectable `Rename` step so
+/// failed removals can be exercised deterministically in tests.
+fn try_discard_leftover(path: &Path) -> io::Result<()> {
+    disk(DiskStep::Rename)?;
+    remove_entry(path)
+}
+
 /// Remove what this process made for itself, such as a temporary file. It is not
 /// part of any promise, so a failure leaves only a stray file.
 pub(crate) fn discard(path: &Path) {
-    let gone = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-        _ => fs::remove_file(path),
-    };
     #[expect(
         clippy::let_underscore_must_use,
         reason = "nothing reads a stray file, and the caller reports its own failure"
     )]
-    let _ = gone;
+    let _ = remove_entry(path);
 }
 
 fn temporary(path: &Path) -> io::Result<PathBuf> {
@@ -250,14 +263,30 @@ struct ParsedLeftover<'a> {
     seq: u64,
 }
 
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str, ignore_ascii_case: bool) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let prefix_bytes = prefix.as_bytes();
+    if bytes.len() < prefix_bytes.len() {
+        return None;
+    }
+    let head = &bytes[..prefix_bytes.len()];
+    let matches = if ignore_ascii_case {
+        head.eq_ignore_ascii_case(prefix_bytes)
+    } else {
+        head == prefix_bytes
+    };
+    // `prefix` is ASCII, so a matching head is ASCII and `prefix_bytes.len()` is a
+    // UTF-8 character boundary.
+    matches.then(|| &s[prefix_bytes.len()..])
+}
+
 /// Parse `.old-<zone>-<pid>-<seq>` or `.stage-<zone>-<pid>-<seq>`, splitting `<pid>` and `<seq>`
 /// from the right so hyphenated zone names (such as `zone-0`) recover cleanly.
-fn parse_zone_leftover(name: &str) -> Option<ParsedLeftover<'_>> {
-    let (kind, rest) = name
-        .strip_prefix(".old-")
+fn parse_zone_leftover_name(name: &str, ignore_ascii_case: bool) -> Option<ParsedLeftover<'_>> {
+    let (kind, rest) = strip_ascii_prefix(name, ".old-", ignore_ascii_case)
         .map(|rest| (ZoneLeftover::Old, rest))
         .or_else(|| {
-            name.strip_prefix(".stage-")
+            strip_ascii_prefix(name, ".stage-", ignore_ascii_case)
                 .map(|rest| (ZoneLeftover::Stage, rest))
         })?;
     let (rest, seq_str) = rest.rsplit_once('-')?;
@@ -285,6 +314,16 @@ fn parse_zone_leftover(name: &str) -> Option<ParsedLeftover<'_>> {
         pid,
         seq,
     })
+}
+
+fn parse_zone_leftover(name: &str) -> Option<ParsedLeftover<'_>> {
+    parse_zone_leftover_name(name, false)
+}
+
+/// Whether `name` matches a zone leftover directory name (`.old-<zone>-<pid>-<seq>` or
+/// `.stage-<zone>-<pid>-<seq>`) in any ASCII letter case.
+pub(crate) fn is_reserved_zone_leftover_name(name: &str) -> bool {
+    parse_zone_leftover_name(name, true).is_some()
 }
 
 pub(crate) fn format_ambiguous_zone(zone: &str, candidates: &[String]) -> String {
@@ -316,9 +355,13 @@ pub(crate) fn format_ambiguous_zones(
 ///   only that zone while letting unrelated zones proceed.
 /// - `<zone>` present: discard all `.old-<zone>-*` directories.
 /// - Discard `.stage-<zone>-*` directories for all non-ambiguous zones.
-pub(crate) fn settle_zone_leftovers_locked(
+///
+/// `force_sync` syncs `zones_dir` even when no leftover directory remains. It is for the
+/// call after a zone replacement whose end could not be settled.
+pub(crate) fn settle_zone_leftovers_locked_with_sync(
     zones_dir: &Path,
     _lock: &crate::workflow::WorkspaceLock,
+    force_sync: bool,
 ) -> Result<std::collections::BTreeMap<String, Vec<String>>, Failure> {
     struct OldCandidate {
         pid: u64,
@@ -367,9 +410,13 @@ pub(crate) fn settle_zone_leftovers_locked(
         }
     }
     if old_by_zone.is_empty() && stages.is_empty() {
+        if force_sync {
+            sync_dir(zones_dir).map_err(Failure::Unsettled)?;
+        }
         return Ok(std::collections::BTreeMap::new());
     }
     let mut touched = false;
+    let mut discard_err: Option<io::Error> = None;
     let mut ambiguous: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for (zone, mut olds) in old_by_zone {
@@ -394,19 +441,28 @@ pub(crate) fn settle_zone_leftovers_locked(
             }
         }
         for stale_old in olds {
-            discard(&stale_old.path);
-            touched = true;
+            match try_discard_leftover(&stale_old.path) {
+                Ok(()) => touched = true,
+                Err(e) if discard_err.is_none() => discard_err = Some(e),
+                Err(_) => {}
+            }
         }
     }
     for (zone, stage) in stages {
         if ambiguous.contains_key(&zone) {
             continue;
         }
-        discard(&stage);
-        touched = true;
+        match try_discard_leftover(&stage) {
+            Ok(()) => touched = true,
+            Err(e) if discard_err.is_none() => discard_err = Some(e),
+            Err(_) => {}
+        }
     }
-    if touched {
+    if touched || (force_sync && ambiguous.is_empty() && discard_err.is_none()) {
         sync_dir(zones_dir).map_err(Failure::Unsettled)?;
+    }
+    if let Some(err) = discard_err {
+        return Err(Failure::Unsettled(err));
     }
     Ok(ambiguous)
 }
@@ -417,22 +473,32 @@ pub(crate) fn settle_zone_leftovers_locked(
 ///   workspace): nothing to clean up, returns `Ok(())`.
 /// - Locked by another plane: cleans nothing up and returns `Ok(())`.
 pub(crate) fn settle_zone_leftovers(zones_dir: &Path) -> Result<(), Failure> {
+    settle_zone_leftovers_with_sync(zones_dir, false).map(|_| ())
+}
+
+/// Same as [`settle_zone_leftovers`], optionally forcing a directory sync even when no
+/// leftover directory remains, and returning `Ok(false)` when another plane currently holds
+/// the `zones` lock.
+pub(crate) fn settle_zone_leftovers_with_sync(
+    zones_dir: &Path,
+    force_sync: bool,
+) -> Result<bool, Failure> {
     match fs::symlink_metadata(zones_dir) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Ok(_) => return Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
         Err(e) => return Err(Failure::Unchanged(e)),
     }
     match crate::workflow::try_lock_dir(zones_dir) {
-        Ok(None) => Ok(()),
+        Ok(None) => Ok(false),
         Ok(Some(lock)) => {
-            let ambiguous = settle_zone_leftovers_locked(zones_dir, &lock)?;
+            let ambiguous = settle_zone_leftovers_locked_with_sync(zones_dir, &lock, force_sync)?;
             if !ambiguous.is_empty() {
                 return Err(Failure::Unchanged(io::Error::other(
                     format_ambiguous_zones(&ambiguous),
                 )));
             }
-            Ok(())
+            Ok(true)
         }
         Err(e) => Err(Failure::Unchanged(io::Error::other(e.to_string()))),
     }
@@ -454,12 +520,25 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// Create a directory and the missing ones above it, each durable in its parent.
 pub(crate) fn create_dirs(path: &Path) -> Result<(), Failure> {
+    create_dirs_synced(path, false)
+}
+
+/// Same as [`create_dirs`], optionally syncing the parent of `path` even when `path`
+/// already exists on disk (e.g. when a previous creation left its parent unsynced and
+/// another process recreated `path` in between).
+pub(crate) fn create_dirs_synced(path: &Path, sync_if_present: bool) -> Result<(), Failure> {
     let mut missing = Vec::new();
     let mut at = path;
     while !at.as_os_str().is_empty() && !at.is_dir() {
         missing.push(at);
         let Some(parent) = at.parent() else { break };
         at = parent;
+    }
+    if missing.is_empty() {
+        if sync_if_present {
+            sync_dir_of(path).map_err(Failure::Unsettled)?;
+        }
+        return Ok(());
     }
     for dir in missing.into_iter().rev() {
         match fs::create_dir(dir) {
@@ -799,6 +878,217 @@ mod tests {
     }
 
     #[test]
+    fn settle_zone_leftovers_reports_failed_discard_without_false_sync_or_clear() {
+        use crate::witness::settle_tests::watch;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = place("discard-fail");
+        let stage = dir.join(".stage-z1-42-1");
+        create_dirs(&stage).unwrap();
+        fs::write(stage.join("f"), "tmp").unwrap();
+
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let seen_syncs = Arc::clone(&syncs);
+        let mut res = Ok(false);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen_syncs.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                fail(&[Rename]);
+                res = settle_zone_leftovers_with_sync(&dir, true);
+                fail(&[]);
+            },
+        );
+        let err = res.expect_err("failed leftover discard must not clear zones_unsettled");
+        assert!(unsettled(err), "failed discard must return Unsettled");
+        assert_eq!(
+            syncs.load(Ordering::Relaxed),
+            0,
+            "failed discard alone must not trigger SyncDir"
+        );
+        assert!(stage.is_dir(), "stage directory must remain until removed");
+
+        // Same when an ambiguous zone exists alongside the undeleted `.stage-*` directory.
+        let p1 = dir.join(".old-amb-100-1");
+        let p2 = dir.join(".old-amb-200-1");
+        create_dirs(&p1).unwrap();
+        create_dirs(&p2).unwrap();
+        syncs.store(0, Ordering::Relaxed);
+        let seen_syncs = Arc::clone(&syncs);
+        let mut amb_res = Ok(false);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen_syncs.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                fail(&[Rename]);
+                amb_res = settle_zone_leftovers_with_sync(&dir, true);
+                fail(&[]);
+            },
+        );
+        let amb_err = amb_res.expect_err("ambiguous zone plus failed discard must fail");
+        assert!(unsettled(amb_err));
+        assert_eq!(
+            syncs.load(Ordering::Relaxed),
+            0,
+            "failed discard alongside ambiguous leftovers must not trigger SyncDir"
+        );
+
+        // Once the ambiguous directories are cleared and removal succeeds, settle cleans up
+        // the stage directory, syncs once, and returns Ok(true).
+        fs::remove_dir_all(&p1).unwrap();
+        fs::remove_dir_all(&p2).unwrap();
+        syncs.store(0, Ordering::Relaxed);
+        let seen_syncs = Arc::clone(&syncs);
+        let mut ok_res = Ok(false);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen_syncs.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                ok_res = settle_zone_leftovers_with_sync(&dir, true);
+            },
+        );
+        assert!(ok_res.unwrap());
+        assert_eq!(syncs.load(Ordering::Relaxed), 1);
+        assert!(!stage.exists());
+
+        // Same for a stale `.old-<zone>-<pid>-<seq>` beside an existing `<zone>` directory
+        // (exercises the `for stale_old in olds` loop directly without any `.stage-*` dir).
+        let live_zone = dir.join("z2");
+        let stale_old = dir.join(".old-z2-42-1");
+        create_dirs(&live_zone).unwrap();
+        fs::write(live_zone.join("v"), "current").unwrap();
+        create_dirs(&stale_old).unwrap();
+        fs::write(stale_old.join("v"), "stale").unwrap();
+        syncs.store(0, Ordering::Relaxed);
+        let seen_syncs = Arc::clone(&syncs);
+        let mut old_fail_res = Ok(false);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen_syncs.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                fail(&[Rename]);
+                old_fail_res = settle_zone_leftovers_with_sync(&dir, true);
+                fail(&[]);
+            },
+        );
+        let old_err = old_fail_res.expect_err("failed stale .old discard must fail unsettled");
+        assert!(unsettled(old_err));
+        assert_eq!(
+            syncs.load(Ordering::Relaxed),
+            0,
+            "failed stale .old discard must not trigger SyncDir"
+        );
+        assert!(stale_old.is_dir());
+
+        syncs.store(0, Ordering::Relaxed);
+        let seen_syncs = Arc::clone(&syncs);
+        let mut old_ok_res = Ok(false);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen_syncs.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                old_ok_res = settle_zone_leftovers_with_sync(&dir, true);
+            },
+        );
+        assert!(old_ok_res.unwrap());
+        assert_eq!(syncs.load(Ordering::Relaxed), 1);
+        assert!(!stale_old.exists());
+        assert_eq!(text(&live_zone.join("v")), "current");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reserved_zone_leftover_names_match_parser_and_create_dirs_synced_syncs_existing() {
+        use crate::witness::settle_tests::watch;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        for reserved in [
+            ".old-dos-100-1",
+            ".OLD-dos-100-1",
+            ".Old-zone-0-999-10",
+            ".stage-dos-100-1",
+            ".STAGE-dos-100-1",
+            ".Stage-zone-0-42-1",
+            ".old-é-100-1",
+        ] {
+            assert!(
+                is_reserved_zone_leftover_name(reserved),
+                "{reserved} must be reserved"
+            );
+            assert!(
+                parse_zone_leftover(&reserved.to_ascii_lowercase()).is_some(),
+                "{reserved} lowercase form must parse as a leftover"
+            );
+        }
+        for ordinary in [
+            ".old-notes",
+            ".stage-env",
+            ".old-config.toml",
+            ".old-v1",
+            ".old-",
+            ".stage-",
+            ".OLD-README.md",
+            ".old-.hidden-100-1",
+            ".old-a-99999999999999999999999-1",
+            ".old-a--1",
+            "é.txt",
+            "ééééé",
+            ".keep",
+        ] {
+            assert!(
+                !is_reserved_zone_leftover_name(ordinary),
+                "{ordinary} must not be reserved"
+            );
+            assert!(
+                parse_zone_leftover(&ordinary.to_ascii_lowercase()).is_none(),
+                "{ordinary} must not parse as a leftover"
+            );
+        }
+
+        let dir = place("create-dirs-synced");
+        let sub = dir.join("zones");
+        fs::create_dir(&sub).unwrap();
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&syncs);
+        let mut res = Ok(());
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                res = create_dirs_synced(&sub, true);
+            },
+        );
+        res.unwrap();
+        assert_eq!(syncs.load(Ordering::Relaxed), 1);
+
+        fail(&[SyncDir]);
+        let err = create_dirs_synced(&sub, true).unwrap_err();
+        fail(&[]);
+        assert!(unsettled(err));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn fos_zckc7_7_a_wrong_or_missing_place_changes_nothing() {
         let dir = place("wrong");
         fs::write(dir.join("real"), "mine").unwrap();
@@ -851,6 +1141,7 @@ mod tests {
             ("bus/turn", include_str!("bus/turn.rs"), 0),
             ("config", include_str!("config.rs"), 0),
             ("confinement", include_str!("confinement.rs"), 0),
+            ("contacts", include_str!("contacts.rs"), 0),
             ("crash", include_str!("crash.rs"), 0),
             // It builds damaged profiles for a scenario.
             ("doctor", include_str!("doctor.rs"), 10),
@@ -873,6 +1164,7 @@ mod tests {
             ("terminal", include_str!("../tests/person/terminal.rs"), 0),
             // The working directory of one comparison, which must not exist before, and a lock.
             ("shadow", include_str!("shadow.rs"), 2),
+            ("slots", include_str!("slots.rs"), 0),
             // The logs and their slots. Each place that can make one syncs its name.
             ("witness", include_str!("witness.rs"), 8),
             // The lock of a server.

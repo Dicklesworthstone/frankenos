@@ -41,10 +41,10 @@ pub(crate) const MAX_SEARCH_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Cap single-encoded reply payload size at one third of `MAX_REPLY_FRAME_BYTES`
 /// so MCP replies (which carry `structuredContent` plus a second JSON-escaped
 /// `content[0].text` copy) fit inside one frame (`#59622`, `#59659`).
-const MAX_PAGE_BYTES: usize = MAX_REPLY_FRAME_BYTES / 3;
+pub(crate) const MAX_PAGE_BYTES: usize = MAX_REPLY_FRAME_BYTES / 3;
 /// Reserve headroom for the outer Nerve/MCP envelope and metadata inside
 /// `MAX_REPLY_FRAME_BYTES`, even for all-quote or all-backslash payloads.
-const MAX_PAGE_MCP_BYTES: usize = MAX_REPLY_FRAME_BYTES - 16_384;
+pub(crate) const MAX_PAGE_MCP_BYTES: usize = MAX_REPLY_FRAME_BYTES - 16_384;
 /// Cap individual body file reads so corrupted giant files never exhaust memory.
 const MAX_BODY_BYTES: usize = 512 * 1024;
 
@@ -907,7 +907,7 @@ fn json_wire_and_mcp_extra(v: &JsonValue) -> (usize, usize) {
     }
 }
 
-fn row_wire_and_mcp_bytes(row: &JsonValue) -> (usize, usize) {
+pub(crate) fn row_wire_and_mcp_bytes(row: &JsonValue) -> (usize, usize) {
     let (wire, extra) = json_wire_and_mcp_extra(row);
     // Include one separator comma in both `structuredContent` and `content[0].text`.
     let wire_with_sep = wire.saturating_add(1);
@@ -1238,7 +1238,7 @@ fn valid_message_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn parse_limit(args: &JsonValue) -> Result<usize, WorkflowError> {
+pub(crate) fn parse_limit(args: &JsonValue) -> Result<usize, WorkflowError> {
     let raw = args
         .get("limit")
         .and_then(JsonValue::as_u64)
@@ -1526,11 +1526,12 @@ impl HostedState {
             &idem,
             Some((recipient.as_str(), content_digest.as_str())),
         ) {
-            crate::atlas::MailLookup::Committed(msg) => {
+            crate::atlas::MailLookup::Committed(msg, original_op_id) => {
                 let msg = msg.clone();
+                let original_op_id = original_op_id.to_owned();
                 if !msg.acked
                     && let Err(e) = self.record_and_apply(
-                        op_id,
+                        &original_op_id,
                         principal,
                         WitnessKind::MailAck,
                         JsonValue::obj(vec![("message_id", JsonValue::str_val(&msg.message_id))]),
@@ -1607,6 +1608,9 @@ impl HostedState {
                 "this session does not belong to the sender",
                 JsonValue::Null,
             ));
+        }
+        if let Err(e) = self.atlas.contacts.check_delivery(principal, &recipient) {
+            return Some(Self::mail_refusal(request_id, posture, surface, &e));
         }
         let message_id = crate::atlas::live_mail_message_id(principal, op_id);
         // Stage and sync the private body file before `OpIntent` so a full disk or

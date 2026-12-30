@@ -141,9 +141,11 @@ const CODES: &[(Class, &[&str])] = &[
     (
         Class::NotFound,
         &[
+            "AGENT_NOT_FOUND",
             "ANCHOR_NOT_FOUND",
             "BRANCH_NOT_FOUND",
             "CONFIG_VALUES_NOT_RECORDED",
+            "CONTACT_REQUEST_NOT_FOUND",
             "CRASH_NOT_FOUND",
             "GRANT_NOT_FOUND",
             "MESSAGE_NOT_FOUND",
@@ -193,6 +195,7 @@ const CODES: &[(Class, &[&str])] = &[
             "SERVICE_ALREADY_RUNNING",
             "SERVICE_NOT_RUNNING",
             "SESSION_NAME_TAKEN",
+            "STALE_FENCE",
             "TRIAL_ALREADY_ACTIVE",
             "UNDO_ORDER_CONFLICT",
             "WORKSPACE_ALREADY_INITIALIZED",
@@ -207,6 +210,7 @@ const CODES: &[(Class, &[&str])] = &[
             "CHALLENGE_EXPIRED",
             "CLIENT_IDENTITY_MISMATCH",
             "CONSOLE_RECOVERY_KEY_FORBIDDEN_REMOTELY",
+            "CONTACT_BLOCKED",
             "DELEGATED_KEY_REVOKED_BEFORE_BIND",
             "DENIED",
             "DEPENDENT_REVIEWER_REFUSED",
@@ -225,6 +229,7 @@ const CODES: &[(Class, &[&str])] = &[
             "LEASE_HOLDER_MISMATCH",
             "LEASE_NOT_HELD",
             "LEASE_REQUIRED",
+            "LEASE_REVOKED",
             "LIVE_PATH_FORBIDDEN",
             "OPERATION_NOT_AUTHORIZED",
             "OPERATOR_ROLE_REQUIRED",
@@ -279,6 +284,7 @@ const CODES: &[(Class, &[&str])] = &[
             "REPORT_UNAVAILABLE",
             "SERVER_STOPPING",
             "SERVICE_DEAD",
+            "SESSION_CLOCK_BEHIND",
             "TRANSPORT_INTERRUPTED",
             "WORKSPACE_BUSY",
             "WORKSPACE_NOT_BOUND",
@@ -370,7 +376,12 @@ fn command(line: &str, rationale: &str) -> JsonValue {
 
 fn repair(code: &str) -> Vec<JsonValue> {
     match code {
-        "LEASE_CONFLICT" | "LEASE_HOLDER_MISMATCH" | "LEASE_NOT_HELD" | "LEASE_REQUIRED" => {
+        "LEASE_CONFLICT"
+        | "LEASE_HOLDER_MISMATCH"
+        | "LEASE_NOT_HELD"
+        | "LEASE_REQUIRED"
+        | "LEASE_REVOKED"
+        | "STALE_FENCE" => {
             vec![command("fos lease list", "See who holds which path")]
         }
         "APPROVAL_REQUIRED" => vec![command(
@@ -559,7 +570,7 @@ pub fn refusal(meta: JsonValue, code: &str, message: &str, evidence: JsonValue) 
     let again = soon
         || matches!(
             code,
-            "ANCHOR_NOT_REACHED" | "DEADLINE_EXCEEDED" | "SERVER_STOPPING"
+            "ANCHOR_NOT_REACHED" | "DEADLINE_EXCEEDED" | "SERVER_STOPPING" | "SESSION_CLOCK_BEHIND"
         );
     let mut error = vec![
         ("code", JsonValue::str_val(code)),
@@ -951,11 +962,12 @@ mod tests {
     use crate::methods::Method;
     use std::collections::BTreeSet;
 
-    const SOURCES: [(&str, &str); 10] = [
+    const SOURCES: [(&str, &str); 11] = [
         ("bus.rs", include_str!("bus.rs")),
         ("bus/mcp.rs", include_str!("bus/mcp.rs")),
         ("bus/turn.rs", include_str!("bus/turn.rs")),
         ("confinement.rs", include_str!("confinement.rs")),
+        ("contacts.rs", include_str!("contacts.rs")),
         ("durable.rs", include_str!("durable.rs")),
         ("mail.rs", include_str!("mail.rs")),
         ("main.rs", include_str!("main.rs")),
@@ -980,6 +992,9 @@ mod tests {
         "REFUSAL_RECORD_UNKNOWN",
         "REQUEST_NOT_COMPARED",
         "REQUEST_OF_ANOTHER",
+        "SESSION_RENEW_CLOCK_BEHIND",
+        "SESSION_RENEW_LIMITED",
+        "SLOT_EXPIRE_NOT_RECORDED",
         "VAULT_CLOSED_NOT_RECORDED",
         // What the shadow run says about a reply of the old service.
         "REPLY_NOT_UNDERSTOOD",
@@ -1597,5 +1612,29 @@ mod tests {
         assert_eq!(text_in(&stale, "path"), None);
         let malformed = parse_json(r#"{"path":{"value":{"untrusted":"raw"}}}"#).unwrap();
         assert_eq!(text_in(&malformed, "path"), None);
+    }
+
+    #[test]
+    fn fos_9is0m_1_session_clock_behind_is_unavailable_and_retryable() {
+        assert_eq!(class_of("SESSION_CLOCK_BEHIND"), Class::Unavailable);
+        let meta = JsonValue::obj(vec![("schema", JsonValue::str_val(ERROR_SCHEMA))]);
+        let reply = refusal(
+            meta,
+            "SESSION_CLOCK_BEHIND",
+            "host clock stands before session start",
+            JsonValue::Null,
+        );
+        assert_eq!(exit_code(&reply), Class::Unavailable.exit_code());
+        assert_eq!(exit_code(&reply), 7);
+        let error = reply.get("error").unwrap();
+        assert_eq!(
+            error.get("class").and_then(JsonValue::as_str),
+            Some("unavailable")
+        );
+        assert_eq!(
+            error.get("retryable").and_then(JsonValue::as_bool),
+            Some(true)
+        );
+        assert_eq!(error.get("wrote").and_then(JsonValue::as_str), Some("none"));
     }
 }

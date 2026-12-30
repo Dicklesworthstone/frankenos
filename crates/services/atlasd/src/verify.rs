@@ -499,41 +499,83 @@ enum SelectContext {
     ScalarSubquery,
 }
 
+#[derive(Clone, Copy)]
+struct Enclosing<'a> {
+    has_from: bool,
+    from_names: &'a [String],
+}
+
+#[derive(Clone, Copy)]
+struct OuterGroup<'a> {
+    outer_from: &'a [String],
+    grouped: &'a [&'a Expr],
+}
+
 pub fn check_verifiable(select: &SelectStatement) -> Result<(), VerifiabilityError> {
-    check_select_ast(select, SelectContext::TopLevel)
+    let top = Enclosing {
+        has_from: false,
+        from_names: &[],
+    };
+    check_select_ast(select, SelectContext::TopLevel, top)
 }
 
 fn check_select_ast(
     select: &SelectStatement,
     ctx: SelectContext,
+    enclosing: Enclosing<'_>,
 ) -> Result<(), VerifiabilityError> {
     if let Some(with) = &select.with {
         for cte in &with.ctes {
-            check_select_ast(&cte.query, SelectContext::Subquery)?;
+            check_select_ast(&cte.query, SelectContext::Subquery, enclosing)?;
         }
     }
-    check_select_core(&select.body.select)?;
+    let single_core = select.body.compounds.is_empty();
+    let core_order_by = if single_core {
+        select.order_by.as_slice()
+    } else {
+        &[]
+    };
+    check_select_core(&select.body.select, core_order_by, enclosing)?;
     for (_, core) in &select.body.compounds {
-        check_select_core(core)?;
+        check_select_core(core, &[], enclosing)?;
     }
+
+    let (order_local, order_has_from) =
+        if single_core && let SelectCore::Select { from, .. } = &select.body.select {
+            (from_names_of(from.as_ref()), from.is_some())
+        } else {
+            (Vec::new(), false)
+        };
+    let order_child_names = extend_names(enclosing.from_names, &order_local);
+    let order_child_enclosing = Enclosing {
+        has_from: enclosing.has_from || order_has_from,
+        from_names: &order_child_names,
+    };
     for term in &select.order_by {
-        check_expr(&term.expr)?;
+        check_expr(&term.expr, &order_local, enclosing, order_child_enclosing)?;
     }
     if let Some(limit) = &select.limit {
-        check_expr(&limit.limit)?;
+        check_expr(&limit.limit, &[], enclosing, enclosing)?;
         if let Some(offset) = &limit.offset {
-            check_expr(offset)?;
+            check_expr(offset, &[], enclosing, enclosing)?;
         }
     }
-    if select.body.compounds.is_empty()
+    if single_core
         && let SelectCore::Select {
             columns,
+            from,
             group_by,
             having,
             ..
         } = &select.body.select
     {
-        check_order_by_bare_columns(columns, group_by, having.as_deref(), &select.order_by)?;
+        check_order_by_bare_columns(
+            columns,
+            from.as_ref(),
+            group_by,
+            having.as_deref(),
+            &select.order_by,
+        )?;
     }
 
     match ctx {
@@ -812,65 +854,105 @@ fn resolve_grouped_exprs<'a>(
     Ok(grouped)
 }
 
-fn check_no_bare_column_outside_group(
-    expr: &Expr,
-    grouped: &[&Expr],
-) -> Result<(), VerifiabilityError> {
-    if grouped.iter().any(|g| expr_eq_ci(expr, g)) {
-        return Ok(());
+fn format_col_ref(col: &ColumnRef) -> String {
+    match (col.schema.as_deref(), col.table.as_deref()) {
+        (Some(s), Some(t)) => format!("{s}.{t}.{}", col.column),
+        (None, Some(t)) => format!("{t}.{}", col.column),
+        _ => col.column.to_string(),
     }
-    match expr {
-        Expr::Column(col, _) => {
-            let name = col
-                .table
-                .as_deref()
-                .map_or_else(|| col.column.to_string(), |t| format!("{t}.{}", col.column));
-            Err(VerifiabilityError::Unordered(format!(
-                "bare column `{name}` beside GROUP BY or aggregate is not deterministic"
-            )))
-        }
-        Expr::FunctionCall {
-            name, args, over, ..
-        } if over.is_none() && is_aggregate_call(name, args) => Ok(()),
-        Expr::FunctionCall {
-            args,
-            order_by,
-            filter,
-            ..
-        } => {
-            if let FunctionArgs::List(xs) = args {
-                for x in xs {
-                    check_no_bare_column_outside_group(x, grouped)?;
+}
+
+fn has_name_ci(names: &[String], target: &str) -> bool {
+    names.iter().any(|n| n.eq_ignore_ascii_case(target))
+}
+
+fn extend_names(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(base.len() + extra.len());
+    out.extend_from_slice(base);
+    out.extend_from_slice(extra);
+    out
+}
+
+fn collect_from_names(from: &FromClause, out: &mut Vec<String>) {
+    for src in std::iter::once(&from.source).chain(from.joins.iter().map(|j| &j.table)) {
+        match src {
+            TableOrSubquery::Table { name, alias, .. } => {
+                out.push(alias.as_deref().unwrap_or(&name.name).to_ascii_lowercase());
+            }
+            TableOrSubquery::Subquery { alias, .. }
+            | TableOrSubquery::TableFunction { alias, .. } => {
+                if let Some(a) = alias {
+                    out.push(a.to_ascii_lowercase());
                 }
             }
-            for term in order_by {
-                check_no_bare_column_outside_group(&term.expr, grouped)?;
-            }
-            if let Some(f) = filter {
-                check_no_bare_column_outside_group(f, grouped)?;
-            }
-            Ok(())
+            TableOrSubquery::ParenJoin(inner) => collect_from_names(inner, out),
         }
+    }
+}
+
+fn from_names_of(from: Option<&FromClause>) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(f) = from {
+        collect_from_names(f, &mut names);
+    }
+    names
+}
+
+fn is_select_alias(columns: &[ResultColumn], expr: &Expr) -> bool {
+    bare_name(expr).is_some_and(|name| {
+        columns.iter().any(|c| {
+            matches!(
+                c,
+                ResultColumn::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(name)
+            )
+        })
+    })
+}
+
+fn expr_subquery(expr: &Expr) -> Option<&SelectStatement> {
+    match expr {
+        Expr::Subquery(q, _)
+        | Expr::Exists { subquery: q, .. }
+        | Expr::In {
+            set: InSet::Subquery(q),
+            ..
+        } => Some(q),
+        _ => None,
+    }
+}
+
+/// Visits every direct child expression of `expr` without descending into subqueries.
+fn try_visit_child_exprs<E>(
+    expr: &Expr,
+    visit: &mut dyn FnMut(&Expr) -> Result<(), E>,
+) -> Result<(), E> {
+    match expr {
+        Expr::Literal(_, _)
+        | Expr::BoundOuterValue { .. }
+        | Expr::Column(_, _)
+        | Expr::Placeholder(_, _)
+        | Expr::Exists { .. }
+        | Expr::Subquery(_, _) => Ok(()),
         Expr::BinaryOp { left, right, .. } => {
-            check_no_bare_column_outside_group(left, grouped)?;
-            check_no_bare_column_outside_group(right, grouped)
+            visit(left)?;
+            visit(right)
         }
         Expr::UnaryOp { expr, .. }
         | Expr::Cast { expr, .. }
         | Expr::Collate { expr, .. }
-        | Expr::IsNull { expr, .. } => check_no_bare_column_outside_group(expr, grouped),
+        | Expr::IsNull { expr, .. } => visit(expr),
         Expr::Between {
             expr, low, high, ..
         } => {
-            check_no_bare_column_outside_group(expr, grouped)?;
-            check_no_bare_column_outside_group(low, grouped)?;
-            check_no_bare_column_outside_group(high, grouped)
+            visit(expr)?;
+            visit(low)?;
+            visit(high)
         }
         Expr::In { expr, set, .. } => {
-            check_no_bare_column_outside_group(expr, grouped)?;
+            visit(expr)?;
             if let InSet::List(xs) = set {
                 for x in xs {
-                    check_no_bare_column_outside_group(x, grouped)?;
+                    visit(x)?;
                 }
             }
             Ok(())
@@ -881,10 +963,10 @@ fn check_no_bare_column_outside_group(
             escape,
             ..
         } => {
-            check_no_bare_column_outside_group(expr, grouped)?;
-            check_no_bare_column_outside_group(pattern, grouped)?;
+            visit(expr)?;
+            visit(pattern)?;
             if let Some(esc) = escape {
-                check_no_bare_column_outside_group(esc, grouped)?;
+                visit(esc)?;
             }
             Ok(())
         }
@@ -895,56 +977,313 @@ fn check_no_bare_column_outside_group(
             ..
         } => {
             if let Some(op) = operand {
-                check_no_bare_column_outside_group(op, grouped)?;
+                visit(op)?;
             }
             for (w, t) in whens {
-                check_no_bare_column_outside_group(w, grouped)?;
-                check_no_bare_column_outside_group(t, grouped)?;
+                visit(w)?;
+                visit(t)?;
             }
             if let Some(el) = else_expr {
-                check_no_bare_column_outside_group(el, grouped)?;
+                visit(el)?;
+            }
+            Ok(())
+        }
+        Expr::FunctionCall {
+            args,
+            order_by,
+            filter,
+            ..
+        } => {
+            if let FunctionArgs::List(xs) = args {
+                for x in xs {
+                    visit(x)?;
+                }
+            }
+            for term in order_by {
+                visit(&term.expr)?;
+            }
+            if let Some(f) = filter {
+                visit(f)?;
             }
             Ok(())
         }
         Expr::JsonAccess { expr, path, .. } => {
-            check_no_bare_column_outside_group(expr, grouped)?;
-            check_no_bare_column_outside_group(path, grouped)
+            visit(expr)?;
+            visit(path)
         }
         Expr::RowValue(xs, _) => {
             for x in xs {
-                check_no_bare_column_outside_group(x, grouped)?;
+                visit(x)?;
             }
             Ok(())
         }
         Expr::Raise { message, .. } => {
             if let Some(m) = message {
-                check_no_bare_column_outside_group(m, grouped)?;
+                visit(m)?;
             }
             Ok(())
         }
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Placeholder(_, _)
-        | Expr::Exists { .. }
-        | Expr::Subquery(_, _) => Ok(()),
     }
 }
 
-fn check_order_by_bare_columns(
+fn visit_child_exprs(expr: &Expr, visit: &mut dyn FnMut(&Expr)) {
+    match try_visit_child_exprs::<std::convert::Infallible>(expr, &mut |child| {
+        visit(child);
+        Ok(())
+    }) {
+        Ok(()) => {}
+        Err(never) => match never {},
+    }
+}
+
+/// What a walk calls with each expression and the `FROM` names around it.
+type OnExpr<'a, E> = dyn FnMut(&Expr, &[String]) -> Result<(), E> + 'a;
+
+fn try_walk_select_exprs<E>(
+    select: &SelectStatement,
+    froms: &[String],
+    on_core_from: &mut dyn FnMut(&[String]) -> Result<(), E>,
+    on_expr: &mut OnExpr<'_, E>,
+) -> Result<(), E> {
+    if let Some(with) = &select.with {
+        for cte in &with.ctes {
+            try_walk_select_exprs(&cte.query, froms, on_core_from, on_expr)?;
+        }
+    }
+    for core in
+        std::iter::once(&select.body.select).chain(select.body.compounds.iter().map(|(_, c)| c))
+    {
+        match core {
+            SelectCore::Values(values) => {
+                for row in values.rows() {
+                    for expr in row {
+                        on_expr(expr, froms)?;
+                    }
+                }
+            }
+            SelectCore::Select {
+                columns,
+                from,
+                where_clause,
+                group_by,
+                having,
+                ..
+            } => {
+                let my_from = from_names_of(from.as_ref());
+                let scope = extend_names(froms, &my_from);
+                for col in columns {
+                    if let ResultColumn::Expr { expr, .. } = col {
+                        on_expr(expr, &scope)?;
+                    }
+                }
+                if let Some(expr) = where_clause {
+                    on_expr(expr, &scope)?;
+                }
+                for expr in group_by {
+                    on_expr(expr, &scope)?;
+                }
+                if let Some(expr) = having {
+                    on_expr(expr, &scope)?;
+                }
+                if let Some(from) = from {
+                    try_walk_from(from, froms, &scope, on_core_from, on_expr)?;
+                }
+                on_core_from(&my_from)?;
+            }
+        }
+    }
+    let order_scope = if select.body.compounds.is_empty()
+        && let SelectCore::Select { from, .. } = &select.body.select
+    {
+        extend_names(froms, &from_names_of(from.as_ref()))
+    } else {
+        froms.to_vec()
+    };
+    let head_cols = match &select.body.select {
+        SelectCore::Select { columns, .. } => columns.as_slice(),
+        SelectCore::Values(_) => &[],
+    };
+    for term in &select.order_by {
+        if is_select_alias(head_cols, &term.expr) {
+            continue;
+        }
+        on_expr(&term.expr, &order_scope)?;
+    }
+    if let Some(limit) = &select.limit {
+        on_expr(&limit.limit, froms)?;
+        if let Some(offset) = &limit.offset {
+            on_expr(offset, froms)?;
+        }
+    }
+    Ok(())
+}
+
+fn try_walk_from<E>(
+    from: &FromClause,
+    outer_froms: &[String],
+    scope_froms: &[String],
+    on_core_from: &mut dyn FnMut(&[String]) -> Result<(), E>,
+    on_expr: &mut OnExpr<'_, E>,
+) -> Result<(), E> {
+    for src in std::iter::once(&from.source).chain(from.joins.iter().map(|j| &j.table)) {
+        match src {
+            TableOrSubquery::Subquery { query, .. } => {
+                try_walk_select_exprs(query, outer_froms, on_core_from, on_expr)?;
+            }
+            TableOrSubquery::ParenJoin(inner) => {
+                try_walk_from(inner, outer_froms, scope_froms, on_core_from, on_expr)?;
+            }
+            TableOrSubquery::Table { .. } | TableOrSubquery::TableFunction { .. } => {}
+        }
+    }
+    for join in &from.joins {
+        if let Some(JoinConstraint::On(expr)) = &join.constraint {
+            on_expr(expr, scope_froms)?;
+        }
+    }
+    Ok(())
+}
+
+fn expr_can_resolve_inside(expr: &Expr, inner_froms: &[String]) -> bool {
+    if expr_subquery(expr).is_some() {
+        return true;
+    }
+    if let Expr::Column(col, _) = expr {
+        return col.schema.is_some()
+            || col
+                .table
+                .as_deref()
+                .is_none_or(|t| has_name_ci(inner_froms, t));
+    }
+    try_visit_child_exprs(expr, &mut |child| {
+        if expr_can_resolve_inside(child, inner_froms) {
+            Err(())
+        } else {
+            Ok(())
+        }
+    })
+    .is_err()
+}
+
+fn matches_outer_group(expr: &Expr, inner_froms: &[String], grouped: &[&Expr]) -> bool {
+    grouped.iter().any(|g| expr_eq_ci(expr, g))
+        && (inner_froms.is_empty() || !expr_can_resolve_inside(expr, inner_froms))
+}
+
+fn check_subquery_against_outer(
+    select: &SelectStatement,
+    inner_froms: &[String],
+    outer: OuterGroup<'_>,
+) -> Result<(), VerifiabilityError> {
+    try_walk_select_exprs(
+        select,
+        inner_froms,
+        &mut |my_from| {
+            for name in my_from {
+                if has_name_ci(outer.outer_from, name) {
+                    return Err(VerifiabilityError::Unordered(format!(
+                        "inner FROM name `{name}` also appears in the outer FROM; give the inner table a name of its own and write it in front"
+                    )));
+                }
+            }
+            Ok(())
+        },
+        &mut |expr, scope_froms| check_subquery_expr(expr, scope_froms, outer),
+    )
+}
+
+fn check_subquery_expr(
+    expr: &Expr,
+    inner_froms: &[String],
+    outer: OuterGroup<'_>,
+) -> Result<(), VerifiabilityError> {
+    if matches_outer_group(expr, inner_froms, outer.grouped) {
+        return Ok(());
+    }
+    if let Expr::Column(col, _) = expr {
+        let is_inner = col.schema.is_none()
+            && col
+                .table
+                .as_deref()
+                .is_some_and(|t| has_name_ci(inner_froms, t));
+        if !is_inner {
+            let name = format_col_ref(col);
+            return Err(VerifiabilityError::Unordered(format!(
+                "column `{name}` in subquery beside GROUP BY or aggregate is not qualified with an inner FROM name, and is no outer GROUP BY column that names its outer table; give the inner table a name of its own and write it in front"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(subquery) = expr_subquery(expr) {
+        check_subquery_against_outer(subquery, inner_froms, outer)?;
+    }
+    try_visit_child_exprs(expr, &mut |child| {
+        check_subquery_expr(child, inner_froms, outer)
+    })
+}
+
+fn check_no_bare_column_outside_group(
+    expr: &Expr,
+    outer: OuterGroup<'_>,
+) -> Result<(), VerifiabilityError> {
+    if outer.grouped.iter().any(|g| expr_eq_ci(expr, g)) {
+        return Ok(());
+    }
+    match expr {
+        Expr::Column(col, _) => {
+            let name = format_col_ref(col);
+            return Err(VerifiabilityError::Unordered(format!(
+                "bare column `{name}` beside GROUP BY or aggregate is not deterministic"
+            )));
+        }
+        Expr::FunctionCall {
+            name,
+            args,
+            over: None,
+            ..
+        } if is_aggregate_call(name, args) => return Ok(()),
+        _ => {}
+    }
+    if let Some(subquery) = expr_subquery(expr) {
+        check_subquery_against_outer(subquery, &[], outer)?;
+    }
+    try_visit_child_exprs(expr, &mut |child| {
+        check_no_bare_column_outside_group(child, outer)
+    })
+}
+
+fn select_core_has_agg(
     columns: &[ResultColumn],
     group_by: &[Expr],
     having: Option<&Expr>,
     order_by: &[OrderingTerm],
-) -> Result<(), VerifiabilityError> {
-    let has_agg = !group_by.is_empty()
+) -> bool {
+    !group_by.is_empty()
         || columns.iter().any(
             |c| matches!(c, ResultColumn::Expr { expr, .. } if expr_has_ungrouped_aggregate(expr)),
         )
-        || having.is_some_and(expr_has_ungrouped_aggregate);
-    if !has_agg {
+        || having.is_some_and(expr_has_ungrouped_aggregate)
+        || order_by
+            .iter()
+            .any(|term| expr_has_ungrouped_aggregate(&term.expr))
+}
+
+fn check_order_by_bare_columns(
+    columns: &[ResultColumn],
+    from: Option<&FromClause>,
+    group_by: &[Expr],
+    having: Option<&Expr>,
+    order_by: &[OrderingTerm],
+) -> Result<(), VerifiabilityError> {
+    if !select_core_has_agg(columns, group_by, having, order_by) {
         return Ok(());
     }
+    let outer_from = from_names_of(from);
     let grouped = resolve_grouped_exprs(columns, group_by)?;
+    let outer = OuterGroup {
+        outer_from: &outer_from,
+        grouped: &grouped,
+    };
     for term in order_by {
         if let Expr::Literal(Literal::Integer(n), _) = &term.expr
             && *n >= 1
@@ -952,177 +1291,139 @@ fn check_order_by_bare_columns(
         {
             continue;
         }
-        if let Expr::Column(
-            ColumnRef {
-                schema: None,
-                table: None,
-                column,
-            },
-            _,
-        ) = &term.expr
-            && columns.iter().any(|c| {
-                matches!(
-                    c,
-                    ResultColumn::Expr { alias: Some(a), .. } if a.eq_ignore_ascii_case(column)
-                )
-            })
-        {
+        if is_select_alias(columns, &term.expr) {
             continue;
         }
-        check_no_bare_column_outside_group(&term.expr, &grouped)?;
+        check_no_bare_column_outside_group(&term.expr, outer)?;
     }
     Ok(())
 }
 
 fn expr_has_ungrouped_aggregate(expr: &Expr) -> bool {
-    match expr {
-        Expr::FunctionCall {
-            name,
-            args,
-            over,
-            filter,
-            ..
-        } => {
-            if over.is_none() && is_aggregate_call(name, args) {
-                return true;
-            }
-            let in_args = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::List(xs) => xs.iter().any(expr_has_ungrouped_aggregate),
-            };
-            in_args || filter.as_deref().is_some_and(expr_has_ungrouped_aggregate)
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            expr_has_ungrouped_aggregate(left) || expr_has_ungrouped_aggregate(right)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::IsNull { expr, .. } => expr_has_ungrouped_aggregate(expr),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            expr_has_ungrouped_aggregate(expr)
-                || expr_has_ungrouped_aggregate(low)
-                || expr_has_ungrouped_aggregate(high)
-        }
-        Expr::In { expr, set, .. } => {
-            expr_has_ungrouped_aggregate(expr)
-                || match set {
-                    InSet::List(xs) => xs.iter().any(expr_has_ungrouped_aggregate),
-                    InSet::Subquery(_) | InSet::Table(_) => false,
-                }
-        }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_has_ungrouped_aggregate(expr)
-                || expr_has_ungrouped_aggregate(pattern)
-                || escape.as_deref().is_some_and(expr_has_ungrouped_aggregate)
-        }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_has_ungrouped_aggregate)
-                || whens.iter().any(|(w, t)| {
-                    expr_has_ungrouped_aggregate(w) || expr_has_ungrouped_aggregate(t)
-                })
-                || else_expr
-                    .as_deref()
-                    .is_some_and(expr_has_ungrouped_aggregate)
-        }
-        Expr::JsonAccess { expr, path, .. } => {
-            expr_has_ungrouped_aggregate(expr) || expr_has_ungrouped_aggregate(path)
-        }
-        Expr::RowValue(xs, _) => xs.iter().any(expr_has_ungrouped_aggregate),
-        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_ungrouped_aggregate),
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Column(_, _)
-        | Expr::Exists { .. }
-        | Expr::Subquery(_, _)
-        | Expr::Placeholder(_, _) => false,
+    if matches!(
+        expr,
+        Expr::FunctionCall { name, args, over: None, .. } if is_aggregate_call(name, args)
+    ) {
+        return true;
     }
+    try_visit_child_exprs(expr, &mut |child| {
+        if expr_has_ungrouped_aggregate(child) {
+            Err(())
+        } else {
+            Ok(())
+        }
+    })
+    .is_err()
 }
 
 fn expr_has_bare_column(expr: &Expr) -> bool {
     match expr {
-        Expr::Column(_, _) => true,
+        Expr::Column(_, _) => return true,
         Expr::FunctionCall {
             name,
             args,
-            over,
-            filter,
+            over: None,
             ..
-        } => {
-            if over.is_none() && is_aggregate_call(name, args) {
-                return false;
-            }
-            let in_args = match args {
-                FunctionArgs::Star => false,
-                FunctionArgs::List(xs) => xs.iter().any(expr_has_bare_column),
-            };
-            in_args || filter.as_deref().is_some_and(expr_has_bare_column)
+        } if is_aggregate_call(name, args) => return false,
+        _ => {}
+    }
+    try_visit_child_exprs(expr, &mut |child| {
+        if expr_has_bare_column(child) {
+            Err(())
+        } else {
+            Ok(())
         }
-        Expr::BinaryOp { left, right, .. } => {
-            expr_has_bare_column(left) || expr_has_bare_column(right)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Collate { expr, .. }
-        | Expr::IsNull { expr, .. } => expr_has_bare_column(expr),
-        Expr::Between {
-            expr, low, high, ..
-        } => expr_has_bare_column(expr) || expr_has_bare_column(low) || expr_has_bare_column(high),
-        Expr::In { expr, set, .. } => {
-            expr_has_bare_column(expr)
-                || match set {
-                    InSet::List(xs) => xs.iter().any(expr_has_bare_column),
-                    InSet::Subquery(_) | InSet::Table(_) => false,
+    })
+    .is_err()
+}
+
+struct AggColScan<'a> {
+    local_from: &'a [String],
+    enclosing_from: &'a [String],
+    saw_local: bool,
+    first_other: Option<String>,
+}
+
+impl AggColScan<'_> {
+    fn scan_expr(&mut self, expr: &Expr, deeper_froms: &[String]) {
+        if let Expr::Column(col, _) = expr {
+            if col.schema.is_none()
+                && let Some(t) = col.table.as_deref()
+                && !has_name_ci(self.enclosing_from, t)
+            {
+                if has_name_ci(deeper_froms, t) {
+                    return;
                 }
+                if has_name_ci(self.local_from, t) {
+                    self.saw_local = true;
+                    return;
+                }
+            }
+            self.first_other.get_or_insert_with(|| format_col_ref(col));
+            return;
         }
-        Expr::Like {
-            expr,
-            pattern,
-            escape,
-            ..
-        } => {
-            expr_has_bare_column(expr)
-                || expr_has_bare_column(pattern)
-                || escape.as_deref().is_some_and(expr_has_bare_column)
+        if let Some(subquery) = expr_subquery(expr) {
+            self.scan_subquery(subquery, deeper_froms);
         }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            operand.as_deref().is_some_and(expr_has_bare_column)
-                || whens
-                    .iter()
-                    .any(|(w, t)| expr_has_bare_column(w) || expr_has_bare_column(t))
-                || else_expr.as_deref().is_some_and(expr_has_bare_column)
+        visit_child_exprs(expr, &mut |child| self.scan_expr(child, deeper_froms));
+    }
+
+    fn scan_subquery(&mut self, select: &SelectStatement, deeper_froms: &[String]) {
+        match try_walk_select_exprs::<std::convert::Infallible>(
+            select,
+            deeper_froms,
+            &mut |_| Ok(()),
+            &mut |expr, scope_froms| {
+                self.scan_expr(expr, scope_froms);
+                Ok(())
+            },
+        ) {
+            Ok(()) => {}
+            Err(never) => match never {},
         }
-        Expr::JsonAccess { expr, path, .. } => {
-            expr_has_bare_column(expr) || expr_has_bare_column(path)
-        }
-        Expr::RowValue(xs, _) => xs.iter().any(expr_has_bare_column),
-        Expr::Raise { message, .. } => message.as_deref().is_some_and(expr_has_bare_column),
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Exists { .. }
-        | Expr::Subquery(_, _)
-        | Expr::Placeholder(_, _) => false,
     }
 }
 
-fn check_select_core(core: &SelectCore) -> Result<(), VerifiabilityError> {
+fn check_subquery_aggregate_ownership(
+    name: &str,
+    args: &FunctionArgs,
+    order_by: &[OrderingTerm],
+    filter: Option<&Expr>,
+    local_from: &[String],
+    enclosing_from: &[String],
+) -> Result<(), VerifiabilityError> {
+    let mut scan = AggColScan {
+        local_from,
+        enclosing_from,
+        saw_local: false,
+        first_other: None,
+    };
+    if let FunctionArgs::List(xs) = args {
+        for x in xs {
+            scan.scan_expr(x, &[]);
+        }
+    }
+    for term in order_by {
+        scan.scan_expr(&term.expr, &[]);
+    }
+    if let Some(f) = filter {
+        scan.scan_expr(f, &[]);
+    }
+    if !scan.saw_local
+        && let Some(other) = scan.first_other
+    {
+        return Err(VerifiabilityError::Unordered(format!(
+            "aggregate `{name}` in subquery references `{other}` without any column of an inner FROM; give the inner table a name of its own and write it in front"
+        )));
+    }
+    Ok(())
+}
+
+fn check_select_core(
+    core: &SelectCore,
+    order_by: &[OrderingTerm],
+    enclosing: Enclosing<'_>,
+) -> Result<(), VerifiabilityError> {
     match core {
         SelectCore::Select {
             columns,
@@ -1138,29 +1439,30 @@ fn check_select_core(core: &SelectCore) -> Result<(), VerifiabilityError> {
                     "window functions and WINDOW clauses are refused in verifiable queries (version 1)".to_owned(),
                 ));
             }
+            let local_from = from_names_of(from.as_ref());
+            let child_names = extend_names(enclosing.from_names, &local_from);
+            let child_enclosing = Enclosing {
+                has_from: enclosing.has_from || from.is_some(),
+                from_names: &child_names,
+            };
             for col in columns {
                 if let ResultColumn::Expr { expr, .. } = col {
-                    check_expr(expr)?;
+                    check_expr(expr, &local_from, enclosing, child_enclosing)?;
                 }
             }
             if let Some(from) = from {
-                check_from(from)?;
+                check_from(from, &local_from, enclosing, child_enclosing)?;
             }
             if let Some(expr) = where_clause {
-                check_expr(expr)?;
+                check_expr(expr, &local_from, enclosing, child_enclosing)?;
             }
             for expr in group_by {
-                check_expr(expr)?;
+                check_expr(expr, &local_from, enclosing, child_enclosing)?;
             }
             if let Some(expr) = having {
-                check_expr(expr)?;
+                check_expr(expr, &local_from, enclosing, child_enclosing)?;
             }
-            let has_agg = !group_by.is_empty()
-                || columns.iter().any(|c| {
-                    matches!(c, ResultColumn::Expr { expr, .. } if expr_has_ungrouped_aggregate(expr))
-                })
-                || having.as_deref().is_some_and(expr_has_ungrouped_aggregate);
-            if has_agg {
+            if select_core_has_agg(columns, group_by, having.as_deref(), order_by) {
                 for col in columns {
                     if matches!(col, ResultColumn::Star | ResultColumn::TableStar(_)) {
                         return Err(VerifiabilityError::Unordered(
@@ -1170,13 +1472,17 @@ fn check_select_core(core: &SelectCore) -> Result<(), VerifiabilityError> {
                     }
                 }
                 let grouped = resolve_grouped_exprs(columns, group_by)?;
+                let outer = OuterGroup {
+                    outer_from: &local_from,
+                    grouped: &grouped,
+                };
                 for col in columns {
                     if let ResultColumn::Expr { expr, .. } = col {
-                        check_no_bare_column_outside_group(expr, &grouped)?;
+                        check_no_bare_column_outside_group(expr, outer)?;
                     }
                 }
                 if let Some(expr) = having {
-                    check_no_bare_column_outside_group(expr, &grouped)?;
+                    check_no_bare_column_outside_group(expr, outer)?;
                 }
             }
             Ok(())
@@ -1184,7 +1490,7 @@ fn check_select_core(core: &SelectCore) -> Result<(), VerifiabilityError> {
         SelectCore::Values(values) => {
             for row in values.rows() {
                 for expr in row {
-                    check_expr(expr)?;
+                    check_expr(expr, &[], enclosing, enclosing)?;
                 }
             }
             Ok(())
@@ -1192,18 +1498,28 @@ fn check_select_core(core: &SelectCore) -> Result<(), VerifiabilityError> {
     }
 }
 
-fn check_from(from: &FromClause) -> Result<(), VerifiabilityError> {
-    check_table_source(&from.source)?;
+fn check_from(
+    from: &FromClause,
+    local_from: &[String],
+    enclosing: Enclosing<'_>,
+    child_enclosing: Enclosing<'_>,
+) -> Result<(), VerifiabilityError> {
+    check_table_source(&from.source, local_from, enclosing, child_enclosing)?;
     for join in &from.joins {
-        check_table_source(&join.table)?;
+        check_table_source(&join.table, local_from, enclosing, child_enclosing)?;
         if let Some(JoinConstraint::On(expr)) = &join.constraint {
-            check_expr(expr)?;
+            check_expr(expr, local_from, enclosing, child_enclosing)?;
         }
     }
     Ok(())
 }
 
-fn check_table_source(src: &TableOrSubquery) -> Result<(), VerifiabilityError> {
+fn check_table_source(
+    src: &TableOrSubquery,
+    local_from: &[String],
+    enclosing: Enclosing<'_>,
+    child_enclosing: Enclosing<'_>,
+) -> Result<(), VerifiabilityError> {
     match src {
         TableOrSubquery::Table {
             name, time_travel, ..
@@ -1221,105 +1537,57 @@ fn check_table_source(src: &TableOrSubquery) -> Result<(), VerifiabilityError> {
             }
             Ok(())
         }
-        TableOrSubquery::Subquery { query, .. } => check_select_ast(query, SelectContext::Subquery),
+        TableOrSubquery::Subquery { query, .. } => {
+            check_select_ast(query, SelectContext::Subquery, enclosing)
+        }
         TableOrSubquery::TableFunction { name, .. } => Err(VerifiabilityError::NonDeterministic(
             format!("table function `{name}` is not in the verifiable allowlist"),
         )),
-        TableOrSubquery::ParenJoin(inner) => check_from(inner),
+        TableOrSubquery::ParenJoin(inner) => {
+            check_from(inner, local_from, enclosing, child_enclosing)
+        }
     }
 }
 
-fn check_expr(expr: &Expr) -> Result<(), VerifiabilityError> {
+fn check_expr(
+    expr: &Expr,
+    local_from: &[String],
+    enclosing: Enclosing<'_>,
+    child_enclosing: Enclosing<'_>,
+) -> Result<(), VerifiabilityError> {
     match expr {
         Expr::Literal(
             Literal::CurrentTime | Literal::CurrentDate | Literal::CurrentTimestamp,
             _,
-        ) => Err(VerifiabilityError::NonDeterministic(
-            "current clock literal".to_owned(),
-        )),
-        Expr::Literal(_, _)
-        | Expr::BoundOuterValue { .. }
-        | Expr::Column(_, _)
-        | Expr::Placeholder(_, _) => Ok(()),
-        Expr::BinaryOp { left, right, .. } => {
-            check_expr(left)?;
-            check_expr(right)
+        ) => {
+            return Err(VerifiabilityError::NonDeterministic(
+                "current clock literal".to_owned(),
+            ));
         }
         // Texts that are equal under a collation can still differ, and which of them MIN, DISTINCT
         // or GROUP BY returns is not fixed.
-        Expr::Collate { .. } => Err(VerifiabilityError::Unordered(format!(
-            "COLLATE is refused in verifiable queries (version 1): `{expr}`"
-        ))),
-        Expr::UnaryOp { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
-            check_expr(expr)
+        Expr::Collate { .. } => {
+            return Err(VerifiabilityError::Unordered(format!(
+                "COLLATE is refused in verifiable queries (version 1): `{expr}`"
+            )));
         }
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            check_expr(expr)?;
-            check_expr(low)?;
-            check_expr(high)
-        }
-        Expr::In { expr, set, .. } => {
-            check_expr(expr)?;
-            match set {
-                InSet::List(xs) => {
-                    for x in xs {
-                        check_expr(x)?;
-                    }
-                    Ok(())
-                }
-                InSet::Subquery(q) => check_select_ast(q, SelectContext::Subquery),
-                InSet::Table(name) => {
-                    if is_disallowed_table_name(&name.name) {
-                        return Err(VerifiabilityError::NonDeterministic(format!(
-                            "table `{}` is not in the verifiable allowlist",
-                            name.name
-                        )));
-                    }
-                    Ok(())
-                }
-            }
+        Expr::In {
+            set: InSet::Table(name),
+            ..
+        } if is_disallowed_table_name(&name.name) => {
+            return Err(VerifiabilityError::NonDeterministic(format!(
+                "table `{}` is not in the verifiable allowlist",
+                name.name
+            )));
         }
         Expr::Like {
-            expr,
-            pattern,
-            escape,
-            op,
+            op: LikeOp::Match | LikeOp::Regexp,
             ..
         } => {
-            if matches!(op, LikeOp::Match | LikeOp::Regexp) {
-                return Err(VerifiabilityError::NonDeterministic(
-                    "MATCH/REGEXP operator is not in the verifiable allowlist".to_owned(),
-                ));
-            }
-            check_expr(expr)?;
-            check_expr(pattern)?;
-            if let Some(esc) = escape {
-                check_expr(esc)?;
-            }
-            Ok(())
+            return Err(VerifiabilityError::NonDeterministic(
+                "MATCH/REGEXP operator is not in the verifiable allowlist".to_owned(),
+            ));
         }
-        Expr::Case {
-            operand,
-            whens,
-            else_expr,
-            ..
-        } => {
-            if let Some(op) = operand {
-                check_expr(op)?;
-            }
-            for (w, t) in whens {
-                check_expr(w)?;
-                check_expr(t)?;
-            }
-            if let Some(el) = else_expr {
-                check_expr(el)?;
-            }
-            Ok(())
-        }
-        Expr::Exists { subquery, .. } => check_select_ast(subquery, SelectContext::Subquery),
-        Expr::Subquery(subquery, _) => check_select_ast(subquery, SelectContext::ScalarSubquery),
         Expr::FunctionCall {
             name,
             args,
@@ -1384,35 +1652,45 @@ fn check_expr(expr: &Expr) -> Result<(), VerifiabilityError> {
                     "function `{name}` is not in the verifiable allowlist"
                 )));
             }
-            if let FunctionArgs::List(xs) = args {
-                for x in xs {
-                    check_expr(x)?;
-                }
-            }
-            for term in order_by {
-                check_expr(&term.expr)?;
-            }
-            if let Some(f) = filter {
-                check_expr(f)?;
-            }
-            Ok(())
         }
-        Expr::Raise { message, .. } => {
-            if let Some(m) = message {
-                check_expr(m)?;
-            }
-            Ok(())
+        _ => {}
+    }
+
+    try_visit_child_exprs(expr, &mut |child| {
+        check_expr(child, local_from, enclosing, child_enclosing)
+    })?;
+
+    if enclosing.has_from
+        && let Expr::FunctionCall {
+            name,
+            args,
+            order_by,
+            filter,
+            over: None,
+            ..
+        } = expr
+        && is_aggregate_call(name, args)
+    {
+        check_subquery_aggregate_ownership(
+            name,
+            args,
+            order_by,
+            filter.as_deref(),
+            local_from,
+            enclosing.from_names,
+        )?;
+    }
+
+    match expr {
+        Expr::Exists { subquery, .. }
+        | Expr::In {
+            set: InSet::Subquery(subquery),
+            ..
+        } => check_select_ast(subquery, SelectContext::Subquery, child_enclosing),
+        Expr::Subquery(subquery, _) => {
+            check_select_ast(subquery, SelectContext::ScalarSubquery, child_enclosing)
         }
-        Expr::JsonAccess { expr, path, .. } => {
-            check_expr(expr)?;
-            check_expr(path)
-        }
-        Expr::RowValue(xs, _) => {
-            for x in xs {
-                check_expr(x)?;
-            }
-            Ok(())
-        }
+        _ => Ok(()),
     }
 }
 
@@ -1839,9 +2117,15 @@ struct VerifyRequest {
 impl VerifyRequest {
     fn parse(args: &[String]) -> Result<Self, QueryError> {
         let usage = |why: String| QueryError::Usage(format!("{why}; usage: {USAGE}"));
-        let (mut profile, mut receipt_path, mut sql, mut params, mut principal, mut session) =
-            (None, None, None, None, None, None);
-        let mut time = Limits::MAX_TIME;
+        let (
+            mut profile,
+            mut receipt_path,
+            mut sql,
+            mut params,
+            mut principal,
+            mut session,
+            mut time,
+        ) = (None, None, None, None, None, None, None);
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             let Some(flag) = arg.strip_prefix("--") else {
@@ -1892,6 +2176,9 @@ impl VerifyRequest {
                     let secs = value
                         .parse::<u32>()
                         .map_err(|_| usage(format!("--seconds {value} is no number")))?;
+                    if secs == 0 {
+                        return Err(usage("--seconds must be greater than 0".to_owned()));
+                    }
                     let dur = Duration::from_secs(secs.into());
                     if dur > Limits::MAX_TIME {
                         return Err(usage(format!(
@@ -1899,7 +2186,9 @@ impl VerifyRequest {
                             Limits::MAX_TIME.as_secs()
                         )));
                     }
-                    time = dur;
+                    if time.replace(dur).is_some() {
+                        return Err(usage("--seconds may only be given once".to_owned()));
+                    }
                 }
                 _ => return Err(usage(format!("--{flag} is unknown"))),
             }
@@ -1917,7 +2206,7 @@ impl VerifyRequest {
             sql,
             params: params.unwrap_or_default(),
             scope,
-            time,
+            time: time.unwrap_or(Limits::MAX_TIME),
         })
     }
 }
@@ -3538,14 +3827,14 @@ mod tests {
         let work_dir = temp_dir("v1-rcpt-work");
         let sql = "SELECT sql FROM sqlite_schema WHERE name = 'mail_admissions' ORDER BY sql";
 
-        // Confirm fresh v2 receipts emit schema_version = 2 and verify as `matches`.
+        // Confirm fresh receipts emit the current schema_version and verify as `matches`.
         let q_full = run_query(&["--profile", p, "--verifiable", sql]);
         assert_eq!(q_full.get("ok"), Some(&JsonValue::Bool(true)), "{q_full:?}");
         let r_full = q_full.get("meta").unwrap().get("receipt").unwrap();
         assert_eq!(
             r_full.get("schema_version").and_then(JsonValue::as_i64),
-            Some(2),
-            "unscoped verifiable receipt must carry schema_version 2: {r_full:?}"
+            Some(hosted::SCHEMA.version),
+            "unscoped verifiable receipt must carry current schema_version: {r_full:?}"
         );
         let r_full_path = write_receipt_file(&work_dir, "v2_full.json", r_full);
         let v_full_ok = run_verify(&[
@@ -3577,8 +3866,8 @@ mod tests {
         let r_scoped = q_scoped.get("meta").unwrap().get("receipt").unwrap();
         assert_eq!(
             r_scoped.get("schema_version").and_then(JsonValue::as_i64),
-            Some(2),
-            "scoped verifiable receipt must carry schema_version 2: {r_scoped:?}"
+            Some(hosted::SCOPED_SCHEMA.version),
+            "scoped verifiable receipt must carry current schema_version: {r_scoped:?}"
         );
         let r_scoped_path = write_receipt_file(&work_dir, "v2_scoped.json", r_scoped);
         let v_scoped_ok = run_verify(&[
@@ -3743,5 +4032,205 @@ mod tests {
 
         drop(fs::remove_dir_all(&profile));
         drop(fs::remove_dir_all(&work_dir));
+    }
+
+    #[test]
+    fn verify_cli_options_refuse_zero_seconds_and_repeated_flags() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            VerifyRequest::parse(&args)
+        };
+        let ok = parse(&[
+            "--profile",
+            "p",
+            "--receipt",
+            "r.json",
+            "--sql",
+            "SELECT 1",
+            "--seconds",
+            "1",
+        ])
+        .expect("--seconds 1 is accepted");
+        assert_eq!(ok.time, Duration::from_secs(1));
+
+        let ok_max = parse(&[
+            "--profile",
+            "p",
+            "--receipt",
+            "r.json",
+            "--sql",
+            "SELECT 1",
+            "--seconds",
+            "10",
+        ])
+        .expect("--seconds 10 is accepted");
+        assert_eq!(ok_max.time, Limits::MAX_TIME);
+
+        for (args, expected) in [
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--receipt",
+                    "r.json",
+                    "--sql",
+                    "SELECT 1",
+                    "--seconds",
+                    "0",
+                ][..],
+                "--seconds",
+            ),
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--receipt",
+                    "r.json",
+                    "--sql",
+                    "SELECT 1",
+                    "--seconds",
+                    "11",
+                ],
+                "--seconds 11",
+            ),
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--receipt",
+                    "r.json",
+                    "--sql",
+                    "SELECT 1",
+                    "--seconds",
+                    "1",
+                    "--seconds",
+                    "2",
+                ],
+                "--seconds may only be given once",
+            ),
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--profile",
+                    "q",
+                    "--receipt",
+                    "r.json",
+                    "--sql",
+                    "SELECT 1",
+                ],
+                "--profile may only be given once",
+            ),
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--receipt",
+                    "r1.json",
+                    "--receipt",
+                    "r2.json",
+                    "--sql",
+                    "SELECT 1",
+                ],
+                "--receipt may only be given once",
+            ),
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--receipt",
+                    "r.json",
+                    "--sql",
+                    "SELECT 1",
+                    "--sql",
+                    "SELECT 2",
+                ],
+                "--sql may only be given once",
+            ),
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--receipt",
+                    "r.json",
+                    "--sql",
+                    "SELECT 1",
+                    "--params",
+                    "[]",
+                    "--params",
+                    "[]",
+                ],
+                "--params may only be given once",
+            ),
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--receipt",
+                    "r.json",
+                    "--sql",
+                    "SELECT 1",
+                    "--as",
+                    "agent:ada",
+                    "--as",
+                    "agent:bob",
+                ],
+                "--as may only be given once",
+            ),
+            (
+                &[
+                    "--profile",
+                    "p",
+                    "--receipt",
+                    "r.json",
+                    "--sql",
+                    "SELECT 1",
+                    "--as",
+                    "agent:ada",
+                    "--session",
+                    "s-1",
+                    "--session",
+                    "s-2",
+                ],
+                "--session may only be given once",
+            ),
+        ] {
+            let Err(err) = parse(args) else {
+                panic!("{args:?}: an invalid verify option must be refused");
+            };
+            assert!(
+                matches!(err, QueryError::Usage(_)) && err.to_string().contains(expected),
+                "{args:?}: expected `{expected}`, got `{err}`"
+            );
+        }
+
+        // Also confirm `--seconds 0` and repeated `--seconds` produce exit code 2 through `command`.
+        for args in [
+            &[
+                "--profile",
+                "p",
+                "--receipt",
+                "r.json",
+                "--sql",
+                "SELECT 1",
+                "--seconds",
+                "0",
+            ][..],
+            &[
+                "--profile",
+                "p",
+                "--receipt",
+                "r.json",
+                "--sql",
+                "SELECT 1",
+                "--seconds",
+                "1",
+                "--seconds",
+                "2",
+            ],
+        ] {
+            let rep = run_verify(args);
+            assert_eq!(exit_code(&rep), 2, "{args:?}: {rep:?}");
+        }
     }
 }

@@ -1735,8 +1735,9 @@ fn pass1_fresh_eyes_regressions_in_json_check_codegen_validator_and_hosted() {
             .any(|v| v.code == "DuplicateFenceAdvance")
     );
 
-    // 5. Cycle-safe `type_contains_untrusted`, bounded `parse_type` depth, container/record
-    //    `MissingCapabilityRight` enforcement, and `ReorderedErrorFields` evolution check.
+    // 5. Validator refuses self-containing records, while `generate_bundle` / `type_contains_untrusted`
+    //    / `mcp_type_schema` still terminate cleanly on a cyclic `InterfaceDef`. Also verify bounded
+    //    `parse_type` depth, container/record `MissingCapabilityRight`, and `ReorderedErrorFields`.
     let recursive_src = r#"
 interface fos.recur@1;
 record Node {
@@ -1747,13 +1748,113 @@ service Tree {
   method walk() -> Node { effect R0; }
 }
 "#;
-    let recursive_iface = parse_and_validate(recursive_src).expect("recursive record parses");
+    let recursive_diags =
+        parse_and_validate(recursive_src).expect_err("self-containing record must be refused");
+    assert!(
+        recursive_diags.iter().any(|d| d.code == "RecursiveRecord"
+            && d.message.contains("Node")
+            && d.message.contains("the record `Node` contains itself")),
+        "expected RecursiveRecord naming Node and reason, got {recursive_diags:?}"
+    );
+    let synthetic_span = nervec::ast::Span { line: 1, col: 1 };
+    let recursive_iface = nervec::ast::InterfaceDef {
+        name: "fos.recur".to_string(),
+        major: 1,
+        records: vec![
+            nervec::ast::RecordDef {
+                name: "Node".to_string(),
+                doc: Vec::new(),
+                fields: vec![
+                    nervec::ast::FieldDef {
+                        name: "next".to_string(),
+                        ty: nervec::ast::TypeExpr::Option(Box::new(nervec::ast::TypeExpr::Named(
+                            "Node".to_string(),
+                        ))),
+                        span: synthetic_span,
+                    },
+                    nervec::ast::FieldDef {
+                        name: "note".to_string(),
+                        ty: nervec::ast::TypeExpr::Untrusted(Box::new(
+                            nervec::ast::TypeExpr::Named("Text".to_string()),
+                        )),
+                        span: synthetic_span,
+                    },
+                ],
+                span: synthetic_span,
+            },
+            nervec::ast::RecordDef {
+                name: "BinTree".to_string(),
+                doc: Vec::new(),
+                fields: vec![
+                    nervec::ast::FieldDef {
+                        name: "left".to_string(),
+                        ty: nervec::ast::TypeExpr::List(Box::new(nervec::ast::TypeExpr::Named(
+                            "BinTree".to_string(),
+                        ))),
+                        span: synthetic_span,
+                    },
+                    nervec::ast::FieldDef {
+                        name: "right".to_string(),
+                        ty: nervec::ast::TypeExpr::List(Box::new(nervec::ast::TypeExpr::Named(
+                            "BinTree".to_string(),
+                        ))),
+                        span: synthetic_span,
+                    },
+                ],
+                span: synthetic_span,
+            },
+        ],
+        errors: Vec::new(),
+        enums: Vec::new(),
+        services: vec![nervec::ast::ServiceDef {
+            name: "Tree".to_string(),
+            methods: vec![
+                nervec::ast::MethodDef {
+                    name: "walk".to_string(),
+                    doc: Vec::new(),
+                    params: Vec::new(),
+                    ret: nervec::ast::TypeExpr::Named("Node".to_string()),
+                    effect: Some(nervec::ast::EffectClass::R0),
+                    requires: Vec::new(),
+                    idempotency_key: false,
+                    dry_run: false,
+                    errors: Vec::new(),
+                    tier: Some("core".to_string()),
+                    wire: None,
+                    span: synthetic_span,
+                },
+                nervec::ast::MethodDef {
+                    name: "take_bin".to_string(),
+                    doc: Vec::new(),
+                    params: vec![nervec::ast::ParamDef {
+                        name: "root".to_string(),
+                        ty: nervec::ast::TypeExpr::Named("BinTree".to_string()),
+                        default_value: None,
+                        span: synthetic_span,
+                    }],
+                    ret: nervec::ast::TypeExpr::Named("bool".to_string()),
+                    effect: Some(nervec::ast::EffectClass::R0),
+                    requires: Vec::new(),
+                    idempotency_key: false,
+                    dry_run: false,
+                    errors: Vec::new(),
+                    tier: Some("core".to_string()),
+                    wire: None,
+                    span: synthetic_span,
+                },
+            ],
+            span: synthetic_span,
+        }],
+        span: synthetic_span,
+    };
     let recursive_bundle = generate_bundle(&recursive_iface, recursive_src);
     assert!(
         recursive_bundle.files["confused_deputy.json"]
             .contains("foreign-untrusted-text-prompt-injection"),
         "recursive record with Untrusted<Text> must emit confused_deputy case without stack overflow"
     );
+    parse_json(&recursive_bundle.files["mcp_tools.json"])
+        .expect("mcp_tools.json must terminate cleanly on cyclic records");
 
     let deep_type = format!(
         "interface fos.deep@1; service S {{ method m(x: {}u32{}) -> bool {{ effect R0; }} }}",
@@ -1881,7 +1982,10 @@ service S {
             let p = sec_dir.join(name);
             fs::write(
                 &p,
-                format!("{}\n", nervec::json::JsonValue::Object(wrapper).to_canonical_string()),
+                format!(
+                    "{}\n",
+                    nervec::json::JsonValue::Object(wrapper).to_canonical_string()
+                ),
             )
             .expect("write tampered store");
             p
@@ -1896,8 +2000,11 @@ service S {
             );
         }
         assert!(
-            nervec::hosted::LabTransport::load_from_store(&write_signed("bad-epoch.json", bad_epoch))
-                .is_err(),
+            nervec::hosted::LabTransport::load_from_store(&write_signed(
+                "bad-epoch.json",
+                bad_epoch
+            ))
+            .is_err(),
             "load_store must reject epoch == 0"
         );
 
@@ -1943,7 +2050,7 @@ fn fos_6s70x_workspace_self_test_runs_both_suites() {
     use std::time::Duration;
 
     // The secrets of these sessions stay out of the home of whoever runs the tests.
-    let secrets = socket_dir("fos-6s70x-sessions");
+    let secrets = socket_dir("fos-6s70x-sessions").join("s");
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_nervec"))
         .arg("fos-workspace-self-test")
         .env("FOS_SESSION_DIR", &secrets)
@@ -4478,10 +4585,10 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
             Some("DRY_RUN_UNSUPPORTED"),
             Some("none"),
         ),
-        // Genuine dry-run preview confirms data.dry_run = true -> exit 0 ok.
+        // Genuine dry-run preview confirms PreviewReport with data.dry_run = true -> exit 0 ok.
         (
             "workspace edit --path a --content preview --dry-run",
-            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_9_ab"},"data":{"dry_run":true,"path":"a"}}"#,
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_9_ab"},"data":{"dry_run":true,"effect":{"method":"workspace.edit","target":"a","details":{"agent":"ann","path":{"state":"Known","value":{"label":"Internal","origin":"ann","untrusted":"a"}}}},"needs_approval":false}}"#,
             0_u8,
             None,
             None,
@@ -4570,7 +4677,11 @@ fn fos_1hy83_dry_run_refuses_peer_ok_without_dry_run_confirmation() {
             Ok(()),
             "{at}"
         );
-        assert_eq!(got.envelope.get("ok"), Some(&JsonValue::Bool(false)), "{at}");
+        assert_eq!(
+            got.envelope.get("ok"),
+            Some(&JsonValue::Bool(false)),
+            "{at}"
+        );
         let err = got.envelope.get("error").expect(&at);
         assert_eq!(err.get("code"), Some(&jstr("INVALID_OPTION")), "{at}");
         assert_eq!(err.get("wrote"), Some(&jstr("none")), "{at}");
@@ -5956,4 +6067,8345 @@ fn fos_59528_nervec_fos_socket_path_limit_exact_and_one_over() {
     // The guard wakes its listener through the socket, so the server ends before its folder goes.
     drop(server);
     drop(fs::remove_dir_all(&base));
+}
+
+#[test]
+fn nervec_oper_sock_symlink_and_session_override_refused_before_connect() {
+    use nervec::fos_cli::{FosRuntime, OutputFormat, verify_cli_stream};
+    use nervec::plane_session::PlaneSession;
+    use std::io;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+
+    let dir = socket_dir("n23-oper");
+    let store = dir.join("store");
+    let oper_sock = dir.join("oper.sock");
+    let listener = UnixListener::bind(&oper_sock).expect("bind oper.sock");
+    listener
+        .set_nonblocking(true)
+        .expect("set oper.sock nonblocking");
+
+    let alias = dir.join("alias.sock");
+    symlink(&oper_sock, &alias).expect("symlink alias -> oper.sock");
+    let rel_alias = dir.join("rel.sock");
+    symlink("oper.sock", &rel_alias).expect("relative symlink rel -> oper.sock");
+    let hop = dir.join("hop.sock");
+    symlink(&alias, &hop).expect("chained symlink hop -> alias");
+
+    // 1. Direct PlaneSession::kept_in refuses every symlink for both Some(store) and None.
+    for path in [&alias, &rel_alias, &hop] {
+        for s in [Some(store.clone()), None] {
+            let err = PlaneSession::kept_in(s, path, "alice")
+                .expect_err("symlink to oper.sock must be refused");
+            assert!(err.to_string().contains("fos approval vote"), "{err}");
+        }
+    }
+    assert!(!store.exists(), "no session directory may be created");
+
+    // 2. FosRuntime::execute refuses symlinks AND `--session` override on oper.sock before connect.
+    let mut fos = FosRuntime::from_nerve(WORKSPACE, false).expect("init workspace runtime");
+    let oper_s = oper_sock.to_string_lossy().into_owned();
+    let alias_s = alias.to_string_lossy().into_owned();
+    let rel_s = rel_alias.to_string_lossy().into_owned();
+    let hop_s = hop.to_string_lossy().into_owned();
+
+    let cases: [(&str, Vec<String>); 5] = [
+        (
+            "symlink to oper.sock",
+            vec![
+                "workspace".into(),
+                "doctor".into(),
+                "--plane-socket".into(),
+                alias_s.clone(),
+                "--format".into(),
+                "json".into(),
+            ],
+        ),
+        (
+            "relative symlink to oper.sock",
+            vec![
+                "workspace".into(),
+                "doctor".into(),
+                "--plane-socket".into(),
+                rel_s,
+                "--format".into(),
+                "json".into(),
+            ],
+        ),
+        (
+            "chained symlink to oper.sock",
+            vec![
+                "workspace".into(),
+                "doctor".into(),
+                "--plane-socket".into(),
+                hop_s,
+                "--format".into(),
+                "json".into(),
+            ],
+        ),
+        (
+            "oper.sock with explicit --session",
+            vec![
+                "workspace".into(),
+                "doctor".into(),
+                "--plane-socket".into(),
+                oper_s,
+                "--session".into(),
+                "explicit-session-token".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+        ),
+        (
+            "symlink to oper.sock with explicit --session",
+            vec![
+                "workspace".into(),
+                "doctor".into(),
+                "--plane-socket".into(),
+                alias_s,
+                "--session".into(),
+                "explicit-session-token".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let reply = fos.execute(&args, None);
+        assert_ne!(
+            reply.exit_code, 0,
+            "{label}: oper.sock call must fail: {}",
+            reply.rendered
+        );
+        assert!(
+            reply.rendered.contains("fos approval vote"),
+            "{label}: expected operator refusal, got: {}",
+            reply.rendered
+        );
+        assert_eq!(
+            verify_cli_stream(OutputFormat::Json, reply.exit_code, &reply.rendered),
+            Ok(()),
+            "{label}: {}",
+            reply.rendered
+        );
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock
+            ),
+            "{label}: must not connect to oper.sock"
+        );
+    }
+
+    drop(listener);
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn nervec_secret_stdin_survives_session_introduction_retry() {
+    use nervec::fos_cli::{OutputFormat, verify_cli_stream};
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let plane_nerve = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../nerve/plane.nerve");
+    let dir = socket_dir("n23-sec-retry");
+    let sock = dir.join("nerve.sock");
+    let session_dir = dir.join("sessions");
+
+    let listener = UnixListener::bind(&sock).expect("bind mock plane sock");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let srv_stop = Arc::clone(&stop);
+    let peer = std::thread::spawn(move || {
+        let mut seen: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        let mut registered: Option<String> = None;
+        while !srv_stop.load(Ordering::Acquire) && seen.len() < 3 {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("read timeout");
+                    stream
+                        .set_write_timeout(Some(Duration::from_secs(2)))
+                        .expect("write timeout");
+                    let mut line = String::new();
+                    let read_ok = BufReader::new(&stream).read_line(&mut line).unwrap_or(0) > 0;
+                    if !read_ok {
+                        continue;
+                    }
+                    let req = parse_json(line.trim()).expect("valid request json");
+                    let req_id = req
+                        .get("request_id")
+                        .and_then(JsonValue::as_str)
+                        .expect("request_id")
+                        .to_string();
+                    let method = req
+                        .get("method")
+                        .and_then(JsonValue::as_str)
+                        .expect("method")
+                        .to_string();
+                    let sess = req
+                        .get("session")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    let pass = req
+                        .get("args")
+                        .and_then(|a| a.get("passphrase"))
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_string);
+                    seen.push((method.clone(), sess.clone(), pass));
+
+                    let reply = match method.as_str() {
+                        "secret.unlock" if sess.is_none() => format!(
+                            r#"{{"ok":false,"meta":{{"anchor":"w1_1_ab","request_id":"{req_id}"}},"error":{{"code":"SESSION_REQUIRED","class":"denied","message":"register first","wrote":"none","retryable":false}}}}"#
+                        ),
+                        "session.register" => {
+                            registered = sess;
+                            format!(
+                                r#"{{"ok":true,"meta":{{"anchor":"w1_2_ab","request_id":"{req_id}"}},"data":{{"session_id":"s1"}}}}"#
+                            )
+                        }
+                        "secret.unlock" if sess == registered && registered.is_some() => format!(
+                            r#"{{"ok":true,"meta":{{"anchor":"w1_3_ab","request_id":"{req_id}"}},"data":{{"unlocked":true,"operator_id":"agent/BlueStork","seal_status":"open"}}}}"#
+                        ),
+                        other => format!(
+                            r#"{{"ok":false,"meta":{{"anchor":"w1_4_ab","request_id":"{req_id}"}},"error":{{"code":"UNEXPECTED","class":"internal","message":"unexpected {other}","wrote":"none","retryable":false}}}}"#
+                        ),
+                    };
+                    writeln!(stream, "{reply}").expect("write reply");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        seen
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nervec"))
+        .args([
+            "fos",
+            "--nerve",
+            plane_nerve,
+            "secret",
+            "unlock",
+            "--plane-socket",
+        ])
+        .arg(&sock)
+        .args(["--format", "json"])
+        .env("FOS_SESSION_DIR", &session_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn nervec fos secret unlock");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"vault-secret-once\n")
+        .expect("write secret");
+    drop(child.stdin.take());
+    let out = child.wait_with_output().expect("wait child");
+
+    stop.store(true, Ordering::Release);
+    let seen = peer.join().expect("join peer");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "secret unlock must survive session introduction without re-reading stdin: stdout={stdout} stderr={stderr} seen={seen:?}"
+    );
+    assert!(
+        !stdout.contains("vault-secret-once"),
+        "secret must never appear in stdout: {stdout}"
+    );
+    verify_cli_stream(OutputFormat::Json, 0, &stdout).expect("valid JSON envelope");
+    let parsed = parse_json(stdout.trim()).expect("parse reply");
+    assert_eq!(
+        parsed
+            .get("data")
+            .and_then(|d| d.get("unlocked"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        seen.len(),
+        3,
+        "expected unlock -> register -> unlock: {seen:?}"
+    );
+    assert_eq!(seen[0].0, "secret.unlock");
+    assert_eq!(seen[0].1, None);
+    assert_eq!(seen[0].2.as_deref(), Some("vault-secret-once"));
+    assert_eq!(seen[1].0, "session.register");
+    let secret_tok = seen[1].1.clone().expect("registered session token");
+    assert_eq!(seen[2].0, "secret.unlock");
+    assert_eq!(seen[2].1.as_deref(), Some(secret_tok.as_str()));
+    assert_eq!(seen[2].2.as_deref(), Some("vault-secret-once"));
+
+    // Negative control: forged `session.register` reply with mismatched `request_id` is refused.
+    let bad_sock = dir.join("bad.sock");
+    let bad_session_dir = dir.join("bad-sessions");
+    let bad_listener = UnixListener::bind(&bad_sock).expect("bind bad sock");
+    bad_listener
+        .set_nonblocking(true)
+        .expect("set bad nonblocking");
+    let bad_stop = Arc::new(AtomicBool::new(false));
+    let bad_srv_stop = Arc::clone(&bad_stop);
+    let bad_peer = std::thread::spawn(move || {
+        let mut count = 0usize;
+        while !bad_srv_stop.load(Ordering::Acquire) && count < 3 {
+            match bad_listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .expect("read timeout");
+                    let mut line = String::new();
+                    if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    count += 1;
+                    let req = parse_json(line.trim()).expect("valid json");
+                    let req_id = req
+                        .get("request_id")
+                        .and_then(JsonValue::as_str)
+                        .expect("request_id");
+                    let method = req
+                        .get("method")
+                        .and_then(JsonValue::as_str)
+                        .expect("method");
+                    let reply = if method == "session.register" {
+                        r#"{"ok":true,"meta":{"anchor":"w1_2_ab","request_id":"wrong-id"},"data":{}}"#.to_string()
+                    } else {
+                        format!(
+                            r#"{{"ok":false,"meta":{{"anchor":"w1_1_ab","request_id":"{req_id}"}},"error":{{"code":"SESSION_REQUIRED","class":"denied","message":"register first","wrote":"none","retryable":false}}}}"#
+                        )
+                    };
+                    writeln!(stream, "{reply}").expect("write bad reply");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        count
+    });
+    let mut bad_child = Command::new(env!("CARGO_BIN_EXE_nervec"))
+        .args([
+            "fos",
+            "--nerve",
+            plane_nerve,
+            "secret",
+            "unlock",
+            "--plane-socket",
+        ])
+        .arg(&bad_sock)
+        .args(["--format", "json"])
+        .env("FOS_SESSION_DIR", &bad_session_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn forged session.register check");
+    bad_child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(b"vault-secret-once\n")
+        .expect("write secret");
+    drop(bad_child.stdin.take());
+    let bad_out = bad_child.wait_with_output().expect("wait bad child");
+    bad_stop.store(true, Ordering::Release);
+    let bad_count = bad_peer.join().expect("join bad peer");
+    assert_eq!(
+        bad_out.status.code(),
+        Some(7),
+        "mismatched session.register request_id must fail with exit 7: {}",
+        String::from_utf8_lossy(&bad_out.stdout)
+    );
+    assert_eq!(
+        bad_count, 2,
+        "must not retry main command after mismatched session.register reply"
+    );
+
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn nervec_toon_verifier_accepts_error_evidence_and_empty_fix() {
+    use nervec::fos_cli::{
+        FOS_TOOL_VERSION, FosRuntime, OutputFormat, render_envelope, verify_cli_stream,
+    };
+
+    // 1. Real LEASE_HELD refusal in TOON format carries `error.evidence` + `error.fix`.
+    let mut rt = FosRuntime::from_lease_nerve(LEASE_NERVE, false, false).expect("lease runtime");
+    let first = rt.execute(
+        &[
+            "lease",
+            "acquire",
+            "src/net",
+            "--reason",
+            "holder-one",
+            "--idempotency-key",
+            "k-hold-1",
+            "--format",
+            "toon",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(first.exit_code, 0, "{}", first.rendered);
+    let held = rt.execute(
+        &[
+            "lease",
+            "acquire",
+            "src/net",
+            "--reason",
+            "holder-two",
+            "--idempotency-key",
+            "k-hold-2",
+            "--format",
+            "toon",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(held.exit_code, 4, "{}", held.rendered);
+    assert!(
+        held.rendered.contains("  evidence:\n"),
+        "expected TOON evidence block:\n{}",
+        held.rendered
+    );
+    assert_eq!(
+        verify_cli_stream(OutputFormat::Toon, held.exit_code, &held.rendered),
+        Ok(()),
+        "valid TOON LEASE_HELD with evidence must verify:\n{}",
+        held.rendered
+    );
+
+    // 2. Valid error envelope with empty `fix: []` (as emitted by `nervec wait-child --format toon`).
+    let empty_fix_env = jobj(vec![
+        ("ok", JsonValue::Bool(false)),
+        ("tool_version", jstr(FOS_TOOL_VERSION)),
+        ("data", JsonValue::Null),
+        (
+            "meta",
+            jobj(vec![
+                ("schema", jstr("fos.wait.child.v1")),
+                ("anchor", jstr("hosted-live-cut-1")),
+                ("embedding", jstr("Hosted")),
+            ]),
+        ),
+        ("warnings", JsonValue::Array(Vec::new())),
+        ("commands", JsonValue::Array(Vec::new())),
+        (
+            "error",
+            jobj(vec![
+                ("code", jstr("WAIT_INTERRUPTED_DEADLINE")),
+                ("class", jstr("deadline")),
+                ("message", jstr("wait exceeded deadline")),
+                ("wrote", jstr("none")),
+                ("retryable", JsonValue::Bool(true)),
+                ("fix", JsonValue::Array(Vec::new())),
+            ]),
+        ),
+    ]);
+    let toon_empty_fix = render_envelope(&empty_fix_env, OutputFormat::Toon);
+    assert!(
+        toon_empty_fix.contains("  fix[0]:\n"),
+        "expected fix[0]: in TOON:\n{toon_empty_fix}"
+    );
+    assert_eq!(
+        verify_cli_stream(OutputFormat::Toon, 8, &toon_empty_fix),
+        Ok(()),
+        "valid TOON error with empty fix must verify:\n{toon_empty_fix}"
+    );
+
+    // 3. Negative controls: stray indented line after scalar field, row after fix[0]:, dup evidence:.
+    let stray_after_msg = format!("{toon_empty_fix}    stray-row,x,R0,false\n");
+    assert!(verify_cli_stream(OutputFormat::Toon, 8, &stray_after_msg).is_err());
+    let row_after_zero = toon_empty_fix.replacen(
+        "  fix[0]:\n",
+        "  fix[0]:\n    fos capabilities,x,R0,false\n",
+        1,
+    );
+    assert!(verify_cli_stream(OutputFormat::Toon, 8, &row_after_zero).is_err());
+    let dup_evidence =
+        held.rendered
+            .replacen("  message:", "  evidence:\n    extra: 1\n  message:", 1);
+    assert!(verify_cli_stream(OutputFormat::Toon, 4, &dup_evidence).is_err());
+}
+
+#[test]
+fn nervec_wrapper_options_cannot_repair_plane_socket_or_principal() {
+    use std::io;
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let ws_nerve = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../nerve/workspace.nerve"
+    );
+    let dir = socket_dir("n23-wrap");
+    let sock = dir.join("quiet.sock");
+    let listener = UnixListener::bind(&sock).expect("bind quiet sock");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let sock_s = sock.to_string_lossy().into_owned();
+
+    let cases: [(&str, Vec<&str>); 2] = [
+        (
+            "--principal separated by --narrow-clearance",
+            vec![
+                "fos",
+                "--nerve",
+                ws_nerve,
+                "workspace",
+                "doctor",
+                "--principal",
+                "--narrow-clearance",
+                "ann",
+                "--plane-socket",
+                &sock_s,
+                "--format",
+                "json",
+            ],
+        ),
+        (
+            "--plane-socket separated by --narrow-clearance",
+            vec![
+                "fos",
+                "--nerve",
+                ws_nerve,
+                "workspace",
+                "doctor",
+                "--plane-socket",
+                "--narrow-clearance",
+                &sock_s,
+                "--format",
+                "json",
+            ],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_nervec"))
+            .args(&args)
+            .output()
+            .expect("run nervec fos");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label}: malformed command must exit 2, got {:?}: {stdout}",
+            out.status.code()
+        );
+        assert!(
+            matches!(
+                listener.accept(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock
+            ),
+            "{label}: wrapper stripping must not repair command into live RPC"
+        );
+    }
+
+    drop(listener);
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn nervec_dynamic_wide_signed_ints_and_typed_lists_match_wire_contract() {
+    use nervec::fos_cli::FosRuntime;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let nerve_src = r#"interface fos.wide@1;
+
+service Wide {
+  method record_delta(delta: i64, big_u: u128, big_i: i128, counts: [u32], flags: [bool]) -> Text {
+    effect R0;
+    tier core;
+  }
+}
+"#;
+    let iface = parse_and_validate(nerve_src).expect("parse wide interface");
+    let bundle = generate_bundle(&iface, nerve_src);
+    let bundle_dir = temp_dir("n23-wide-bundle");
+    write_bundle(&bundle, &bundle_dir).expect("write wide bundle");
+
+    let dir = socket_dir("n23-wide-sock");
+    let sock = dir.join("wide.sock");
+    let listener = UnixListener::bind(&sock).expect("bind wide sock");
+    listener.set_nonblocking(true).expect("set nonblocking");
+    let peer = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "wide mock peer timed out waiting for client"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept failed: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).expect("blocking stream");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("read timeout");
+        let mut line = String::new();
+        BufReader::new(&stream)
+            .read_line(&mut line)
+            .expect("read request");
+        let req = parse_json(line.trim()).expect("parse req");
+        let id = req
+            .get("request_id")
+            .and_then(JsonValue::as_str)
+            .expect("req id");
+        writeln!(
+            stream,
+            r#"{{"ok":true,"meta":{{"anchor":"w1_1_ab","request_id":"{id}"}},"data":"ok"}}"#
+        )
+        .expect("write reply");
+        req.get("args").cloned().expect("args")
+    });
+
+    let mut fos = FosRuntime::from_nerve(nerve_src, false).expect("init wide runtime");
+    let sock_s = sock.to_string_lossy().into_owned();
+    let ok = fos.execute(
+        &[
+            "wide",
+            "record-delta",
+            "--delta",
+            "9007199254740993",
+            "--big-u",
+            "340282366920938463463374607431768211455",
+            "--big-i",
+            "-170141183460469231731687303715884105728",
+            "--counts",
+            "1,2,3",
+            "--flags",
+            "true,false",
+            "--plane-socket",
+            &sock_s,
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    let wire_args = peer.join().expect("join peer");
+    assert_eq!(ok.exit_code, 0, "{}", ok.rendered);
+    assert_eq!(wire_args.get("delta"), Some(&jstr("9007199254740993")));
+    assert_eq!(
+        wire_args.get("big_u"),
+        Some(&jstr("340282366920938463463374607431768211455"))
+    );
+    assert_eq!(
+        wire_args.get("big_i"),
+        Some(&jstr("-170141183460469231731687303715884105728"))
+    );
+    assert_eq!(
+        wire_args.get("counts"),
+        Some(&JsonValue::Array(vec![
+            JsonValue::Int(1),
+            JsonValue::Int(2),
+            JsonValue::Int(3),
+        ]))
+    );
+    assert_eq!(
+        wire_args.get("flags"),
+        Some(&JsonValue::Array(vec![
+            JsonValue::Bool(true),
+            JsonValue::Bool(false),
+        ]))
+    );
+    verify_wire_against_generated(
+        &bundle_dir,
+        "cli",
+        "record_delta",
+        &wire_args.to_canonical_string(),
+    )
+    .expect("emitted CLI args must pass generated wire contract");
+
+    // Negative controls: non-canonical/invalid u128, i128, [u32], [bool] fail before transport.
+    for (flag, bad) in [
+        ("--big-u", "not-a-number"),
+        ("--big-u", "01"),
+        ("--big-i", "-0"),
+        ("--counts", "1,bad"),
+        ("--flags", "true,maybe"),
+    ] {
+        let mut args = vec![
+            "wide",
+            "record-delta",
+            "--delta",
+            "1",
+            "--big-u",
+            "1",
+            "--big-i",
+            "-1",
+            "--counts",
+            "1",
+            "--flags",
+            "true",
+            "--plane-socket",
+            &sock_s,
+            "--format",
+            "json",
+        ];
+        let pos = args.iter().position(|a| *a == flag).expect("flag");
+        args[pos + 1] = bad;
+        let reply = fos.execute(
+            &args.into_iter().map(String::from).collect::<Vec<_>>(),
+            None,
+        );
+        assert_eq!(
+            reply.exit_code, 2,
+            "{flag} {bad}: expected exit 2, got {}",
+            reply.rendered
+        );
+    }
+
+    drop(fs::remove_dir_all(&dir));
+    drop(fs::remove_dir_all(&bundle_dir));
+}
+
+#[test]
+fn nervec_plane_session_lock_timeout_when_held() {
+    use nervec::plane_session::{Next, PlaneSession};
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = socket_dir("n23-sess-lk");
+    let store = dir.join("store");
+    let sock = dir.join("nerve.sock");
+    fs::write(&sock, "").expect("create nerve.sock");
+
+    // Create the session directory and .lock via an initial session.
+    let mut first = PlaneSession::kept_in(Some(store.clone()), &sock, "alice").expect("alice");
+    assert_eq!(
+        first.after(Some("SESSION_REQUIRED")).expect("first keep"),
+        Next::Introduce
+    );
+
+    let subdirs: Vec<_> = fs::read_dir(&store)
+        .expect("read store")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    assert_eq!(subdirs.len(), 1);
+    let lock_path = subdirs[0].join(".lock");
+    let holder = OpenOptions::new()
+        .write(true)
+        .open(&lock_path)
+        .expect("open .lock");
+    holder.try_lock().expect("hold external flock on .lock");
+
+    let store_c = store.clone();
+    let sock_c = sock.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut bob = PlaneSession::kept_in(Some(store_c), &sock_c, "bob").expect("bob");
+        let res = bob.after(Some("SESSION_REQUIRED"));
+        drop(tx.send(res));
+    });
+
+    let got = rx.recv_timeout(Duration::from_secs(8));
+    drop(holder);
+    drop(worker.join());
+
+    let err = got
+        .expect("PlaneSession::after hung indefinitely while .lock was held")
+        .expect_err("PlaneSession::after must return TimedOut while .lock is held");
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err:?}");
+
+    // Once released, Bob succeeds cleanly.
+    let mut bob = PlaneSession::kept_in(Some(store), &sock, "bob").expect("bob retry");
+    assert_eq!(
+        bob.after(Some("SESSION_REQUIRED"))
+            .expect("bob after release"),
+        Next::Introduce
+    );
+
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn nerv24_r1_server_guard_drops_when_socket_gone_or_replaced_and_streams_block() {
+    use std::io::{BufRead, BufReader, ErrorKind, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // 1. Place 1 (`start_lease_sample`): unlinking the socket before drop must not hang.
+    let dir1 = socket_dir("n24-r1-gone");
+    let sock1 = dir1.join("lease.sock");
+    let (guard1, _) = start_lease_sample(&sock1).expect("start lease sample");
+    fs::remove_file(&sock1).expect("unlink socket");
+    let (tx1, rx1) = mpsc::channel();
+    let t1 = std::thread::spawn(move || {
+        drop(guard1);
+        tx1.send(()).expect("tell the test that guard 1 is gone");
+    });
+    rx1.recv_timeout(Duration::from_secs(2))
+        .expect("ServerGuard::drop hung after socket file was removed");
+    t1.join().expect("join drop thread 1");
+    drop(fs::remove_dir_all(&dir1));
+
+    // 2. Place 1 (`start_lease_sample`): replacing the socket with somebody else's listener
+    //    must not hang and must not send a spurious connection to the stranger's listener.
+    let dir2 = socket_dir("n24-r1-other");
+    let sock2 = dir2.join("lease.sock");
+    let (guard2, _) = start_lease_sample(&sock2).expect("start lease sample 2");
+    fs::remove_file(&sock2).expect("remove original socket");
+    let stranger = UnixListener::bind(&sock2).expect("bind stranger socket");
+    stranger
+        .set_nonblocking(true)
+        .expect("nonblocking stranger");
+    let (tx2, rx2) = mpsc::channel();
+    let t2 = std::thread::spawn(move || {
+        drop(guard2);
+        tx2.send(()).expect("tell the test that guard 2 is gone");
+    });
+    rx2.recv_timeout(Duration::from_secs(2))
+        .expect("ServerGuard::drop hung after socket was replaced");
+    t2.join().expect("join drop thread 2");
+    match stranger.accept() {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+        other => panic!("ServerGuard::drop touched somebody else's socket: {other:?}"),
+    }
+    drop(stranger);
+    drop(fs::remove_dir_all(&dir2));
+
+    // 3. Accepted connection must be blocking again (macOS inherits O_NONBLOCK from the
+    //    listener): delaying the request line after connect must still receive a full reply.
+    let dir3 = socket_dir("n24-r1-block");
+    let sock3 = dir3.join("lease.sock");
+    let (guard3, _) = start_lease_sample(&sock3).expect("start lease sample 3");
+    let mut client = UnixStream::connect(&sock3).expect("connect to sample");
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("client read timeout");
+    client
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .expect("client write timeout");
+    std::thread::sleep(Duration::from_millis(50));
+    let req = jobj(vec![
+        ("surface", jstr("ipc")),
+        ("method", jstr("list")),
+        ("principal", jstr("agent-r1")),
+        ("grants", JsonValue::Array(vec![])),
+        ("args", jobj(vec![])),
+    ]);
+    writeln!(client, "{}", req.to_canonical_string()).expect("send delayed request");
+    let mut reply_line = String::new();
+    let n = BufReader::new(client)
+        .read_line(&mut reply_line)
+        .expect("read reply after delayed write");
+    assert!(n > 0, "accepted stream dropped delayed client request");
+    let parsed = parse_json(reply_line.trim()).expect("parse reply json");
+    assert_eq!(parsed.get("ok"), Some(&JsonValue::Bool(true)));
+    drop(guard3);
+    drop(fs::remove_dir_all(&dir3));
+
+    // 4. Place 2 (`compare_lab_and_hosted_vectors`): clean run passes, and unlinking or
+    //    replacing the socket while the server is live must not hang its internal ServerGuard.
+    let dir4 = socket_dir("n24-r1-p2ok");
+    let sock4 = dir4.join("parity.sock");
+    let clean = compare_lab_and_hosted_vectors(&sock4).expect("clean parity run");
+    assert_eq!(clean.vectors_compared, 6);
+    drop(fs::remove_dir_all(&dir4));
+
+    for replace_with_stranger in [false, true] {
+        let tag = if replace_with_stranger {
+            "n24-r1-p2rep"
+        } else {
+            "n24-r1-p2rm"
+        };
+        let dir = socket_dir(tag);
+        let sock = dir.join("parity.sock");
+        let done = Arc::new(AtomicBool::new(false));
+        let done_c = Arc::clone(&done);
+        let sock_c = sock.clone();
+        let interferer = std::thread::spawn(move || {
+            while !done_c.load(Ordering::Acquire) {
+                if UnixStream::connect(&sock_c).is_ok() {
+                    drop(fs::remove_file(&sock_c));
+                    if replace_with_stranger && let Ok(other) = UnixListener::bind(&sock_c) {
+                        drop(other.set_nonblocking(true));
+                        while !done_c.load(Ordering::Acquire) {
+                            match other.accept() {
+                                Ok((conn, _)) => drop(conn),
+                                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        });
+        let sock_run = sock.clone();
+        let (tx, rx) = mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let res = compare_lab_and_hosted_vectors(&sock_run);
+            drop(tx.send(res));
+        });
+        let got = rx.recv_timeout(Duration::from_secs(3));
+        done.store(true, Ordering::Release);
+        interferer.join().expect("join interferer");
+        assert!(
+            got.is_ok(),
+            "compare_lab_and_hosted_vectors hung on drop (replace={replace_with_stranger})"
+        );
+        runner.join().expect("join parity runner");
+        drop(fs::remove_dir_all(&dir));
+    }
+}
+
+#[test]
+fn nerv24_r2_counter_file_preserves_committed_reply_and_skips_no_op_writes() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::hosted::{SampleServerConfig, start_lease_sample_configured};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let send_line = |sock: &Path, payload: &str| -> Option<JsonValue> {
+        let mut s = UnixStream::connect(sock).expect("connect sample");
+        s.set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("read timeout");
+        s.set_write_timeout(Some(Duration::from_secs(3)))
+            .expect("write timeout");
+        writeln!(s, "{payload}").expect("write request");
+        let mut line = String::new();
+        let n = BufReader::new(s)
+            .read_line(&mut line)
+            .expect("read reply line");
+        if n == 0 {
+            None
+        } else {
+            Some(parse_json(line.trim()).expect("parse reply json"))
+        }
+    };
+
+    let dir = socket_dir("n24-r2-cnt");
+    let sock = dir.join("lease.sock");
+    let store = dir.join("store.json");
+    let counter = dir.join("counter.json");
+    let cfg = SampleServerConfig {
+        store_path: Some(store),
+        counter_path: Some(counter.clone()),
+        concurrent: true,
+        ..SampleServerConfig::default()
+    };
+    let (guard, _) = start_lease_sample_configured(&sock, cfg).expect("start configured sample");
+
+    // Pin the open file descriptor so the OS cannot reuse the inode if the counter
+    // file is replaced via atomic rename.
+    let pinned_initial = fs::File::open(&counter).expect("open initial counter");
+    let initial_meta = pinned_initial.metadata().expect("initial counter meta");
+    let initial_id = (initial_meta.dev(), initial_meta.ino());
+    let initial_bytes = fs::read(&counter).expect("read initial counter");
+
+    // 1. Requests that change nothing must not rewrite the counter file.
+    let no_op_requests = [
+        jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("list")),
+            ("principal", jstr("agent-r2")),
+            ("grants", JsonValue::Array(vec![])),
+            ("args", jobj(vec![])),
+        ])
+        .to_canonical_string(),
+        jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("show")),
+            ("principal", jstr("agent-r2")),
+            ("grants", JsonValue::Array(vec![])),
+            ("args", jobj(vec![("id", jstr("lease-9999"))])),
+        ])
+        .to_canonical_string(),
+        jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("status")),
+            ("principal", jstr("agent-r2")),
+            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            (
+                "args",
+                jobj(vec![
+                    ("operation", jstr("acquire")),
+                    ("idempotency_key", jstr("missing-key")),
+                ]),
+            ),
+        ])
+        .to_canonical_string(),
+        jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("acquire")),
+            ("principal", jstr("agent-r2")),
+            ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+            (
+                "args",
+                jobj(vec![
+                    ("dir", jstr("workspace")),
+                    ("rel_path", jstr("src/dry")),
+                    ("ttl", jstr("30m")),
+                    ("reason", jstr("preview")),
+                    ("dry_run", JsonValue::Bool(true)),
+                ]),
+            ),
+        ])
+        .to_canonical_string(),
+        jobj(vec![
+            ("surface", jstr("ipc")),
+            ("method", jstr("acquire")),
+            ("principal", jstr("agent-r2")),
+            ("grants", JsonValue::Array(vec![])),
+            (
+                "args",
+                jobj(vec![
+                    ("dir", jstr("workspace")),
+                    ("rel_path", jstr("src/denied")),
+                    ("reason", jstr("no-grant")),
+                    ("idempotency_key", jstr("k-denied")),
+                ]),
+            ),
+        ])
+        .to_canonical_string(),
+        "{malformed-json".to_string(),
+    ];
+    for req in &no_op_requests {
+        assert!(
+            send_line(&sock, req).is_some(),
+            "no-op request received no reply: {req}"
+        );
+    }
+    let after_no_op_meta = fs::metadata(&counter).expect("counter meta after no-ops");
+    assert_eq!(
+        (after_no_op_meta.dev(), after_no_op_meta.ino()),
+        initial_id,
+        "requests that changed nothing must not rewrite counter.json"
+    );
+    assert_eq!(fs::read(&counter).expect("read counter"), initial_bytes);
+    drop(pinned_initial);
+
+    // 2. A live acquire commits and updates the counter file; replaying it does not rewrite it.
+    let live_acq_1 = jobj(vec![
+        ("surface", jstr("ipc")),
+        ("method", jstr("acquire")),
+        ("principal", jstr("agent-r2")),
+        ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+        (
+            "args",
+            jobj(vec![
+                ("dir", jstr("workspace")),
+                ("rel_path", jstr("src/first")),
+                ("ttl", jstr("30m")),
+                ("reason", jstr("first-live")),
+                ("idempotency_key", jstr("k-r2-1")),
+            ]),
+        ),
+    ])
+    .to_canonical_string();
+    let resp1 = send_line(&sock, &live_acq_1).expect("first live acquire reply");
+    assert_eq!(resp1.get("ok"), Some(&JsonValue::Bool(true)));
+    assert_eq!(resp1.get("warnings"), Some(&JsonValue::Array(vec![])));
+    let cnt1 = parse_json(fs::read_to_string(&counter).expect("read cnt1").trim()).expect("cnt1");
+    assert_eq!(cnt1.get("effect_dispatches"), Some(&JsonValue::Int(1)));
+    assert_eq!(cnt1.get("acquire_dispatches"), Some(&JsonValue::Int(1)));
+
+    let pinned_after_1 = fs::File::open(&counter).expect("pin counter after acquire 1");
+    let meta1 = pinned_after_1.metadata().expect("meta1");
+    let id1 = (meta1.dev(), meta1.ino());
+    let replay1 = send_line(&sock, &live_acq_1).expect("idempotent replay reply");
+    assert_eq!(replay1.get("ok"), Some(&JsonValue::Bool(true)));
+    assert_eq!(
+        replay1.get("meta").and_then(|m| m.get("replayed")),
+        Some(&JsonValue::Bool(true))
+    );
+    let after_replay_meta = fs::metadata(&counter).expect("meta after replay");
+    assert_eq!(
+        (after_replay_meta.dev(), after_replay_meta.ino()),
+        id1,
+        "idempotent replay changed nothing and must not rewrite counter.json"
+    );
+    drop(pinned_after_1);
+
+    // 3. Make counter_path fail atomic rename (even as root) by replacing it with a
+    //    non-empty directory. Reads still succeed without warnings, AND a committed live
+    //    acquire still delivers its ok reply with a COUNTER_WRITE_FAILED warning instead
+    //    of dropping the connection.
+    fs::remove_file(&counter).expect("remove counter file");
+    fs::create_dir(&counter).expect("replace counter path with dir");
+    fs::write(counter.join("blocker"), b"x").expect("populate blocker dir");
+
+    let list_reply = send_line(&sock, &no_op_requests[0])
+        .expect("read-only list must still reply when counter_path cannot be written");
+    assert_eq!(list_reply.get("ok"), Some(&JsonValue::Bool(true)));
+    assert_eq!(list_reply.get("warnings"), Some(&JsonValue::Array(vec![])));
+
+    let live_acq_2 = jobj(vec![
+        ("surface", jstr("ipc")),
+        ("method", jstr("acquire")),
+        ("principal", jstr("agent-r2")),
+        ("grants", JsonValue::Array(vec![jstr("dir(lease)")])),
+        (
+            "args",
+            jobj(vec![
+                ("dir", jstr("workspace")),
+                ("rel_path", jstr("src/second")),
+                ("ttl", jstr("30m")),
+                ("reason", jstr("second-live")),
+                ("idempotency_key", jstr("k-r2-2")),
+            ]),
+        ),
+    ])
+    .to_canonical_string();
+    let resp2 = send_line(&sock, &live_acq_2)
+        .expect("committed acquire must not lose its reply when write_counter_file fails");
+    assert_eq!(resp2.get("ok"), Some(&JsonValue::Bool(true)));
+    validate_agent_envelope(&resp2, &[]).expect("reply with warning must satisfy contract");
+    let warnings = resp2
+        .get("warnings")
+        .and_then(JsonValue::as_array)
+        .expect("warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.get("code") == Some(&jstr("COUNTER_WRITE_FAILED"))),
+        "expected COUNTER_WRITE_FAILED warning, got {warnings:?}"
+    );
+    let committed_id = resp2
+        .get("data")
+        .and_then(|d| d.get("id"))
+        .and_then(JsonValue::as_str)
+        .expect("committed lease id")
+        .to_string();
+
+    let show_req = jobj(vec![
+        ("surface", jstr("ipc")),
+        ("method", jstr("show")),
+        ("principal", jstr("agent-r2")),
+        ("grants", JsonValue::Array(vec![])),
+        ("args", jobj(vec![("id", jstr(&committed_id))])),
+    ])
+    .to_canonical_string();
+    let show_resp = send_line(&sock, &show_req).expect("show committed lease");
+    assert_eq!(show_resp.get("ok"), Some(&JsonValue::Bool(true)));
+    assert_eq!(show_resp.get("warnings"), Some(&JsonValue::Array(vec![])));
+
+    drop(guard);
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn nerv24_r8_real_nerve_bundles_have_unique_names_and_safe_raw_strings() {
+    use std::collections::BTreeSet;
+
+    fn check_unique_ipc_rust_names(label: &str, src: &str) {
+        let mut top_types = BTreeSet::new();
+        let mut client_structs = BTreeSet::new();
+        let mut client_fns = BTreeSet::new();
+        let mut in_client = false;
+        let mut current_struct: Option<(String, usize, BTreeSet<String>)> = None;
+
+        for line in src.lines() {
+            if line == "pub mod generated_ipc_client {" {
+                in_client = true;
+                continue;
+            }
+            if let Some((sname, indent, fields)) = &mut current_struct {
+                let trimmed = line.trim();
+                let line_indent = line.len() - line.trim_start().len();
+                if line_indent == *indent && trimmed == "}" {
+                    current_struct = None;
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("pub ")
+                    && let Some((fname, _)) = rest.split_once(':')
+                {
+                    assert!(
+                        fields.insert(fname.trim().to_string()),
+                        "{label}: duplicate field `{fname}` in struct `{sname}`"
+                    );
+                }
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            let trimmed = line.trim();
+            if !in_client {
+                for kw in ["pub struct ", "pub enum ", "pub trait "] {
+                    if let Some(rest) = trimmed.strip_prefix(kw) {
+                        let name = rest
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or("");
+                        assert!(
+                            top_types.insert(name.to_string()),
+                            "{label}: duplicate top-level type `{name}`"
+                        );
+                        if kw == "pub struct " && trimmed.ends_with('{') {
+                            current_struct = Some((name.to_string(), indent, BTreeSet::new()));
+                        }
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("pub struct ") {
+                let name = rest
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                assert!(
+                    client_structs.insert(name.to_string()),
+                    "{label}: duplicate client struct `{name}`"
+                );
+                if trimmed.ends_with('{') {
+                    current_struct = Some((name.to_string(), indent, BTreeSet::new()));
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("pub fn ") {
+                let name = rest
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                assert!(
+                    client_fns.insert(name.to_string()),
+                    "{label}: duplicate client fn `{name}`"
+                );
+            }
+        }
+        assert!(
+            current_struct.is_none(),
+            "{label}: unclosed struct block in ipc_binding.rs"
+        );
+        assert!(
+            !client_structs.is_empty() && !client_fns.is_empty(),
+            "{label}: expected generated client structs and functions"
+        );
+    }
+
+    fn check_unique_bundle_names(label: &str, bundle: &nervec::codegen::GeneratedBundle) {
+        check_unique_ipc_rust_names(label, &bundle.files["ipc_binding.rs"]);
+
+        let mcp = parse_json(&bundle.files["mcp_tools.json"]).expect("parse mcp_tools.json");
+        let tools = mcp
+            .get("tools")
+            .and_then(JsonValue::as_array)
+            .expect("tools array");
+        let mut tool_names = BTreeSet::new();
+        for tool in tools {
+            let name = tool
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .expect("tool name");
+            assert!(
+                tool_names.insert(name.to_string()),
+                "{label}: duplicate MCP tool name `{name}`"
+            );
+        }
+
+        let cli = parse_json(&bundle.files["cli_surface.json"]).expect("parse cli_surface.json");
+        let cmds = cli
+            .get("commands")
+            .and_then(JsonValue::as_array)
+            .expect("commands array");
+        let mut cmd_names = BTreeSet::new();
+        for cmd in cmds {
+            let name = cmd
+                .get("command")
+                .and_then(JsonValue::as_str)
+                .expect("command name");
+            assert!(
+                cmd_names.insert(name.to_string()),
+                "{label}: duplicate CLI command `{name}`"
+            );
+            let flags = cmd
+                .get("flags")
+                .and_then(JsonValue::as_array)
+                .expect("flags array");
+            let mut flag_names = BTreeSet::new();
+            let mut flag_opts = BTreeSet::new();
+            for flag in flags {
+                let fname = flag
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .expect("flag name");
+                let fopt = flag
+                    .get("flag")
+                    .and_then(JsonValue::as_str)
+                    .expect("flag option");
+                assert!(
+                    flag_names.insert(fname.to_string()),
+                    "{label}: duplicate flag name `{fname}` in `{name}`"
+                );
+                assert!(
+                    flag_opts.insert(fopt.to_string()),
+                    "{label}: duplicate flag option `{fopt}` in `{name}`"
+                );
+            }
+        }
+
+        let tests =
+            parse_json(&bundle.files["contract_tests.json"]).expect("parse contract_tests.json");
+        let cases = tests
+            .get("cases")
+            .and_then(JsonValue::as_array)
+            .expect("cases array");
+        let mut case_names = BTreeSet::new();
+        for case in cases {
+            let cname = case
+                .get("case")
+                .and_then(JsonValue::as_str)
+                .expect("case name");
+            assert!(
+                case_names.insert(cname.to_string()),
+                "{label}: duplicate contract test case `{cname}`"
+            );
+        }
+    }
+
+    // 1. Both real multi-method files (`plane.nerve` and `workspace.nerve`) produce zero
+    //    duplicate names across every artifact and pass bundle verification.
+    let plane_src = include_str!("../../../../nerve/plane.nerve");
+    let workspace_src = include_str!("../../../../nerve/workspace.nerve");
+    let plane_iface = parse_and_validate(plane_src).expect("parse plane.nerve");
+    let workspace_iface = parse_and_validate(workspace_src).expect("parse workspace.nerve");
+    let lease_iface = parse_and_validate(LEASE_NERVE).expect("parse lease.nerve");
+
+    let plane_bundle = generate_bundle(&plane_iface, plane_src);
+    let workspace_bundle = generate_bundle(&workspace_iface, workspace_src);
+    let lease_bundle = generate_bundle(&lease_iface, LEASE_NERVE);
+
+    check_unique_bundle_names("plane.nerve", &plane_bundle);
+    check_unique_bundle_names("workspace.nerve", &workspace_bundle);
+    check_unique_bundle_names("lease.nerve", &lease_bundle);
+
+    // Single-service names remain unchanged.
+    let lease_rs = &lease_bundle.files["ipc_binding.rs"];
+    for kept in [
+        "pub const IPC_WIRE_SCHEMA_JSON: &str = r#\"{",
+        "pub struct AcquireWireArgs {",
+        "pub struct ListWireArgs {",
+        "pub fn encode_acquire_ipc_frame(",
+        "pub fn encode_status_ipc_frame(",
+    ] {
+        assert!(
+            lease_rs.contains(kept),
+            "lease.nerve must keep single-service symbol `{kept}`"
+        );
+    }
+    assert!(lease_bundle.files["mcp_tools.json"].contains("\"name\":\"fos_lease_acquire\""));
+
+    let ws_rs = &workspace_bundle.files["ipc_binding.rs"];
+    for kept in [
+        "use super::OciLayer;",
+        "pub struct SituationWireArgs {",
+        "pub struct CapsuleAssembleWireArgs {",
+        "pub fn encode_situation_ipc_frame(",
+        "pub fn encode_capsule_assemble_ipc_frame(",
+    ] {
+        assert!(
+            ws_rs.contains(kept),
+            "workspace.nerve must keep single-service symbol `{kept}`"
+        );
+    }
+    assert!(
+        workspace_bundle.files["mcp_tools.json"].contains("\"name\":\"fos_workspace_situation\"")
+    );
+
+    // Multi-service `plane.nerve` uses repo-canonical `fos_<wire>` MCP tool names and
+    // distinct wire-qualified IPC client symbols.
+    let plane_mcp = &plane_bundle.files["mcp_tools.json"];
+    for expected_tool in [
+        "\"name\":\"fos_lease_acquire\"",
+        "\"name\":\"fos_workspace_lease_acquire\"",
+        "\"name\":\"fos_workspace_lease_list\"",
+        "\"name\":\"fos_mail_send\"",
+        "\"name\":\"fos_op_reconcile\"",
+        "\"name\":\"fos_service_status\"",
+        "\"name\":\"fos_approval_status\"",
+        "\"name\":\"fos_exposure_status\"",
+        "\"name\":\"fos_service_check_auth\"",
+    ] {
+        assert!(
+            plane_mcp.contains(expected_tool),
+            "plane.nerve mcp_tools.json missing canonical tool {expected_tool}"
+        );
+    }
+    let plane_rs = &plane_bundle.files["ipc_binding.rs"];
+    for expected_ipc in [
+        "pub struct LeaseAcquireWireArgs {",
+        "pub struct WorkspaceLeaseAcquireWireArgs {",
+        "pub fn encode_service_status_ipc_frame(",
+        "pub fn encode_approval_status_ipc_frame(",
+        "pub fn encode_exposure_status_ipc_frame(",
+    ] {
+        assert!(
+            plane_rs.contains(expected_ipc),
+            "plane.nerve ipc_binding.rs missing symbol `{expected_ipc}`"
+        );
+    }
+
+    // 2. `verify_wire_against_generated` tells services apart on `plane.nerve` across
+    //    all three surfaces and rejects ambiguous bare names.
+    let plane_dir = temp_dir("n24-r8-plane");
+    let ws_dir = temp_dir("n24-r8-ws");
+    write_bundle(&plane_bundle, &plane_dir).expect("write plane bundle");
+    write_bundle(&workspace_bundle, &ws_dir).expect("write workspace bundle");
+    verify_bundle_inventory(&plane_dir).expect("verify plane bundle");
+    verify_bundle_inventory(&ws_dir).expect("verify workspace bundle");
+
+    for surface in ["ipc", "mcp", "cli"] {
+        for ambig in ["status", "acquire", "list"] {
+            let err = verify_wire_against_generated(&plane_dir, surface, ambig, "{}").unwrap_err();
+            assert!(
+                err.contains("ambiguous"),
+                "{surface} {ambig}: expected ambiguous error, got {err}"
+            );
+        }
+        verify_wire_against_generated(&plane_dir, surface, "Service.status", r#"{"name":"svc1"}"#)
+            .unwrap_or_else(|e| panic!("{surface} Service.status failed: {e}"));
+        assert!(
+            verify_wire_against_generated(
+                &plane_dir,
+                surface,
+                "Service.status",
+                r#"{"operation_id":"op-1"}"#,
+            )
+            .is_err(),
+            "{surface} Service.status must reject Approval.status payload"
+        );
+        verify_wire_against_generated(
+            &plane_dir,
+            surface,
+            "Approval.status",
+            r#"{"operation_id":"op-1"}"#,
+        )
+        .unwrap_or_else(|e| panic!("{surface} Approval.status failed: {e}"));
+        assert!(
+            verify_wire_against_generated(
+                &plane_dir,
+                surface,
+                "Approval.status",
+                r#"{"name":"svc1"}"#,
+            )
+            .is_err(),
+            "{surface} Approval.status must reject Service.status payload"
+        );
+        verify_wire_against_generated(&plane_dir, surface, "Exposure.status", "{}")
+            .unwrap_or_else(|e| panic!("{surface} Exposure.status failed: {e}"));
+        assert!(
+            verify_wire_against_generated(
+                &plane_dir,
+                surface,
+                "Exposure.status",
+                r#"{"name":"svc1"}"#,
+            )
+            .is_err(),
+            "{surface} Exposure.status must reject Service.status payload"
+        );
+        verify_wire_against_generated(
+            &plane_dir,
+            surface,
+            "Lease.acquire",
+            r#"{"path":"src/a","idempotency_key":"k1"}"#,
+        )
+        .unwrap_or_else(|e| panic!("{surface} Lease.acquire failed: {e}"));
+        verify_wire_against_generated(
+            &plane_dir,
+            surface,
+            "workspace.lease.acquire",
+            r#"{"path":"src/a","reason":"r"}"#,
+        )
+        .unwrap_or_else(|e| panic!("{surface} workspace.lease.acquire failed: {e}"));
+        assert!(
+            verify_wire_against_generated(
+                &plane_dir,
+                surface,
+                "WorkspaceLease.acquire",
+                r#"{"path":"src/a","idempotency_key":"k1"}"#,
+            )
+            .is_err(),
+            "{surface} WorkspaceLease.acquire must reject idempotency_key"
+        );
+        // `workspace.nerve` `edit_status` has a declared `idempotency_key` parameter
+        // without `idempotency key;`.
+        verify_wire_against_generated(
+            &ws_dir,
+            surface,
+            "edit_status",
+            r#"{"workspace":"bound","idempotency_key":"k1"}"#,
+        )
+        .unwrap_or_else(|e| panic!("{surface} workspace edit_status failed: {e}"));
+    }
+    verify_wire_against_generated(
+        &plane_dir,
+        "mcp",
+        "fos_approval_status",
+        r#"{"operation_id":"op-1"}"#,
+    )
+    .expect("mcp lookup by tool name");
+    verify_wire_against_generated(
+        &plane_dir,
+        "cli",
+        "fos approval status",
+        r#"{"operation_id":"op-1"}"#,
+    )
+    .expect("cli lookup by command name");
+
+    // 3. Default strings containing `"#`, `"#;`, and `"##;` must not close the raw string.
+    let hash_src = r####"interface fos.rawtest@1;
+
+service Raw {
+  method echo(
+    a: Text = "#",
+    b: Text = "x\"#;y",
+    c: Text = "p\"##;q"
+  ) -> Text {
+    effect R0;
+    tier core;
+  }
+}
+"####;
+    let hash_iface = parse_and_validate(hash_src).expect("parse rawtest");
+    let hash_bundle = generate_bundle(&hash_iface, hash_src);
+    let hash_rs = &hash_bundle.files["ipc_binding.rs"];
+    let open = "pub const IPC_WIRE_SCHEMA_JSON: &str = r###\"";
+    let start = hash_rs
+        .find(open)
+        .expect("expected r###\" delimiter when default contains \"##")
+        + open.len();
+    let end = hash_rs[start..]
+        .find("\"###;")
+        .expect("expected matching \"###; terminator");
+    assert!(
+        !hash_rs[start..start + end].contains("\"###"),
+        "raw string body must not contain its own closing delimiter"
+    );
+    let hash_dir = temp_dir("n24-r8-raw");
+    write_bundle(&hash_bundle, &hash_dir).expect("write rawtest bundle");
+    verify_bundle_inventory(&hash_dir).expect("verify rawtest bundle");
+    for surface in ["ipc", "mcp", "cli"] {
+        verify_wire_against_generated(&hash_dir, surface, "echo", r#"{"a":"ok"}"#)
+            .unwrap_or_else(|e| panic!("{surface} rawtest verify failed: {e}"));
+    }
+
+    drop(fs::remove_dir_all(&plane_dir));
+    drop(fs::remove_dir_all(&ws_dir));
+    drop(fs::remove_dir_all(&hash_dir));
+}
+
+#[test]
+fn nerv24_r9_secret_default_refused_and_foreign_wrappers_pass_validator() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::FosRuntime;
+
+    // 1. R9a (`parser.rs` `validate_interface`): SecretText and Option<SecretText> defaults
+    //    must fail with MisplacedSecret, while a default on ordinary Text still passes.
+    for bad_src in [
+        r#"interface fos.secleak@1;
+service S {
+  method unlock(passphrase: SecretText = "hardcoded") -> bool {
+    effect R0;
+    tier core;
+  }
+}
+"#,
+        r#"interface fos.secleak@1;
+service S {
+  method unlock(passphrase: Option<SecretText> = "hardcoded") -> bool {
+    effect R0;
+    tier core;
+  }
+}
+"#,
+    ] {
+        let diags = parse_and_validate(bad_src).expect_err("secret default must be refused");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "MisplacedSecret" && d.method.as_deref() == Some("unlock")),
+            "expected MisplacedSecret on unlock, got {diags:?}"
+        );
+    }
+    let ok_text_default = r#"interface fos.textdef@1;
+service S {
+  method note(body: Text = "ordinary") -> bool {
+    effect R0;
+    tier core;
+  }
+}
+"#;
+    parse_and_validate(ok_text_default).expect("ordinary Text default must still pass");
+
+    // 2. R9b (`fos_cli.rs` `wrap_foreign_text`): real outputs of `fos lease inspect-foreign`
+    //    and `fos lease acquire --dry-run` pass `validate_agent_envelope` with the foreign
+    //    text as canary, while leaking the canary into `origin` or a sibling field fails.
+    let canary = "FOREIGN_CANARY_NERV24_991";
+    let mut rt = FosRuntime::from_nerve(LEASE_NERVE, false).expect("init lease runtime");
+
+    let foreign_in = format!("{{\"ok\":true}}\n{canary}\n");
+    let inspect = rt.execute(
+        &["lease", "inspect-foreign", "--format", "json"].map(String::from),
+        Some(&foreign_in),
+    );
+    assert_eq!(inspect.exit_code, 0, "{}", inspect.rendered);
+    let foreign_obj = inspect
+        .envelope
+        .get("data")
+        .and_then(|d| d.get("foreign"))
+        .expect("data.foreign");
+    assert_eq!(
+        foreign_obj,
+        &jobj(vec![
+            ("label", jstr("foreign-text")),
+            ("origin", jstr("stdin.external")),
+            ("untrusted", jstr(&foreign_in)),
+        ])
+    );
+    validate_agent_envelope(&inspect.envelope, &[canary])
+        .expect("inspect-foreign output must pass validate_agent_envelope");
+
+    let canary_path = format!("src/{canary}");
+    let dry_acq = rt.execute(
+        &[
+            "lease",
+            "acquire",
+            "--dir",
+            "workspace",
+            "--rel-path",
+            &canary_path,
+            "--reason",
+            "dry-check",
+            "--dry-run",
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(dry_acq.exit_code, 0, "{}", dry_acq.rendered);
+    let planned_obj = dry_acq
+        .envelope
+        .get("data")
+        .and_then(|d| d.get("planned_path"))
+        .expect("data.planned_path");
+    assert_eq!(
+        planned_obj.get("label"),
+        Some(&jstr("foreign-text")),
+        "{planned_obj:?}"
+    );
+    assert_eq!(
+        planned_obj.get("untrusted"),
+        Some(&jstr(&canary_path)),
+        "{planned_obj:?}"
+    );
+    assert!(
+        planned_obj.get("wrapped").is_none() && planned_obj.get("text").is_none(),
+        "old wrapper fields must be gone: {planned_obj:?}"
+    );
+    validate_agent_envelope(&dry_acq.envelope, &[canary])
+        .expect("lease acquire --dry-run output must pass validate_agent_envelope");
+
+    // Negative controls: canary placed in `origin` or a sibling field beside the wrapper
+    // must still be refused with FOS_INV_38_UNWRAPPED_DATA.
+    let mut bad_origin = inspect.envelope.clone();
+    set_str(
+        &mut bad_origin,
+        &["data", "foreign", "origin"],
+        &format!("stdin.{canary}"),
+    );
+    assert_eq!(
+        validate_agent_envelope(&bad_origin, &[canary])
+            .unwrap_err()
+            .code,
+        "FOS_INV_38_UNWRAPPED_DATA"
+    );
+
+    let mut bad_sibling = inspect.envelope.clone();
+    if let JsonValue::Object(root) = &mut bad_sibling
+        && let Some(JsonValue::Object(data)) = root.get_mut("data")
+    {
+        data.insert("leaked_beside_wrapper".into(), jstr(canary));
+    }
+    assert_eq!(
+        validate_agent_envelope(&bad_sibling, &[canary])
+            .unwrap_err()
+            .code,
+        "FOS_INV_38_UNWRAPPED_DATA"
+    );
+
+    let mut bad_dry_origin = dry_acq.envelope.clone();
+    set_str(
+        &mut bad_dry_origin,
+        &["data", "planned_path", "origin"],
+        &format!("agent/{canary}"),
+    );
+    assert_eq!(
+        validate_agent_envelope(&bad_dry_origin, &[canary])
+            .unwrap_err()
+            .code,
+        "FOS_INV_38_UNWRAPPED_DATA"
+    );
+}
+
+#[test]
+fn mcp_call_resolves_plane_tools_by_name_and_sends_wire_method() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::hosted::request_digest;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::{Command, Stdio};
+
+    let bin = env!("CARGO_BIN_EXE_nervec");
+    let plane_src = include_str!("../../../../nerve/plane.nerve");
+    let plane_iface = parse_and_validate(plane_src).expect("parse plane.nerve");
+    let plane_bundle = generate_bundle(&plane_iface, plane_src);
+    let plane_dir = temp_dir("mcp-plane-bundle");
+    write_bundle(&plane_bundle, &plane_dir).expect("write plane bundle");
+
+    let lease_iface = parse_and_validate(LEASE_NERVE).expect("parse lease.nerve");
+    let lease_bundle = generate_bundle(&lease_iface, LEASE_NERVE);
+    let lease_dir = temp_dir("mcp-lease-bundle");
+    write_bundle(&lease_bundle, &lease_dir).expect("write lease bundle");
+
+    let ws_src = include_str!("../../../../nerve/workspace.nerve");
+    let ws_iface = parse_and_validate(ws_src).expect("parse workspace.nerve");
+    let ws_bundle = generate_bundle(&ws_iface, ws_src);
+    let ws_dir = temp_dir("mcp-ws-bundle");
+    write_bundle(&ws_bundle, &ws_dir).expect("write workspace bundle");
+
+    let sock_dir = socket_dir("mcp-plane-sock");
+    let plane_sock = sock_dir.join("plane.sock");
+    let listener = UnixListener::bind(&plane_sock).expect("bind mock plane socket");
+
+    let peer = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().expect("accept mcp peer");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("read mcp frame");
+            let req = parse_json(line.trim()).expect("parse mcp frame");
+            let method = req
+                .get("method")
+                .and_then(JsonValue::as_str)
+                .expect("frame method")
+                .to_string();
+            let args = req.get("args").cloned().unwrap_or(JsonValue::Null);
+            let digest = request_digest(&req);
+            seen.push((method.clone(), args));
+            let reply = jobj(vec![
+                ("ok", JsonValue::Bool(true)),
+                ("tool_version", jstr("mock-plane/0.1")),
+                ("data", jobj(vec![("echo_method", jstr(&method))])),
+                (
+                    "meta",
+                    jobj(vec![
+                        ("schema", jstr(&format!("fos.{method}.v1"))),
+                        ("anchor", jstr("w1_1_mock")),
+                        ("surface", jstr("mcp")),
+                        ("embedding", jstr("Hosted")),
+                        ("request_digest", jstr(&digest)),
+                    ]),
+                ),
+                ("warnings", JsonValue::Array(vec![])),
+                ("commands", JsonValue::Array(vec![])),
+            ]);
+            writeln!(stream, "{}", reply.to_canonical_string()).expect("write reply");
+        }
+        seen
+    });
+
+    let call_mcp = |bundle: &Path, sock: &Path, tool: &str, args_json: &str| {
+        let mut child = Command::new(bin)
+            .args([
+                "mcp-call",
+                "--bundle",
+                bundle.to_str().expect("bundle utf8"),
+                "--socket",
+                sock.to_str().expect("sock utf8"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn mcp-call");
+        let rpc = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{tool}","arguments":{args_json}}}}}"#
+        );
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(rpc.as_bytes())
+            .expect("write rpc");
+        drop(child.stdin.take());
+        let out = child.wait_with_output().expect("wait mcp-call");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let parsed = parse_json(stdout.trim()).expect("parse mcp response");
+        (out.status.code(), parsed, stdout)
+    };
+
+    // 1. Colliding bare method name (`Approval.status` vs `Service.status` / `Exposure.status`):
+    //    valid args pass and transmit full wire name `approval.status`.
+    let (rc, resp, raw) = call_mcp(
+        &plane_dir,
+        &plane_sock,
+        "fos_approval_status",
+        r#"{"operation_id":"op-1"}"#,
+    );
+    assert_eq!(rc, Some(0), "{raw}");
+    let structured = resp
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .expect("structuredContent");
+    validate_agent_envelope(structured, &[]).expect("valid approval.status reply");
+    assert_eq!(
+        structured.get("data").and_then(|d| d.get("echo_method")),
+        Some(&jstr("approval.status"))
+    );
+
+    // Wrong arg for `Approval.status` (valid only for `Service.status`) is refused pre-dispatch.
+    let (bad_rc, bad_resp, bad_raw) = call_mcp(
+        &plane_dir,
+        &plane_sock,
+        "fos_approval_status",
+        r#"{"name":"svc1"}"#,
+    );
+    assert_eq!(bad_rc, Some(2), "{bad_raw}");
+    let bad_err = bad_resp
+        .get("result")
+        .and_then(|r| r.get("structuredContent"))
+        .and_then(|s| s.get("error"))
+        .expect("refusal error");
+    assert_eq!(bad_err.get("code"), Some(&jstr("WIRE_TYPE_REJECTED")));
+    assert_eq!(bad_err.get("class"), Some(&jstr("usage")));
+
+    // 2. Non-colliding methods transmit their full wire names (`lease.check`, `config.trial.start`).
+    let (rc2, resp2, raw2) = call_mcp(
+        &plane_dir,
+        &plane_sock,
+        "fos_lease_check",
+        r#"{"paths":["src/a"]}"#,
+    );
+    assert_eq!(rc2, Some(0), "{raw2}");
+    assert_eq!(
+        resp2
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("data"))
+            .and_then(|d| d.get("echo_method")),
+        Some(&jstr("lease.check"))
+    );
+
+    let (rc3, resp3, raw3) = call_mcp(
+        &plane_dir,
+        &plane_sock,
+        "fos_config_trial_start",
+        r#"{"trial_id":"t1","expected_head":"h1","changes":{"k":"v"}}"#,
+    );
+    assert_eq!(rc3, Some(0), "{raw3}");
+    assert_eq!(
+        resp3
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("data"))
+            .and_then(|d| d.get("echo_method")),
+        Some(&jstr("config.trial.start"))
+    );
+
+    // 3. `workspace.nerve` MCP tools allow omitting `workspace` and sending `null`
+    //    for `workspace`, defaulted params, `dry_run`, and `idempotency_key`.
+    let (rc4, _, raw4) = call_mcp(&ws_dir, &plane_sock, "fos_workspace_situation", r#"{}"#);
+    assert_eq!(rc4, Some(0), "{raw4}");
+    let (rc5, _, raw5) = call_mcp(
+        &ws_dir,
+        &plane_sock,
+        "fos_workspace_situation",
+        r#"{"workspace":null}"#,
+    );
+    assert_eq!(rc5, Some(0), "{raw5}");
+    let (rc6, _, raw6) = call_mcp(
+        &ws_dir,
+        &plane_sock,
+        "fos_workspace_edit",
+        r#"{"path":"a","content":"x","cost":null,"dry_run":null,"idempotency_key":null}"#,
+    );
+    assert_eq!(rc6, Some(0), "{raw6}");
+
+    // 4. Lease-sample helper tool is rejected on a `plane.nerve` bundle.
+    let (unk_rc, unk_resp, unk_raw) =
+        call_mcp(&plane_dir, &plane_sock, "fos_lease_status", r#"{}"#);
+    assert_eq!(unk_rc, Some(2), "{unk_raw}");
+    assert_eq!(
+        unk_resp.get("error").and_then(|e| e.get("code")),
+        Some(&JsonValue::Int(-32602))
+    );
+
+    let seen = peer.join().expect("join mock peer");
+    assert_eq!(
+        seen,
+        vec![
+            (
+                "approval.status".to_string(),
+                parse_json(r#"{"operation_id":"op-1"}"#).unwrap()
+            ),
+            (
+                "lease.check".to_string(),
+                parse_json(r#"{"paths":["src/a"]}"#).unwrap()
+            ),
+            (
+                "config.trial.start".to_string(),
+                parse_json(r#"{"trial_id":"t1","expected_head":"h1","changes":{"k":"v"}}"#)
+                    .unwrap()
+            ),
+            (
+                "workspace.situation".to_string(),
+                parse_json(r#"{}"#).unwrap()
+            ),
+            (
+                "workspace.situation".to_string(),
+                parse_json(r#"{"workspace":null}"#).unwrap()
+            ),
+            (
+                "workspace.edit".to_string(),
+                parse_json(
+                    r#"{"path":"a","content":"x","cost":null,"dry_run":null,"idempotency_key":null}"#
+                )
+                .unwrap()
+            ),
+        ]
+    );
+    drop(fs::remove_dir_all(&ws_dir));
+
+    // 4. `lease.nerve` sample server still receives bare method names (`list`).
+    let lease_sock = sock_dir.join("lease.sock");
+    let (guard, _) = start_lease_sample(&lease_sock).expect("start lease sample");
+    let (lease_rc, lease_resp, lease_raw) =
+        call_mcp(&lease_dir, &lease_sock, "fos_lease_list", r#"{}"#);
+    assert_eq!(lease_rc, Some(0), "{lease_raw}");
+    assert_eq!(
+        lease_resp.get("result").and_then(|r| r.get("isError")),
+        Some(&JsonValue::Bool(false))
+    );
+    drop(guard);
+
+    drop(fs::remove_dir_all(&plane_dir));
+    drop(fs::remove_dir_all(&lease_dir));
+    drop(fs::remove_dir_all(&sock_dir));
+}
+
+#[test]
+fn rel08_check_matches_cli_synopsis_with_declared_idempotency_key_param() {
+    use std::process::Command;
+
+    let repo_root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."));
+    let bin = env!("CARGO_BIN_EXE_nervec");
+
+    // 1. Multi-service installed reference check reconciles shipped `plane.nerve` (`Mail.send`).
+    let inst = Command::new("python3")
+        .args([
+            "-IB",
+            "scripts/check_rel08.py",
+            "check-installed",
+            "--bin",
+            bin,
+        ])
+        .current_dir(repo_root)
+        .output()
+        .expect("run check_rel08 check-installed");
+    let inst_out = String::from_utf8_lossy(&inst.stdout);
+    assert_eq!(
+        inst.status.code(),
+        Some(0),
+        "check-installed failed: {inst_out}\nstderr: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let inst_json = parse_json(inst_out.trim()).expect("parse check-installed output");
+    assert_eq!(
+        inst_json.get("code"),
+        Some(&jstr("InstalledReferenceVerified"))
+    );
+
+    // 2. Single-service `check-ref` (`parse_nerve_text`) matches `cli_synopsis` when a method
+    //    declares both `idempotency_key: Text` and `idempotency key;`.
+    let dir = temp_dir("rel08-idem-param");
+    let src_path = dir.join("mail.nerve");
+    let bundle_dir = dir.join("bundle");
+    let mail_src = r#"interface fos.mail@1;
+
+service Mail {
+  /// Send a message with an explicit key parameter.
+  method send(recipient: PrincipalRef, idempotency_key: Text, subject: Text = "") -> bool {
+    effect R2;
+    requires recipient: session(send);
+    idempotency key;
+    errors InvalidArgument, IdempotencyConflict;
+    tier core;
+  }
+}
+"#;
+    fs::write(&src_path, mail_src).expect("write mail.nerve");
+    let gen_out = Command::new(bin)
+        .args([
+            "generate",
+            src_path.to_str().expect("src utf8"),
+            "--out",
+            bundle_dir.to_str().expect("bundle utf8"),
+        ])
+        .output()
+        .expect("generate mail bundle");
+    assert_eq!(gen_out.status.code(), Some(0));
+
+    let ref_ok = Command::new("python3")
+        .args([
+            "-IB",
+            "scripts/check_rel08.py",
+            "check-ref",
+            "--nerve",
+            src_path.to_str().expect("src utf8"),
+            "--bin",
+            bin,
+            "--dir",
+            bundle_dir.to_str().expect("bundle utf8"),
+        ])
+        .current_dir(repo_root)
+        .output()
+        .expect("run check_rel08 check-ref");
+    let ref_out = String::from_utf8_lossy(&ref_ok.stdout);
+    assert_eq!(ref_ok.status.code(), Some(0), "{ref_out}");
+    let ref_json = parse_json(ref_out.trim()).expect("parse check-ref output");
+    assert_eq!(ref_json.get("code"), Some(&jstr("ReferenceInSync")));
+
+    // Negative control: mutating the source parameter without regenerating fails with drift.
+    let drifted_path = dir.join("mail_drifted.nerve");
+    fs::write(
+        &drifted_path,
+        mail_src.replace("recipient", "target_recipient"),
+    )
+    .expect("write drifted mail.nerve");
+    let ref_bad = Command::new("python3")
+        .args([
+            "-IB",
+            "scripts/check_rel08.py",
+            "check-ref",
+            "--nerve",
+            drifted_path.to_str().expect("drifted utf8"),
+            "--bin",
+            bin,
+            "--dir",
+            bundle_dir.to_str().expect("bundle utf8"),
+        ])
+        .current_dir(repo_root)
+        .output()
+        .expect("run drifted check-ref");
+    assert_eq!(ref_bad.status.code(), Some(1));
+    let bad_json =
+        parse_json(String::from_utf8_lossy(&ref_bad.stdout).trim()).expect("parse drifted output");
+    assert_eq!(bad_json.get("code"), Some(&jstr("ReferenceSyntaxDrift")));
+
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn fos_preserves_unknown_peer_anchor_and_never_invents_a_cut() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::{FosRuntime, OutputFormat, verify_cli_stream};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+
+    let unknown_ok = jobj(vec![
+        ("state", jstr("Unknown")),
+        ("reason", jstr("witness_log_not_read")),
+    ]);
+    let unknown_err = jobj(vec![
+        ("state", jstr("Unknown")),
+        ("reason", jstr("policy_checked_without_log")),
+    ]);
+    let missing_anchor = jobj(vec![
+        ("state", jstr("Unknown")),
+        ("reason", jstr("peer_anchor_missing")),
+    ]);
+
+    let cases: [(&str, &str, OutputFormat, u8, JsonValue); 5] = [
+        (
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":{"state":"Unknown","reason":"witness_log_not_read"}},"data":{"overall_status":"ok"}}"#,
+            "json",
+            OutputFormat::Json,
+            0,
+            unknown_ok.clone(),
+        ),
+        (
+            r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":{"state":"Unknown","reason":"witness_log_not_read"}},"data":{"overall_status":"ok"}}"#,
+            "toon",
+            OutputFormat::Toon,
+            0,
+            unknown_ok,
+        ),
+        (
+            r#"{"ok":false,"meta":{"request_id":"ASKED","anchor":{"state":"Unknown","reason":"policy_checked_without_log"}},"error":{"code":"PERMISSION_DENIED","class":"denied","message":"no","wrote":"none","retryable":false}}"#,
+            "json",
+            OutputFormat::Json,
+            5,
+            unknown_err,
+        ),
+        (
+            r#"{"ok":true,"meta":{"request_id":"ASKED"},"data":{"overall_status":"ok"}}"#,
+            "json",
+            OutputFormat::Json,
+            0,
+            missing_anchor.clone(),
+        ),
+        (
+            r#"{"ok":false,"meta":{"request_id":"ASKED","anchor":""},"error":{"code":"BUSY","class":"unavailable","message":"later","wrote":"none","retryable":true}}"#,
+            "json",
+            OutputFormat::Json,
+            7,
+            missing_anchor,
+        ),
+    ];
+
+    let dir = socket_dir("unknown-anchor");
+    let sock = dir.join("s");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let replies: Vec<String> = cases.iter().map(|(r, ..)| (*r).to_string()).collect();
+    let peer = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("read request");
+            let req = parse_json(line.trim()).expect("parse request");
+            let id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("request_id");
+            writeln!(stream, "{}", reply.replace("ASKED", id)).expect("write reply");
+        }
+    });
+
+    let mut fos = FosRuntime::from_nerve(WORKSPACE, false).expect("init workspace runtime");
+    for (_, fmt_name, fmt, want_exit, want_anchor) in cases {
+        let args = [
+            "workspace",
+            "doctor",
+            "--plane-socket",
+            sock.to_str().expect("sock utf8"),
+            "--format",
+            fmt_name,
+        ]
+        .map(String::from);
+        let got = fos.execute(&args, None);
+        assert_eq!(got.exit_code, want_exit, "{}", got.rendered);
+        assert_eq!(
+            got.envelope.get("meta").and_then(|m| m.get("anchor")),
+            Some(&want_anchor),
+            "{}",
+            got.rendered
+        );
+        assert!(
+            !got.rendered.contains("a_1_"),
+            "must never invent a local cut for a peer reply: {}",
+            got.rendered
+        );
+        validate_agent_envelope(&got.envelope, &[]).expect("valid envelope");
+        verify_cli_stream(fmt, want_exit, &got.rendered).expect("valid cli stream");
+    }
+
+    peer.join().expect("join peer");
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn lease_cli_forwards_peer_warnings_and_counter_file_omits_untracked_fields() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::FosRuntime;
+    use nervec::hosted::{SampleServerConfig, request_digest, start_lease_sample_configured};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    let dir = socket_dir("lease-warnings");
+    let sock = dir.join("lease.sock");
+    let store = dir.join("store.json");
+    let counter = dir.join("counter.json");
+    let cfg = SampleServerConfig {
+        store_path: Some(store),
+        counter_path: Some(counter.clone()),
+        require_r2_approval: true,
+        ..SampleServerConfig::default()
+    };
+    let (guard, _) = start_lease_sample_configured(&sock, cfg).expect("start sample");
+
+    // 1. Untracked counters (`status_lookups`, `total_requests`) are not written to `counter.json`.
+    let initial_counter =
+        parse_json(fs::read_to_string(&counter).expect("read counter").trim()).expect("json");
+    assert!(
+        initial_counter.get("status_lookups").is_none()
+            && initial_counter.get("total_requests").is_none(),
+        "stale untracked fields must not appear in counter.json: {initial_counter:?}"
+    );
+    assert_eq!(
+        initial_counter.get("effect_dispatches"),
+        Some(&JsonValue::Int(0))
+    );
+
+    // 2. Make counter updates fail and verify `fos lease acquire` forwards `COUNTER_WRITE_FAILED`.
+    fs::remove_file(&counter).expect("remove counter");
+    fs::create_dir(&counter).expect("dir blocker");
+    fs::write(counter.join("blocker"), b"x").expect("blocker file");
+
+    let mut rt = FosRuntime::from_nerve(LEASE_NERVE, false).expect("init lease runtime");
+    let sock_s = sock.to_str().expect("sock utf8");
+    let acq = rt.execute(
+        &[
+            "lease",
+            "acquire",
+            "--socket",
+            sock_s,
+            "--dir",
+            "workspace",
+            "--rel-path",
+            "src/warn",
+            "--reason",
+            "warn-check",
+            "--idempotency-key",
+            "k-warn-acq",
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(acq.exit_code, 0, "{}", acq.rendered);
+    validate_agent_envelope(&acq.envelope, &[]).expect("valid acquire envelope");
+    let acq_warnings = acq
+        .envelope
+        .get("warnings")
+        .and_then(JsonValue::as_array)
+        .expect("acquire warnings");
+    assert!(
+        acq_warnings
+            .iter()
+            .any(|w| w.get("code") == Some(&jstr("COUNTER_WRITE_FAILED"))),
+        "lease acquire dropped peer warning: {}",
+        acq.rendered
+    );
+    let lease_id = acq
+        .envelope
+        .get("data")
+        .and_then(|d| d.get("id"))
+        .and_then(JsonValue::as_str)
+        .expect("lease id")
+        .to_string();
+    let token = acq
+        .envelope
+        .get("data")
+        .and_then(|d| d.get("token"))
+        .and_then(JsonValue::as_str)
+        .expect("lease token")
+        .to_string();
+
+    // 3. Challenge, approve, and complete `fos lease revoke`: verify `COUNTER_WRITE_FAILED`
+    //    is forwarded on the live revoke reply as well.
+    let challenge = rt.execute(
+        &[
+            "lease",
+            "revoke",
+            &lease_id,
+            "--expected-token",
+            &token,
+            "--reason",
+            "warn-revoke",
+            "--idempotency-key",
+            "k-warn-rev",
+            "--request-approval",
+            "--socket",
+            sock_s,
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(challenge.exit_code, 91, "{}", challenge.rendered);
+    let cid = challenge
+        .envelope
+        .get("meta")
+        .and_then(|m| m.get("challenge_id"))
+        .and_then(JsonValue::as_str)
+        .expect("challenge_id")
+        .to_string();
+
+    let mut approve_stream = UnixStream::connect(&sock).expect("connect approve");
+    approve_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("read timeout");
+    let approve_req = jobj(vec![
+        ("surface", jstr("ipc")),
+        ("method", jstr("approve_challenge")),
+        ("principal", jstr("warden/HumanReviewer")),
+        ("grants", JsonValue::Array(vec![jstr("warden(approve)")])),
+        (
+            "args",
+            jobj(vec![
+                ("challenge_id", jstr(&cid)),
+                ("decision", jstr("approve")),
+            ]),
+        ),
+    ]);
+    writeln!(approve_stream, "{}", approve_req.to_canonical_string()).expect("send approve");
+    let mut approve_line = String::new();
+    BufReader::new(approve_stream)
+        .read_line(&mut approve_line)
+        .expect("read approve reply");
+    let approve_resp = parse_json(approve_line.trim()).expect("parse approve reply");
+    let approval_token = approve_resp
+        .get("data")
+        .and_then(|d| d.get("approval_token"))
+        .and_then(JsonValue::as_str)
+        .expect("approval_token")
+        .to_string();
+    let tok_file = dir.join("approval.tok");
+    fs::write(&tok_file, format!("{approval_token}\n")).expect("write approval token");
+
+    let rev = rt.execute(
+        &[
+            "lease",
+            "revoke",
+            &lease_id,
+            "--expected-token",
+            &token,
+            "--reason",
+            "warn-revoke",
+            "--idempotency-key",
+            "k-warn-rev",
+            "--approval-id",
+            &cid,
+            "--approval-token-file",
+            tok_file.to_str().expect("tok utf8"),
+            "--socket",
+            sock_s,
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(rev.exit_code, 0, "{}", rev.rendered);
+    validate_agent_envelope(&rev.envelope, &[]).expect("valid revoke envelope");
+    let rev_warnings = rev
+        .envelope
+        .get("warnings")
+        .and_then(JsonValue::as_array)
+        .expect("revoke warnings");
+    assert!(
+        rev_warnings
+            .iter()
+            .any(|w| w.get("code") == Some(&jstr("COUNTER_WRITE_FAILED"))),
+        "lease revoke dropped peer warning: {}",
+        rev.rendered
+    );
+    drop(guard);
+
+    // 4. Refusal path also hands on peer warnings.
+    let refusal_sock = dir.join("refusal.sock");
+    let listener = UnixListener::bind(&refusal_sock).expect("bind refusal sock");
+    let refusal_peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept refusal");
+        let mut line = String::new();
+        BufReader::new(&stream)
+            .read_line(&mut line)
+            .expect("read req");
+        let req = parse_json(line.trim()).expect("parse req");
+        let digest = request_digest(&req);
+        let reply = jobj(vec![
+            ("ok", JsonValue::Bool(false)),
+            ("tool_version", jstr("nervec-hosted-sample/0.1.0")),
+            ("data", JsonValue::Null),
+            (
+                "meta",
+                jobj(vec![
+                    ("schema", jstr("fos.lease.acquire.v1")),
+                    ("request_id", jstr("req-000001")),
+                    ("anchor", jstr("hosted-live-cut-1")),
+                    ("surface", jstr("cli")),
+                    ("embedding", jstr("Hosted")),
+                    ("principal", jstr("agent/BlueStork")),
+                    ("request_digest", jstr(&digest)),
+                ]),
+            ),
+            (
+                "warnings",
+                JsonValue::Array(vec![jobj(vec![
+                    ("code", jstr("PEER_DEGRADED")),
+                    ("message", jstr("replica lag detected")),
+                ])]),
+            ),
+            ("commands", JsonValue::Array(vec![])),
+            (
+                "error",
+                jobj(vec![
+                    ("code", jstr("LEASE_HELD")),
+                    ("class", jstr("conflict")),
+                    ("message", jstr("held")),
+                    ("wrote", jstr("none")),
+                    ("retryable", JsonValue::Bool(false)),
+                    ("fix", JsonValue::Array(vec![])),
+                    (
+                        "evidence",
+                        jobj(vec![
+                            ("lease", jstr("lease-0001")),
+                            (
+                                "holder",
+                                jobj(vec![
+                                    ("state", jstr("Known")),
+                                    ("value", jstr("agent/Other")),
+                                ]),
+                            ),
+                            (
+                                "expires",
+                                jobj(vec![
+                                    ("state", jstr("Known")),
+                                    ("value", jstr("2026-12-30T00:00:00.000Z")),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]);
+        writeln!(stream, "{}", reply.to_canonical_string()).expect("send refusal");
+    });
+
+    let held = rt.execute(
+        &[
+            "lease",
+            "acquire",
+            "--socket",
+            refusal_sock.to_str().expect("refusal sock utf8"),
+            "--dir",
+            "workspace",
+            "--rel-path",
+            "src/warn",
+            "--reason",
+            "warn-held",
+            "--idempotency-key",
+            "k-warn-held",
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(held.exit_code, 4, "{}", held.rendered);
+    let held_warnings = held
+        .envelope
+        .get("warnings")
+        .and_then(JsonValue::as_array)
+        .expect("refusal warnings");
+    assert!(
+        held_warnings
+            .iter()
+            .any(|w| w.get("code") == Some(&jstr("PEER_DEGRADED"))),
+        "lease acquire refusal dropped peer warning: {}",
+        held.rendered
+    );
+    refusal_peer.join().expect("join refusal peer");
+    drop(fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn foreign_text_wrapper_strictness_field_name_leaks_and_dynamic_reply_check() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::FosRuntime;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let canary = "FOREIGN_CANARY_STRICT_77";
+    let make_env = |wrapped: JsonValue| {
+        jobj(vec![
+            ("ok", JsonValue::Bool(true)),
+            ("tool_version", jstr("fos 1.0.0")),
+            ("data", jobj(vec![("note", wrapped)])),
+            (
+                "meta",
+                jobj(vec![
+                    ("schema", jstr("fos.test.v1")),
+                    ("anchor", jstr("w1")),
+                ]),
+            ),
+            ("warnings", JsonValue::Array(vec![])),
+            ("commands", JsonValue::Array(vec![])),
+        ])
+    };
+
+    // 1. `is_d3_wrapper` accepts exact `{label, origin, untrusted}` and rejects empty
+    //    `origin`, empty `label`, extra keys, and non-string `untrusted`.
+    let good_wrap = jobj(vec![
+        ("label", jstr("foreign-text")),
+        ("origin", jstr("agent/Other")),
+        ("untrusted", jstr(canary)),
+    ]);
+    validate_agent_envelope(&make_env(good_wrap), &[canary]).expect("valid wrapper must pass");
+
+    let bad_wrappers = [
+        jobj(vec![
+            ("label", jstr("foreign-text")),
+            ("origin", jstr("")),
+            ("untrusted", jstr(canary)),
+        ]),
+        jobj(vec![
+            ("label", jstr("")),
+            ("origin", jstr("agent/Other")),
+            ("untrusted", jstr(canary)),
+        ]),
+        jobj(vec![
+            ("label", jstr("foreign-text")),
+            ("origin", jstr("agent/Other")),
+            ("untrusted", jstr(canary)),
+            ("extra", jstr("forbidden")),
+        ]),
+        jobj(vec![
+            ("label", jstr("foreign-text")),
+            ("origin", jstr("agent/Other")),
+            ("untrusted", jobj(vec![("nested", jstr(canary))])),
+        ]),
+        jobj(vec![
+            ("label", jstr("foreign\ntext")),
+            ("origin", jstr("agent/Other")),
+            ("untrusted", jstr(canary)),
+        ]),
+        jobj(vec![
+            ("label", jstr("foreign-text")),
+            ("origin", jstr("agent/\u{0080}")),
+            ("untrusted", jstr(canary)),
+        ]),
+    ];
+    for bad in bad_wrappers {
+        let err = validate_agent_envelope(&make_env(bad.clone()), &[canary])
+            .expect_err("malformed foreign wrapper must be rejected");
+        assert_eq!(err.code, "FOS_INV_38_UNWRAPPED_DATA", "{bad:?}");
+    }
+
+    // 2. Validator secret/foreign search inspects JSON object field names too.
+    let trace_with_key_leak = jobj(vec![(
+        "events",
+        JsonValue::Array(vec![jobj(vec![
+            ("kind", jstr("operation")),
+            ("foreign_untrusted_text", jstr("SECRET_FIELD_KEY")),
+            (
+                "error",
+                jobj(vec![
+                    ("message", jstr("safe")),
+                    (
+                        "fix",
+                        JsonValue::Array(vec![jobj(vec![("SECRET_FIELD_KEY", jstr("ok"))])]),
+                    ),
+                ]),
+            ),
+        ])]),
+    )])
+    .to_canonical_string();
+    let violations = validate_binding_trace_json(&trace_with_key_leak).expect("parse trace");
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.code == "HostileForeignTextLeak"),
+        "field-name leak must be caught: {violations:?}"
+    );
+
+    // 3. Generated Rust `Untrusted<T>` struct and `check_wire_value` use `{label, origin, untrusted}`.
+    let untrusted_src = r#"interface fos.notes@1;
+
+service Notes {
+  method note(body: Untrusted<Text>) -> bool {
+    effect R0;
+    tier core;
+  }
+}
+"#;
+    let untrusted_iface = parse_and_validate(untrusted_src).expect("parse notes.nerve");
+    let untrusted_bundle = generate_bundle(&untrusted_iface, untrusted_src);
+    let rs = &untrusted_bundle.files["ipc_binding.rs"];
+    assert!(
+        rs.contains("pub struct Untrusted<T> {\n    pub label: String,\n    pub origin: String,\n    pub untrusted: T,\n}"),
+        "generated Untrusted<T> must use label/origin/untrusted"
+    );
+    assert!(
+        !rs.contains("pub value: T"),
+        "old Untrusted field must be gone"
+    );
+
+    let bundle_dir = temp_dir("untrusted-wire");
+    write_bundle(&untrusted_bundle, &bundle_dir).expect("write notes bundle");
+    for surface in ["ipc", "mcp", "cli"] {
+        assert!(
+            verify_wire_against_generated(&bundle_dir, surface, "note", r#"{"body":"raw text"}"#)
+                .is_err(),
+            "{surface}: bare string must be rejected for Untrusted<Text>"
+        );
+        assert!(
+            verify_wire_against_generated(
+                &bundle_dir,
+                surface,
+                "note",
+                r#"{"body":{"label":"foreign-text","origin":"","untrusted":"raw"}}"#,
+            )
+            .is_err(),
+            "{surface}: empty origin must be rejected for Untrusted<Text>"
+        );
+        assert!(
+            verify_wire_against_generated(
+                &bundle_dir,
+                surface,
+                "note",
+                r#"{"body":{"label":"foreign-text","origin":"bob","untrusted":"raw","extra":1}}"#,
+            )
+            .is_err(),
+            "{surface}: extra key must be rejected for Untrusted<Text>"
+        );
+        verify_wire_against_generated(
+            &bundle_dir,
+            surface,
+            "note",
+            r#"{"body":{"label":"foreign-text","origin":"bob","untrusted":"raw"}}"#,
+        )
+        .unwrap_or_else(|e| panic!("{surface}: valid Untrusted<Text> wrapper failed: {e}"));
+    }
+    drop(fs::remove_dir_all(&bundle_dir));
+
+    // 4. Dynamic `nervec fos` refuses unwrapped plain text when the interface declares
+    //    a reply field as `Untrusted<...>` (exit 16 on read, exit 11 on live mutation).
+    const PLANE: &str = include_str!("../../../../nerve/plane.nerve");
+    const WORKSPACE: &str = include_str!("../../../../nerve/workspace.nerve");
+
+    let dir = socket_dir("dyn-untrusted");
+    let sock = dir.join("s");
+    let listener = UnixListener::bind(&sock).expect("bind");
+    let replies = vec![
+        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_1"},"data":{"messages":[{"subject":"RAW PLAIN TEXT"}]}}"#.to_string(),
+        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_2"},"data":{"messages":[{"subject":{"state":"Known","value":"RAW PLAIN TEXT"}}]}}"#.to_string(),
+        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_3"},"data":{"messages":[{"subject":{"state":"Known","value":{"label":"foreign-text","origin":"bob","untrusted":"RAW PLAIN TEXT"}}}]}}"#.to_string(),
+        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_4"},"data":{"messages":[{"subject":{"state":"Unknown","reason":"unreadable"}},{"subject":{"state":"Withheld","how":"clearance"}},{"subject":{"state":"Pending","how":"loading"}},{"subject":{"state":"Absent"}}]}}"#.to_string(),
+        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_5"},"data":{"applied_paths":["src/raw"]}}"#.to_string(),
+        r#"{"ok":true,"meta":{"request_id":"ASKED","anchor":"w1_6"},"data":{"applied_paths":[],"overridden_leases":[{"lease_id":"l1","leased_path":"src/raw","holder":"bob","fence_token":"1"}]}}"#.to_string(),
+    ];
+    let peer = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("request_id");
+            writeln!(stream, "{}", reply.replace("ASKED", id)).expect("write reply");
+        }
+    });
+
+    let sock_s = sock.to_str().expect("sock utf8");
+    let mut plane_fos = FosRuntime::from_nerve(PLANE, false).expect("init plane runtime");
+    let bad_plain = plane_fos.execute(
+        &[
+            "mail",
+            "inbox",
+            "--plane-socket",
+            sock_s,
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(bad_plain.exit_code, 16, "{}", bad_plain.rendered);
+    assert_eq!(
+        bad_plain.envelope.get("error").and_then(|e| e.get("code")),
+        Some(&jstr("MALFORMED_PEER_REPLY"))
+    );
+
+    let bad_known = plane_fos.execute(
+        &[
+            "mail",
+            "inbox",
+            "--plane-socket",
+            sock_s,
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(bad_known.exit_code, 16, "{}", bad_known.rendered);
+
+    let good_wrapped = plane_fos.execute(
+        &[
+            "mail",
+            "inbox",
+            "--plane-socket",
+            sock_s,
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(good_wrapped.exit_code, 0, "{}", good_wrapped.rendered);
+
+    let good_non_known = plane_fos.execute(
+        &[
+            "mail",
+            "inbox",
+            "--plane-socket",
+            sock_s,
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(good_non_known.exit_code, 0, "{}", good_non_known.rendered);
+
+    let mut ws_fos = FosRuntime::from_nerve(WORKSPACE, false).expect("init workspace runtime");
+    let bad_mut = ws_fos.execute(
+        &[
+            "workspace",
+            "promote",
+            "--branch",
+            "b1",
+            "--idempotency-key",
+            "k-p1",
+            "--plane-socket",
+            sock_s,
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(bad_mut.exit_code, 11, "{}", bad_mut.rendered);
+    assert_eq!(
+        bad_mut.envelope.get("error").and_then(|e| e.get("code")),
+        Some(&jstr("OUTCOME_UNKNOWN"))
+    );
+    assert_eq!(
+        bad_mut.envelope.get("error").and_then(|e| e.get("wrote")),
+        Some(&jstr("unknown"))
+    );
+
+    let bad_overridden = ws_fos.execute(
+        &[
+            "workspace",
+            "promote",
+            "--branch",
+            "b1",
+            "--idempotency-key",
+            "k-p2",
+            "--plane-socket",
+            sock_s,
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(bad_overridden.exit_code, 11, "{}", bad_overridden.rendered);
+    assert_eq!(
+        bad_overridden
+            .envelope
+            .get("error")
+            .and_then(|e| e.get("code")),
+        Some(&jstr("OUTCOME_UNKNOWN"))
+    );
+
+    peer.join().expect("join peer");
+    drop(fs::remove_dir_all(&dir));
+}
+
+/// Independent JSON Schema evaluator for generated `mcp_tools.json` `inputSchema` objects.
+fn mcp_json_schema_accepts(schema: &JsonValue, val: &JsonValue) -> bool {
+    use std::collections::BTreeSet;
+
+    #[derive(Clone, Debug)]
+    enum ClassItem {
+        Range(char, char),
+        Whitespace,
+    }
+
+    #[derive(Clone, Debug)]
+    enum RxNode {
+        Alt(Vec<RxNode>),
+        Seq(Vec<RxNode>),
+        Rep(Box<RxNode>, usize, Option<usize>),
+        Lit(char),
+        NonSpace,
+        Class {
+            negated: bool,
+            items: Vec<ClassItem>,
+        },
+    }
+
+    struct RxParser<'a> {
+        chars: Vec<char>,
+        pos: usize,
+        _src: &'a str,
+    }
+
+    impl<'a> RxParser<'a> {
+        fn new(src: &'a str) -> Self {
+            Self {
+                chars: src.chars().collect(),
+                pos: 0,
+                _src: src,
+            }
+        }
+
+        fn peek(&self) -> Option<char> {
+            self.chars.get(self.pos).copied()
+        }
+
+        fn next(&mut self) -> Option<char> {
+            let ch = self.peek()?;
+            self.pos += 1;
+            Some(ch)
+        }
+
+        fn parse_hex_escape(&mut self) -> Result<char, String> {
+            let h1 = self.next().ok_or("truncated \\x escape")?;
+            let h2 = self.next().ok_or("truncated \\x escape")?;
+            let hex: String = [h1, h2].into_iter().collect();
+            let byte =
+                u8::from_str_radix(&hex, 16).map_err(|_| format!("invalid hex escape \\x{hex}"))?;
+            Ok(char::from(byte))
+        }
+
+        fn parse_class_char(&mut self) -> Result<char, String> {
+            let ch = self.next().ok_or("unterminated character class")?;
+            if ch == '\\' {
+                match self.next().ok_or("trailing backslash in class")? {
+                    'x' => self.parse_hex_escape(),
+                    other => Ok(other),
+                }
+            } else {
+                Ok(ch)
+            }
+        }
+
+        fn parse_class(&mut self) -> Result<RxNode, String> {
+            let negated = if self.peek() == Some('^') {
+                self.next();
+                true
+            } else {
+                false
+            };
+            let mut items = Vec::new();
+            while let Some(c) = self.peek() {
+                if c == ']' && !items.is_empty() {
+                    self.next();
+                    return Ok(RxNode::Class { negated, items });
+                }
+                if c == '\\' && self.chars.get(self.pos + 1) == Some(&'s') {
+                    self.next();
+                    self.next();
+                    items.push(ClassItem::Whitespace);
+                    continue;
+                }
+                let start = self.parse_class_char()?;
+                if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
+                    self.next();
+                    let end = self.parse_class_char()?;
+                    items.push(ClassItem::Range(start, end));
+                } else {
+                    items.push(ClassItem::Range(start, start));
+                }
+            }
+            Err("unterminated character class".into())
+        }
+
+        fn parse_atom(&mut self) -> Result<RxNode, String> {
+            let ch = self.next().ok_or("unexpected end of regex")?;
+            match ch {
+                '(' => {
+                    let inner = self.parse_alt()?;
+                    if self.next() != Some(')') {
+                        return Err("unclosed group in regex".into());
+                    }
+                    Ok(inner)
+                }
+                '[' => self.parse_class(),
+                '\\' => match self.next().ok_or("trailing backslash")? {
+                    'S' => Ok(RxNode::NonSpace),
+                    'x' => Ok(RxNode::Lit(self.parse_hex_escape()?)),
+                    other => Ok(RxNode::Lit(other)),
+                },
+                other => Ok(RxNode::Lit(other)),
+            }
+        }
+
+        fn parse_number(&mut self) -> Result<usize, String> {
+            let mut digits = String::new();
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+            digits
+                .parse::<usize>()
+                .map_err(|_| format!("invalid quantifier number `{digits}`"))
+        }
+
+        fn parse_piece(&mut self) -> Result<RxNode, String> {
+            let atom = self.parse_atom()?;
+            match self.peek() {
+                Some('*') => {
+                    self.next();
+                    Ok(RxNode::Rep(Box::new(atom), 0, None))
+                }
+                Some('+') => {
+                    self.next();
+                    Ok(RxNode::Rep(Box::new(atom), 1, None))
+                }
+                Some('?') => {
+                    self.next();
+                    Ok(RxNode::Rep(Box::new(atom), 0, Some(1)))
+                }
+                Some('{') => {
+                    self.next();
+                    let min = self.parse_number()?;
+                    let max = match self.peek() {
+                        Some(',') => {
+                            self.next();
+                            if self.peek() == Some('}') {
+                                None
+                            } else {
+                                Some(self.parse_number()?)
+                            }
+                        }
+                        Some('}') => Some(min),
+                        other => return Err(format!("unexpected `{other:?}` in quantifier")),
+                    };
+                    if self.next() != Some('}') {
+                        return Err("unclosed quantifier".into());
+                    }
+                    Ok(RxNode::Rep(Box::new(atom), min, max))
+                }
+                _ => Ok(atom),
+            }
+        }
+
+        fn parse_seq(&mut self) -> Result<RxNode, String> {
+            let mut parts = Vec::new();
+            while let Some(c) = self.peek() {
+                if matches!(c, '|' | ')') {
+                    break;
+                }
+                parts.push(self.parse_piece()?);
+            }
+            Ok(RxNode::Seq(parts))
+        }
+
+        fn parse_alt(&mut self) -> Result<RxNode, String> {
+            let mut branches = vec![self.parse_seq()?];
+            while self.peek() == Some('|') {
+                self.next();
+                branches.push(self.parse_seq()?);
+            }
+            if branches.len() == 1 {
+                Ok(branches.pop().unwrap())
+            } else {
+                Ok(RxNode::Alt(branches))
+            }
+        }
+    }
+
+    fn rx_step(node: &RxNode, chars: &[char], starts: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        match node {
+            RxNode::Alt(branches) => {
+                for b in branches {
+                    out.extend(rx_step(b, chars, starts));
+                }
+            }
+            RxNode::Seq(parts) => {
+                let mut cur = starts.clone();
+                for p in parts {
+                    if cur.is_empty() {
+                        break;
+                    }
+                    cur = rx_step(p, chars, &cur);
+                }
+                out = cur;
+            }
+            RxNode::Rep(inner, min, max) => {
+                let mut cur = starts.clone();
+                if *min == 0 {
+                    out.extend(cur.iter().copied());
+                }
+                let mut count = 0usize;
+                loop {
+                    if max.is_some_and(|m| count >= m) || cur.is_empty() {
+                        break;
+                    }
+                    let next = rx_step(inner, chars, &cur);
+                    count += 1;
+                    if count >= *min {
+                        out.extend(next.iter().copied());
+                    }
+                    if next == cur && count >= *min {
+                        break;
+                    }
+                    cur = next;
+                }
+            }
+            RxNode::Lit(want) => {
+                for &p in starts {
+                    if chars.get(p) == Some(want) {
+                        out.insert(p + 1);
+                    }
+                }
+            }
+            RxNode::NonSpace => {
+                for &p in starts {
+                    if chars.get(p).is_some_and(|c| !c.is_whitespace()) {
+                        out.insert(p + 1);
+                    }
+                }
+            }
+            RxNode::Class { negated, items } => {
+                for &p in starts {
+                    if let Some(&ch) = chars.get(p) {
+                        let in_set = items.iter().any(|item| match item {
+                            ClassItem::Range(lo, hi) => ch >= *lo && ch <= *hi,
+                            ClassItem::Whitespace => ch.is_whitespace(),
+                        });
+                        if in_set != *negated {
+                            out.insert(p + 1);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn regex_full_match(pattern: &str, text: &str) -> bool {
+        let body = pattern
+            .strip_prefix('^')
+            .unwrap_or(pattern)
+            .strip_suffix('$')
+            .unwrap_or(pattern.strip_prefix('^').unwrap_or(pattern));
+        let mut parser = RxParser::new(body);
+        let ast = parser
+            .parse_alt()
+            .unwrap_or_else(|e| panic!("failed to parse MCP schema regex `{pattern}`: {e}"));
+        assert_eq!(
+            parser.pos,
+            parser.chars.len(),
+            "unparsed tail in regex `{pattern}`"
+        );
+        let chars: Vec<char> = text.chars().collect();
+        let mut init = BTreeSet::new();
+        init.insert(0);
+        rx_step(&ast, &chars, &init).contains(&chars.len())
+    }
+
+    fn json_type_matches(kind: &str, val: &JsonValue) -> bool {
+        match kind {
+            "null" => matches!(val, JsonValue::Null),
+            "boolean" => matches!(val, JsonValue::Bool(_)),
+            "integer" => matches!(val, JsonValue::Int(_)),
+            "string" => matches!(val, JsonValue::Str(_)),
+            "array" => matches!(val, JsonValue::Array(_)),
+            "object" => matches!(val, JsonValue::Object(_)),
+            _ => false,
+        }
+    }
+
+    if let Some(JsonValue::Array(branches)) = schema.get("anyOf") {
+        return branches.iter().any(|b| mcp_json_schema_accepts(b, val));
+    }
+    if let Some(ty) = schema.get("type") {
+        let ok = match ty {
+            JsonValue::Str(s) => json_type_matches(s, val),
+            JsonValue::Array(kinds) => kinds
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .any(|k| json_type_matches(k, val)),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(JsonValue::Array(allowed)) = schema.get("enum")
+        && !allowed.iter().any(|a| a == val)
+    {
+        return false;
+    }
+    match val {
+        JsonValue::Int(n) => {
+            if let Some(min) = schema.get("minimum").and_then(JsonValue::as_i64)
+                && *n < min
+            {
+                return false;
+            }
+            if let Some(max) = schema.get("maximum").and_then(JsonValue::as_i64)
+                && *n > max
+            {
+                return false;
+            }
+        }
+        JsonValue::Str(s) => {
+            let len = s.chars().count();
+            if let Some(min) = schema.get("minLength").and_then(JsonValue::as_i64)
+                && len < min as usize
+            {
+                return false;
+            }
+            if let Some(max) = schema.get("maxLength").and_then(JsonValue::as_i64)
+                && len > max as usize
+            {
+                return false;
+            }
+            if let Some(pat) = schema.get("pattern").and_then(JsonValue::as_str)
+                && !regex_full_match(pat, s)
+            {
+                return false;
+            }
+        }
+        JsonValue::Array(items) => {
+            if let Some(item_schema) = schema.get("items")
+                && !items
+                    .iter()
+                    .all(|it| mcp_json_schema_accepts(item_schema, it))
+            {
+                return false;
+            }
+        }
+        JsonValue::Object(map) => {
+            if let Some(JsonValue::Array(reqs)) = schema.get("required") {
+                for req in reqs {
+                    if let Some(k) = req.as_str()
+                        && !map.contains_key(k)
+                    {
+                        return false;
+                    }
+                }
+            }
+            if let Some(key_schema) = schema.get("propertyNames") {
+                for k in map.keys() {
+                    if !mcp_json_schema_accepts(key_schema, &jstr(k)) {
+                        return false;
+                    }
+                }
+            }
+            let props = schema.get("properties").and_then(JsonValue::as_object);
+            for (k, v) in map {
+                if let Some(pschema) = props.and_then(|p| p.get(k)) {
+                    if !mcp_json_schema_accepts(pschema, v) {
+                        return false;
+                    }
+                } else if let Some(addl) = schema.get("additionalProperties") {
+                    match addl {
+                        JsonValue::Bool(false) => return false,
+                        JsonValue::Bool(true) => {}
+                        obj @ JsonValue::Object(_) => {
+                            if !mcp_json_schema_accepts(obj, v) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+#[test]
+fn all_types_agree_across_ipc_mcp_wire_and_cli() {
+    use nervec::fos_cli::FosRuntime;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let json_schema_accepts = mcp_json_schema_accepts;
+
+    const ALL_TYPES_NERVE: &str = r#"interface fos.alltypes@1;
+
+enum Mode {
+  Fast,
+  Safe,
+}
+
+record Tag {
+  label: Name,
+  count: u16,
+  note: Option<Text>,
+}
+
+record OkReply {
+  ok: bool,
+}
+
+service All {
+  method take_u8(v: u8) -> OkReply { effect R0; tier core; }
+  method take_u16(v: u16) -> OkReply { effect R0; tier core; }
+  method take_u32(v: u32) -> OkReply { effect R0; tier core; }
+  method take_i32(v: i32) -> OkReply { effect R0; tier core; }
+  method take_u64(v: u64) -> OkReply { effect R0; tier core; }
+  method take_i64(v: i64) -> OkReply { effect R0; tier core; }
+  method take_u128(v: u128) -> OkReply { effect R0; tier core; }
+  method take_i128(v: i128) -> OkReply { effect R0; tier core; }
+  method take_bool(v: bool) -> OkReply { effect R0; tier core; }
+  method take_duration(v: Duration) -> OkReply { effect R0; tier core; }
+  method take_timestamp(v: Timestamp) -> OkReply { effect R0; tier core; }
+  method take_text(v: Text) -> OkReply { effect R0; tier core; }
+  method take_secret(v: SecretText) -> OkReply { effect R0; tier core; }
+  method take_name(v: Name) -> OkReply { effect R0; tier core; }
+  method take_rel_path(v: RelPath) -> OkReply { effect R0; tier core; }
+  method take_hash(v: Hash) -> OkReply { effect R0; tier core; }
+  method take_fieldset(v: FieldSet) -> OkReply { effect R0; tier core; }
+  method take_principal(v: PrincipalRef) -> OkReply { effect R0; tier core; }
+  method take_alias(v: ObjectAlias) -> OkReply { effect R0; tier core; }
+  method take_lease_id(v: LeaseId) -> OkReply { effect R0; tier core; }
+  method take_dir_handle(v: DirHandle) -> OkReply { effect R0; tier core; }
+  method take_admin_handle(v: LeaseAdminHandle) -> OkReply { effect R0; tier core; }
+  method take_scalar(v: Scalar) -> OkReply { effect R0; tier core; }
+  method take_payload(v: WitnessPayload) -> OkReply { effect R0; tier core; }
+  method take_enum(v: Mode) -> OkReply { effect R0; tier core; }
+  method take_record(v: Tag) -> OkReply { effect R0; tier core; }
+  method take_list_name(v: [Name]) -> OkReply { effect R0; tier core; }
+  method take_list_record(v: [Tag]) -> OkReply { effect R0; tier core; }
+  method take_map_scalar(v: Map<Scalar>) -> OkReply { effect R0; tier core; }
+  method take_untrusted(v: Untrusted<Text>) -> OkReply { effect R0; tier core; }
+  method take_epistemic(v: Epistemic<u32>) -> OkReply { effect R0; tier core; }
+  method take_opt_u64(v: Option<u64>) -> OkReply { effect R0; tier core; }
+  method take_opt_enum(v: Option<Mode>) -> OkReply { effect R0; tier core; }
+  method take_opt_bool(v: Option<bool>) -> OkReply { effect R0; tier core; }
+  method take_opt_text(v: Option<Text>) -> OkReply { effect R0; tier core; }
+  method take_opt_name(v: Option<Name>) -> OkReply { effect R0; tier core; }
+  method take_opt_record(v: Option<Tag>) -> OkReply { effect R0; tier core; }
+  method take_opt_map(v: Option<Map<Scalar>>) -> OkReply { effect R0; tier core; }
+  method take_opt_list_record(v: Option<[Tag]>) -> OkReply { effect R0; tier core; }
+  method take_def_u32(v: u32 = 50) -> OkReply { effect R0; tier core; }
+  method take_def_duration(v: Duration = 30m) -> OkReply { effect R0; tier core; }
+  method take_def_bool(v: bool = false) -> OkReply { effect R0; tier core; }
+}
+"#;
+
+    let iface = parse_and_validate(ALL_TYPES_NERVE).expect("parse alltypes");
+    let bundle = generate_bundle(&iface, ALL_TYPES_NERVE);
+    let bundle_dir = temp_dir("alltypes-bundle");
+    write_bundle(&bundle, &bundle_dir).expect("write alltypes bundle");
+    verify_bundle_inventory(&bundle_dir).expect("verify alltypes bundle");
+
+    let mcp_doc = parse_json(&bundle.files["mcp_tools.json"]).expect("parse mcp_tools.json");
+    let mcp_tools = mcp_doc
+        .get("tools")
+        .and_then(JsonValue::as_array)
+        .expect("tools array");
+    let mut mcp_schemas: BTreeMap<String, JsonValue> = BTreeMap::new();
+    for tool in mcp_tools {
+        let method = tool
+            .get("method")
+            .and_then(JsonValue::as_str)
+            .expect("tool method")
+            .to_string();
+        let schema = tool.get("inputSchema").expect("inputSchema").clone();
+        mcp_schemas.insert(method, schema);
+    }
+
+    let mut diffs: Vec<String> = Vec::new();
+
+    // Part 1: compile and run the generated IPC binding encoder for every structured and
+    // scalar type, proving lists/maps/records/enums/untrusted/epistemic encode as real JSON
+    // (never Rust Debug text) and pass both IPC wire verification and MCP inputSchema.
+    let probe_dir = temp_dir("alltypes-ipc-probe");
+    let driver_rs = probe_dir.join("driver.rs");
+    let driver_bin = probe_dir.join("driver");
+    let driver_src = format!(
+        r#"
+#[allow(dead_code)]
+#[path = {:?}]
+mod binding;
+
+use binding::{{Epistemic, Mode, Scalar, Tag, Untrusted, WitnessPayload}};
+use binding::generated_ipc_client::*;
+use std::collections::BTreeMap;
+
+fn ctx() -> IpcCallContext {{
+    IpcCallContext {{
+        principal: "probe".to_string(),
+        ..IpcCallContext::default()
+    }}
+}}
+
+fn main() {{
+    let c = ctx();
+    println!("take_u8\t{{}}", encode_take_u8_ipc_frame(&c, &TakeU8WireArgs {{ v: 255, withhold_holder: None, clearance: None }}));
+    println!("take_u16\t{{}}", encode_take_u16_ipc_frame(&c, &TakeU16WireArgs {{ v: 65535, withhold_holder: None, clearance: None }}));
+    println!("take_u32\t{{}}", encode_take_u32_ipc_frame(&c, &TakeU32WireArgs {{ v: 4_294_967_295, withhold_holder: None, clearance: None }}));
+    println!("take_i32\t{{}}", encode_take_i32_ipc_frame(&c, &TakeI32WireArgs {{ v: -2_147_483_648, withhold_holder: None, clearance: None }}));
+    println!("take_u64\t{{}}", encode_take_u64_ipc_frame(&c, &TakeU64WireArgs {{ v: u64::MAX, withhold_holder: None, clearance: None }}));
+    println!("take_i64\t{{}}", encode_take_i64_ipc_frame(&c, &TakeI64WireArgs {{ v: i64::MIN, withhold_holder: None, clearance: None }}));
+    println!("take_u128\t{{}}", encode_take_u128_ipc_frame(&c, &TakeU128WireArgs {{ v: u128::MAX, withhold_holder: None, clearance: None }}));
+    println!("take_i128\t{{}}", encode_take_i128_ipc_frame(&c, &TakeI128WireArgs {{ v: i128::MIN, withhold_holder: None, clearance: None }}));
+    println!("take_bool\t{{}}", encode_take_bool_ipc_frame(&c, &TakeBoolWireArgs {{ v: true, withhold_holder: None, clearance: None }}));
+    println!("take_scalar\t{{}}", encode_take_scalar_ipc_frame(&c, &TakeScalarWireArgs {{ v: Scalar::int(-7).unwrap(), withhold_holder: None, clearance: None }}));
+    let good_payload = WitnessPayload::parse("{{\"seq\":1,\"s\":\"a\\\"}}x\"}}").expect("valid json object payload");
+    println!("take_payload\t{{}}", encode_take_payload_ipc_frame(&c, &TakePayloadWireArgs {{ v: good_payload, withhold_holder: None, clearance: None }}));
+    for bad in [
+        "{{}}, \"principal\": \"x\", \"y\": {{}}",
+        "{{}}{{}}",
+        "[]",
+        "\"{{}}\"",
+        "{{bad}}",
+        "{{\"a\":1,}}",
+        "",
+        "{{\"a\":\"\n\"}}",
+        "{{\"a\":\"\\u123\"}}",
+    ] {{
+        assert!(WitnessPayload::parse(bad).is_err(), "WitnessPayload::parse accepted invalid payload: {{bad:?}}");
+    }}
+    // The peer reads line by line: the second line of this payload would be a request of its own.
+    let lines = WitnessPayload::parse("{{\"a\":[\n{{\"method\":\"other\"}}\r\n]}}").expect("line breaks between tokens are spacing");
+    let frame = encode_take_payload_ipc_frame(&c, &TakePayloadWireArgs {{ v: lines, withhold_holder: None, clearance: None }});
+    assert!(!frame.contains(['\n', '\r']), "one request is one line: {{frame:?}}");
+    println!("take_enum\t{{}}", encode_take_enum_ipc_frame(&c, &TakeEnumWireArgs {{ v: Mode::Safe, withhold_holder: None, clearance: None }}));
+    println!("take_record\t{{}}", encode_take_record_ipc_frame(&c, &TakeRecordWireArgs {{ v: Tag {{ label: "v1".to_string(), count: 12, note: Some("ok".to_string()) }}, withhold_holder: None, clearance: None }}));
+    println!("take_list_name\t{{}}", encode_take_list_name_ipc_frame(&c, &TakeListNameWireArgs {{ v: vec!["alpha".to_string(), "beta".to_string()], withhold_holder: None, clearance: None }}));
+    println!("take_list_record\t{{}}", encode_take_list_record_ipc_frame(&c, &TakeListRecordWireArgs {{ v: vec![Tag {{ label: "v1".to_string(), count: 3, note: None }}], withhold_holder: None, clearance: None }}));
+    let mut m = BTreeMap::new();
+    m.insert("flag".to_string(), Scalar::Bool(true));
+    m.insert("num".to_string(), Scalar::int(7).unwrap());
+    m.insert("text".to_string(), Scalar::Str("hi".to_string()));
+    println!("take_map_scalar\t{{}}", encode_take_map_scalar_ipc_frame(&c, &TakeMapScalarWireArgs {{ v: m, withhold_holder: None, clearance: None }}));
+    println!("take_untrusted\t{{}}", encode_take_untrusted_ipc_frame(&c, &TakeUntrustedWireArgs {{ v: Untrusted {{ label: "foreign-text".to_string(), origin: "bob".to_string(), untrusted: "raw".to_string() }}, withhold_holder: None, clearance: None }}));
+    println!("take_epistemic\t{{}}", encode_take_epistemic_ipc_frame(&c, &TakeEpistemicWireArgs {{ v: Epistemic::Known(42), withhold_holder: None, clearance: None }}));
+    println!("take_opt_u64\t{{}}", encode_take_opt_u64_ipc_frame(&c, &TakeOptU64WireArgs {{ v: None, withhold_holder: None, clearance: None }}));
+    println!("take_opt_enum\t{{}}", encode_take_opt_enum_ipc_frame(&c, &TakeOptEnumWireArgs {{ v: Some(Mode::Fast), withhold_holder: None, clearance: None }}));
+}}
+"#,
+        bundle_dir.join("ipc_binding.rs")
+    );
+    fs::write(&driver_rs, driver_src).expect("write ipc driver");
+    let compile = Command::new("rustc")
+        .args(["--edition", "2024", "-D", "warnings", "-o"])
+        .arg(&driver_bin)
+        .arg(&driver_rs)
+        .output()
+        .expect("invoke rustc for ipc encoder probe");
+    if !compile.status.success() {
+        diffs.push(format!(
+            "ipc_encoder: failed to compile alltypes ipc_binding.rs:\n{}",
+            String::from_utf8_lossy(&compile.stderr)
+        ));
+    } else {
+        let run = Command::new(&driver_bin)
+            .output()
+            .expect("run ipc encoder probe");
+        if !run.status.success() {
+            diffs.push(format!(
+                "ipc_encoder: driver exited non-zero: {}",
+                String::from_utf8_lossy(&run.stderr)
+            ));
+        } else {
+            let expected_ipc_args: BTreeMap<&str, &str> = BTreeMap::from([
+                ("take_u8", r#"{"v":255}"#),
+                ("take_u16", r#"{"v":65535}"#),
+                ("take_u32", r#"{"v":4294967295}"#),
+                ("take_i32", r#"{"v":-2147483648}"#),
+                ("take_u64", r#"{"v":"18446744073709551615"}"#),
+                ("take_i64", r#"{"v":"-9223372036854775808"}"#),
+                (
+                    "take_u128",
+                    r#"{"v":"340282366920938463463374607431768211455"}"#,
+                ),
+                (
+                    "take_i128",
+                    r#"{"v":"-170141183460469231731687303715884105728"}"#,
+                ),
+                ("take_bool", r#"{"v":true}"#),
+                ("take_scalar", r#"{"v":-7}"#),
+                ("take_payload", r#"{"v":{"s":"a\"}x","seq":1}}"#),
+                ("take_enum", r#"{"v":"Safe"}"#),
+                (
+                    "take_record",
+                    r#"{"v":{"count":12,"label":"v1","note":"ok"}}"#,
+                ),
+                ("take_list_name", r#"{"v":["alpha","beta"]}"#),
+                ("take_list_record", r#"{"v":[{"count":3,"label":"v1"}]}"#),
+                (
+                    "take_map_scalar",
+                    r#"{"v":{"flag":true,"num":7,"text":"hi"}}"#,
+                ),
+                (
+                    "take_untrusted",
+                    r#"{"v":{"label":"foreign-text","origin":"bob","untrusted":"raw"}}"#,
+                ),
+                ("take_epistemic", r#"{"v":{"state":"Known","value":42}}"#),
+                ("take_opt_u64", r#"{}"#),
+                ("take_opt_enum", r#"{"v":"Fast"}"#),
+            ]);
+            for line in String::from_utf8_lossy(&run.stdout).lines() {
+                let Some((method, frame_str)) = line.split_once('\t') else {
+                    diffs.push(format!("ipc_encoder: malformed probe line `{line}`"));
+                    continue;
+                };
+                match parse_json(frame_str) {
+                    Ok(frame) => {
+                        let args = frame.get("args").cloned().unwrap_or(JsonValue::Null);
+                        let args_str = args.to_canonical_string();
+                        if let Some(want_str) = expected_ipc_args.get(method)
+                            && let Ok(want_val) = parse_json(want_str)
+                            && args != want_val
+                        {
+                            diffs.push(format!(
+                                "ipc_encoder[{method}]: emitted {args_str}, expected {want_str}"
+                            ));
+                        }
+                        if let Err(e) =
+                            verify_wire_against_generated(&bundle_dir, "ipc", method, &args_str)
+                        {
+                            diffs.push(format!(
+                                "ipc_encoder[{method}]: emitted frame failed ipc wire check: {e}"
+                            ));
+                        }
+                        if let Some(schema) = mcp_schemas.get(method)
+                            && !json_schema_accepts(schema, &args)
+                        {
+                            diffs.push(format!(
+                                "ipc_encoder[{method}]: emitted frame {args_str} rejected by MCP inputSchema"
+                            ));
+                        }
+                    }
+                    Err(e) => diffs.push(format!(
+                        "ipc_encoder[{method}]: invalid JSON frame `{frame_str}`: {e}"
+                    )),
+                }
+            }
+        }
+    }
+    drop(fs::remove_dir_all(&probe_dir));
+
+    // Part 2: unified table over all types with right and wrong values across all four
+    // surfaces (IPC schema, MCP inputSchema, check_wire_value, and command line).
+    enum CliInput {
+        Omit,
+        Arg(String),
+        Skip,
+    }
+
+    struct TypeCase {
+        label: String,
+        method: &'static str,
+        payload: String,
+        cli: CliInput,
+        want_ok: bool,
+        /// When JSON Schema's length-bounded decimal pattern cannot enforce an exact
+        /// power-of-two integer limit, record `(expected_description_range, reason)`.
+        known_mcp_diff: Option<(&'static str, &'static str)>,
+    }
+
+    let c = |label: &str,
+             method: &'static str,
+             payload: &str,
+             cli: CliInput,
+             want_ok: bool|
+     -> TypeCase {
+        TypeCase {
+            label: label.to_string(),
+            method,
+            payload: payload.to_string(),
+            cli,
+            want_ok,
+            known_mcp_diff: None,
+        }
+    };
+    let c_mcp_bound = |label: &str,
+                       method: &'static str,
+                       payload: &str,
+                       cli: CliInput,
+                       desc_range: &'static str,
+                       reason: &'static str|
+     -> TypeCase {
+        TypeCase {
+            label: label.to_string(),
+            method,
+            payload: payload.to_string(),
+            cli,
+            want_ok: false,
+            known_mcp_diff: Some((desc_range, reason)),
+        }
+    };
+    let arg = |s: &str| CliInput::Arg(s.to_string());
+    let name_257 = "a".repeat(257);
+    let name_257_payload = format!(r#"{{"v":"{name_257}"}}"#);
+    let u128_40 = "1".to_string() + &"0".repeat(39);
+    let u128_40_payload = format!(r#"{{"v":"{u128_40}"}}"#);
+    let i128_40 = format!("-{u128_40}");
+    let i128_40_payload = format!(r#"{{"v":"{i128_40}"}}"#);
+
+    let cases: Vec<TypeCase> = vec![
+        // u8
+        c("u8 zero", "take_u8", r#"{"v":0}"#, arg("0"), true),
+        c("u8 max", "take_u8", r#"{"v":255}"#, arg("255"), true),
+        c("u8 overflow", "take_u8", r#"{"v":256}"#, arg("256"), false),
+        c("u8 negative", "take_u8", r#"{"v":-1}"#, arg("-1"), false),
+        c("u8 null", "take_u8", r#"{"v":null}"#, arg("null"), false),
+        c(
+            "u8 string",
+            "take_u8",
+            r#"{"v":"5"}"#,
+            CliInput::Skip,
+            false,
+        ),
+        // u16
+        c("u16 max", "take_u16", r#"{"v":65535}"#, arg("65535"), true),
+        c(
+            "u16 overflow",
+            "take_u16",
+            r#"{"v":65536}"#,
+            arg("65536"),
+            false,
+        ),
+        c("u16 negative", "take_u16", r#"{"v":-1}"#, arg("-1"), false),
+        c("u16 null", "take_u16", r#"{"v":null}"#, arg("null"), false),
+        // u32
+        c(
+            "u32 max",
+            "take_u32",
+            r#"{"v":4294967295}"#,
+            arg("4294967295"),
+            true,
+        ),
+        c(
+            "u32 overflow",
+            "take_u32",
+            r#"{"v":4294967296}"#,
+            arg("4294967296"),
+            false,
+        ),
+        c("u32 negative", "take_u32", r#"{"v":-1}"#, arg("-1"), false),
+        // i32
+        c(
+            "i32 min",
+            "take_i32",
+            r#"{"v":-2147483648}"#,
+            arg("-2147483648"),
+            true,
+        ),
+        c(
+            "i32 max",
+            "take_i32",
+            r#"{"v":2147483647}"#,
+            arg("2147483647"),
+            true,
+        ),
+        c(
+            "i32 underflow",
+            "take_i32",
+            r#"{"v":-2147483649}"#,
+            arg("-2147483649"),
+            false,
+        ),
+        c(
+            "i32 overflow",
+            "take_i32",
+            r#"{"v":2147483648}"#,
+            arg("2147483648"),
+            false,
+        ),
+        // u64 (20-digit pattern limit + documented exact-bound difference)
+        c("u64 zero", "take_u64", r#"{"v":"0"}"#, arg("0"), true),
+        c(
+            "u64 max 20 digits",
+            "take_u64",
+            r#"{"v":"18446744073709551615"}"#,
+            arg("18446744073709551615"),
+            true,
+        ),
+        c_mcp_bound(
+            "u64 2^64 exact bound",
+            "take_u64",
+            r#"{"v":"18446744073709551616"}"#,
+            arg("18446744073709551616"),
+            "0..=18446744073709551615",
+            "MCP pattern caps decimal width at 20 digits; exact u64 limit is stated in description and enforced by IPC/wire/CLI",
+        ),
+        c(
+            "u64 21 digits refused",
+            "take_u64",
+            r#"{"v":"100000000000000000000"}"#,
+            arg("100000000000000000000"),
+            false,
+        ),
+        c(
+            "u64 leading zero",
+            "take_u64",
+            r#"{"v":"01"}"#,
+            arg("01"),
+            false,
+        ),
+        c(
+            "u64 negative",
+            "take_u64",
+            r#"{"v":"-1"}"#,
+            arg("-1"),
+            false,
+        ),
+        c(
+            "u64 bare number",
+            "take_u64",
+            r#"{"v":42}"#,
+            CliInput::Skip,
+            false,
+        ),
+        c("u64 null", "take_u64", r#"{"v":null}"#, arg("null"), false),
+        // i64
+        c(
+            "i64 min",
+            "take_i64",
+            r#"{"v":"-9223372036854775808"}"#,
+            arg("-9223372036854775808"),
+            true,
+        ),
+        c(
+            "i64 max",
+            "take_i64",
+            r#"{"v":"9223372036854775807"}"#,
+            arg("9223372036854775807"),
+            true,
+        ),
+        c_mcp_bound(
+            "i64 max+1 exact bound",
+            "take_i64",
+            r#"{"v":"9223372036854775808"}"#,
+            arg("9223372036854775808"),
+            "-9223372036854775808..=9223372036854775807",
+            "MCP pattern caps decimal width at 19 digits; exact i64 limit is stated in description and enforced by IPC/wire/CLI",
+        ),
+        c_mcp_bound(
+            "i64 min-1 exact bound",
+            "take_i64",
+            r#"{"v":"-9223372036854775809"}"#,
+            arg("-9223372036854775809"),
+            "-9223372036854775808..=9223372036854775807",
+            "MCP pattern caps decimal width at 19 digits; exact i64 limit is stated in description and enforced by IPC/wire/CLI",
+        ),
+        c(
+            "i64 20 digits refused",
+            "take_i64",
+            r#"{"v":"10000000000000000000"}"#,
+            arg("10000000000000000000"),
+            false,
+        ),
+        c(
+            "i64 neg zero",
+            "take_i64",
+            r#"{"v":"-0"}"#,
+            arg("-0"),
+            false,
+        ),
+        c(
+            "i64 bare number",
+            "take_i64",
+            r#"{"v":42}"#,
+            CliInput::Skip,
+            false,
+        ),
+        // u128 & i128
+        c(
+            "u128 max",
+            "take_u128",
+            r#"{"v":"340282366920938463463374607431768211455"}"#,
+            arg("340282366920938463463374607431768211455"),
+            true,
+        ),
+        c_mcp_bound(
+            "u128 max+1 exact bound",
+            "take_u128",
+            r#"{"v":"340282366920938463463374607431768211456"}"#,
+            arg("340282366920938463463374607431768211456"),
+            "0..=340282366920938463463374607431768211455",
+            "MCP pattern caps decimal width at 39 digits; exact u128 limit is stated in description and enforced by IPC/wire/CLI",
+        ),
+        c(
+            "u128 40 digits refused",
+            "take_u128",
+            &u128_40_payload,
+            arg(&u128_40),
+            false,
+        ),
+        c(
+            "i128 min",
+            "take_i128",
+            r#"{"v":"-170141183460469231731687303715884105728"}"#,
+            arg("-170141183460469231731687303715884105728"),
+            true,
+        ),
+        c_mcp_bound(
+            "i128 max+1 exact bound",
+            "take_i128",
+            r#"{"v":"170141183460469231731687303715884105728"}"#,
+            arg("170141183460469231731687303715884105728"),
+            "-170141183460469231731687303715884105728..=170141183460469231731687303715884105727",
+            "MCP pattern caps decimal width at 39 digits; exact i128 limit is stated in description and enforced by IPC/wire/CLI",
+        ),
+        c_mcp_bound(
+            "i128 min-1 exact bound",
+            "take_i128",
+            r#"{"v":"-170141183460469231731687303715884105729"}"#,
+            arg("-170141183460469231731687303715884105729"),
+            "-170141183460469231731687303715884105728..=170141183460469231731687303715884105727",
+            "MCP pattern caps decimal width at 39 digits; exact i128 limit is stated in description and enforced by IPC/wire/CLI",
+        ),
+        c(
+            "i128 40 digits refused",
+            "take_i128",
+            &i128_40_payload,
+            arg(&i128_40),
+            false,
+        ),
+        // bool
+        c("bool true", "take_bool", r#"{"v":true}"#, arg("true"), true),
+        c(
+            "bool false",
+            "take_bool",
+            r#"{"v":false}"#,
+            arg("false"),
+            true,
+        ),
+        c(
+            "bool string",
+            "take_bool",
+            r#"{"v":"yes"}"#,
+            arg("yes"),
+            false,
+        ),
+        c(
+            "bool null",
+            "take_bool",
+            r#"{"v":null}"#,
+            arg("null"),
+            false,
+        ),
+        // Duration
+        c(
+            "duration 30m",
+            "take_duration",
+            r#"{"v":"30m"}"#,
+            arg("30m"),
+            true,
+        ),
+        c(
+            "duration 1ms",
+            "take_duration",
+            r#"{"v":"1ms"}"#,
+            arg("1ms"),
+            true,
+        ),
+        c(
+            "duration zero",
+            "take_duration",
+            r#"{"v":"0s"}"#,
+            arg("0s"),
+            false,
+        ),
+        c(
+            "duration leading zero refused",
+            "take_duration",
+            r#"{"v":"01s"}"#,
+            arg("01s"),
+            false,
+        ),
+        c(
+            "duration overflow digits refused",
+            "take_duration",
+            r#"{"v":"99999999999999999999999999s"}"#,
+            arg("99999999999999999999999999s"),
+            false,
+        ),
+        c(
+            "duration bad unit",
+            "take_duration",
+            r#"{"v":"30x"}"#,
+            arg("30x"),
+            false,
+        ),
+        c(
+            "duration empty",
+            "take_duration",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        // Timestamp
+        c(
+            "timestamp valid",
+            "take_timestamp",
+            r#"{"v":"2026-12-28T00:00:00Z"}"#,
+            arg("2026-12-28T00:00:00Z"),
+            true,
+        ),
+        c(
+            "timestamp empty",
+            "take_timestamp",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "timestamp control",
+            "take_timestamp",
+            r#"{"v":"2026\n"}"#,
+            arg("2026\n"),
+            false,
+        ),
+        // Text & SecretText
+        c(
+            "text empty allowed",
+            "take_text",
+            r#"{"v":""}"#,
+            arg(""),
+            true,
+        ),
+        c(
+            "text multiline",
+            "take_text",
+            r#"{"v":"a\nb"}"#,
+            arg("a\nb"),
+            true,
+        ),
+        c(
+            "text number refused",
+            "take_text",
+            r#"{"v":123}"#,
+            CliInput::Skip,
+            false,
+        ),
+        c(
+            "secret non-empty",
+            "take_secret",
+            r#"{"v":"s3cr3t"}"#,
+            CliInput::Skip,
+            true,
+        ),
+        c(
+            "secret empty refused",
+            "take_secret",
+            r#"{"v":""}"#,
+            CliInput::Skip,
+            false,
+        ),
+        // Name (no empty, no space, no control, <= 256)
+        c(
+            "name valid",
+            "take_name",
+            r#"{"v":"alpha-1_ok.2"}"#,
+            arg("alpha-1_ok.2"),
+            true,
+        ),
+        c(
+            "name empty refused",
+            "take_name",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "name space refused",
+            "take_name",
+            r#"{"v":"has space"}"#,
+            arg("has space"),
+            false,
+        ),
+        c(
+            "name control refused",
+            "take_name",
+            r#"{"v":"a\nb"}"#,
+            arg("a\nb"),
+            false,
+        ),
+        c(
+            "name 257 bytes refused",
+            "take_name",
+            &name_257_payload,
+            arg(&name_257),
+            false,
+        ),
+        // RelPath and DirHandle match the plane: any non-empty UTF-8 string.
+        c(
+            "rel_path valid",
+            "take_rel_path",
+            r#"{"v":"src/net"}"#,
+            arg("src/net"),
+            true,
+        ),
+        c(
+            "rel_path utf8 non-control ok",
+            "take_rel_path",
+            "{\"v\":\"src/caf\u{00e9}.rs\"}",
+            arg("src/caf\u{00e9}.rs"),
+            true,
+        ),
+        c(
+            "rel_path empty refused",
+            "take_rel_path",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "rel_path spaces allowed",
+            "take_rel_path",
+            r#"{"v":"   "}"#,
+            arg("   "),
+            true,
+        ),
+        c(
+            "rel_path C0 solo U+0001 allowed",
+            "take_rel_path",
+            "{\"v\":\"\\u0001\"}",
+            arg("\u{0001}"),
+            true,
+        ),
+        c(
+            "rel_path C1 U+0080 allowed",
+            "take_rel_path",
+            "{\"v\":\"a\u{0080}b\"}",
+            arg("a\u{0080}b"),
+            true,
+        ),
+        c(
+            "rel_path C1 solo U+0080 allowed",
+            "take_rel_path",
+            "{\"v\":\"\u{0080}\"}",
+            arg("\u{0080}"),
+            true,
+        ),
+        c(
+            "rel_path C1 U+009F allowed",
+            "take_rel_path",
+            "{\"v\":\"a\u{009f}b\"}",
+            arg("a\u{009f}b"),
+            true,
+        ),
+        // Hash, FieldSet, PrincipalRef, LeaseId match plane Name (`^[!-~]{1,256}$`).
+        c(
+            "hash valid",
+            "take_hash",
+            r#"{"v":"blake3:0123abcd"}"#,
+            arg("blake3:0123abcd"),
+            true,
+        ),
+        c(
+            "hash empty refused",
+            "take_hash",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "hash space refused",
+            "take_hash",
+            r#"{"v":"bad head"}"#,
+            arg("bad head"),
+            false,
+        ),
+        c(
+            "hash 257 bytes refused",
+            "take_hash",
+            &name_257_payload,
+            arg(&name_257),
+            false,
+        ),
+        c(
+            "fieldset valid",
+            "take_fieldset",
+            r#"{"v":"id,token"}"#,
+            arg("id,token"),
+            true,
+        ),
+        c(
+            "fieldset empty refused",
+            "take_fieldset",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "fieldset space refused",
+            "take_fieldset",
+            r#"{"v":"id token"}"#,
+            arg("id token"),
+            false,
+        ),
+        c(
+            "principal valid",
+            "take_principal",
+            r#"{"v":"agent-alpha"}"#,
+            arg("agent-alpha"),
+            true,
+        ),
+        c(
+            "principal empty refused",
+            "take_principal",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "principal space refused",
+            "take_principal",
+            r#"{"v":"alice bob"}"#,
+            arg("alice bob"),
+            false,
+        ),
+        c(
+            "alias valid",
+            "take_alias",
+            r#"{"v":"ws-main"}"#,
+            arg("ws-main"),
+            true,
+        ),
+        c(
+            "alias empty refused",
+            "take_alias",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "lease_id valid",
+            "take_lease_id",
+            r#"{"v":"lease-0001"}"#,
+            arg("lease-0001"),
+            true,
+        ),
+        c(
+            "lease_id empty refused",
+            "take_lease_id",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "lease_id space refused",
+            "take_lease_id",
+            r#"{"v":"lease 1"}"#,
+            arg("lease 1"),
+            false,
+        ),
+        c(
+            "dir_handle valid",
+            "take_dir_handle",
+            r#"{"v":"cap-workspace"}"#,
+            arg("cap-workspace"),
+            true,
+        ),
+        c(
+            "dir_handle spaces allowed",
+            "take_dir_handle",
+            r#"{"v":"   "}"#,
+            arg("   "),
+            true,
+        ),
+        c(
+            "dir_handle empty refused",
+            "take_dir_handle",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "admin_handle valid",
+            "take_admin_handle",
+            r#"{"v":"cap-admin"}"#,
+            arg("cap-admin"),
+            true,
+        ),
+        c(
+            "admin_handle empty refused",
+            "take_admin_handle",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        // Scalar (binary64-exact integers: -(2^53 - 1)..=(2^53 - 1))
+        c(
+            "scalar bool",
+            "take_scalar",
+            r#"{"v":true}"#,
+            arg("true"),
+            true,
+        ),
+        c("scalar int", "take_scalar", r#"{"v":-7}"#, arg("-7"), true),
+        c(
+            "scalar max exact",
+            "take_scalar",
+            r#"{"v":9007199254740991}"#,
+            arg("9007199254740991"),
+            true,
+        ),
+        c(
+            "scalar min exact",
+            "take_scalar",
+            r#"{"v":-9007199254740991}"#,
+            arg("-9007199254740991"),
+            true,
+        ),
+        c(
+            "scalar 2^53 refused",
+            "take_scalar",
+            r#"{"v":9007199254740992}"#,
+            arg("9007199254740992"),
+            false,
+        ),
+        c(
+            "scalar -2^53 refused",
+            "take_scalar",
+            r#"{"v":-9007199254740992}"#,
+            arg("-9007199254740992"),
+            false,
+        ),
+        c(
+            "scalar str",
+            "take_scalar",
+            r#"{"v":"hi"}"#,
+            arg(r#""hi""#),
+            true,
+        ),
+        c(
+            "scalar null refused",
+            "take_scalar",
+            r#"{"v":null}"#,
+            arg("null"),
+            false,
+        ),
+        c(
+            "scalar array refused",
+            "take_scalar",
+            r#"{"v":[1]}"#,
+            arg("[1]"),
+            false,
+        ),
+        c(
+            "scalar object refused",
+            "take_scalar",
+            r#"{"v":{}}"#,
+            arg("{}"),
+            false,
+        ),
+        // WitnessPayload
+        c(
+            "payload object",
+            "take_payload",
+            r#"{"v":{"seq":1}}"#,
+            arg(r#"{"seq":1}"#),
+            true,
+        ),
+        c(
+            "payload escaped brace ok",
+            "take_payload",
+            r#"{"v":{"s":"a\"}x","seq":1}}"#,
+            arg(r#"{"s":"a\"}x","seq":1}"#),
+            true,
+        ),
+        c(
+            "payload injection refused",
+            "take_payload",
+            r#"{"v":"{}, \"principal\": \"x\", \"y\": {}"}"#,
+            arg(r#"{}, "principal": "x", "y": {}"#),
+            false,
+        ),
+        c(
+            "payload array refused",
+            "take_payload",
+            r#"{"v":[]}"#,
+            arg("[]"),
+            false,
+        ),
+        c(
+            "payload string refused",
+            "take_payload",
+            r#"{"v":"{}"}"#,
+            arg(r#""{}""#),
+            false,
+        ),
+        // Enum (only declared variants)
+        c(
+            "enum Fast",
+            "take_enum",
+            r#"{"v":"Fast"}"#,
+            arg("Fast"),
+            true,
+        ),
+        c(
+            "enum Safe",
+            "take_enum",
+            r#"{"v":"Safe"}"#,
+            arg("Safe"),
+            true,
+        ),
+        c(
+            "enum undeclared refused",
+            "take_enum",
+            r#"{"v":"Turbo"}"#,
+            arg("Turbo"),
+            false,
+        ),
+        c(
+            "enum wrong case refused",
+            "take_enum",
+            r#"{"v":"fast"}"#,
+            arg("fast"),
+            false,
+        ),
+        c(
+            "enum empty refused",
+            "take_enum",
+            r#"{"v":""}"#,
+            arg(""),
+            false,
+        ),
+        c(
+            "enum object refused",
+            "take_enum",
+            r#"{"v":{}}"#,
+            arg("{}"),
+            false,
+        ),
+        // Record
+        c(
+            "record full",
+            "take_record",
+            r#"{"v":{"label":"v1","count":12,"note":"hi"}}"#,
+            arg(r#"{"label":"v1","count":12,"note":"hi"}"#),
+            true,
+        ),
+        c(
+            "record optional omitted",
+            "take_record",
+            r#"{"v":{"label":"v1","count":0}}"#,
+            arg(r#"{"label":"v1","count":0}"#),
+            true,
+        ),
+        c(
+            "record optional null",
+            "take_record",
+            r#"{"v":{"label":"v1","count":0,"note":null}}"#,
+            arg(r#"{"label":"v1","count":0,"note":null}"#),
+            true,
+        ),
+        c(
+            "record plain string refused",
+            "take_record",
+            r#"{"v":"Tag"}"#,
+            arg(r#""Tag""#),
+            false,
+        ),
+        c(
+            "record missing field refused",
+            "take_record",
+            r#"{"v":{"label":"v1"}}"#,
+            arg(r#"{"label":"v1"}"#),
+            false,
+        ),
+        c(
+            "record bad u16 field refused",
+            "take_record",
+            r#"{"v":{"label":"v1","count":65536}}"#,
+            arg(r#"{"label":"v1","count":65536}"#),
+            false,
+        ),
+        c(
+            "record empty Name field refused",
+            "take_record",
+            r#"{"v":{"label":"","count":1}}"#,
+            arg(r#"{"label":"","count":1}"#),
+            false,
+        ),
+        c(
+            "record unknown field refused",
+            "take_record",
+            r#"{"v":{"label":"v1","count":1,"extra":true}}"#,
+            arg(r#"{"label":"v1","count":1,"extra":true}"#),
+            false,
+        ),
+        // Lists as JSON arrays (never Rust Debug text)
+        c(
+            "list name json array",
+            "take_list_name",
+            r#"{"v":["alpha","beta"]}"#,
+            arg(r#"["alpha","beta"]"#),
+            true,
+        ),
+        c(
+            "list name comma cli",
+            "take_list_name",
+            r#"{"v":["alpha","beta"]}"#,
+            arg("alpha,beta"),
+            true,
+        ),
+        c(
+            "list name empty",
+            "take_list_name",
+            r#"{"v":[]}"#,
+            arg(""),
+            true,
+        ),
+        c(
+            "list name debug text refused",
+            "take_list_name",
+            r#"{"v":"[\"alpha\"]"}"#,
+            CliInput::Skip,
+            false,
+        ),
+        c(
+            "list name empty elem refused",
+            "take_list_name",
+            r#"{"v":["alpha",""]}"#,
+            arg(r#"["alpha",""]"#),
+            false,
+        ),
+        c(
+            "list name comma empty elem refused",
+            "take_list_name",
+            r#"{"v":["alpha",""]}"#,
+            arg("alpha,"),
+            false,
+        ),
+        c(
+            "list name int elem refused",
+            "take_list_name",
+            r#"{"v":[123]}"#,
+            arg("[123]"),
+            false,
+        ),
+        c(
+            "list record valid",
+            "take_list_record",
+            r#"{"v":[{"label":"v1","count":1}]}"#,
+            arg(r#"[{"label":"v1","count":1}]"#),
+            true,
+        ),
+        c(
+            "list record debug text refused",
+            "take_list_record",
+            r#"{"v":"[Tag { label: \"v1\" }]"}"#,
+            arg(r#""[Tag]""#),
+            false,
+        ),
+        c(
+            "list record bad elem refused",
+            "take_list_record",
+            r#"{"v":[{"label":"","count":1}]}"#,
+            arg(r#"[{"label":"","count":1}]"#),
+            false,
+        ),
+        // Map as JSON object (never Rust Debug text)
+        c(
+            "map scalar valid",
+            "take_map_scalar",
+            r#"{"v":{"flag":true,"num":7,"text":"hi"}}"#,
+            arg(r#"{"flag":true,"num":7,"text":"hi"}"#),
+            true,
+        ),
+        c(
+            "map scalar empty",
+            "take_map_scalar",
+            r#"{"v":{}}"#,
+            arg("{}"),
+            true,
+        ),
+        c(
+            "map scalar debug text refused",
+            "take_map_scalar",
+            r#"{"v":"{\"flag\": true}"}"#,
+            arg(r#""{\"flag\": true}""#),
+            false,
+        ),
+        c(
+            "map scalar null val refused",
+            "take_map_scalar",
+            r#"{"v":{"k":null}}"#,
+            arg(r#"{"k":null}"#),
+            false,
+        ),
+        c(
+            "map scalar array val refused",
+            "take_map_scalar",
+            r#"{"v":{"k":[1]}}"#,
+            arg(r#"{"k":[1]}"#),
+            false,
+        ),
+        c(
+            "map scalar array root refused",
+            "take_map_scalar",
+            r#"{"v":[]}"#,
+            arg("[]"),
+            false,
+        ),
+        c(
+            "map scalar empty key refused",
+            "take_map_scalar",
+            r#"{"v":{"":1}}"#,
+            arg(r#"{"":1}"#),
+            false,
+        ),
+        c(
+            "map scalar space key refused",
+            "take_map_scalar",
+            r#"{"v":{"a b":1}}"#,
+            arg(r#"{"a b":1}"#),
+            false,
+        ),
+        // Untrusted<Text>
+        c(
+            "untrusted valid",
+            "take_untrusted",
+            r#"{"v":{"label":"foreign-text","origin":"bob","untrusted":"raw"}}"#,
+            arg(r#"{"label":"foreign-text","origin":"bob","untrusted":"raw"}"#),
+            true,
+        ),
+        c(
+            "untrusted plain text refused",
+            "take_untrusted",
+            r#"{"v":"raw"}"#,
+            arg(r#""raw""#),
+            false,
+        ),
+        c(
+            "untrusted empty origin refused",
+            "take_untrusted",
+            r#"{"v":{"label":"foreign-text","origin":"","untrusted":"raw"}}"#,
+            arg(r#"{"label":"foreign-text","origin":"","untrusted":"raw"}"#),
+            false,
+        ),
+        c(
+            "untrusted C1 origin refused",
+            "take_untrusted",
+            "{\"v\":{\"label\":\"foreign-text\",\"origin\":\"bob\u{0080}\",\"untrusted\":\"raw\"}}",
+            arg("{\"label\":\"foreign-text\",\"origin\":\"bob\u{0080}\",\"untrusted\":\"raw\"}"),
+            false,
+        ),
+        c(
+            "untrusted extra field refused",
+            "take_untrusted",
+            r#"{"v":{"label":"foreign-text","origin":"bob","untrusted":"raw","extra":1}}"#,
+            arg(r#"{"label":"foreign-text","origin":"bob","untrusted":"raw","extra":1}"#),
+            false,
+        ),
+        // Epistemic<u32>
+        c(
+            "epistemic Known",
+            "take_epistemic",
+            r#"{"v":{"state":"Known","value":7}}"#,
+            arg(r#"{"state":"Known","value":7}"#),
+            true,
+        ),
+        c(
+            "epistemic Unknown",
+            "take_epistemic",
+            r#"{"v":{"state":"Unknown","reason":"offline"}}"#,
+            arg(r#"{"state":"Unknown","reason":"offline"}"#),
+            true,
+        ),
+        c(
+            "epistemic Absent",
+            "take_epistemic",
+            r#"{"v":{"state":"Absent"}}"#,
+            arg(r#"{"state":"Absent"}"#),
+            true,
+        ),
+        c(
+            "epistemic bare refused",
+            "take_epistemic",
+            r#"{"v":7}"#,
+            arg("7"),
+            false,
+        ),
+        c(
+            "epistemic bad inner refused",
+            "take_epistemic",
+            r#"{"v":{"state":"Known","value":-1}}"#,
+            arg(r#"{"state":"Known","value":-1}"#),
+            false,
+        ),
+        c(
+            "epistemic unknown state refused",
+            "take_epistemic",
+            r#"{"v":{"state":"Bogus"}}"#,
+            arg(r#"{"state":"Bogus"}"#),
+            false,
+        ),
+        // Option<...>: wire allows null and omission; CLI leaves option out for no value,
+        // keeps literal "null" for plain-text types, and accepts null where CLI takes JSON.
+        c(
+            "opt text literal null",
+            "take_opt_text",
+            r#"{"v":"null"}"#,
+            arg("null"),
+            true,
+        ),
+        c(
+            "opt text omitted",
+            "take_opt_text",
+            r#"{}"#,
+            CliInput::Omit,
+            true,
+        ),
+        c(
+            "opt text wire null",
+            "take_opt_text",
+            r#"{"v":null}"#,
+            CliInput::Skip,
+            true,
+        ),
+        c(
+            "opt name literal null",
+            "take_opt_name",
+            r#"{"v":"null"}"#,
+            arg("null"),
+            true,
+        ),
+        c(
+            "opt record json null",
+            "take_opt_record",
+            r#"{"v":null}"#,
+            arg("null"),
+            true,
+        ),
+        c(
+            "opt map json null",
+            "take_opt_map",
+            r#"{"v":null}"#,
+            arg("null"),
+            true,
+        ),
+        c(
+            "opt list record json null",
+            "take_opt_list_record",
+            r#"{"v":null}"#,
+            arg("null"),
+            true,
+        ),
+        c(
+            "opt u64 wire null",
+            "take_opt_u64",
+            r#"{"v":null}"#,
+            CliInput::Skip,
+            true,
+        ),
+        c(
+            "opt u64 omitted",
+            "take_opt_u64",
+            r#"{}"#,
+            CliInput::Omit,
+            true,
+        ),
+        c(
+            "opt u64 value",
+            "take_opt_u64",
+            r#"{"v":"42"}"#,
+            arg("42"),
+            true,
+        ),
+        c(
+            "opt u64 21 digits refused",
+            "take_opt_u64",
+            r#"{"v":"100000000000000000000"}"#,
+            arg("100000000000000000000"),
+            false,
+        ),
+        c(
+            "opt enum wire null",
+            "take_opt_enum",
+            r#"{"v":null}"#,
+            CliInput::Skip,
+            true,
+        ),
+        c(
+            "opt enum omitted",
+            "take_opt_enum",
+            r#"{}"#,
+            CliInput::Omit,
+            true,
+        ),
+        c(
+            "opt enum valid",
+            "take_opt_enum",
+            r#"{"v":"Safe"}"#,
+            arg("Safe"),
+            true,
+        ),
+        c(
+            "opt enum undeclared refused",
+            "take_opt_enum",
+            r#"{"v":"Turbo"}"#,
+            arg("Turbo"),
+            false,
+        ),
+        c(
+            "opt bool wire null",
+            "take_opt_bool",
+            r#"{"v":null}"#,
+            CliInput::Skip,
+            true,
+        ),
+        c(
+            "opt bool omitted",
+            "take_opt_bool",
+            r#"{}"#,
+            CliInput::Omit,
+            true,
+        ),
+        c(
+            "opt bool false",
+            "take_opt_bool",
+            r#"{"v":false}"#,
+            arg("false"),
+            true,
+        ),
+        // Defaulted non-Option parameters treat wire `null` as omitted (CLI `--v null` stays refused).
+        c(
+            "def u32 omitted",
+            "take_def_u32",
+            r#"{}"#,
+            CliInput::Omit,
+            true,
+        ),
+        c(
+            "def u32 value",
+            "take_def_u32",
+            r#"{"v":50}"#,
+            arg("50"),
+            true,
+        ),
+        c(
+            "def u32 wire null allowed",
+            "take_def_u32",
+            r#"{"v":null}"#,
+            CliInput::Skip,
+            true,
+        ),
+        c(
+            "def duration omitted",
+            "take_def_duration",
+            r#"{}"#,
+            CliInput::Omit,
+            true,
+        ),
+        c(
+            "def duration value",
+            "take_def_duration",
+            r#"{"v":"10s"}"#,
+            arg("10s"),
+            true,
+        ),
+        c(
+            "def duration wire null allowed",
+            "take_def_duration",
+            r#"{"v":null}"#,
+            CliInput::Skip,
+            true,
+        ),
+        c(
+            "def bool omitted",
+            "take_def_bool",
+            r#"{}"#,
+            CliInput::Omit,
+            true,
+        ),
+        c(
+            "def bool value",
+            "take_def_bool",
+            r#"{"v":true}"#,
+            arg("true"),
+            true,
+        ),
+        c(
+            "def bool wire null allowed",
+            "take_def_bool",
+            r#"{"v":null}"#,
+            CliInput::Skip,
+            true,
+        ),
+    ];
+
+    let sock_dir = socket_dir("alltypes-cli");
+    let sock = sock_dir.join("s");
+    let listener = UnixListener::bind(&sock).expect("bind mock peer");
+    let stop = Arc::new(AtomicBool::new(false));
+    let last_args: Arc<Mutex<Option<JsonValue>>> = Arc::new(Mutex::new(None));
+    let stop_bg = Arc::clone(&stop);
+    let last_bg = Arc::clone(&last_args);
+    let peer = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            if stop_bg.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).is_ok()
+                && !line.trim().is_empty()
+                && let Ok(req) = parse_json(line.trim())
+            {
+                let id = req
+                    .get("request_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("r");
+                *last_bg.lock().unwrap() = req.get("args").cloned();
+                drop(writeln!(
+                    stream,
+                    "{{\"ok\":true,\"meta\":{{\"request_id\":\"{id}\",\"anchor\":\"w1_1\"}},\"data\":{{\"ok\":true}}}}"
+                ));
+            }
+        }
+    });
+
+    let sock_s = sock.to_str().expect("sock utf8");
+    let mut cli_rt = FosRuntime::from_nerve(ALL_TYPES_NERVE, false).expect("init alltypes cli");
+
+    for case in &cases {
+        let payload_val = parse_json(&case.payload)
+            .unwrap_or_else(|e| panic!("test fixture invalid JSON for {}: {e}", case.label));
+        let ipc_res = verify_wire_against_generated(&bundle_dir, "ipc", case.method, &case.payload);
+        let wire_mcp_res =
+            verify_wire_against_generated(&bundle_dir, "mcp", case.method, &case.payload);
+        let wire_cli_res =
+            verify_wire_against_generated(&bundle_dir, "cli", case.method, &case.payload);
+        let mcp_schema_ok = mcp_schemas
+            .get(case.method)
+            .is_some_and(|s| json_schema_accepts(s, &payload_val));
+
+        if ipc_res.is_ok() != case.want_ok {
+            diffs.push(format!(
+                "[{}] ipc schema: got {}, expected {} (detail: {:?})",
+                case.label,
+                ipc_res.is_ok(),
+                case.want_ok,
+                ipc_res.err()
+            ));
+        }
+        if let Some((want_desc, reason)) = case.known_mcp_diff {
+            let desc = mcp_schemas
+                .get(case.method)
+                .and_then(|s| s.get("properties"))
+                .and_then(|p| p.get("v"))
+                .and_then(|v| v.get("description"))
+                .and_then(JsonValue::as_str);
+            if !mcp_schema_ok {
+                diffs.push(format!(
+                    "[{}] mcp inputSchema unexpectedly rejected documented known-diff case ({reason})",
+                    case.label
+                ));
+            }
+            if !desc.is_some_and(|d| d.contains(want_desc)) {
+                diffs.push(format!(
+                    "[{}] mcp inputSchema description {desc:?} must state exact range `{want_desc}` ({reason})",
+                    case.label
+                ));
+            }
+        } else if mcp_schema_ok != case.want_ok {
+            diffs.push(format!(
+                "[{}] mcp inputSchema: got {}, expected {} (payload: {}, schema: {})",
+                case.label,
+                mcp_schema_ok,
+                case.want_ok,
+                case.payload,
+                mcp_schemas
+                    .get(case.method)
+                    .map(JsonValue::to_canonical_string)
+                    .unwrap_or_default()
+            ));
+        }
+        if wire_mcp_res.is_ok() != case.want_ok {
+            diffs.push(format!(
+                "[{}] check_wire_value(mcp): got {}, expected {} (detail: {:?})",
+                case.label,
+                wire_mcp_res.is_ok(),
+                case.want_ok,
+                wire_mcp_res.err()
+            ));
+        }
+        if wire_cli_res.is_ok() != case.want_ok {
+            diffs.push(format!(
+                "[{}] check_wire_value(cli): got {}, expected {} (detail: {:?})",
+                case.label,
+                wire_cli_res.is_ok(),
+                case.want_ok,
+                wire_cli_res.err()
+            ));
+        }
+
+        if !matches!(case.cli, CliInput::Skip) {
+            *last_args.lock().unwrap() = None;
+            let cmd_name = case.method.replace('_', "-");
+            let mut argv = vec!["all".to_string(), cmd_name];
+            if let CliInput::Arg(ref raw) = case.cli {
+                argv.push("--v".to_string());
+                argv.push(raw.clone());
+            }
+            argv.extend([
+                "--session".to_string(),
+                "s-alltypes".to_string(),
+                "--plane-socket".to_string(),
+                sock_s.to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+            ]);
+            let reply = cli_rt.execute(&argv, None);
+            let cli_ok = reply.exit_code == 0;
+            if cli_ok != case.want_ok {
+                diffs.push(format!(
+                    "[{}] cli: got exit={} (ok={}), expected {} (rendered: {})",
+                    case.label, reply.exit_code, cli_ok, case.want_ok, reply.rendered
+                ));
+            } else if case.want_ok {
+                let sent = last_args.lock().unwrap().clone();
+                if sent.as_ref() != Some(&payload_val) {
+                    diffs.push(format!(
+                        "[{}] cli emitted wire args {:?}, expected {}",
+                        case.label, sent, case.payload
+                    ));
+                }
+            }
+        }
+    }
+
+    // Confirm plain-text Option<...> and defaulted parameters refuse literal `null` on CLI
+    // when `"null"` is not a valid value of the inner type (callers omit the flag instead).
+    for plain_opt_cmd in [
+        "take-opt-u64",
+        "take-opt-enum",
+        "take-opt-bool",
+        "take-def-u32",
+        "take-def-duration",
+        "take-def-bool",
+    ] {
+        let reply = cli_rt.execute(
+            &[
+                "all",
+                plain_opt_cmd,
+                "--v",
+                "null",
+                "--session",
+                "s-alltypes",
+                "--plane-socket",
+                sock_s,
+                "--format",
+                "json",
+            ]
+            .map(String::from),
+            None,
+        );
+        if reply.exit_code == 0 {
+            diffs.push(format!(
+                "[{plain_opt_cmd}] cli must not treat plain-text `--v null` as None: {}",
+                reply.rendered
+            ));
+        }
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    drop(UnixStream::connect(&sock));
+    peer.join().expect("join mock peer");
+    drop(fs::remove_dir_all(&sock_dir));
+    drop(fs::remove_dir_all(&bundle_dir));
+
+    assert!(
+        diffs.is_empty(),
+        "found {} type agreement differences across IPC / MCP / wire / CLI:\n- {}",
+        diffs.len(),
+        diffs.join("\n- ")
+    );
+}
+
+#[test]
+fn real_interfaces_generated_ipc_bindings_compile_with_rustc() {
+    use std::process::Command;
+
+    const PLANE_NERVE: &str = include_str!("../../../../nerve/plane.nerve");
+    const WORKSPACE_NERVE: &str = include_str!("../../../../nerve/workspace.nerve");
+
+    let real_interfaces = [
+        ("lease", LEASE_NERVE),
+        ("plane", PLANE_NERVE),
+        ("workspace", WORKSPACE_NERVE),
+    ];
+
+    let mut failures = Vec::new();
+    for (label, src) in real_interfaces {
+        let iface = parse_and_validate(src)
+            .unwrap_or_else(|e| panic!("failed to parse real interface {label}: {e:?}"));
+        let bundle = generate_bundle(&iface, src);
+        let dir = temp_dir(&format!("rustc-meta-{label}"));
+        write_bundle(&bundle, &dir).expect("write bundle");
+        let meta_out = dir.join(format!("libfos_{label}.rmeta"));
+        let out = Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit",
+                "metadata",
+                "-D",
+                "warnings",
+                "--crate-name",
+                &format!("fos_{label}_binding"),
+                "-o",
+            ])
+            .arg(&meta_out)
+            .arg(dir.join("ipc_binding.rs"))
+            .output()
+            .expect("invoke rustc");
+        if !out.status.success() {
+            failures.push(format!(
+                "{label}.nerve failed `rustc --crate-type lib --emit metadata`:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        } else if !meta_out.is_file() {
+            failures.push(format!(
+                "{label}.nerve produced no metadata file at {}",
+                meta_out.display()
+            ));
+        }
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    assert!(
+        failures.is_empty(),
+        "real interface IPC bindings failed rustc metadata compilation:\n{}",
+        failures.join("\n\n")
+    );
+}
+
+struct KillPlaneChild {
+    child: std::process::Child,
+    _stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Drop for KillPlaneChild {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+fn hosted_plane_binary() -> &'static Path {
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    static PLANE_BIN: OnceLock<PathBuf> = OnceLock::new();
+    PLANE_BIN
+        .get_or_init(|| {
+            let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .canonicalize()
+                .expect("resolve repo root");
+            let plane_target =
+                std::env::temp_dir().join(format!("nervec-agt01-plane-{}", std::process::id()));
+            let status = Command::new("cargo")
+                .args([
+                    "build",
+                    "-j",
+                    "1",
+                    "--locked",
+                    "--offline",
+                    "--manifest-path",
+                    repo_root
+                        .join("crates/services/hosted-plane/Cargo.toml")
+                        .to_str()
+                        .expect("manifest utf8"),
+                    "--bin",
+                    "hosted-plane",
+                    "--target-dir",
+                    plane_target.to_str().expect("target dir utf8"),
+                ])
+                .status()
+                .expect("invoke cargo build for hosted-plane");
+            assert!(status.success(), "building hosted-plane failed: {status}");
+            plane_target.join("debug/hosted-plane")
+        })
+        .as_path()
+}
+
+fn start_hosted_plane_workspace(
+    tag: &str,
+    seeds: &[(&str, &str)],
+) -> (KillPlaneChild, PathBuf, PathBuf, PathBuf) {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let bin = hosted_plane_binary();
+    let root = socket_dir(tag);
+    let prof = root.join("profile");
+    let ws = root.join("workspace");
+    let sessions = root.join("sessions");
+    fs::create_dir_all(&prof).expect("create profile dir");
+    fs::create_dir_all(&ws).expect("create workspace dir");
+    fs::create_dir_all(&sessions).expect("create sessions dir");
+    fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).expect("chmod sessions");
+    for (rel, body) in seeds {
+        let full = ws.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create seed parent");
+        }
+        fs::write(&full, body).expect("write seed file");
+    }
+
+    let init = Command::new(bin)
+        .args([
+            "workspace-init",
+            "--profile",
+            prof.to_str().expect("prof utf8"),
+            "--workspace",
+            ws.to_str().expect("ws utf8"),
+            "--budget",
+            "1000",
+            "--cleanup-reserve",
+            "100",
+            "--final-turn-reserve",
+            "100",
+        ])
+        .output()
+        .expect("run hosted-plane workspace-init");
+    assert!(
+        init.status.success(),
+        "workspace-init failed: {}\n{}",
+        String::from_utf8_lossy(&init.stdout),
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let mut child = Command::new(bin)
+        .args([
+            "workspace-serve",
+            "--profile",
+            prof.to_str().expect("prof utf8"),
+            "--workspace",
+            ws.to_str().expect("ws utf8"),
+            "--timeout-secs",
+            "120",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hosted-plane workspace-serve");
+    let stdout = child.stdout.take().expect("hosted-plane stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    let n = reader
+        .read_line(&mut ready_line)
+        .expect("read workspace.serve.ready");
+    assert!(n > 0, "hosted-plane exited before workspace.serve.ready");
+    let ready = parse_json(ready_line.trim()).expect("parse ready json");
+    assert_eq!(
+        ready.get("event").and_then(JsonValue::as_str),
+        Some("workspace.serve.ready"),
+        "unexpected readiness line: {ready_line}"
+    );
+    let nerve_sock = PathBuf::from(
+        ready
+            .get("nerve_sock")
+            .and_then(JsonValue::as_str)
+            .expect("nerve_sock"),
+    );
+    let guard = KillPlaneChild {
+        child,
+        _stdout: reader,
+    };
+    (guard, root, sessions, nerve_sock)
+}
+
+#[test]
+fn nervec_schema_and_wire_match_real_plane_contract_arguments() {
+    use nervec::codegen::wire_from_schema_id;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    const WORKSPACE_NERVE: &str = include_str!("../../../../nerve/workspace.nerve");
+    const PLANE_NERVE: &str = include_str!("../../../../nerve/plane.nerve");
+
+    let ws_iface = parse_and_validate(WORKSPACE_NERVE).expect("parse workspace.nerve");
+    let ws_bundle = generate_bundle(&ws_iface, WORKSPACE_NERVE);
+    let ws_dir = temp_dir("plane-parity-ws");
+    write_bundle(&ws_bundle, &ws_dir).expect("write workspace bundle");
+
+    let plane_iface = parse_and_validate(PLANE_NERVE).expect("parse plane.nerve");
+    let plane_bundle = generate_bundle(&plane_iface, PLANE_NERVE);
+    let plane_dir = temp_dir("plane-parity-plane");
+    write_bundle(&plane_bundle, &plane_dir).expect("write plane bundle");
+
+    let mut mcp_schemas: BTreeMap<String, JsonValue> = BTreeMap::new();
+    for raw in [
+        &ws_bundle.files["mcp_tools.json"],
+        &plane_bundle.files["mcp_tools.json"],
+    ] {
+        let doc = parse_json(raw).expect("parse mcp_tools.json");
+        for tool in doc
+            .get("tools")
+            .and_then(JsonValue::as_array)
+            .expect("tools array")
+        {
+            let wire = tool
+                .get("schema")
+                .and_then(|s| s.get("schema_id"))
+                .and_then(JsonValue::as_str)
+                .and_then(wire_from_schema_id)
+                .expect("tool wire method")
+                .to_string();
+            let input_schema = tool.get("inputSchema").expect("inputSchema").clone();
+            mcp_schemas.insert(wire, input_schema);
+        }
+    }
+
+    // 1. `workspace` must never be required in MCP schemas, and defaults must be published.
+    let ws_mcp = parse_json(&ws_bundle.files["mcp_tools.json"]).expect("parse ws mcp");
+    for tool in ws_mcp
+        .get("tools")
+        .and_then(JsonValue::as_array)
+        .expect("ws tools")
+    {
+        let reqs = tool
+            .get("inputSchema")
+            .and_then(|s| s.get("required"))
+            .and_then(JsonValue::as_array)
+            .expect("required array");
+        assert!(
+            !reqs.iter().any(|v| v.as_str() == Some("workspace")),
+            "workspace must not be required in {:?}",
+            tool.get("name")
+        );
+    }
+    let prop_default = |method: &str, param: &str| {
+        mcp_schemas
+            .get(method)
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get(param))
+            .and_then(|f| f.get("default"))
+            .cloned()
+    };
+    assert_eq!(
+        prop_default("mail.inbox", "limit"),
+        Some(JsonValue::Int(50))
+    );
+    assert_eq!(
+        prop_default("mail.inbox", "include_bodies"),
+        Some(JsonValue::Bool(true))
+    );
+    assert_eq!(prop_default("workspace.edit", "cost"), Some(jstr("1")));
+    assert_eq!(
+        prop_default("config.trial.start", "window_ms"),
+        Some(jstr("60000"))
+    );
+    assert_eq!(prop_default("mail.send", "subject"), Some(jstr("")));
+    assert_eq!(
+        prop_default("workspace.undo", "force"),
+        Some(JsonValue::Bool(false))
+    );
+    assert_eq!(
+        prop_default("crash.view", "clearance"),
+        Some(jstr("public"))
+    );
+    assert_eq!(
+        prop_default("secret.issue-ref", "adapter"),
+        Some(jstr("https"))
+    );
+
+    // 2. Compare `nervec` against the live `hosted-plane` server across every parameter type.
+    let (guard, root, _sessions, nerve_sock) =
+        start_hosted_plane_workspace("plane-parity-live", &[("seed.txt", "initial\n")]);
+    let secret = "fos-session-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let send_plane = |method: &str, args: &JsonValue, seq: usize| -> JsonValue {
+        let req = jobj(vec![
+            ("request_id", jstr(&format!("parity-req-{seq}"))),
+            ("surface", jstr("fos")),
+            ("principal", jstr("alice")),
+            ("tool_participating", JsonValue::Bool(true)),
+            ("op_id", jstr(&format!("parity-op-{seq}"))),
+            ("method", jstr(method)),
+            ("session", jstr(secret)),
+            ("args", args.clone()),
+        ]);
+        let mut stream = UnixStream::connect(&nerve_sock).expect("connect nerve.sock");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("write timeout");
+        writeln!(stream, "{}", req.to_canonical_string()).expect("write request");
+        let mut line = String::new();
+        BufReader::new(stream)
+            .read_line(&mut line)
+            .expect("read reply");
+        parse_json(line.trim()).expect("parse plane reply")
+    };
+
+    let reg = send_plane("session.register", &jobj(vec![]), 0);
+    assert_eq!(
+        reg.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "session.register failed: {reg:?}"
+    );
+
+    let plane_contract_accepted = |reply: &JsonValue| -> bool {
+        if reply.get("ok") == Some(&JsonValue::Bool(true)) {
+            return true;
+        }
+        let code = reply
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str);
+        let msg = reply
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        if code != Some("INVALID_ARGUMENT") {
+            return true;
+        }
+        // Handler-level page limit range check runs after `Type::U32` already passed.
+        msg.contains("must be between 1 and")
+    };
+
+    #[derive(Clone, Copy)]
+    enum BundleKind {
+        Workspace,
+        Plane,
+    }
+    struct ParityCase {
+        bundle: BundleKind,
+        method: &'static str,
+        label: &'static str,
+        payload: String,
+        /// `u64` 20-digit regex bound in JSON Schema (deliberately kept).
+        skip_mcp_schema: bool,
+    }
+    let case = |bundle, method, label, payload: &str| ParityCase {
+        bundle,
+        method,
+        label,
+        payload: payload.to_string(),
+        skip_mcp_schema: false,
+    };
+
+    let n256 = "a".repeat(256);
+    let n257 = "a".repeat(257);
+    let sha64 = "0".repeat(64);
+    let cases = vec![
+        // DirHandle (`workspace`) optional + nullable + non-empty any UTF-8
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "ws omitted",
+            r#"{}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "ws null",
+            r#"{"workspace":null}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "ws bound",
+            r#"{"workspace":"bound"}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "ws spaces",
+            r#"{"workspace":"   "}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "ws newline",
+            "{\"workspace\":\"a\\nb\"}",
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "ws empty",
+            r#"{"workspace":""}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "ws int",
+            r#"{"workspace":123}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "ws extra",
+            r#"{"workspace":"bound","extra":1}"#,
+        ),
+        // FieldSet (Name: 1..=256 visible ASCII, no spaces)
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "fields null",
+            r#"{"fields":null}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "fields ok",
+            r#"{"fields":"branches,leases"}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "fields empty",
+            r#"{"fields":""}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "fields space",
+            r#"{"fields":"a b"}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "fields newline",
+            "{\"fields\":\"a\\nb\"}",
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "fields non-ascii",
+            "{\"fields\":\"caf\u{00e9}\"}",
+        ),
+        case(
+            BundleKind::Workspace,
+            "workspace.situation",
+            "fields 257",
+            &format!(r#"{{"fields":"{n257}"}}"#),
+        ),
+        // u32 + bool + Option<u64> + defaulted non-Option nulls
+        case(BundleKind::Plane, "mail.inbox", "inbox defaults", r#"{}"#),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u32 valid",
+            r#"{"limit":1}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u32 zero",
+            r#"{"limit":0}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u32 max",
+            r#"{"limit":4294967295}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u32 defaulted null",
+            r#"{"limit":null}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u32 neg",
+            r#"{"limit":-1}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u32 overflow",
+            r#"{"limit":4294967296}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u32 string",
+            r#"{"limit":"50"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "bool true",
+            r#"{"include_bodies":true}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "bool false",
+            r#"{"include_bodies":false}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "bool defaulted null",
+            r#"{"include_bodies":null}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "bool string",
+            r#"{"include_bodies":"true"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u64 zero",
+            r#"{"after_cursor":"0"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u64 above 2^53",
+            r#"{"after_cursor":"9007199254740993"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u64 max",
+            r#"{"after_cursor":"18446744073709551615"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u64 null",
+            r#"{"after_cursor":null}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u64 bare int",
+            r#"{"after_cursor":0}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u64 leading zero",
+            r#"{"after_cursor":"01"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u64 neg",
+            r#"{"after_cursor":"-1"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.inbox",
+            "u64 21 digits",
+            r#"{"after_cursor":"100000000000000000000"}"#,
+        ),
+        ParityCase {
+            bundle: BundleKind::Plane,
+            method: "mail.inbox",
+            label: "u64 2^64 overflow",
+            payload: r#"{"after_cursor":"18446744073709551616"}"#.to_string(),
+            skip_mcp_schema: true,
+        },
+        // Text + defaulted Text null (`mail.send`) + implicit `idempotency_key` (`lease.acquire`)
+        case(
+            BundleKind::Plane,
+            "mail.send",
+            "text empty",
+            r#"{"recipient":"bob","idempotency_key":"k-t1","subject":""}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.send",
+            "text controls",
+            "{\"recipient\":\"bob\",\"idempotency_key\":\"k-t2\",\"subject\":\"   \\t\\nline2\"}",
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.send",
+            "text defaulted null",
+            r#"{"recipient":"bob","idempotency_key":"k-t3","subject":null,"body":null}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.send",
+            "text int",
+            r#"{"recipient":"bob","idempotency_key":"k-t4","subject":123}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.acquire",
+            "idem null",
+            r#"{"path":"p1","idempotency_key":null}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.acquire",
+            "idem spaces controls",
+            "{\"path\":\"p2\",\"idempotency_key\":\"key with spaces\\tand\\nnewline\"}",
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.acquire",
+            "idem int",
+            r#"{"path":"p3","idempotency_key":123}"#,
+        ),
+        // RelPath + List
+        case(
+            BundleKind::Plane,
+            "lease.check",
+            "relpath spaces controls utf8",
+            "{\"paths\":[\"src/a.rs\",\"   \",\"src/a\\tb\",\"src/a\\nb\",\"src/caf\u{00e9}.rs\"]}",
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.check",
+            "relpath empty",
+            r#"{"paths":[""]}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.check",
+            "relpath int elem",
+            r#"{"paths":[123]}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.check",
+            "list scalar",
+            r#"{"paths":"src/a.rs"}"#,
+        ),
+        // PrincipalRef
+        case(
+            BundleKind::Plane,
+            "mail.send",
+            "principal ok",
+            r#"{"recipient":"bob","idempotency_key":"k-p1","subject":null,"body":null}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.send",
+            "principal space",
+            r#"{"recipient":"alice bob","idempotency_key":"k-p2"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.send",
+            "principal empty",
+            r#"{"recipient":"","idempotency_key":"k-p3"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.send",
+            "principal non-ascii",
+            "{\"recipient\":\"caf\u{00e9}\",\"idempotency_key\":\"k-p4\"}",
+        ),
+        case(
+            BundleKind::Plane,
+            "mail.send",
+            "principal 257",
+            &format!(r#"{{"recipient":"{n257}","idempotency_key":"k-p5"}}"#),
+        ),
+        // LeaseId
+        case(
+            BundleKind::Plane,
+            "lease.revoke",
+            "lease_id ok",
+            r#"{"path":"src/unleased.rs","lease_id":"lease-0001"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.revoke",
+            "lease_id empty",
+            r#"{"path":"src/unleased.rs","lease_id":""}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.revoke",
+            "lease_id space",
+            r#"{"path":"src/unleased.rs","lease_id":"bad id"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.revoke",
+            "lease_id non-ascii",
+            "{\"path\":\"src/unleased.rs\",\"lease_id\":\"caf\u{00e9}\"}",
+        ),
+        case(
+            BundleKind::Plane,
+            "lease.revoke",
+            "lease_id 257",
+            &format!(r#"{{"path":"src/unleased.rs","lease_id":"{n257}"}}"#),
+        ),
+        // Name + Hash + Map<Scalar> keys + Scalar range + defaulted u64 null
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "trial valid + window_ms null",
+            r#"{"trial_id":"t1","expected_head":"blake3:deadbeef","changes":{"k":true,"s":"hi","e":"","z":0,"pos":9007199254740991,"neg":-9007199254740991},"window_ms":null}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "trial 256 names",
+            &format!(
+                r#"{{"trial_id":"{n256}","expected_head":"{n256}","changes":{{"{n256}":1}}}}"#
+            ),
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "name empty",
+            r#"{"trial_id":"","expected_head":"h1","changes":{}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "name space",
+            r#"{"trial_id":"bad id","expected_head":"h1","changes":{}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "name 257",
+            &format!(r#"{{"trial_id":"{n257}","expected_head":"h1","changes":{{}}}}"#),
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "hash empty",
+            r#"{"trial_id":"t1","expected_head":"","changes":{}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "hash space",
+            r#"{"trial_id":"t1","expected_head":"bad head","changes":{}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "hash non-ascii",
+            "{\"trial_id\":\"t1\",\"expected_head\":\"caf\u{00e9}\",\"changes\":{}}",
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "hash 257",
+            &format!(r#"{{"trial_id":"t1","expected_head":"{n257}","changes":{{}}}}"#),
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "map empty key",
+            r#"{"trial_id":"t1","expected_head":"h1","changes":{"":1}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "map space key",
+            r#"{"trial_id":"t1","expected_head":"h1","changes":{"a b":1}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "map non-ascii key",
+            "{\"trial_id\":\"t1\",\"expected_head\":\"h1\",\"changes\":{\"caf\u{00e9}\":1}}",
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "map 257 key",
+            &format!(r#"{{"trial_id":"t1","expected_head":"h1","changes":{{"{n257}":1}}}}"#),
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "scalar 2^53",
+            r#"{"trial_id":"t1","expected_head":"h1","changes":{"k":9007199254740992}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "scalar -2^53",
+            r#"{"trial_id":"t1","expected_head":"h1","changes":{"k":-9007199254740992}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "scalar null",
+            r#"{"trial_id":"t1","expected_head":"h1","changes":{"k":null}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "scalar array",
+            r#"{"trial_id":"t1","expected_head":"h1","changes":{"k":[1]}}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "config.trial.start",
+            "scalar object",
+            r#"{"trial_id":"t1","expected_head":"h1","changes":{"k":{}}}"#,
+        ),
+        // SecretText
+        case(
+            BundleKind::Plane,
+            "secret.unlock",
+            "secret valid",
+            r#"{"passphrase":"s3cr3t"}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "secret.unlock",
+            "secret spaces",
+            r#"{"passphrase":"   "}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "secret.unlock",
+            "secret newline",
+            "{\"passphrase\":\"a\\nb\"}",
+        ),
+        case(
+            BundleKind::Plane,
+            "secret.unlock",
+            "secret empty",
+            r#"{"passphrase":""}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "secret.unlock",
+            "secret null",
+            r#"{"passphrase":null}"#,
+        ),
+        case(
+            BundleKind::Plane,
+            "secret.unlock",
+            "secret int",
+            r#"{"passphrase":123}"#,
+        ),
+        // Record (`OciLayer`) + defaulted Name null + optional workspace
+        case(
+            BundleKind::Workspace,
+            "oci.import",
+            "record valid + domain null",
+            &format!(
+                r#"{{"image":"img1","layers":[{{"path":"missing.tar","sha256":"{sha64}"}}],"domain":null}}"#
+            ),
+        ),
+        case(
+            BundleKind::Workspace,
+            "oci.import",
+            "record relpath spaces",
+            &format!(r#"{{"image":"img1","layers":[{{"path":"   ","sha256":"{sha64}"}}]}}"#),
+        ),
+        case(
+            BundleKind::Workspace,
+            "oci.import",
+            "record empty relpath",
+            &format!(r#"{{"image":"img1","layers":[{{"path":"","sha256":"{sha64}"}}]}}"#),
+        ),
+        case(
+            BundleKind::Workspace,
+            "oci.import",
+            "record bad name sha256",
+            r#"{"image":"img1","layers":[{"path":"a.tar","sha256":"bad sha"}]}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "oci.import",
+            "record missing field",
+            r#"{"image":"img1","layers":[{"path":"a.tar"}]}"#,
+        ),
+        case(
+            BundleKind::Workspace,
+            "oci.import",
+            "record extra field",
+            &format!(
+                r#"{{"image":"img1","layers":[{{"path":"a.tar","sha256":"{sha64}","extra":true}}]}}"#
+            ),
+        ),
+    ];
+
+    let mut diffs = Vec::new();
+    for (idx, tc) in cases.iter().enumerate() {
+        let payload_val = parse_json(&tc.payload)
+            .unwrap_or_else(|e| panic!("invalid JSON fixture {}: {e}", tc.label));
+        let reply = send_plane(tc.method, &payload_val, idx + 1);
+        let plane_ok = plane_contract_accepted(&reply);
+        let bdir = match tc.bundle {
+            BundleKind::Workspace => &ws_dir,
+            BundleKind::Plane => &plane_dir,
+        };
+        for surface in ["ipc", "mcp", "cli"] {
+            let res = verify_wire_against_generated(bdir, surface, tc.method, &tc.payload);
+            if res.is_ok() != plane_ok {
+                diffs.push(format!(
+                    "[{} / {}] {surface} wire={} != plane={} (wire_err={:?}, plane={})",
+                    tc.method,
+                    tc.label,
+                    res.is_ok(),
+                    plane_ok,
+                    res.err(),
+                    reply.to_canonical_string()
+                ));
+            }
+        }
+        if !tc.skip_mcp_schema {
+            let schema = mcp_schemas
+                .get(tc.method)
+                .unwrap_or_else(|| panic!("missing MCP schema for {}", tc.method));
+            let schema_ok = mcp_json_schema_accepts(schema, &payload_val);
+            if schema_ok != plane_ok {
+                diffs.push(format!(
+                    "[{} / {}] mcp inputSchema={} != plane={} (payload={}, plane={})",
+                    tc.method,
+                    tc.label,
+                    schema_ok,
+                    plane_ok,
+                    tc.payload,
+                    reply.to_canonical_string()
+                ));
+            }
+        }
+    }
+
+    // Confirm `dry_run: null` is accepted by both `nervec` wire/schema checkers and the live plane,
+    // while empty `idempotency_key` stays refused by the plane.
+    let dry_null = parse_json(r#"{"path":"a","content":"x","dry_run":null}"#).unwrap();
+    let dry_null_reply = send_plane("workspace.edit", &dry_null, cases.len() + 1);
+    if !plane_contract_accepted(&dry_null_reply) {
+        diffs.push(format!(
+            "live plane rejected dry_run: null on workspace.edit: {}",
+            dry_null_reply.to_canonical_string()
+        ));
+    }
+    for surface in ["ipc", "mcp", "cli"] {
+        verify_wire_against_generated(
+            &ws_dir,
+            surface,
+            "workspace.edit",
+            &dry_null.to_canonical_string(),
+        )
+        .unwrap_or_else(|e| diffs.push(format!("dry_run null on {surface} failed: {e}")));
+    }
+    if !mcp_json_schema_accepts(&mcp_schemas["workspace.edit"], &dry_null) {
+        diffs.push("mcp inputSchema rejected dry_run: null on workspace.edit".to_string());
+    }
+    let empty_idem = parse_json(r#"{"path":"a","idempotency_key":""}"#).unwrap();
+    let empty_idem_reply = send_plane("lease.acquire", &empty_idem, cases.len() + 2);
+    if empty_idem_reply
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(JsonValue::as_str)
+        != Some("INVALID_ARGUMENT")
+    {
+        diffs.push(format!(
+            "live plane must keep refusing empty idempotency_key: {}",
+            empty_idem_reply.to_canonical_string()
+        ));
+    }
+
+    drop(guard);
+    drop(fs::remove_dir_all(&root));
+    drop(fs::remove_dir_all(&ws_dir));
+    drop(fs::remove_dir_all(&plane_dir));
+
+    assert!(
+        diffs.is_empty(),
+        "found {} disagreements between nervec and hosted-plane:\n- {}",
+        diffs.len(),
+        diffs.join("\n- ")
+    );
+}
+
+#[test]
+fn workspace_compare_with_removed_file_passes_real_hosted_plane() {
+    use nervec::contract_kit::validate_agent_envelope;
+    use nervec::fos_cli::FosRuntime;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    const WORKSPACE_NERVE: &str = include_str!("../../../../nerve/workspace.nerve");
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve repo root");
+    let ws_nerve_path = repo_root.join("nerve/workspace.nerve");
+    let ws_nerve_str = ws_nerve_path.to_str().expect("ws nerve utf8");
+    let nervec_bin = env!("CARGO_BIN_EXE_nervec");
+
+    let (guard, root, sessions, nerve_sock) = start_hosted_plane_workspace(
+        "ws-compare-rm",
+        &[
+            ("seed.txt", "keep\n"),
+            ("remove_me.txt", "one\ntwo\nthree\n"),
+        ],
+    );
+    let sock_str = nerve_sock.to_str().expect("sock utf8");
+
+    let run_fos = |extra: &[&str]| -> (Option<i32>, JsonValue, String) {
+        let mut args = vec!["fos", "--nerve", ws_nerve_str];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[
+            "--principal",
+            "alice",
+            "--plane-socket",
+            sock_str,
+            "--format",
+            "json",
+        ]);
+        let out = Command::new(nervec_bin)
+            .args(&args)
+            .env("FOS_SESSION_DIR", &sessions)
+            .output()
+            .expect("invoke nervec fos");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let parsed = parse_json(stdout.trim())
+            .unwrap_or_else(|e| panic!("non-JSON output ({e}): stdout={stdout}\nstderr={stderr}"));
+        (out.status.code(), parsed, stdout)
+    };
+
+    // 1. Fork a branch and remove a file inside the fork directory.
+    let (fork_rc, fork_env, fork_raw) = run_fos(&[
+        "workspace",
+        "fork",
+        "--branch",
+        "rm-branch",
+        "--idempotency-key",
+        "k-fork-rm",
+    ]);
+    assert_eq!(fork_rc, Some(0), "workspace fork failed: {fork_raw}");
+    let fork_root = fork_env
+        .get("data")
+        .and_then(|d| d.get("fork_root"))
+        .and_then(JsonValue::as_str)
+        .expect("fork_root in ForkReceipt");
+    fs::remove_file(Path::new(fork_root).join("remove_me.txt"))
+        .expect("remove seed file inside fork branch");
+
+    // 2. Live `workspace compare` against real `hosted-plane` must succeed (not exit 16)
+    //    and report the structured RemovedFile record with wrapped foreign path.
+    let (cmp_rc, cmp_env, cmp_raw) = run_fos(&["workspace", "compare", "--branches", "rm-branch"]);
+    assert_eq!(
+        cmp_rc,
+        Some(0),
+        "workspace compare with a removed file must exit 0: {cmp_raw}"
+    );
+    validate_agent_envelope(&cmp_env, &[]).expect("compare envelope valid");
+    let branches = cmp_env
+        .get("data")
+        .and_then(|d| d.get("branches"))
+        .and_then(JsonValue::as_array)
+        .expect("branches array");
+    assert_eq!(branches.len(), 1, "{cmp_raw}");
+    let removed = branches[0]
+        .get("removed")
+        .and_then(JsonValue::as_array)
+        .expect("removed array");
+    assert_eq!(removed.len(), 1, "{cmp_raw}");
+    assert_eq!(
+        removed[0]
+            .get("path")
+            .and_then(|p| p.get("state"))
+            .and_then(JsonValue::as_str),
+        Some("Known"),
+        "{cmp_raw}"
+    );
+    assert_eq!(
+        removed[0]
+            .get("path")
+            .and_then(|p| p.get("value"))
+            .and_then(|v| v.get("untrusted"))
+            .and_then(JsonValue::as_str),
+        Some("remove_me.txt"),
+        "{cmp_raw}"
+    );
+    assert!(
+        removed[0]
+            .get("primary_digest")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|d| d.starts_with("blake3:")),
+        "{cmp_raw}"
+    );
+    assert_eq!(
+        removed[0].get("lines_removed").and_then(JsonValue::as_str),
+        Some("3"),
+        "{cmp_raw}"
+    );
+
+    // 3. Discarded branch compared explicitly (omits active-branch diff fields) still passes.
+    let (disc_rc, _, disc_raw) = run_fos(&[
+        "workspace",
+        "discard",
+        "--branch",
+        "rm-branch",
+        "--idempotency-key",
+        "k-disc-rm",
+    ]);
+    assert_eq!(disc_rc, Some(0), "workspace discard failed: {disc_raw}");
+    let (cmp_disc_rc, cmp_disc_env, cmp_disc_raw) =
+        run_fos(&["workspace", "compare", "--branches", "rm-branch"]);
+    assert_eq!(cmp_disc_rc, Some(0), "{cmp_disc_raw}");
+    assert_eq!(
+        cmp_disc_env
+            .get("data")
+            .and_then(|d| d.get("branches"))
+            .and_then(JsonValue::as_array)
+            .and_then(|b| b.first())
+            .and_then(|b| b.get("status"))
+            .and_then(JsonValue::as_str),
+        Some("Discarded"),
+        "{cmp_disc_raw}"
+    );
+
+    drop(guard);
+    drop(fs::remove_dir_all(&root));
+
+    // 4. Negative control: unwrapped plain string inside `RemovedFile.path` is refused (exit 16).
+    let mock_dir = socket_dir("ws-compare-bad");
+    let mock_sock = mock_dir.join("s");
+    let listener = UnixListener::bind(&mock_sock).expect("bind mock compare peer");
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut line = String::new();
+        BufReader::new(&stream)
+            .read_line(&mut line)
+            .expect("read req");
+        let req = parse_json(line.trim()).expect("parse req");
+        let id = req
+            .get("request_id")
+            .and_then(JsonValue::as_str)
+            .expect("request_id");
+        let bad = format!(
+            r#"{{"ok":true,"meta":{{"request_id":"{id}","anchor":"w1_1"}},"data":{{"primary_tree_digest":"blake3:00","primary_file_count":"1","compared_count":"1","branches":[{{"branch":"rm-branch","agent":"alice","status":"active","base_tree_digest":"blake3:00","stale_against_primary":false,"edit_count":"0","budget_spent":"0","removed":[{{"path":"remove_me.txt","primary_digest":"blake3:11","lines_removed":"3"}}]}}],"overlapping_paths":[]}}}}"#
+        );
+        writeln!(stream, "{bad}").expect("write bad compare reply");
+    });
+    let mut ws_rt = FosRuntime::from_nerve(WORKSPACE_NERVE, false).expect("init ws runtime");
+    let bad_reply = ws_rt.execute(
+        &[
+            "workspace",
+            "compare",
+            "--branches",
+            "rm-branch",
+            "--session",
+            "s-mock",
+            "--plane-socket",
+            mock_sock.to_str().expect("mock sock utf8"),
+            "--format",
+            "json",
+        ]
+        .map(String::from),
+        None,
+    );
+    assert_eq!(bad_reply.exit_code, 16, "{}", bad_reply.rendered);
+    assert_eq!(
+        bad_reply.envelope.get("error").and_then(|e| e.get("code")),
+        Some(&jstr("MALFORMED_PEER_REPLY"))
+    );
+    peer.join().expect("join mock peer");
+    drop(fs::remove_dir_all(&mock_dir));
+}
+
+#[test]
+fn validator_refuses_uncompilable_rust_and_nested_untrusted_compiles_clean() {
+    use std::process::Command;
+
+    // 1. Reserved Rust keywords (including Rust 2024 `gen`) refused in every identifier position.
+    let keyword_cases = [
+        (
+            "gen",
+            "interface fos.kw@1;\nrecord gen { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "type",
+            "interface fos.kw@1;\nrecord Item { type: Name }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "gen",
+            "interface fos.kw@1;\nrecord Item { gen: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "match",
+            "interface fos.kw@1;\nenum match { A }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "Self",
+            "interface fos.kw@1;\nenum Mode { Self }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "in",
+            "interface fos.kw@1;\nservice in { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "async",
+            "interface fos.kw@1;\nservice S { method async() -> bool { effect R0; } }\n",
+        ),
+        (
+            "ref",
+            "interface fos.kw@1;\nservice S { method ok(ref: Name) -> bool { effect R0; } }\n",
+        ),
+    ];
+    for (kw, src) in keyword_cases {
+        let Err(diags) = parse_and_validate(src) else {
+            panic!("reserved Rust keyword `{kw}` must be refused");
+        };
+        assert!(
+            diags.iter().any(|d| d.code == "ReservedRustKeyword"
+                && d.message.contains(kw)
+                && d.message.contains("reserved Rust keyword")),
+            "keyword `{kw}`: expected ReservedRustKeyword naming `{kw}`, got {diags:?}"
+        );
+    }
+
+    // 2. Self-containing and mutually recursive records refused with name and reason.
+    let cycle_cases = [
+        (
+            "SelfRec",
+            "interface fos.cyc@1;\nrecord SelfRec { a: SelfRec }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "Node",
+            "interface fos.cyc@1;\nrecord Node { next: Option<Node> }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "Tree",
+            "interface fos.cyc@1;\nrecord Tree { left: [Tree], right: [Tree] }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "MapRec",
+            "interface fos.cyc@1;\nrecord MapRec { kids: Map<MapRec> }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "Alpha",
+            "interface fos.cyc@1;\nrecord Alpha { b: Beta }\nrecord Beta { a: Option<Alpha> }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+    ];
+    for (rec_name, src) in cycle_cases {
+        let Err(diags) = parse_and_validate(src) else {
+            panic!("recursive record `{rec_name}` must be refused");
+        };
+        assert!(
+            diags.iter().any(|d| d.code == "RecursiveRecord"
+                && d.message
+                    .contains(&format!("the record `{rec_name}` contains itself"))),
+            "cycle `{rec_name}`: expected RecursiveRecord, got {diags:?}"
+        );
+    }
+
+    // 3. Generated/prelude name collisions and wire-stem collisions refused with name and reason.
+    let collision_cases = [
+        (
+            "Epistemic",
+            "interface fos.col@1;\nrecord Epistemic { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "Untrusted",
+            "interface fos.col@1;\nrecord Untrusted { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "String",
+            "interface fos.col@1;\nrecord String { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "IpcCallContext",
+            "interface fos.col@1;\nrecord IpcCallContext { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "Path",
+            "interface fos.col@1;\nrecord Path { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "SService",
+            "interface fos.col@1;\nrecord SService { x: u32 }\nservice S { method ok() -> bool { effect R0; } }\n",
+        ),
+        (
+            "PingWireArgs",
+            "interface fos.col@1;\nrecord PingWireArgs { x: u32 }\nservice S { method ping() -> bool { effect R0; } }\n",
+        ),
+        (
+            "foo_bar_baz",
+            r#"interface fos.col@1;
+service Foo {
+  method bar_baz() -> bool { effect R0; }
+  method qux() -> bool { effect R0; wire "foo.bar-baz"; }
+}
+service Other {
+  method ok() -> bool { effect R0; }
+}
+"#,
+        ),
+    ];
+    for (name, src) in collision_cases {
+        let Err(diags) = parse_and_validate(src) else {
+            panic!("generated name collision `{name}` must be refused");
+        };
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "GeneratedNameCollision" && d.message.contains(name)),
+            "collision `{name}`: expected GeneratedNameCollision naming `{name}`, got {diags:?}"
+        );
+    }
+
+    // 4. Record-nested `Untrusted<T>` omits unused `use super::Untrusted;` and compiles
+    //    cleanly under `rustc --edition 2024 --crate-type lib -D warnings`, while direct
+    //    `Untrusted<T>` parameters still import and compile cleanly.
+    let compile_cases = [
+        (
+            "nested_untrusted",
+            false,
+            r#"interface fos.nested@1;
+record Note {
+  body: Untrusted<Text>,
+}
+service Notes {
+  method post(n: Note) -> bool { effect R0; tier core; }
+}
+"#,
+        ),
+        (
+            "direct_untrusted",
+            true,
+            r#"interface fos.direct@1;
+service Notes {
+  method post(body: Untrusted<Text>) -> bool { effect R0; tier core; }
+}
+"#,
+        ),
+        (
+            "combo_record",
+            false,
+            r#"interface fos.combo@1;
+enum Level {
+  Low,
+  High,
+}
+record Combo {
+  body: Untrusted<Text>,
+  ep: Epistemic<u32>,
+  level: Level,
+  val: Scalar,
+  payload: WitnessPayload,
+}
+service Notes {
+  method post(c: Combo) -> bool { effect R0; tier core; }
+}
+"#,
+        ),
+    ];
+    for (label, want_untrusted_import, src) in compile_cases {
+        let iface =
+            parse_and_validate(src).unwrap_or_else(|e| panic!("{label}: failed to parse: {e:?}"));
+        let bundle = generate_bundle(&iface, src);
+        let rs = &bundle.files["ipc_binding.rs"];
+        assert_eq!(
+            rs.contains("use super::Untrusted;"),
+            want_untrusted_import,
+            "{label}: unexpected `use super::Untrusted;` presence"
+        );
+        let dir = temp_dir(&format!("rustc-nested-{label}"));
+        write_bundle(&bundle, &dir).expect("write bundle");
+        let meta = dir.join(format!("lib{label}.rmeta"));
+        let out = Command::new("rustc")
+            .args([
+                "--edition",
+                "2024",
+                "--crate-type",
+                "lib",
+                "--emit",
+                "metadata",
+                "-D",
+                "warnings",
+                "--crate-name",
+                label,
+                "-o",
+            ])
+            .arg(&meta)
+            .arg(dir.join("ipc_binding.rs"))
+            .output()
+            .expect("invoke rustc");
+        assert!(
+            out.status.success(),
+            "{label} failed `rustc -D warnings`:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        drop(fs::remove_dir_all(&dir));
+    }
+}
+
+fn send_plane_frame(
+    sock: &Path,
+    principal: &str,
+    secret: &str,
+    op_id: &str,
+    req_id: &str,
+    method: &str,
+    args: &JsonValue,
+) -> JsonValue {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let req = jobj(vec![
+        ("request_id", jstr(req_id)),
+        ("surface", jstr("fos")),
+        ("principal", jstr(principal)),
+        ("tool_participating", JsonValue::Bool(true)),
+        ("op_id", jstr(op_id)),
+        ("method", jstr(method)),
+        ("session", jstr(secret)),
+        ("args", args.clone()),
+    ]);
+    let mut stream = UnixStream::connect(sock).expect("connect nerve.sock");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("write timeout");
+    writeln!(stream, "{}", req.to_canonical_string()).expect("write request");
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .expect("read reply");
+    parse_json(line.trim()).expect("parse plane reply")
+}
+
+#[test]
+fn real_plane_previews_match_declared_preview_report_across_methods() {
+    use nervec::codegen::verify_reply_against_generated;
+    use nervec::fos_cli::FosRuntime;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    const WORKSPACE_NERVE: &str = include_str!("../../../../nerve/workspace.nerve");
+    const PLANE_NERVE: &str = include_str!("../../../../nerve/plane.nerve");
+
+    let ws_iface = parse_and_validate(WORKSPACE_NERVE).expect("parse workspace.nerve");
+    let plane_iface = parse_and_validate(PLANE_NERVE).expect("parse plane.nerve");
+    let ws_bundle = generate_bundle(&ws_iface, WORKSPACE_NERVE);
+    let plane_bundle = generate_bundle(&plane_iface, PLANE_NERVE);
+    let ws_dir = temp_dir("preview-bundle-ws");
+    let plane_dir = temp_dir("preview-bundle-plane");
+    write_bundle(&ws_bundle, &ws_dir).expect("write ws bundle");
+    write_bundle(&plane_bundle, &plane_dir).expect("write plane bundle");
+
+    let (guard, root, sessions, nerve_sock) = start_hosted_plane_workspace(
+        "preview-matrix",
+        &[("seed.txt", "initial\n"), ("other.txt", "other\n")],
+    );
+
+    let sec_alice = "fos-session-1111111111111111111111111111111111111111111111111111111111111111";
+    let sec_bob = "fos-session-2222222222222222222222222222222222222222222222222222222222222222";
+    let sec_sys = "fos-session-3333333333333333333333333333333333333333333333333333333333333333";
+
+    let mut seq = 0_usize;
+    let mut call = |who: &str, sec: &str, method: &str, args: &JsonValue| -> JsonValue {
+        seq += 1;
+        send_plane_frame(
+            &nerve_sock,
+            who,
+            sec,
+            &format!("prev-op-{seq}"),
+            &format!("prev-req-{seq}"),
+            method,
+            args,
+        )
+    };
+
+    for (who, sec) in [
+        ("alice", sec_alice),
+        ("bob", sec_bob),
+        ("admin:sys", sec_sys),
+    ] {
+        let reg = call(who, sec, "session.register", &jobj(vec![]));
+        assert_eq!(
+            reg.get("ok"),
+            Some(&JsonValue::Bool(true)),
+            "register {who}: {reg:?}"
+        );
+    }
+
+    // Seed live workspace, fork, overridden lease, service, and config head.
+    let acq_seed = call(
+        "alice",
+        sec_alice,
+        "workspace.lease.acquire",
+        &jobj(vec![("path", jstr("seed.txt"))]),
+    );
+    assert_eq!(
+        acq_seed.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{acq_seed:?}"
+    );
+    let seed_edit = call(
+        "alice",
+        sec_alice,
+        "workspace.edit",
+        &jobj(vec![
+            ("path", jstr("seed.txt")),
+            ("content", jstr("edited-v1\n")),
+            ("idempotency_key", jstr("k-seed-edit")),
+        ]),
+    );
+    assert_eq!(
+        seed_edit.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{seed_edit:?}"
+    );
+    let fork_prom = call(
+        "alice",
+        sec_alice,
+        "workspace.fork",
+        &jobj(vec![("branch", jstr("b-prom"))]),
+    );
+    assert_eq!(
+        fork_prom.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{fork_prom:?}"
+    );
+    let fork_edit = call(
+        "alice",
+        sec_alice,
+        "workspace.fork.edit",
+        &jobj(vec![
+            ("branch", jstr("b-prom")),
+            ("path", jstr("other.txt")),
+            ("content", jstr("forked-other\n")),
+        ]),
+    );
+    assert_eq!(
+        fork_edit.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{fork_edit:?}"
+    );
+    let fork_clean = call(
+        "alice",
+        sec_alice,
+        "workspace.fork",
+        &jobj(vec![("branch", jstr("b-clean"))]),
+    );
+    assert_eq!(
+        fork_clean.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{fork_clean:?}"
+    );
+    let fork_clean_edit = call(
+        "alice",
+        sec_alice,
+        "workspace.fork.edit",
+        &jobj(vec![
+            ("branch", jstr("b-clean")),
+            ("path", jstr("clean.txt")),
+            ("content", jstr("clean-body\n")),
+        ]),
+    );
+    assert_eq!(
+        fork_clean_edit.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{fork_clean_edit:?}"
+    );
+    let bob_other = call(
+        "bob",
+        sec_bob,
+        "lease.acquire",
+        &jobj(vec![("path", jstr("other.txt"))]),
+    );
+    assert_eq!(
+        bob_other.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{bob_other:?}"
+    );
+    let bob_only = call(
+        "bob",
+        sec_bob,
+        "lease.acquire",
+        &jobj(vec![("path", jstr("bob-only.txt"))]),
+    );
+    assert_eq!(
+        bob_only.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{bob_only:?}"
+    );
+    let bob_lease_id = bob_only
+        .get("data")
+        .and_then(|d| d.get("lease_id"))
+        .and_then(JsonValue::as_str)
+        .expect("bob lease_id")
+        .to_owned();
+    let svc_start = call(
+        "alice",
+        sec_alice,
+        "service.start",
+        &jobj(vec![("name", jstr("demo"))]),
+    );
+    assert_eq!(
+        svc_start.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{svc_start:?}"
+    );
+    let cfg_get = call("admin:sys", sec_sys, "config.get", &jobj(vec![]));
+    assert_eq!(
+        cfg_get.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{cfg_get:?}"
+    );
+    let cfg_head = cfg_get
+        .get("data")
+        .and_then(|d| d.get("authority_head"))
+        .and_then(JsonValue::as_str)
+        .expect("authority_head")
+        .to_owned();
+
+    // Exercise every live previewable method against the real plane and validate each reply
+    // against all three generated surfaces (`ipc`, `mcp`, `cli`).
+    let live_previews: Vec<(&Path, &str, &str, &str, JsonValue)> = vec![
+        (
+            &plane_dir,
+            "atlas.rebuild",
+            "alice",
+            sec_alice,
+            jobj(vec![("dry_run", JsonValue::Bool(true))]),
+        ),
+        (
+            &ws_dir,
+            "workspace.edit",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("path", jstr("seed.txt")),
+                ("content", jstr("preview-only\n")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &ws_dir,
+            "workspace.promote",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("branch", jstr("b-prom")),
+                ("force", JsonValue::Bool(true)),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &ws_dir,
+            "workspace.discard",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("branch", jstr("b-prom")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &ws_dir,
+            "workspace.undo",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("agent", jstr("alice")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "workspace.epoch.advance",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("epoch", jstr("1")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "workspace.idem.compact",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("compact_through_seq", jstr("1")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "lease.revoke",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("path", jstr("bob-only.txt")),
+                ("lease_id", jstr(&bob_lease_id)),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "service.stop",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("name", jstr("demo")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &ws_dir,
+            "service.fault",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("name", jstr("demo")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &ws_dir,
+            "service.restart",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("name", jstr("demo")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &ws_dir,
+            "config.commit",
+            "admin:sys",
+            sec_sys,
+            jobj(vec![
+                ("expected_head", jstr(&cfg_head)),
+                (
+                    "changes",
+                    jobj(vec![("service.ffsd.max_dirty_mb", JsonValue::Int(15))]),
+                ),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &ws_dir,
+            "config.rollback",
+            "admin:sys",
+            sec_sys,
+            jobj(vec![
+                ("target_revision", jstr("0")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "config.trial.start",
+            "admin:sys",
+            sec_sys,
+            jobj(vec![
+                ("trial_id", jstr("tr-dry")),
+                ("expected_head", jstr(&cfg_head)),
+                (
+                    "changes",
+                    jobj(vec![("service.ffsd.max_dirty_mb", JsonValue::Int(15))]),
+                ),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "exposure.grant",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("amount", jstr("50")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "identity.delegate",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("delegator_key_id", jstr("k1")),
+                ("new_key_id", jstr("k2")),
+                ("agent_principal", jstr("bob")),
+                ("pubkey_fp", jstr("fp1")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "identity.enroll",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("enrollment_id", jstr("e1")),
+                ("login_key_id", jstr("lk")),
+                ("login_fp", jstr("lfp")),
+                ("approval_key_id", jstr("ak")),
+                ("approval_fp", jstr("afp")),
+                ("recovery_key_id", jstr("rk")),
+                ("recovery_fp", jstr("rfp")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "identity.revoke",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("key_id", jstr("k1")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "secret.add",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("secret_id", jstr("api-key")),
+                ("value", jstr("secret-preview-val")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "secret.issue-ref",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("ref_id", jstr("r1")),
+                ("client_id", jstr("alice")),
+                ("secret_id", jstr("api-key")),
+                ("allowed_destination", jstr("api.example")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &ws_dir,
+            "secret.revoke",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("secret_id", jstr("api-key")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &ws_dir,
+            "secret.rotate",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("secret_id", jstr("api-key")),
+                ("value", jstr("rotated-secret-val")),
+                ("expected_version", jstr("1")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "secret.unlock",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("passphrase", jstr("vault-pass")),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+        (
+            &plane_dir,
+            "crash.unlock-vault",
+            "alice",
+            sec_alice,
+            jobj(vec![
+                ("lock", JsonValue::Bool(true)),
+                ("dry_run", JsonValue::Bool(true)),
+            ]),
+        ),
+    ];
+
+    for (bdir, method, who, sec, args) in &live_previews {
+        let reply = call(who, sec, method, args);
+        assert_eq!(
+            reply.get("ok"),
+            Some(&JsonValue::Bool(true)),
+            "{method} preview failed: {reply:?}"
+        );
+        let data = reply.get("data").expect("preview data");
+        let data_json = data.to_canonical_string();
+        for surface in ["ipc", "mcp", "cli"] {
+            verify_reply_against_generated(bdir, surface, method, true, &data_json).unwrap_or_else(
+                |e| panic!("{method} ({surface}) rejected real preview: {e}\ndata={data_json}"),
+            );
+        }
+        if matches!(
+            *method,
+            "service.stop" | "service.fault" | "service.restart"
+        ) {
+            assert_eq!(
+                data.get("effect")
+                    .and_then(|e| e.get("details"))
+                    .and_then(|d| d.get("generation")),
+                Some(&JsonValue::Int(1)),
+                "{method} preview must keep u32 generation as JSON integer: {data_json}"
+            );
+        }
+        if *method == "config.commit" {
+            assert_eq!(
+                data.get("effect")
+                    .and_then(|e| e.get("details"))
+                    .and_then(|d| d.get("changes"))
+                    .and_then(|c| c.get("service.ffsd.max_dirty_mb"))
+                    .and_then(|row| row.get("to")),
+                Some(&JsonValue::Int(15)),
+                "config.commit preview must keep Scalar integer as JSON number: {data_json}"
+            );
+        }
+        if *method == "lease.revoke" {
+            let path_val = data
+                .get("effect")
+                .and_then(|e| e.get("details"))
+                .and_then(|d| d.get("path"))
+                .expect("lease.revoke preview details.path");
+            assert_eq!(
+                path_val.get("state").and_then(JsonValue::as_str),
+                Some("Known"),
+                "{data_json}"
+            );
+            assert_eq!(
+                path_val
+                    .get("value")
+                    .and_then(|v| v.get("origin"))
+                    .and_then(JsonValue::as_str),
+                Some("bob"),
+                "{data_json}"
+            );
+        }
+        if *method == "secret.add" {
+            assert!(!data_json.contains("secret-preview-val"), "{data_json}");
+        }
+    }
+
+    // `config.trial.eval` requires an active trial; verify the plane accepts dry_run (returning
+    // NO_ACTIVE_TRIAL rather than DRY_RUN_UNSUPPORTED) and that its PreviewReport validates.
+    let eval_reply = call(
+        "admin:sys",
+        sec_sys,
+        "config.trial.eval",
+        &jobj(vec![
+            ("health_credited", JsonValue::Bool(true)),
+            ("dry_run", JsonValue::Bool(true)),
+        ]),
+    );
+    assert_eq!(
+        eval_reply
+            .get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("NO_ACTIVE_TRIAL"),
+        "{eval_reply:?}"
+    );
+    let eval_preview_json = r#"{"dry_run":true,"effect":{"method":"config.trial.eval","target":"tr-1","details":{"trial_head":"blake3:00","health_credited":true}},"needs_approval":true}"#;
+    for surface in ["ipc", "mcp", "cli"] {
+        verify_reply_against_generated(
+            &plane_dir,
+            surface,
+            "config.trial.eval",
+            true,
+            eval_preview_json,
+        )
+        .unwrap_or_else(|e| panic!("config.trial.eval ({surface}) preview failed: {e}"));
+    }
+
+    // Exercise live `nervec fos --dry-run` end-to-end against the real plane.
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve repo root");
+    let ws_nerve_path = repo_root.join("nerve/workspace.nerve");
+    let plane_nerve_path = repo_root.join("nerve/plane.nerve");
+    let nervec_bin = env!("CARGO_BIN_EXE_nervec");
+    let sock_str = nerve_sock.to_str().expect("sock utf8");
+
+    let run_cli = |nerve_path: &Path, extra: &[&str]| -> (Option<i32>, String) {
+        let mut args = vec!["fos", "--nerve", nerve_path.to_str().expect("nerve utf8")];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[
+            "--principal",
+            "alice",
+            "--session",
+            sec_alice,
+            "--plane-socket",
+            sock_str,
+            "--format",
+            "json",
+        ]);
+        let out = Command::new(nervec_bin)
+            .args(&args)
+            .env("FOS_SESSION_DIR", &sessions)
+            .output()
+            .expect("invoke nervec fos");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+
+    for (nerve_path, cmd) in [
+        (
+            ws_nerve_path.as_path(),
+            vec![
+                "workspace",
+                "edit",
+                "--path",
+                "seed.txt",
+                "--content",
+                "x",
+                "--dry-run",
+            ],
+        ),
+        (
+            ws_nerve_path.as_path(),
+            vec!["workspace", "promote", "--branch", "b-clean", "--dry-run"],
+        ),
+        (
+            ws_nerve_path.as_path(),
+            vec![
+                "workspace",
+                "service-restart",
+                "--name",
+                "demo",
+                "--dry-run",
+            ],
+        ),
+        (
+            plane_nerve_path.as_path(),
+            vec![
+                "lease",
+                "revoke",
+                "--path",
+                "bob-only.txt",
+                "--lease-id",
+                bob_lease_id.as_str(),
+                "--dry-run",
+            ],
+        ),
+        (
+            plane_nerve_path.as_path(),
+            vec!["atlas", "rebuild", "--dry-run"],
+        ),
+    ] {
+        let (rc, stdout) = run_cli(nerve_path, &cmd);
+        assert_eq!(rc, Some(0), "{cmd:?} failed: {stdout}");
+    }
+
+    // Stop live worker before tearing down server.
+    let _ = call(
+        "alice",
+        sec_alice,
+        "service.stop",
+        &jobj(vec![("name", jstr("demo"))]),
+    );
+    drop(guard);
+    drop(fs::remove_dir_all(&root));
+
+    // Negative controls: `nervec fos` and generated reply verifier reject unwrapped preview text,
+    // stringified `u32` generation, legacy flat edit preview, and undeclared `EffectDetails` keys.
+    let mock_dir = socket_dir("preview-neg");
+    let mock_sock = mock_dir.join("s");
+    let listener = UnixListener::bind(&mock_sock).expect("bind mock preview peer");
+    let bad_replies = [
+        (
+            "plane",
+            vec![
+                "lease",
+                "revoke",
+                "--path",
+                "a",
+                "--lease-id",
+                "l1",
+                "--dry-run",
+            ],
+            r#"{"dry_run":true,"effect":{"method":"lease.revoke","target":"a","details":{"path":"a","lease_id":"l1","fence_token":"1","holder":"bob"}},"needs_approval":true}"#,
+            "lease.revoke",
+        ),
+        (
+            "workspace",
+            vec![
+                "workspace",
+                "service-restart",
+                "--name",
+                "demo",
+                "--dry-run",
+            ],
+            r#"{"dry_run":true,"effect":{"method":"service.restart","target":"demo","details":{"region_id":"1","generation":"1"}},"needs_approval":false}"#,
+            "service.restart",
+        ),
+        (
+            "workspace",
+            vec![
+                "workspace",
+                "edit",
+                "--path",
+                "a",
+                "--content",
+                "x",
+                "--dry-run",
+            ],
+            r#"{"dry_run":true,"path":"a","charged":"0"}"#,
+            "workspace.edit",
+        ),
+        (
+            "plane",
+            vec!["exposure", "grant", "--amount", "10", "--dry-run"],
+            r#"{"dry_run":true,"effect":{"method":"exposure.grant","target":"10","details":{"by":"alice","amount":"10","undeclared_key":"bad"}},"needs_approval":true}"#,
+            "exposure.grant",
+        ),
+    ];
+    let peer_payloads: Vec<String> = bad_replies
+        .iter()
+        .map(|(_, _, p, _)| (*p).to_string())
+        .collect();
+    let peer = std::thread::spawn(move || {
+        for payload in peer_payloads {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("request_id");
+            writeln!(
+                stream,
+                r#"{{"ok":true,"meta":{{"request_id":"{id}","anchor":"w1_1"}},"data":{payload}}}"#
+            )
+            .expect("write bad preview");
+        }
+    });
+
+    let mock_sock_s = mock_sock.to_str().expect("mock sock utf8");
+    let mut ws_rt = FosRuntime::from_nerve(WORKSPACE_NERVE, false).expect("init ws rt");
+    let mut plane_rt = FosRuntime::from_nerve(PLANE_NERVE, false).expect("init plane rt");
+    for (which, cmd, payload, wire_method) in &bad_replies {
+        let bdir = if *which == "workspace" {
+            &ws_dir
+        } else {
+            &plane_dir
+        };
+        for surface in ["ipc", "mcp", "cli"] {
+            assert!(
+                verify_reply_against_generated(bdir, surface, wire_method, true, payload).is_err(),
+                "{wire_method} ({surface}) must reject invalid preview: {payload}"
+            );
+        }
+        let mut args: Vec<String> = cmd.iter().map(|s| (*s).to_string()).collect();
+        args.extend([
+            "--session".into(),
+            "s-mock".into(),
+            "--plane-socket".into(),
+            mock_sock_s.into(),
+            "--format".into(),
+            "json".into(),
+        ]);
+        let res = if *which == "workspace" {
+            ws_rt.execute(&args, None)
+        } else {
+            plane_rt.execute(&args, None)
+        };
+        assert_eq!(
+            res.exit_code, 16,
+            "{wire_method}: expected exit 16 on malformed preview, got {}",
+            res.rendered
+        );
+    }
+    peer.join().expect("join mock preview peer");
+
+    drop(fs::remove_dir_all(&mock_dir));
+    drop(fs::remove_dir_all(&ws_dir));
+    drop(fs::remove_dir_all(&plane_dir));
+}
+
+#[test]
+fn real_plane_repeated_calls_checked_against_declared_replay_fields() {
+    use nervec::codegen::verify_reply_against_generated;
+    use nervec::fos_cli::FosRuntime;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    const WORKSPACE_NERVE: &str = include_str!("../../../../nerve/workspace.nerve");
+    const PLANE_NERVE: &str = include_str!("../../../../nerve/plane.nerve");
+
+    let ws_iface = parse_and_validate(WORKSPACE_NERVE).expect("parse workspace.nerve");
+    let plane_iface = parse_and_validate(PLANE_NERVE).expect("parse plane.nerve");
+    let ws_dir = temp_dir("replay-bundle-ws");
+    let plane_dir = temp_dir("replay-bundle-plane");
+    write_bundle(&generate_bundle(&ws_iface, WORKSPACE_NERVE), &ws_dir).expect("write ws bundle");
+    write_bundle(&generate_bundle(&plane_iface, PLANE_NERVE), &plane_dir)
+        .expect("write plane bundle");
+
+    let (guard, root, sessions, nerve_sock) =
+        start_hosted_plane_workspace("replay-matrix", &[("seed.txt", "initial\n")]);
+    let secret = "fos-session-4444444444444444444444444444444444444444444444444444444444444444";
+
+    let reg = send_plane_frame(
+        &nerve_sock,
+        "alice",
+        secret,
+        "rep-reg",
+        "req-reg",
+        "session.register",
+        &jobj(vec![]),
+    );
+    assert_eq!(reg.get("ok"), Some(&JsonValue::Bool(true)), "{reg:?}");
+
+    // 1. Same `op_id` repetition of `lease.acquire` and `depot.publish` and `approval.challenge`.
+    let lease_args = jobj(vec![
+        ("path", jstr("r1.txt")),
+        ("idempotency_key", jstr("k-rep-lease")),
+    ]);
+    let first_lease = send_plane_frame(
+        &nerve_sock,
+        "alice",
+        secret,
+        "op-rep-lease",
+        "req-l1",
+        "lease.acquire",
+        &lease_args,
+    );
+    assert_eq!(
+        first_lease.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{first_lease:?}"
+    );
+
+    let same_op_lease = send_plane_frame(
+        &nerve_sock,
+        "alice",
+        secret,
+        "op-rep-lease",
+        "req-l2",
+        "lease.acquire",
+        &lease_args,
+    );
+    assert_eq!(
+        same_op_lease.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{same_op_lease:?}"
+    );
+    let same_op_data = same_op_lease.get("data").expect("same_op data");
+    assert_eq!(same_op_data.get("replayed"), Some(&JsonValue::Bool(true)));
+    assert_eq!(
+        same_op_data.get("effect_repeated"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        same_op_data.get("request_compared"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(same_op_data.get("execution_count"), Some(&jstr("1")));
+
+    // 2. Fresh `op_id` + same `idempotency_key` repetition of `lease.acquire`.
+    let same_key_lease = send_plane_frame(
+        &nerve_sock,
+        "alice",
+        secret,
+        "op-rep-lease-fresh",
+        "req-l3",
+        "lease.acquire",
+        &lease_args,
+    );
+    assert_eq!(
+        same_key_lease.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{same_key_lease:?}"
+    );
+
+    // 3. Same `op_id` repetition of `depot.publish` and `approval.challenge`.
+    let pub_args = jobj(vec![
+        ("root_name", jstr("art-1")),
+        ("content", jstr("payload-bytes")),
+    ]);
+    let pub1 = send_plane_frame(
+        &nerve_sock,
+        "alice",
+        secret,
+        "op-rep-pub",
+        "req-p1",
+        "depot.publish",
+        &pub_args,
+    );
+    assert_eq!(pub1.get("ok"), Some(&JsonValue::Bool(true)), "{pub1:?}");
+    let pub2 = send_plane_frame(
+        &nerve_sock,
+        "alice",
+        secret,
+        "op-rep-pub",
+        "req-p2",
+        "depot.publish",
+        &pub_args,
+    );
+    assert_eq!(pub2.get("ok"), Some(&JsonValue::Bool(true)), "{pub2:?}");
+
+    let chal_args = jobj(vec![
+        ("operation_id", jstr("appr-rep-1")),
+        ("effect_method", jstr("exposure.grant")),
+        ("effect_args", jstr(r#"{"amount":"25"}"#)),
+        ("compensation_summary", jstr("grant 25")),
+        ("presence_nonce", jstr("nonce-rep-1")),
+    ]);
+    let ch1 = send_plane_frame(
+        &nerve_sock,
+        "alice",
+        secret,
+        "op-rep-chal",
+        "req-c1",
+        "approval.challenge",
+        &chal_args,
+    );
+    assert_eq!(ch1.get("ok"), Some(&JsonValue::Bool(true)), "{ch1:?}");
+    let ch2 = send_plane_frame(
+        &nerve_sock,
+        "alice",
+        secret,
+        "op-rep-chal",
+        "req-c2",
+        "approval.challenge",
+        &chal_args,
+    );
+    assert_eq!(ch2.get("ok"), Some(&JsonValue::Bool(true)), "{ch2:?}");
+
+    for (bdir, method, reply) in [
+        (&plane_dir, "lease.acquire", &same_op_lease),
+        (&plane_dir, "lease.acquire", &same_key_lease),
+        (&plane_dir, "depot.publish", &pub2),
+        (&ws_dir, "approval.challenge", &ch2),
+    ] {
+        let data_json = reply.get("data").expect("data").to_canonical_string();
+        for surface in ["ipc", "mcp", "cli"] {
+            verify_reply_against_generated(bdir, surface, method, false, &data_json)
+                .unwrap_or_else(|e| {
+                    panic!("{method} ({surface}) rejected real replay: {e}\ndata={data_json}")
+                });
+        }
+    }
+
+    // 4. Live `nervec fos` calling `lease acquire` twice with the same `--idempotency-key`.
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve repo root");
+    let plane_nerve_path = repo_root.join("nerve/plane.nerve");
+    let nervec_bin = env!("CARGO_BIN_EXE_nervec");
+    let sock_str = nerve_sock.to_str().expect("sock utf8");
+    for attempt in 1..=2 {
+        let out = Command::new(nervec_bin)
+            .args([
+                "fos",
+                "--nerve",
+                plane_nerve_path.to_str().expect("plane nerve utf8"),
+                "lease",
+                "acquire",
+                "--path",
+                "cli-rep.txt",
+                "--idempotency-key",
+                "k-cli-rep",
+                "--principal",
+                "alice",
+                "--session",
+                secret,
+                "--plane-socket",
+                sock_str,
+                "--format",
+                "json",
+            ])
+            .env("FOS_SESSION_DIR", &sessions)
+            .output()
+            .expect("invoke nervec fos");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(0), "attempt {attempt}: {stdout}");
+        let env = parse_json(stdout.trim()).expect("parse fos json");
+        if attempt == 2 {
+            assert_eq!(
+                env.get("data").and_then(|d| d.get("replayed")),
+                Some(&JsonValue::Bool(true)),
+                "{stdout}"
+            );
+            assert_eq!(
+                env.get("data").and_then(|d| d.get("effect_repeated")),
+                Some(&JsonValue::Bool(false)),
+                "{stdout}"
+            );
+        }
+    }
+
+    drop(guard);
+    drop(fs::remove_dir_all(&root));
+
+    // 5. Negative controls: missing replay field, `effect_repeated: true`, bare integer
+    //    `execution_count`, and unwrapped foreign text inside `receipt` are all refused.
+    let mock_dir = socket_dir("replay-neg");
+    let mock_sock = mock_dir.join("s");
+    let listener = UnixListener::bind(&mock_sock).expect("bind mock replay peer");
+    let bad_replays = [
+        (
+            "plane",
+            vec!["lease", "acquire", "--path", "a", "--idempotency-key", "k1"],
+            r#"{"op_id":"op-1","replayed":true,"effect_repeated":false,"execution_count":"1","lease_id":"l1","path":"a","holder":"alice","fence_token":"1","advisory_only":true,"receipt":{"lease_id":"l1","path":"a","holder":"alice","fence_token":"1","advisory_only":true}}"#,
+            "lease.acquire",
+        ),
+        (
+            "plane",
+            vec!["lease", "acquire", "--path", "a", "--idempotency-key", "k2"],
+            r#"{"op_id":"op-1","replayed":true,"effect_repeated":true,"request_compared":true,"execution_count":"1","lease_id":"l1","path":"a","holder":"alice","fence_token":"1","advisory_only":true,"receipt":{"lease_id":"l1","path":"a","holder":"alice","fence_token":"1","advisory_only":true}}"#,
+            "lease.acquire",
+        ),
+        (
+            "plane",
+            vec!["lease", "acquire", "--path", "a", "--idempotency-key", "k3"],
+            r#"{"op_id":"op-1","replayed":true,"effect_repeated":false,"request_compared":true,"execution_count":1,"lease_id":"l1","path":"a","holder":"alice","fence_token":"1","advisory_only":true,"receipt":{"lease_id":"l1","path":"a","holder":"alice","fence_token":"1","advisory_only":true}}"#,
+            "lease.acquire",
+        ),
+        (
+            "workspace",
+            vec![
+                "workspace",
+                "approval-challenge",
+                "--operation-id",
+                "ap-bad",
+                "--effect-method",
+                "lease.revoke",
+                "--effect-args",
+                r#"{"path":"a","lease_id":"l1"}"#,
+                "--compensation-summary",
+                "revoke",
+                "--presence-nonce",
+                "n1",
+                "--idempotency-key",
+                "k4",
+            ],
+            r#"{"op_id":"op-c","replayed":true,"effect_repeated":false,"request_compared":true,"execution_count":"1","operation_id":"ap-bad","proposer_id":"alice","effect":{"method":"lease.revoke","target":"a","details":{"path":"a","lease_id":"l1","fence_token":"1","holder":"bob"}},"effect_identity":"id1","target_summary":"a","compensation_summary":"revoke","presence_nonce":"n1","canonical_digest":"blake3:00","issued_at_ms":"1","expires_at_ms":"2","receipt":{"operation_id":"ap-bad","proposer_id":"alice","effect":{"method":"lease.revoke","target":"a","details":{"path":"a","lease_id":"l1","fence_token":"1","holder":"bob"}},"effect_identity":"id1","target_summary":"a","compensation_summary":"revoke","presence_nonce":"n1","canonical_digest":"blake3:00","issued_at_ms":"1","expires_at_ms":"2"}}"#,
+            "approval.challenge",
+        ),
+    ];
+    let peer_payloads: Vec<String> = bad_replays
+        .iter()
+        .map(|(_, _, p, _)| (*p).to_string())
+        .collect();
+    let peer = std::thread::spawn(move || {
+        for payload in peer_payloads {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("request_id");
+            writeln!(
+                stream,
+                r#"{{"ok":true,"meta":{{"request_id":"{id}","anchor":"w1_1"}},"data":{payload}}}"#
+            )
+            .expect("write bad replay");
+        }
+    });
+
+    let mock_sock_s = mock_sock.to_str().expect("mock sock utf8");
+    let mut ws_rt = FosRuntime::from_nerve(WORKSPACE_NERVE, false).expect("init ws rt");
+    let mut plane_rt = FosRuntime::from_nerve(PLANE_NERVE, false).expect("init plane rt");
+    for (which, cmd, payload, wire_method) in &bad_replays {
+        let bdir = if *which == "workspace" {
+            &ws_dir
+        } else {
+            &plane_dir
+        };
+        for surface in ["ipc", "mcp", "cli"] {
+            assert!(
+                verify_reply_against_generated(bdir, surface, wire_method, false, payload).is_err(),
+                "{wire_method} ({surface}) must reject invalid replay: {payload}"
+            );
+        }
+        let mut args: Vec<String> = cmd.iter().map(|s| (*s).to_string()).collect();
+        args.extend([
+            "--session".into(),
+            "s-mock".into(),
+            "--plane-socket".into(),
+            mock_sock_s.into(),
+            "--format".into(),
+            "json".into(),
+        ]);
+        let res = if *which == "workspace" {
+            ws_rt.execute(&args, None)
+        } else {
+            plane_rt.execute(&args, None)
+        };
+        assert_eq!(
+            res.exit_code, 11,
+            "{wire_method}: expected exit 11 on malformed live-mutation replay, got {}",
+            res.rendered
+        );
+    }
+    peer.join().expect("join mock replay peer");
+
+    drop(fs::remove_dir_all(&mock_dir));
+    drop(fs::remove_dir_all(&ws_dir));
+    drop(fs::remove_dir_all(&plane_dir));
+}
+
+#[test]
+fn real_plane_service_restart_effect_details_and_capsule_replies() {
+    use nervec::codegen::verify_reply_against_generated;
+    use nervec::fos_cli::FosRuntime;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    const WORKSPACE_NERVE: &str = include_str!("../../../../nerve/workspace.nerve");
+    const PLANE_NERVE: &str = include_str!("../../../../nerve/plane.nerve");
+
+    let ws_iface = parse_and_validate(WORKSPACE_NERVE).expect("parse workspace.nerve");
+    let plane_iface = parse_and_validate(PLANE_NERVE).expect("parse plane.nerve");
+    let ws_dir = temp_dir("replies-bundle-ws");
+    let plane_dir = temp_dir("replies-bundle-plane");
+    write_bundle(&generate_bundle(&ws_iface, WORKSPACE_NERVE), &ws_dir).expect("write ws bundle");
+    write_bundle(&generate_bundle(&plane_iface, PLANE_NERVE), &plane_dir)
+        .expect("write plane bundle");
+
+    let (guard, root, sessions, nerve_sock) =
+        start_hosted_plane_workspace("replies-live", &[("seed.txt", "initial\n")]);
+    let sec_alice = "fos-session-5555555555555555555555555555555555555555555555555555555555555555";
+    let sec_sys = "fos-session-6666666666666666666666666666666666666666666666666666666666666666";
+
+    let mut seq = 0_usize;
+    let mut call = |who: &str, sec: &str, method: &str, args: &JsonValue| -> JsonValue {
+        seq += 1;
+        send_plane_frame(
+            &nerve_sock,
+            who,
+            sec,
+            &format!("rep-item-op-{seq}"),
+            &format!("rep-item-req-{seq}"),
+            method,
+            args,
+        )
+    };
+
+    for (who, sec) in [("alice", sec_alice), ("admin:sys", sec_sys)] {
+        let reg = call(who, sec, "session.register", &jobj(vec![]));
+        assert_eq!(reg.get("ok"), Some(&JsonValue::Bool(true)), "{reg:?}");
+    }
+
+    // 1. Live `service.restart`: `active_token` is `Epistemic::Known` and passes both
+    //    generated reply verification and live `nervec fos`.
+    let started = call(
+        "alice",
+        sec_alice,
+        "service.start",
+        &jobj(vec![("name", jstr("web"))]),
+    );
+    assert_eq!(
+        started.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{started:?}"
+    );
+    let restarted = call(
+        "alice",
+        sec_alice,
+        "service.restart",
+        &jobj(vec![("name", jstr("web"))]),
+    );
+    assert_eq!(
+        restarted.get("ok"),
+        Some(&JsonValue::Bool(true)),
+        "{restarted:?}"
+    );
+    let rst_data = restarted.get("data").expect("restart data");
+    assert_eq!(
+        rst_data
+            .get("active_token")
+            .and_then(|t| t.get("state"))
+            .and_then(JsonValue::as_str),
+        Some("Known"),
+        "{rst_data:?}"
+    );
+    assert!(
+        rst_data
+            .get("active_token")
+            .and_then(|t| t.get("value"))
+            .and_then(JsonValue::as_str)
+            .is_some_and(|v| v.starts_with("fos-service-")),
+        "{rst_data:?}"
+    );
+    let rst_json = rst_data.to_canonical_string();
+    for surface in ["ipc", "mcp", "cli"] {
+        verify_reply_against_generated(&ws_dir, surface, "service.restart", false, &rst_json)
+            .unwrap_or_else(|e| panic!("service.restart ({surface}) failed: {e}\ndata={rst_json}"));
+    }
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve repo root");
+    let ws_nerve_path = repo_root.join("nerve/workspace.nerve");
+    let nervec_bin = env!("CARGO_BIN_EXE_nervec");
+    let sock_str = nerve_sock.to_str().expect("sock utf8");
+    let cli_rst = Command::new(nervec_bin)
+        .args([
+            "fos",
+            "--nerve",
+            ws_nerve_path.to_str().expect("ws nerve utf8"),
+            "workspace",
+            "service-restart",
+            "--name",
+            "web",
+            "--principal",
+            "alice",
+            "--session",
+            sec_alice,
+            "--plane-socket",
+            sock_str,
+            "--format",
+            "json",
+        ])
+        .env("FOS_SESSION_DIR", &sessions)
+        .output()
+        .expect("invoke nervec fos service-restart");
+    assert_eq!(
+        cli_rst.status.code(),
+        Some(0),
+        "live fos service-restart failed: {}",
+        String::from_utf8_lossy(&cli_rst.stdout)
+    );
+    let _ = call(
+        "alice",
+        sec_alice,
+        "service.stop",
+        &jobj(vec![("name", jstr("web"))]),
+    );
+
+    // 2. Live `approval.challenge` + `approval.status` across methods whose `EffectDetails`
+    //    keys are optional fields (`workspace.discard`, `workspace.idem.compact`,
+    //    `exposure.grant`, `secret.issue-ref`, `config.trial.start`, `identity.delegate`,
+    //    `workspace.epoch.advance`).
+    let fk = call(
+        "alice",
+        sec_alice,
+        "workspace.fork",
+        &jobj(vec![("branch", jstr("b-appr"))]),
+    );
+    assert_eq!(fk.get("ok"), Some(&JsonValue::Bool(true)), "{fk:?}");
+    let cfg_head = call("admin:sys", sec_sys, "config.get", &jobj(vec![]))
+        .get("data")
+        .and_then(|d| d.get("authority_head"))
+        .and_then(JsonValue::as_str)
+        .expect("head")
+        .to_owned();
+    let trial_args_json = jobj(vec![
+        ("trial_id", jstr("tr-appr")),
+        ("expected_head", jstr(&cfg_head)),
+        (
+            "changes",
+            jobj(vec![("service.ffsd.max_dirty_mb", JsonValue::Int(14))]),
+        ),
+    ])
+    .to_canonical_string();
+
+    let challenge_cases = [
+        (
+            "alice",
+            sec_alice,
+            "ap-disc",
+            "workspace.discard",
+            r#"{"branch":"b-appr"}"#.to_string(),
+        ),
+        (
+            "alice",
+            sec_alice,
+            "ap-comp",
+            "workspace.idem.compact",
+            r#"{"compact_through_seq":"1"}"#.to_string(),
+        ),
+        (
+            "alice",
+            sec_alice,
+            "ap-grant",
+            "exposure.grant",
+            r#"{"amount":"40"}"#.to_string(),
+        ),
+        (
+            "alice",
+            sec_alice,
+            "ap-sref",
+            "secret.issue-ref",
+            r#"{"ref_id":"rf1","client_id":"alice","secret_id":"sk1","allowed_destination":"api.example"}"#.to_string(),
+        ),
+        (
+            "admin:sys",
+            sec_sys,
+            "ap-trial",
+            "config.trial.start",
+            trial_args_json,
+        ),
+        (
+            "alice",
+            sec_alice,
+            "ap-del",
+            "identity.delegate",
+            r#"{"delegator_key_id":"k1","new_key_id":"k2","agent_principal":"bob","pubkey_fp":"fp1"}"#.to_string(),
+        ),
+        (
+            "alice",
+            sec_alice,
+            "ap-ep",
+            "workspace.epoch.advance",
+            r#"{"epoch":"1"}"#.to_string(),
+        ),
+    ];
+
+    for (who, sec, op_name, eff_method, eff_args) in &challenge_cases {
+        let ch = call(
+            who,
+            sec,
+            "approval.challenge",
+            &jobj(vec![
+                ("operation_id", jstr(op_name)),
+                ("effect_method", jstr(eff_method)),
+                ("effect_args", jstr(eff_args)),
+                ("compensation_summary", jstr("approved test")),
+                ("presence_nonce", jstr(&format!("nonce-{op_name}"))),
+            ]),
+        );
+        assert_eq!(
+            ch.get("ok"),
+            Some(&JsonValue::Bool(true)),
+            "{eff_method} challenge failed: {ch:?}"
+        );
+        let ch_json = ch.get("data").expect("ch data").to_canonical_string();
+        for surface in ["ipc", "mcp", "cli"] {
+            verify_reply_against_generated(&ws_dir, surface, "approval.challenge", false, &ch_json)
+                .unwrap_or_else(|e| {
+                    panic!("{eff_method} challenge ({surface}) failed: {e}\ndata={ch_json}")
+                });
+        }
+        let st = call(
+            who,
+            sec,
+            "approval.status",
+            &jobj(vec![("operation_id", jstr(op_name))]),
+        );
+        assert_eq!(
+            st.get("ok"),
+            Some(&JsonValue::Bool(true)),
+            "{eff_method} status failed: {st:?}"
+        );
+        let st_json = st.get("data").expect("st data").to_canonical_string();
+        for surface in ["ipc", "mcp", "cli"] {
+            verify_reply_against_generated(&plane_dir, surface, "approval.status", false, &st_json)
+                .unwrap_or_else(|e| {
+                    panic!("{eff_method} status ({surface}) failed: {e}\ndata={st_json}")
+                });
+        }
+    }
+
+    // 3. Live `capsule.assemble`: validates strictly across all surfaces and `nervec fos`,
+    //    allowing `Stale { value: null, as_of: ... }` for empty fields from an older cut.
+    let cap = call("alice", sec_alice, "capsule.assemble", &jobj(vec![]));
+    assert_eq!(cap.get("ok"), Some(&JsonValue::Bool(true)), "{cap:?}");
+    let cap_json = cap.get("data").expect("cap data").to_canonical_string();
+    for surface in ["ipc", "mcp", "cli"] {
+        verify_reply_against_generated(&ws_dir, surface, "capsule.assemble", false, &cap_json)
+            .unwrap_or_else(|e| {
+                panic!("capsule.assemble ({surface}) failed: {e}\ndata={cap_json}")
+            });
+    }
+    let cli_cap = Command::new(nervec_bin)
+        .args([
+            "fos",
+            "--nerve",
+            ws_nerve_path.to_str().expect("ws nerve utf8"),
+            "workspace",
+            "capsule-assemble",
+            "--principal",
+            "alice",
+            "--session",
+            sec_alice,
+            "--plane-socket",
+            sock_str,
+            "--format",
+            "json",
+        ])
+        .env("FOS_SESSION_DIR", &sessions)
+        .output()
+        .expect("invoke nervec fos capsule-assemble");
+    assert_eq!(
+        cli_cap.status.code(),
+        Some(0),
+        "live fos capsule-assemble failed: {}",
+        String::from_utf8_lossy(&cli_cap.stdout)
+    );
+
+    drop(guard);
+    drop(fs::remove_dir_all(&root));
+
+    // 4. Negative & positive mock controls for `service.restart` `Epistemic<Text>` and
+    //    `capsule.assemble` `Map<Epistemic<Option<Text>>>` (`Stale { value: null }`, `Absent`,
+    //    and non-string `Stale { value: 123 }`).
+    let mock_dir = socket_dir("epistemic-neg");
+    let mock_sock = mock_dir.join("s");
+    let listener = UnixListener::bind(&mock_sock).expect("bind epistemic mock peer");
+    let restart_bare = r#"{"name":"web","reaped_old":true,"old_pid":1,"old_region":"1","new_pid":2,"new_region":"2","generation":2,"restarts":1,"ping_ok":true,"active_token":"fos-service-raw"}"#;
+    let restart_withheld = r#"{"name":"web","reaped_old":true,"old_pid":1,"old_region":"1","new_pid":2,"new_region":"2","generation":2,"restarts":1,"ping_ok":true,"active_token":{"state":"Withheld","how":"session ended"}}"#;
+    let cap_null_stale = r#"{"witness_seq":"2","witness_hash":"blake3:00","live_capture_seq":"1","live_budget_spent":"0","receipt_digest":"blake3:11","receipt_verified":true,"fields":{"lag":{"state":"Stale","value":null,"as_of":"witness_seq:1"}}}"#;
+    let cap_absent = r#"{"witness_seq":"2","witness_hash":"blake3:00","live_capture_seq":"1","live_budget_spent":"0","receipt_digest":"blake3:11","receipt_verified":true,"fields":{"lag":{"state":"Absent"}}}"#;
+    let cap_bad_stale = r#"{"witness_seq":"2","witness_hash":"blake3:00","live_capture_seq":"1","live_budget_spent":"0","receipt_digest":"blake3:11","receipt_verified":true,"fields":{"lag":{"state":"Stale","value":123,"as_of":"witness_seq:1"}}}"#;
+
+    for surface in ["ipc", "mcp", "cli"] {
+        assert!(
+            verify_reply_against_generated(
+                &ws_dir,
+                surface,
+                "service.restart",
+                false,
+                restart_bare
+            )
+            .is_err()
+        );
+        verify_reply_against_generated(
+            &ws_dir,
+            surface,
+            "service.restart",
+            false,
+            restart_withheld,
+        )
+        .expect("Withheld active_token must validate");
+        verify_reply_against_generated(&ws_dir, surface, "capsule.assemble", false, cap_null_stale)
+            .expect("Stale null field from older cut must validate");
+        verify_reply_against_generated(&ws_dir, surface, "capsule.assemble", false, cap_absent)
+            .expect("Absent field must validate");
+        assert!(
+            verify_reply_against_generated(
+                &ws_dir,
+                surface,
+                "capsule.assemble",
+                false,
+                cap_bad_stale
+            )
+            .is_err()
+        );
+    }
+
+    let payloads = vec![
+        restart_bare.to_string(),
+        restart_withheld.to_string(),
+        cap_null_stale.to_string(),
+        cap_absent.to_string(),
+        cap_bad_stale.to_string(),
+    ];
+    let peer = std::thread::spawn(move || {
+        for payload in payloads {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream)
+                .read_line(&mut line)
+                .expect("read req");
+            let req = parse_json(line.trim()).expect("parse req");
+            let id = req
+                .get("request_id")
+                .and_then(JsonValue::as_str)
+                .expect("request_id");
+            writeln!(
+                stream,
+                r#"{{"ok":true,"meta":{{"request_id":"{id}","anchor":"w1_1"}},"data":{payload}}}"#
+            )
+            .expect("write reply");
+        }
+    });
+
+    let mock_sock_s = mock_sock.to_str().expect("mock sock utf8");
+    let mut ws_rt = FosRuntime::from_nerve(WORKSPACE_NERVE, false).expect("init ws rt");
+    let run_mock = |rt: &mut FosRuntime, cmd: &[&str]| {
+        let mut args: Vec<String> = cmd.iter().map(|s| (*s).to_string()).collect();
+        args.extend([
+            "--session".into(),
+            "s-mock".into(),
+            "--plane-socket".into(),
+            mock_sock_s.into(),
+            "--format".into(),
+            "json".into(),
+        ]);
+        rt.execute(&args, None)
+    };
+
+    let bare_res = run_mock(
+        &mut ws_rt,
+        &["workspace", "service-restart", "--name", "web"],
+    );
+    assert_eq!(
+        bare_res.exit_code, 11,
+        "bare active_token must fail: {}",
+        bare_res.rendered
+    );
+    let withheld_res = run_mock(
+        &mut ws_rt,
+        &["workspace", "service-restart", "--name", "web"],
+    );
+    assert_eq!(
+        withheld_res.exit_code, 0,
+        "Withheld active_token must pass: {}",
+        withheld_res.rendered
+    );
+    let null_stale_res = run_mock(&mut ws_rt, &["workspace", "capsule-assemble"]);
+    assert_eq!(
+        null_stale_res.exit_code, 0,
+        "Stale null field from older cut must pass: {}",
+        null_stale_res.rendered
+    );
+    let absent_res = run_mock(&mut ws_rt, &["workspace", "capsule-assemble"]);
+    assert_eq!(
+        absent_res.exit_code, 0,
+        "Absent field must pass: {}",
+        absent_res.rendered
+    );
+    let bad_stale_res = run_mock(&mut ws_rt, &["workspace", "capsule-assemble"]);
+    assert_eq!(
+        bad_stale_res.exit_code, 16,
+        "Stale non-text field must fail: {}",
+        bad_stale_res.rendered
+    );
+
+    peer.join().expect("join epistemic mock peer");
+    drop(fs::remove_dir_all(&mock_dir));
+    drop(fs::remove_dir_all(&ws_dir));
+    drop(fs::remove_dir_all(&plane_dir));
+}
+
+#[test]
+fn short_symlink_to_overlong_real_path_refused_with_real_path_and_length() {
+    use nervec::fos_cli::{OutputFormat, verify_cli_stream};
+    use nervec::plane_session::UNIX_SOCKET_PATH_MAX_BYTES;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+
+    let root = socket_dir("long-symlink-refuse");
+    let sessions = root.join("sessions");
+    fs::create_dir_all(&sessions).expect("create sessions dir");
+    fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).expect("chmod sessions");
+
+    let long_dir = root.join("l".repeat(UNIX_SOCKET_PATH_MAX_BYTES + 20));
+    fs::create_dir_all(&long_dir).expect("create long dir");
+    let real_target = long_dir.join("nerve.sock");
+    fs::write(&real_target, "").expect("create target file");
+    let canon_real = fs::canonicalize(&real_target).expect("canonicalize real target");
+    let real_len = canon_real.as_os_str().as_bytes().len();
+    assert!(
+        real_len > UNIX_SOCKET_PATH_MAX_BYTES,
+        "canonical socket path `{}` must exceed sun_path limit ({})",
+        canon_real.display(),
+        UNIX_SOCKET_PATH_MAX_BYTES
+    );
+
+    let short_link = root.join("n.sock");
+    symlink(&real_target, &short_link).expect("create short symlink to long nerve.sock");
+    assert!(
+        short_link.as_os_str().as_bytes().len() <= UNIX_SOCKET_PATH_MAX_BYTES,
+        "short symlink `{}` must fit sun_path limit",
+        short_link.display()
+    );
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve repo root");
+    let plane_nerve_path = repo_root.join("nerve/plane.nerve");
+    let nervec_bin = env!("CARGO_BIN_EXE_nervec");
+    let plane_str = plane_nerve_path.to_str().expect("plane nerve utf8");
+    let short_str = short_link.to_str().expect("short link utf8");
+    let real_str = canon_real.display().to_string();
+    let real_len_str = real_len.to_string();
+    let limit_str = UNIX_SOCKET_PATH_MAX_BYTES.to_string();
+
+    for (label, extra_args) in [
+        ("managed session", Vec::<&str>::new()),
+        ("explicit session", vec!["--session", "s-explicit"]),
+    ] {
+        let mut cmd = Command::new(nervec_bin);
+        cmd.args([
+            "fos",
+            "--nerve",
+            plane_str,
+            "atlas",
+            "query",
+            "--principal",
+            "alice",
+            "--plane-socket",
+            short_str,
+            "--format",
+            "json",
+        ])
+        .args(&extra_args)
+        .env("FOS_SESSION_DIR", &sessions);
+        let out = cmd
+            .output()
+            .expect("invoke nervec fos on short symlink to overlong real path");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{label}: expected exit 2, got {:?}\nstdout={stdout}\nstderr={stderr}",
+            out.status.code()
+        );
+        verify_cli_stream(OutputFormat::Json, 2, stdout.trim()).expect("valid json error stream");
+        let env = parse_json(stdout.trim()).expect("parse error envelope");
+        let err = env.get("error").expect("error object");
+        assert_eq!(
+            err.get("code").and_then(JsonValue::as_str),
+            Some("SOCKET_PATH_TOO_LONG"),
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            err.get("class").and_then(JsonValue::as_str),
+            Some("usage"),
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            err.get("wrote").and_then(JsonValue::as_str),
+            Some("none"),
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            err.get("retryable").and_then(JsonValue::as_bool),
+            Some(false),
+            "{label}: {stdout}"
+        );
+        let msg = err
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .expect("error message");
+        assert!(
+            msg.contains(&real_str),
+            "{label}: refusal must name real path `{real_str}`, got: {msg}"
+        );
+        assert!(
+            msg.contains(&real_len_str),
+            "{label}: refusal must name real length `{real_len_str}`, got: {msg}"
+        );
+        assert!(
+            msg.contains(&limit_str),
+            "{label}: refusal must name limit `{limit_str}`, got: {msg}"
+        );
+    }
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn nervec_fos_refuses_loose_or_symlinked_session_store_as_denied() {
+    use nervec::fos_cli::{OutputFormat, verify_cli_stream};
+    use nervec::plane_session::{Next, PlaneSession, SESSION_STORE_REFUSED_CODE};
+    use std::io::{self, BufRead, BufReader, Write as _};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let root = socket_dir("sess-store-denied");
+    let sock = root.join("nerve.sock");
+    let listener = UnixListener::bind(&sock).expect("bind mock nerve.sock");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .expect("resolve repo root");
+    let plane_nerve = repo_root.join("nerve/plane.nerve");
+    let nervec_bin = env!("CARGO_BIN_EXE_nervec");
+    let plane_str = plane_nerve.to_str().expect("plane nerve utf8");
+    let sock_str = sock.to_str().expect("sock utf8");
+
+    let run_fos = |session_dir: &Path, target_sock: &str, fmt: &str| {
+        Command::new(nervec_bin)
+            .args([
+                "fos",
+                "--nerve",
+                plane_str,
+                "atlas",
+                "query",
+                "--principal",
+                "alice",
+                "--plane-socket",
+                target_sock,
+                "--format",
+                fmt,
+            ])
+            .env("FOS_SESSION_DIR", session_dir)
+            .output()
+            .expect("invoke nervec fos")
+    };
+
+    let assert_store_refused = |label: &str, out: &std::process::Output, want_fix: &str| {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(5),
+            "{label}: expected exit 5, got {:?}\nstdout={stdout}\nstderr={stderr}",
+            out.status.code()
+        );
+        verify_cli_stream(OutputFormat::Json, 5, stdout.trim())
+            .unwrap_or_else(|e| panic!("{label}: invalid json envelope ({e}): {stdout}"));
+        let env = parse_json(stdout.trim()).expect("parse refused json");
+        let err = env.get("error").expect("error object");
+        assert_eq!(
+            err.get("code").and_then(JsonValue::as_str),
+            Some(SESSION_STORE_REFUSED_CODE),
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            err.get("class").and_then(JsonValue::as_str),
+            Some("denied"),
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            err.get("wrote").and_then(JsonValue::as_str),
+            Some("none"),
+            "{label}: {stdout}"
+        );
+        assert_eq!(
+            err.get("retryable").and_then(JsonValue::as_bool),
+            Some(false),
+            "{label}: {stdout}"
+        );
+        let fix_cmd = err
+            .get("fix")
+            .and_then(JsonValue::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("command"))
+            .and_then(JsonValue::as_str);
+        assert_eq!(fix_cmd, Some(want_fix), "{label}: {stdout}");
+    };
+
+    // 1. Group-writable session folder (0o770): refused with exit 5 + chmod 700, 0 connections.
+    let loose_dir = root.join("loose-dir");
+    fs::create_dir_all(&loose_dir).expect("create loose dir");
+    fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o770)).expect("chmod 0770");
+    let want_dir_fix = format!("chmod 700 {}", loose_dir.display());
+    assert_store_refused(
+        "group-writable folder",
+        &run_fos(&loose_dir, sock_str, "json"),
+        &want_dir_fix,
+    );
+    let toon_out = run_fos(&loose_dir, sock_str, "toon");
+    assert_eq!(toon_out.status.code(), Some(5));
+    verify_cli_stream(
+        OutputFormat::Toon,
+        5,
+        &String::from_utf8_lossy(&toon_out.stdout),
+    )
+    .expect("TOON SESSION_STORE_REFUSED stream must validate");
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "loose folder must fail before connecting"
+    );
+
+    // 2. Group-writable session file (0o660): refused with exit 5 + chmod 600, 0 connections.
+    let good_dir = root.join("good-dir");
+    fs::create_dir_all(&good_dir).expect("create good dir");
+    fs::set_permissions(&good_dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let mut sess =
+        PlaneSession::kept_in(Some(good_dir.clone()), &sock, "alice").expect("seed session");
+    assert_eq!(
+        sess.after(Some("SESSION_REQUIRED")).expect("create file"),
+        Next::Introduce
+    );
+    let sock_dir = fs::read_dir(&good_dir)
+        .expect("read good_dir")
+        .next()
+        .expect("sock subdir")
+        .expect("entry")
+        .path();
+    let alice_file = sock_dir.join("alice");
+    let lock_file = sock_dir.join(".lock");
+    fs::set_permissions(&alice_file, fs::Permissions::from_mode(0o660)).expect("chmod 0660");
+    let want_file_fix = format!("chmod 600 {}", alice_file.display());
+    assert_store_refused(
+        "group-writable session file",
+        &run_fos(&good_dir, sock_str, "json"),
+        &want_file_fix,
+    );
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "loose session file must fail before connecting"
+    );
+
+    // 3. Symlink in place of the session folder: refused with exit 5 + rm, 0 connections.
+    let link_dir = root.join("link-dir");
+    symlink(&good_dir, &link_dir).expect("symlink session folder");
+    let want_link_fix = format!("rm {}", link_dir.display());
+    assert_store_refused(
+        "symlink session folder",
+        &run_fos(&link_dir, sock_str, "json"),
+        &want_link_fix,
+    );
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+        "symlink folder must fail before connecting"
+    );
+
+    // 4. Group-writable `.lock` discovered during `session.after`: also exit 5 + chmod 600.
+    fs::remove_file(&alice_file).expect("remove alice_file");
+    fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o660)).expect("chmod .lock 0660");
+    listener
+        .set_nonblocking(false)
+        .expect("set listener blocking");
+    let srv = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept for session.after check");
+        let mut line = String::new();
+        BufReader::new(&conn).read_line(&mut line).expect("read");
+        let req = parse_json(line.trim()).expect("parse req");
+        let req_id = req
+            .get("request_id")
+            .and_then(JsonValue::as_str)
+            .expect("request_id");
+        writeln!(
+            conn,
+            r#"{{"ok":false,"meta":{{"anchor":"w1_1","request_id":"{req_id}"}},"error":{{"code":"SESSION_REQUIRED","class":"denied","message":"register first","wrote":"none","retryable":false}}}}"#
+        )
+        .expect("write SESSION_REQUIRED");
+    });
+    let want_lock_fix = format!("chmod 600 {}", lock_file.display());
+    assert_store_refused(
+        "group-writable lock file via session.after",
+        &run_fos(&good_dir, sock_str, "json"),
+        &want_lock_fix,
+    );
+    srv.join().expect("join session.after server");
+
+    // 5. Absent plane with clean 0o700 session folder keeps TRANSPORT_UNAVAILABLE (exit 7, retryable).
+    let missing_sock = root.join("missing.sock");
+    let absent_out = run_fos(
+        &good_dir,
+        missing_sock.to_str().expect("missing sock utf8"),
+        "json",
+    );
+    let absent_stdout = String::from_utf8_lossy(&absent_out.stdout);
+    assert_eq!(
+        absent_out.status.code(),
+        Some(7),
+        "absent plane must keep exit 7: {absent_stdout}"
+    );
+    let absent_env = parse_json(absent_stdout.trim()).expect("parse absent json");
+    let absent_err = absent_env.get("error").expect("absent error");
+    assert_eq!(
+        absent_err.get("code").and_then(JsonValue::as_str),
+        Some("TRANSPORT_UNAVAILABLE")
+    );
+    assert_eq!(
+        absent_err.get("class").and_then(JsonValue::as_str),
+        Some("unavailable")
+    );
+    assert_eq!(
+        absent_err.get("retryable").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        absent_err
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| m.contains("daemon is running")),
+        "absent plane must keep daemon advice: {absent_stdout}"
+    );
+
+    drop(fs::remove_dir_all(&root));
+}
+
+#[test]
+fn generated_ipc_client_returns_error_for_out_of_range_scalar_int() {
+    use std::process::Command;
+
+    const SRC: &str = r#"interface fos.scalar_err@1;
+
+record Setting {
+  key: Name,
+  value: Scalar,
+}
+
+service Settings {
+  method set_one(v: Scalar) -> bool { effect R0; tier core; }
+  method set_map(m: Map<Scalar>) -> bool { effect R0; tier core; }
+  method set_rec(s: Setting) -> bool { effect R0; tier core; }
+}
+"#;
+
+    let iface = parse_and_validate(SRC).expect("parse scalar_err");
+    let bundle = generate_bundle(&iface, SRC);
+    let rs = &bundle.files["ipc_binding.rs"];
+    assert!(
+        !rs.contains("assert!("),
+        "generated ipc_binding.rs must not panic via assert!:\n{rs}"
+    );
+
+    let dir = temp_dir("scalar-err-ipc");
+    write_bundle(&bundle, &dir).expect("write bundle");
+    let ipc_src = dir
+        .join("ipc_binding.rs")
+        .canonicalize()
+        .expect("canon ipc");
+    let driver_rs = dir.join("driver.rs");
+    let driver_bin = dir.join("driver");
+    let driver_code = format!(
+        r#"#![forbid(unsafe_code)]
+#[allow(dead_code)]
+#[path = {ipc_path:?}]
+mod binding;
+
+use binding::generated_ipc_client::{{
+    IpcCallContext, SetMapWireArgs, SetOneWireArgs, SetRecWireArgs,
+    encode_set_map_ipc_frame, encode_set_one_ipc_frame, encode_set_rec_ipc_frame,
+}};
+use binding::{{Scalar, ScalarInt, Setting}};
+use std::collections::BTreeMap;
+
+fn main() {{
+    let max_ok = (1_i64 << 53) - 1;
+    let min_ok = -max_ok;
+    for ok_n in [0_i64, 1, -1, max_ok, min_ok] {{
+        let s = Scalar::int(ok_n).expect("in-range Scalar::int must succeed");
+        let si = ScalarInt::new(ok_n).expect("in-range ScalarInt::new must succeed");
+        assert_eq!(si.get(), ok_n);
+        assert_eq!(Scalar::try_from(ok_n).expect("TryFrom in-range"), s);
+    }}
+    for bad_n in [1_i64 << 53, -(1_i64 << 53), i64::MAX, i64::MIN] {{
+        let err1 = Scalar::int(bad_n).expect_err("out-of-range Scalar::int must return Err");
+        assert!(err1.contains("2^53"), "unexpected err1: {{err1}}");
+        let err2 = ScalarInt::new(bad_n).expect_err("out-of-range ScalarInt::new must return Err");
+        assert!(err2.contains("2^53"), "unexpected err2: {{err2}}");
+        let err3 = Scalar::try_from(bad_n).expect_err("out-of-range TryFrom must return Err");
+        assert!(err3.contains("2^53"), "unexpected err3: {{err3}}");
+    }}
+
+    let ctx = IpcCallContext {{ principal: "ann".to_string(), ..Default::default() }};
+    let f1 = encode_set_one_ipc_frame(
+        &ctx,
+        &SetOneWireArgs {{
+            v: Scalar::int(max_ok).unwrap(),
+            withhold_holder: None,
+            clearance: None,
+        }},
+    );
+    assert!(f1.contains(&max_ok.to_string()), "{{f1}}");
+
+    let mut m = BTreeMap::new();
+    m.insert("min".to_string(), Scalar::int(min_ok).unwrap());
+    let f2 = encode_set_map_ipc_frame(
+        &ctx,
+        &SetMapWireArgs {{
+            m,
+            withhold_holder: None,
+            clearance: None,
+        }},
+    );
+    assert!(f2.contains(&min_ok.to_string()), "{{f2}}");
+
+    let f3 = encode_set_rec_ipc_frame(
+        &ctx,
+        &SetRecWireArgs {{
+            s: Setting {{
+                key: "k".to_string(),
+                value: Scalar::int(42).unwrap(),
+            }},
+            withhold_holder: None,
+            clearance: None,
+        }},
+    );
+    assert!(f3.contains("42"), "{{f3}}");
+}}
+"#,
+        ipc_path = ipc_src.to_str().expect("ipc path utf8")
+    );
+    fs::write(&driver_rs, driver_code).expect("write driver.rs");
+    let compile = Command::new("rustc")
+        .args(["--edition", "2024", "-D", "warnings"])
+        .arg(&driver_rs)
+        .arg("-o")
+        .arg(&driver_bin)
+        .output()
+        .expect("compile driver");
+    assert!(
+        compile.status.success(),
+        "rustc failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = Command::new(&driver_bin).output().expect("run driver");
+    assert!(
+        run.status.success(),
+        "driver failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    drop(fs::remove_dir_all(&dir));
 }

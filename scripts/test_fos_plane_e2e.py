@@ -80,6 +80,14 @@ def session_file(sock_path: Path, principal: str) -> Path:
     return Path(os.environ["FOS_SESSION_DIR"]) / file_name(place) / file_name(principal)
 
 
+def keep_secret(file: Path, secret: str) -> None:
+    """The clients refuse a file or a folder with a secret that others may write, whatever the umask here is."""
+    for folder in (file.parent.parent, file.parent):
+        folder.mkdir(mode=0o700, exist_ok=True)
+    with open(file, "w", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as out:
+        out.write(secret + "\n")
+
+
 def session_secret(sock_path: Path, principal: str) -> str:
     """The secret that the clients use for this name here, or a new one that they will use."""
     file = session_file(sock_path, principal)
@@ -92,17 +100,14 @@ def session_secret(sock_path: Path, principal: str) -> str:
     })
     if reply.get("ok") is not True:
         raise ValueError(f"no session for {principal}: {reply}")
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(secret + "\n")
+    keep_secret(file, secret)
     return secret
 
 
 def share_sessions(server: Path, proxy: Path) -> None:
     """A relay stands for the server, so the clients need the same secrets there."""
     for file in session_file(server, "x").parent.glob("[!.]*"):
-        there = session_file(proxy, "x").parent
-        there.mkdir(parents=True, exist_ok=True)
-        (there / file.name).write_text(file.read_text())
+        keep_secret(session_file(proxy, "x").parent / file.name, file.read_text().strip())
 
 
 # A shell in a terminal of its own, which nobody in this test started: the first process ends at once.
@@ -572,11 +577,12 @@ def check_edit_retry(
     contended = run_fos(fos, server, "fos edit bob src/app.rs nope --json")
     require(contended.returncode == 4 and json.loads(contended.stdout)["error"]["code"] == "LEASE_CONFLICT",
             "contended edit D.2 exit 4")
-    # Corrupted edit receipts (wrong agent or cost) must fail closed as OUTCOME_UNKNOWN / TRANSPORT_INTERRUPTED.
+    # A corrupted receipt (wrong agent or cost) leaves the outcome of a change unknown. Where nothing changes, it is a
+    # reply that breaks the contract.
     for tag, cmd, corruption, expect_rc, expect_code in (
         ("bad-agent", edit + opts + " --json", {"agent": "mallory"}, 11, "OUTCOME_UNKNOWN"),
         ("bad-cost", edit + opts + " --json", {"cost": "99", "charged": "0"}, 11, "OUTCOME_UNKNOWN"),
-        ("bad-status-agent", f"fos edit-status alice --idem {key} --json", {"agent": "mallory"}, 7, "TRANSPORT_INTERRUPTED"),
+        ("bad-status-agent", f"fos edit-status alice --idem {key} --json", {"agent": "mallory"}, 14, "MALFORMED_REPLY"),
     ):
         bad_rep, _ = intercept_reply(fos, server, profile.parent / f"edit-{tag}.sock", cmd, corrupt=corruption)
         require(bad_rep.returncode == expect_rc and json.loads(bad_rep.stdout)["error"]["code"] == expect_code,
@@ -657,8 +663,7 @@ class CommandWalk(KeptWalk):
             return super().secret(who, channel)
         file = session_file(self.profile / "nerve.sock", who)
         if not file.is_file():
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text(super().secret(who, channel) + "\n")
+            keep_secret(file, super().secret(who, channel))
         self.secrets[channel, who] = file.read_text().strip()
         return self.secrets[channel, who]
 
@@ -1932,7 +1937,7 @@ def check_live_socket_edit_retry(
         require(
             dry_ep.get("ok") is True
             and dry_ep["data"]["dry_run"] is True
-            and dry_ep["data"]["charged"] == 0
+            and dry_ep["data"]["effect"]["details"]["charged"] == "0"
             and journal.read_bytes() == cut_ep1
             and (workspace / "src/peer.rs").read_bytes() == b"Q",
             "socket dry-run zero mutation",
@@ -2593,7 +2598,7 @@ def run_mismatch_socket_control(fos_bin: Path, scratch: Path) -> tuple[bool, str
     t.start()
     res = run_fos(fos_bin, sock_path, "fos atlas query")
     t.join(timeout=5.0)
-    ok = res.returncode == 7 and "MISMATCHED_REQUEST_ID" in res.stderr and len(seen) == 1
+    ok = res.returncode == 14 and "MISMATCHED_REQUEST_ID" in res.stderr and len(seen) == 1
     return ok, f"rc={res.returncode} stderr={res.stderr.strip()!r}"
 
 
@@ -2628,7 +2633,7 @@ def check_mcp(
     if [t["name"] for t in listed["tools"]] != [tool]:
         raise ValueError("MCP observer catalogue differs from its grant")
     schema = listed["tools"][0]["inputSchema"]
-    if schema["required"] != ["workspace"] or schema["properties"]["workspace"]["enum"] != ["bound"]:
+    if schema["required"] or [one.get("enum") for one in schema["properties"]["workspace"]["anyOf"]] != [["bound"], None]:
         raise ValueError("MCP workspace input schema mismatch")
     if called["isError"] or called["structuredContent"]["data"] != {"budget_total": "1000"}:
         raise ValueError("MCP field projection or wide integer encoding mismatch")
@@ -2750,7 +2755,7 @@ def check_mcp(
         if called["structuredContent"]["meta"]["schema"] != binding["schema_id"]:
             raise ValueError("the live reply names another form than its definition")
         expected = descriptor["inputSchema"]
-        expected["properties"]["workspace"]["enum"] = ["bound"]
+        expected["properties"]["workspace"]["anyOf"][0]["enum"] = ["bound"]
         if schema != expected:
             raise ValueError("MCP schema differs from the scoped Nerve descriptor")
         observed["schema"] = binding["schema_id"]
@@ -3346,6 +3351,15 @@ def main() -> int:
                 errors.append("FOS-INV-13 canary leaked into Witness logs")
 
             # 28. Demonstrably read-only `fos doctor` on active profile (REL.05 / fos-v8ia7)
+            # The approved fault above has shut the service down, and the doctor says so until it runs again.
+            down = run_fos(fos_bin, nerve_sock, "fos doctor --json")
+            found = (hst02.read(down.stdout) if down.stdout else {}).get("data") or {}
+            failed = [f["check_id"] for f in found.get("findings", []) if f.get("status") == "failed"]
+            if down.returncode != 13 or found.get("overall_status") != "failed" or failed != ["service_process_liveness"]:
+                errors.append(f"fos doctor beside a service that is down: rc={down.returncode} {found!r} {down.stderr!r}")
+            r_up = run_fos(fos_bin, nerve_sock, "fos service start example")
+            if r_up.returncode != 0:
+                errors.append(f"service start before the doctor failed: {r_up.stderr!r}")
             r_doc = run_fos(fos_bin, nerve_sock, "fos doctor --json")
             if r_doc.returncode != 0:
                 errors.append(f"fos doctor failed: {r_doc.stderr!r}")
@@ -3417,13 +3431,59 @@ def main() -> int:
                 nerve_sock,
                 "fos audit record a1 read_subtree h1 /ws && fos audit record a1 send_network h2 /ws --sink https://ok.test && fos audit use-cert a1 --allow-sink https://ok.test --json",
             )
-            if r_au.returncode != 15 or '"verdict":"Withheld"' not in r_au.stdout or "sends_are_not" not in r_au.stdout:
+            if r_au.returncode != 15 or '"verdict":"Withheld"' not in r_au.stdout or '"reason":"work_of_others_can_be_hidden"' not in r_au.stdout:
                 errors.append(f"audit use-cert failed: {r_au.stdout!r} {r_au.stderr!r}")
-            # What a1 reports about itself refutes, and nothing certifies a place that the server does not record.
-            for place, verdict, code in (("/workspace/none-of-a1", "Verified", 0), ("/ws/x", "Refuted", 13), ("/vault/secrets", "Withheld", 15)):
+            # Visible touches by a1 still refute; non-refuted queries about another principal withhold with the constant reason.
+            for place, verdict, why, code in (
+                ("/workspace/none-of-a1", "Withheld", "work_of_others_can_be_hidden", 15),
+                ("/ws/x", "Refuted", "subtree_touched:", 13),
+                ("/vault/secrets", "Withheld", "work_of_others_can_be_hidden", 15),
+            ):
                 r_nu = run_fos(fos_bin, nerve_sock, f"fos audit non-use-cert a1 {place} --json")
-                if r_nu.returncode != code or f'"verdict":"{verdict}"' not in r_nu.stdout:
-                    errors.append(f"audit non-use-cert {place} is not {verdict}: {r_nu.stdout!r} {r_nu.stderr!r}")
+                if r_nu.returncode != code or f'"verdict":"{verdict}"' not in r_nu.stdout or why not in r_nu.stdout:
+                    errors.append(f"audit non-use-cert {place} is not {verdict} ({why}): {r_nu.stdout!r} {r_nu.stderr!r}")
+            r_nu_txt = run_fos(fos_bin, nerve_sock, "fos audit non-use-cert a1 /workspace/none-of-a1")
+            if r_nu_txt.returncode != 15 or "--full" not in r_nu_txt.stdout:
+                errors.append(f"audit non-use-cert text did not name --full: {r_nu_txt.stdout!r} {r_nu_txt.stderr!r}")
+            r_nu_own = run_fos(fos_bin, nerve_sock, "fos audit non-use-cert operator /workspace/none-of-operator --json")
+            if r_nu_own.returncode != 0 or '"verdict":"Verified"' not in r_nu_own.stdout:
+                errors.append(f"audit non-use-cert self is not Verified: {r_nu_own.stdout!r} {r_nu_own.stderr!r}")
+            # Whoever asks about itself, or a person with `--full`, gets the real reason.
+            r_au_own = run_fos(fos_bin, nerve_sock, "fos audit use-cert operator --allow-sink https://ok.test --json")
+            if r_au_own.returncode != 15 or '"verdict":"Withheld"' not in r_au_own.stdout or "network_sends_are_not_recorded" not in r_au_own.stdout:
+                errors.append(f"audit use-cert self did not report network_sends_are_not_recorded: {r_au_own.stdout!r} {r_au_own.stderr!r}")
+            r_nu_own_place = run_fos(fos_bin, nerve_sock, "fos audit non-use-cert operator /vault/secrets --json")
+            if r_nu_own_place.returncode != 15 or '"verdict":"Withheld"' not in r_nu_own_place.stdout or "place_not_recorded" not in r_nu_own_place.stdout:
+                errors.append(f"audit non-use-cert self /vault/secrets did not report place_not_recorded: {r_nu_own_place.stdout!r} {r_nu_own_place.stderr!r}")
+            whole_nu = [str(fos_bin.resolve()), "--nerve-sock", str(nerve_sock), "-c",
+                        "fos audit non-use-cert a1 /workspace/none-of-a1 --full"]
+            alone_nu = subprocess.run(whole_nu, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL,
+                                      start_new_session=True)
+            if alone_nu.returncode != 5 or "TERMINAL_REQUIRED" not in alone_nu.stderr or alone_nu.stdout:
+                errors.append(f"fos audit non-use-cert --full without a terminal: {alone_nu.stdout!r} {alone_nu.stderr!r}")
+            shown_nu = at_another_terminal("", *whole_nu)
+            if shown_nu["code"] != 0 or "verdict=Verified" not in str(shown_nu["seen"]):
+                errors.append(f"fos audit non-use-cert --full at a terminal: {shown_nu!r}")
+            shown_use = at_another_terminal(
+                "", str(fos_bin.resolve()), "--nerve-sock", str(nerve_sock), "-c",
+                "fos audit use-cert a1 --allow-sink https://ok.test --full --json",
+            )
+            if shown_use["code"] != 15 or "network_sends_are_not_recorded" not in str(shown_use["seen"]):
+                errors.append(f"fos audit use-cert --full did not report network_sends_are_not_recorded: {shown_use!r}")
+            shown_place = at_another_terminal(
+                "", str(fos_bin.resolve()), "--nerve-sock", str(nerve_sock), "-c",
+                "fos audit non-use-cert a1 /vault/secrets --full",
+            )
+            if (shown_place["code"] != 15 or "verdict=Withheld" not in str(shown_place["seen"])
+                    or "reason=place_not_recorded" not in str(shown_place["seen"])
+                    or "--full" in str(shown_place["seen"])):
+                errors.append(f"fos audit non-use-cert /vault/secrets --full failed: {shown_place!r}")
+            shown_ckpt = at_another_terminal(
+                "", str(fos_bin.resolve()), "--nerve-sock", str(nerve_sock), "-c",
+                "fos audit checkpoint --full --json",
+            )
+            if shown_ckpt["code"] != 0 or '"a1"' not in str(shown_ckpt["seen"]):
+                errors.append(f"fos audit checkpoint --full did not include a1: {shown_ckpt!r}")
 
             try:
                 worker_crash = check_worker_crash(fos_bin, nerve_sock, profile, s2)

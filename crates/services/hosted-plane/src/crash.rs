@@ -1468,12 +1468,34 @@ struct LoadedCrashState {
     max_seen_seq: u64,
 }
 
-fn load_from_jail(jail: &ProfileJail) -> Result<LoadedCrashState, CrashError> {
-    let store_path = resolve_crash_path(jail, CRASH_STORE_FILE)?;
-    let part_path = resolve_crash_path(jail, CRASH_PARTITION_FILE)?;
-    let store_bytes = read_regular_file(&store_path)?;
-    let part_bytes = read_regular_file(&part_path)?;
+/// Verified crash-store counts and partition posture decoded without filesystem I/O.
+pub(crate) struct CrashStoreSummary {
+    pub records: usize,
+    pub harvested: usize,
+    pub has_pending_partition: bool,
+    pub legacy_unopenable_partition: bool,
+    pub leftover_harvested_partition: bool,
+}
 
+/// Validate `crash_store.json` and `crash_partition.sealed` bytes without filesystem I/O.
+pub(crate) fn verify_crash_store_bytes(
+    store_bytes: Option<&[u8]>,
+    part_bytes: Option<&[u8]>,
+) -> Result<CrashStoreSummary, CrashError> {
+    let (loaded, leftover_harvested_partition) = parse_crash_bytes(store_bytes, part_bytes)?;
+    Ok(CrashStoreSummary {
+        records: loaded.records.len(),
+        harvested: loaded.harvested_ids.len(),
+        has_pending_partition: loaded.pending_partition.is_some(),
+        legacy_unopenable_partition: loaded.legacy_unopenable_partition,
+        leftover_harvested_partition,
+    })
+}
+
+fn parse_crash_bytes(
+    store_bytes: Option<&[u8]>,
+    part_bytes: Option<&[u8]>,
+) -> Result<(LoadedCrashState, bool), CrashError> {
     let mut records = BTreeMap::new();
     let mut record_order = VecDeque::new();
     let mut private_payload_not_kept = BTreeSet::new();
@@ -1487,7 +1509,7 @@ fn load_from_jail(jail: &ProfileJail) -> Result<LoadedCrashState, CrashError> {
     let mut max_seen_seq = 0u64;
 
     if let Some(bytes) = store_bytes {
-        let state_val = decode_framed_json(&bytes, CRASH_STORE_DOMAIN, "state")?;
+        let state_val = decode_framed_json(bytes, CRASH_STORE_DOMAIN, "state")?;
         let map = state_val.as_object().ok_or(CrashError::TamperedRecord)?;
         if map.len() != 8 {
             return Err(CrashError::TamperedRecord);
@@ -1651,8 +1673,9 @@ fn load_from_jail(jail: &ProfileJail) -> Result<LoadedCrashState, CrashError> {
 
     let mut pending_partition = None;
     let mut legacy_unopenable_partition = false;
+    let mut leftover_harvested_partition = false;
     if let Some(bytes) = part_bytes {
-        match decode_framed_json(&bytes, CRASH_PARTITION_DOMAIN, "blob") {
+        match decode_framed_json(bytes, CRASH_PARTITION_DOMAIN, "blob") {
             Ok(blob_val) => {
                 let blob = SealedCrashBlob::from_json(&blob_val)?;
                 if let Some(seq) = crash_id_seq(&blob.crash_id) {
@@ -1660,22 +1683,18 @@ fn load_from_jail(jail: &ProfileJail) -> Result<LoadedCrashState, CrashError> {
                 }
                 if is_already_harvested(&harvested_ids, &evicted_harvest_floors, &blob.crash_id) {
                     // Crash between persisting `crash_store.json` and removing
-                    // `crash_partition.sealed`: keep harvest once-only and remove the
-                    // stale partition file so later rotations cannot resurrect it.
+                    // `crash_partition.sealed`: keep harvest once-only and mark the
+                    // stale partition file for removal on writable open.
                     if last_sealed_blob.is_none() {
                         last_sealed_blob = Some(blob);
                     }
-                    if let Err(failure) = durable::remove(&part_path) {
-                        return Err(CrashError::OutcomeUnknown(format!(
-                            "leftover already-harvested crash partition could not be removed: {failure}"
-                        )));
-                    }
+                    leftover_harvested_partition = true;
                 } else {
                     last_sealed_blob = Some(blob.clone());
                     pending_partition = Some(blob);
                 }
             }
-            Err(CrashError::TamperedRecord) if is_legacy_raw_hex_partition(&bytes) => {
+            Err(CrashError::TamperedRecord) if is_legacy_raw_hex_partition(bytes) => {
                 // Leave legacy `main` raw-hex `crash_partition.sealed` untouched on disk
                 // and report it as an unopenable earlier-version core instead of damage.
                 legacy_unopenable_partition = true;
@@ -1684,21 +1703,39 @@ fn load_from_jail(jail: &ProfileJail) -> Result<LoadedCrashState, CrashError> {
         }
     }
 
-    Ok(LoadedCrashState {
-        records,
-        record_order,
-        private_payload_not_kept,
-        pending_partition,
-        legacy_unopenable_partition,
-        harvested_sealed,
-        harvested_order,
-        harvested_ids,
-        last_sealed_blob,
-        evicted_records,
-        evicted_harvested,
-        evicted_harvest_floors,
-        max_seen_seq,
-    })
+    Ok((
+        LoadedCrashState {
+            records,
+            record_order,
+            private_payload_not_kept,
+            pending_partition,
+            legacy_unopenable_partition,
+            harvested_sealed,
+            harvested_order,
+            harvested_ids,
+            last_sealed_blob,
+            evicted_records,
+            evicted_harvested,
+            evicted_harvest_floors,
+            max_seen_seq,
+        },
+        leftover_harvested_partition,
+    ))
+}
+
+fn load_from_jail(jail: &ProfileJail) -> Result<LoadedCrashState, CrashError> {
+    let store_path = resolve_crash_path(jail, CRASH_STORE_FILE)?;
+    let part_path = resolve_crash_path(jail, CRASH_PARTITION_FILE)?;
+    let store_bytes = read_regular_file(&store_path)?;
+    let part_bytes = read_regular_file(&part_path)?;
+    let (loaded, remove_leftover_part) =
+        parse_crash_bytes(store_bytes.as_deref(), part_bytes.as_deref())?;
+    if remove_leftover_part && let Err(failure) = durable::remove(&part_path) {
+        return Err(CrashError::OutcomeUnknown(format!(
+            "leftover already-harvested crash partition could not be removed: {failure}"
+        )));
+    }
+    Ok(loaded)
 }
 
 /// Local-only crash store and fallback-boot harvester (`REL.06 G2`).
@@ -1734,6 +1771,8 @@ pub struct LocalCrashStore {
     jail: Option<ProfileJail>,
     dirty_local: bool,
     integrity_error: Option<CrashError>,
+    integrity_text: Option<String>,
+    partition_unsettled: Option<String>,
 }
 
 impl LocalCrashStore {
@@ -1767,6 +1806,8 @@ impl LocalCrashStore {
             jail: Some(jail.clone()),
             dirty_local: false,
             integrity_error: None,
+            integrity_text: None,
+            partition_unsettled: None,
         })
     }
 
@@ -1799,6 +1840,8 @@ impl LocalCrashStore {
                 self.max_seen_seq = loaded.max_seen_seq;
                 self.dirty_local = false;
                 self.integrity_error = None;
+                self.integrity_text = None;
+                self.partition_unsettled = None;
             }
             Err(err) => {
                 self.records.clear();
@@ -1815,7 +1858,9 @@ impl LocalCrashStore {
                 self.evicted_harvest_floors.clear();
                 self.max_seen_seq = 0;
                 self.dirty_local = false;
+                self.integrity_text = Some(err.to_string());
                 self.integrity_error = Some(err);
+                self.partition_unsettled = None;
             }
         }
     }
@@ -1837,6 +1882,24 @@ impl LocalCrashStore {
             return Err(err.clone());
         }
         Ok(())
+    }
+
+    /// Why the crash store takes no change now or has an unsettled write on disk.
+    pub(crate) fn unsettled(&self) -> Option<&str> {
+        if self.integrity_error.is_some() {
+            return Some(
+                self.integrity_text
+                    .as_deref()
+                    .unwrap_or("crash store failed integrity check"),
+            );
+        }
+        if let Some(ref why) = self.partition_unsettled {
+            return Some(why.as_str());
+        }
+        if self.dirty_local {
+            return Some("local crash metadata has not been saved to disk");
+        }
+        None
     }
 
     pub(crate) fn next_crash_seq(&self) -> u64 {
@@ -1904,6 +1967,74 @@ impl LocalCrashStore {
         if self.dirty_local {
             self.persist()?;
         }
+        Ok(())
+    }
+
+    /// Retry persisting unsaved crash metadata and settling `crash_partition.sealed`
+    /// (syncing a pending seal's directory, or removing and syncing a harvested partition).
+    /// Never clears `integrity_error` or clears `partition_unsettled` until disk is durable.
+    pub(crate) fn settle(&mut self) -> Result<(), CrashError> {
+        self.check_healthy()?;
+        if self.dirty_local {
+            self.persist()?;
+        }
+        if self.partition_unsettled.is_none() {
+            return Ok(());
+        }
+        let Some(jail) = self.jail.clone() else {
+            return Ok(());
+        };
+        let part_path = resolve_crash_path(&jail, CRASH_PARTITION_FILE)?;
+        if self.pending_partition.is_some() {
+            match fs::symlink_metadata(&part_path) {
+                Ok(meta) if meta.is_file() => {
+                    if let Err(e) = durable::sync_dir_of(&part_path) {
+                        let msg = format!("sealed crash partition directory sync failed: {e}");
+                        self.partition_unsettled = Some(msg.clone());
+                        return Err(CrashError::OutcomeUnknown(msg));
+                    }
+                }
+                Ok(_) => {
+                    let msg = "sealed partition path is not a regular file".to_string();
+                    self.partition_unsettled = Some(msg.clone());
+                    return Err(CrashError::OutcomeUnknown(msg));
+                }
+                Err(e) => {
+                    let msg = format!("checking sealed partition failed: {e}");
+                    self.partition_unsettled = Some(msg.clone());
+                    return Err(CrashError::OutcomeUnknown(msg));
+                }
+            }
+            self.partition_unsettled = None;
+            return Ok(());
+        }
+        match fs::symlink_metadata(&part_path) {
+            Ok(meta) if meta.is_file() => {
+                if let Err(failure) = durable::remove(&part_path) {
+                    let msg = format!("removing sealed partition did not settle: {failure}");
+                    self.partition_unsettled = Some(msg.clone());
+                    return Err(CrashError::OutcomeUnknown(msg));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Err(e) = durable::sync_dir_of(&part_path) {
+                    let msg = format!("syncing sealed partition removal did not settle: {e}");
+                    self.partition_unsettled = Some(msg.clone());
+                    return Err(CrashError::OutcomeUnknown(msg));
+                }
+            }
+            Ok(_) => {
+                let msg = "sealed partition path is not a regular file".to_string();
+                self.partition_unsettled = Some(msg.clone());
+                return Err(CrashError::OutcomeUnknown(msg));
+            }
+            Err(e) => {
+                let msg = format!("checking sealed partition failed: {e}");
+                self.partition_unsettled = Some(msg.clone());
+                return Err(CrashError::OutcomeUnknown(msg));
+            }
+        }
+        self.partition_unsettled = None;
         Ok(())
     }
 
@@ -2037,6 +2168,7 @@ impl LocalCrashStore {
                 self.pending_partition = Some(blob);
                 self.legacy_unopenable_partition = false;
                 self.last_seal_replaced_legacy = replacing_legacy;
+                self.partition_unsettled = None;
                 Ok(part_path)
             }
             Err(CrashError::OutcomeUnknown(msg)) => {
@@ -2049,6 +2181,7 @@ impl LocalCrashStore {
                 self.pending_partition = Some(blob);
                 self.legacy_unopenable_partition = false;
                 self.last_seal_replaced_legacy = replacing_legacy;
+                self.partition_unsettled = Some(msg.clone());
                 Err(CrashError::OutcomeUnknown(msg))
             }
             Err(err) => Err(err),
@@ -2165,6 +2298,7 @@ impl LocalCrashStore {
                     self.max_seen_seq = next_max_seq;
                     self.last_sealed_blob = Some(blob);
                     self.dirty_local = true;
+                    self.partition_unsettled = Some(msg.clone());
                     return Err(CrashError::OutcomeUnknown(msg));
                 }
                 Err(err) => return Err(err),
@@ -2174,23 +2308,30 @@ impl LocalCrashStore {
             match fs::symlink_metadata(&part_path) {
                 Ok(meta) if meta.is_file() => {
                     if let Err(failure) = durable::remove(&part_path) {
-                        return Err(CrashError::OutcomeUnknown(format!(
+                        let msg = format!(
                             "harvest `{id}` was saved, but removing sealed partition did not settle: {failure}"
-                        )));
+                        );
+                        self.partition_unsettled = Some(msg.clone());
+                        return Err(CrashError::OutcomeUnknown(msg));
                     }
                 }
                 Ok(_) => {
-                    return Err(CrashError::OutcomeUnknown(format!(
+                    let msg = format!(
                         "harvest `{id}` was saved, but sealed partition path is not a regular file"
-                    )));
+                    );
+                    self.partition_unsettled = Some(msg.clone());
+                    return Err(CrashError::OutcomeUnknown(msg));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => {
-                    return Err(CrashError::OutcomeUnknown(format!(
+                    let msg = format!(
                         "harvest `{id}` was saved, but checking sealed partition failed: {e}"
-                    )));
+                    );
+                    self.partition_unsettled = Some(msg.clone());
+                    return Err(CrashError::OutcomeUnknown(msg));
                 }
             }
+            self.partition_unsettled = None;
             Ok(id)
         } else {
             self.pending_partition = None;
@@ -2281,6 +2422,9 @@ impl LocalCrashStore {
                     self.max_seen_seq = next_max_seq;
                     self.last_sealed_blob = Some(blob);
                     self.dirty_local = true;
+                    if matched_pending {
+                        self.partition_unsettled = Some(msg.clone());
+                    }
                     return Err(CrashError::OutcomeUnknown(msg));
                 }
                 Err(err) => return Err(err),
@@ -2291,18 +2435,23 @@ impl LocalCrashStore {
                 match fs::symlink_metadata(&part_path) {
                     Ok(meta) if meta.is_file() => {
                         if let Err(failure) = durable::remove(&part_path) {
-                            return Err(CrashError::OutcomeUnknown(format!(
+                            let msg = format!(
                                 "harvest `{id}` was saved, but removing sealed partition did not settle: {failure}"
-                            )));
+                            );
+                            self.partition_unsettled = Some(msg.clone());
+                            return Err(CrashError::OutcomeUnknown(msg));
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Ok(_) | Err(_) => {
-                        return Err(CrashError::OutcomeUnknown(format!(
+                        let msg = format!(
                             "harvest `{id}` was saved, but sealed partition cleanup did not settle"
-                        )));
+                        );
+                        self.partition_unsettled = Some(msg.clone());
+                        return Err(CrashError::OutcomeUnknown(msg));
                     }
                 }
+                self.partition_unsettled = None;
             }
             Ok(id)
         } else {

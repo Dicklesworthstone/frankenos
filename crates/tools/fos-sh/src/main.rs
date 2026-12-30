@@ -6,7 +6,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::let_underscore_must_use)]
 
-use fos_sh::exec::{ShellState, sha256_hex};
+use fos_sh::exec::{ShellState, sha256_hex, visible};
+use fos_sh::ext4_volume::ext4_error_exit_code;
 use fos_sh::ffsd_client::FfsdClient;
 use fos_sh::plane_client::{JsonVal, PlaneClient, PlaneError, exit_for_class, parse_json};
 use fos_sh::run_run01_self_test;
@@ -15,6 +16,7 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::net::UnixListener;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
@@ -79,7 +81,17 @@ fn run_repl(sh: &mut ShellState, show_prompt: bool) -> io::Result<i32> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Result<Vec<String>, _> = env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string)
+        .collect();
+    let args = match args {
+        Ok(args) => args,
+        Err(arg) => {
+            eprintln!("fos-sh: the argument {arg:?} is no UTF-8 text");
+            return ExitCode::from(2);
+        }
+    };
     let mut root_image: Option<PathBuf> = None;
     let mut ffsd_sock: Option<PathBuf> = None;
     let mut ffsd_client_id: Option<String> = None;
@@ -96,8 +108,13 @@ fn main() -> ExitCode {
     let mut nerve_dir: Option<PathBuf> = None;
     let mut nerve_sock: Option<PathBuf> = None;
 
+    let mut given = std::collections::BTreeSet::new();
     let mut i = 0;
     while i < args.len() {
+        if args[i].starts_with('-') && !given.insert(args[i].as_str()) {
+            eprintln!("fos-sh: duplicate {} argument", visible(&args[i]));
+            return ExitCode::from(2);
+        }
         match args[i].as_str() {
             "--root-image" => {
                 i += 1;
@@ -168,13 +185,13 @@ fn main() -> ExitCode {
             }
             "--person" => {
                 i += 1;
-                person = args.get(i).cloned();
+                let Some(command) = args.get(i) else {
+                    eprintln!("fos-sh: --person requires a command");
+                    return ExitCode::from(2);
+                };
+                person = Some(command.clone());
             }
             "--hosted-plane" => {
-                if hosted_plane_bin.is_some() {
-                    eprintln!("fos-sh: duplicate --hosted-plane argument");
-                    return ExitCode::from(2);
-                }
                 i += 1;
                 let Some(p) = args.get(i) else {
                     eprintln!("fos-sh: --hosted-plane requires a binary path");
@@ -184,13 +201,13 @@ fn main() -> ExitCode {
             }
             "--nerve-dir" => {
                 i += 1;
-                nerve_dir = args.get(i).map(PathBuf::from);
+                let Some(p) = args.get(i) else {
+                    eprintln!("fos-sh: --nerve-dir requires a directory path");
+                    return ExitCode::from(2);
+                };
+                nerve_dir = Some(PathBuf::from(p));
             }
             "--nerve-sock" => {
-                if nerve_sock.is_some() {
-                    eprintln!("fos-sh: duplicate --nerve-sock argument");
-                    return ExitCode::from(2);
-                }
                 i += 1;
                 let Some(p) = args.get(i) else {
                     eprintln!("fos-sh: --nerve-sock requires a socket path");
@@ -214,6 +231,7 @@ fn main() -> ExitCode {
                     || script_arg.is_some()
                     || self_test
                     || plane_self_test
+                    || person.is_some()
                     || ffsd_self_test
                     || ffsd_bin.is_some()
                     || nerve_dir.is_some()
@@ -275,14 +293,17 @@ fn main() -> ExitCode {
 
     let mut sh = if let Some(sock) = effective_ffsd_sock {
         if let Err(err) = check_unix_socket_path(&sock) {
-            eprintln!("fos-sh: SOCKET_PATH_TOO_LONG: {err}");
+            eprintln!(
+                "fos-sh: SOCKET_PATH_TOO_LONG: {}",
+                visible(&err.to_string())
+            );
             return ExitCode::from(2);
         }
         let client_id = ffsd_client_id.unwrap_or_else(|| format!("fos-sh-{}", std::process::id()));
         match ShellState::with_ffsd_root(sock, client_id, ffsd_mount_gen) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("fos-sh: {e}");
+                eprintln!("fos-sh: {}", visible(&e));
                 return ExitCode::from(1);
             }
         }
@@ -295,8 +316,9 @@ fn main() -> ExitCode {
         match res {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("fos-sh: {e}");
-                return ExitCode::from(1);
+                eprintln!("fos-sh: {}", visible(&e));
+                let code = ext4_error_exit_code(&e).unwrap_or(1);
+                return ExitCode::from(code as u8);
             }
         }
     } else {
@@ -309,7 +331,10 @@ fn main() -> ExitCode {
     });
     if let Some(sock) = effective_sock {
         if let Err(err) = check_unix_socket_path(&sock) {
-            eprintln!("fos-sh: SOCKET_PATH_TOO_LONG: {err}");
+            eprintln!(
+                "fos-sh: SOCKET_PATH_TOO_LONG: {}",
+                visible(&err.to_string())
+            );
             return ExitCode::from(2);
         }
         sh.set_nerve_socket(sock);
@@ -542,13 +567,16 @@ fn run_mcp_subcommand(
         Some(p)
     } else if let Some(sock) = nerve_sock {
         if let Err(err) = check_unix_socket_path(&sock) {
-            eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+            eprintln!(
+                "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
+                visible(&err.to_string())
+            );
             return ExitCode::from(2);
         }
         let Some(raw_parent) = sock.parent() else {
             eprintln!(
                 "fos mcp serve: --nerve-sock `{}` has no parent directory",
-                sock.display()
+                visible(&sock.display().to_string())
             );
             return ExitCode::from(2);
         };
@@ -559,13 +587,16 @@ fn run_mcp_subcommand(
         };
         let mcp_sock = parent.join("mcp.sock");
         if let Err(err) = check_unix_socket_path(&mcp_sock) {
-            eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+            eprintln!(
+                "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
+                visible(&err.to_string())
+            );
             return ExitCode::from(2);
         }
         if fs::symlink_metadata(&mcp_sock).is_err() {
             eprintln!(
                 "fos mcp serve: no mcp.sock beside --nerve-sock `{}`",
-                sock.display()
+                visible(&sock.display().to_string())
             );
             return ExitCode::from(2);
         }
@@ -580,7 +611,10 @@ fn run_mcp_subcommand(
         .map(PathBuf::from)
     {
         if let Err(err) = check_unix_socket_path(&sock) {
-            eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+            eprintln!(
+                "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
+                visible(&err.to_string())
+            );
             return ExitCode::from(2);
         }
         let parent = sock.parent().map(|raw_parent| {
@@ -593,7 +627,10 @@ fn run_mcp_subcommand(
         if let Some(parent) = parent {
             let mcp_sock = parent.join("mcp.sock");
             if let Err(err) = check_unix_socket_path(&mcp_sock) {
-                eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+                eprintln!(
+                    "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
+                    visible(&err.to_string())
+                );
                 return ExitCode::from(2);
             }
             fs::symlink_metadata(&mcp_sock).is_ok().then_some(parent)
@@ -611,8 +648,8 @@ fn run_mcp_subcommand(
     let hosted_bin = match resolve_hosted_plane_bin(hosted_plane_bin.as_deref()) {
         Ok(b) => b,
         Err(msg) => {
-            eprintln!("fos mcp serve: {msg}");
-            return ExitCode::from(2);
+            eprintln!("fos mcp serve: {}", visible(&msg));
+            return ExitCode::from(u8::try_from(exit_for_class("unavailable")).unwrap_or(7));
         }
     };
 
@@ -620,7 +657,10 @@ fn run_mcp_subcommand(
     if let Some(actor) = &actor {
         let nerve_path = profile_dir.join("nerve.sock");
         if let Err(err) = check_unix_socket_path(&nerve_path) {
-            eprintln!("fos mcp serve: SOCKET_PATH_TOO_LONG: {err}");
+            eprintln!(
+                "fos mcp serve: SOCKET_PATH_TOO_LONG: {}",
+                visible(&err.to_string())
+            );
             return ExitCode::from(2);
         }
         let mut client = PlaneClient::new(nerve_path);
@@ -630,10 +670,34 @@ fn run_mcp_subcommand(
                 .env("FOS_MCP_PRINCIPAL", actor)
                 .env("FOS_MCP_SESSION", secret),
             Err(e) => {
-                eprintln!("fos mcp serve: no session for `{actor}`: {e}");
+                if let PlaneError::SessionStoreRefused(refused) = &e {
+                    eprintln!(
+                        "fos mcp serve: {}: {} (fix: {})",
+                        nervec::plane_session::SESSION_STORE_REFUSED_CODE,
+                        visible(&refused.message),
+                        visible(&refused.fix)
+                    );
+                } else {
+                    eprintln!(
+                        "fos mcp serve: no session for `{}`: {}",
+                        visible(actor),
+                        visible(&e.to_string())
+                    );
+                }
                 let code = match &e {
                     PlaneError::Remote { class, .. } => exit_for_class(class),
-                    PlaneError::SocketPathTooLong(_) => exit_for_class("usage"),
+                    PlaneError::SessionIntroUncertain { class, .. } => exit_for_class(class),
+                    PlaneError::RequestTooLarge { .. } | PlaneError::SocketPathTooLong(_) => {
+                        exit_for_class("usage")
+                    }
+                    PlaneError::SessionStoreRefused(_) => exit_for_class("denied"),
+                    PlaneError::MismatchedRequestId { .. }
+                    | PlaneError::ProtocolViolation(_)
+                    | PlaneError::MalformedReply(_)
+                    | PlaneError::BeforeDispatchIntegrity { .. } => exit_for_class("integrity"),
+                    PlaneError::DeadlineExceeded(_) | PlaneError::BeforeDispatchDeadline(_) => {
+                        exit_for_class("deadline")
+                    }
                     _ => 7,
                 };
                 return ExitCode::from(u8::try_from(code).unwrap_or(7));
@@ -649,15 +713,25 @@ fn run_mcp_subcommand(
         .status()
     {
         Ok(status) => {
-            let code = u8::try_from(status.code().unwrap_or(1).clamp(0, 255)).unwrap_or(1);
+            // `fos` never exits with 1 (Appendix D.2): keep child D.2 codes, preserve
+            // `128 + signal` when terminated by a signal, and map a foreign `1` to `internal` (16).
+            let code = match status.code() {
+                Some(1) => u8::try_from(exit_for_class("internal")).unwrap_or(16),
+                Some(c) => u8::try_from(c.clamp(0, 255)).unwrap_or(16),
+                None => status
+                    .signal()
+                    .and_then(|sig| u8::try_from(128i32.saturating_add(sig)).ok())
+                    .unwrap_or_else(|| u8::try_from(exit_for_class("unavailable")).unwrap_or(7)),
+            };
             ExitCode::from(code)
         }
         Err(e) => {
             eprintln!(
-                "fos mcp serve: failed spawning `{}`: {e}",
-                hosted_bin.display()
+                "fos mcp serve: failed spawning `{}`: {}",
+                visible(&hosted_bin.display().to_string()),
+                visible(&e.to_string())
             );
-            ExitCode::from(1)
+            ExitCode::from(u8::try_from(exit_for_class("unavailable")).unwrap_or(7))
         }
     }
 }
@@ -1020,7 +1094,7 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         let (code, err) = (hostile.exit_code, hostile.stderr);
         let served = srv.join().map_err(|_| "T12: the hostile server panicked")?;
         served.map_err(|e| format!("T12: the hostile server failed: {e}"))?;
-        if code != 7 || !err.contains("MISMATCHED_REQUEST_ID") {
+        if code != 14 || !err.contains("MISMATCHED_REQUEST_ID") {
             return Err(format!(
                 "T12 hostile request_id negative failed: code={code} err={err}"
             ));
@@ -1244,10 +1318,18 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         let tok_2 = rs_json
             .get("data")
             .and_then(|d| d.get("active_token"))
+            .filter(|t| t.get("state").and_then(JsonVal::as_str) == Some("Known"))
+            .and_then(|t| t.get("value"))
             .and_then(JsonVal::as_str)
             .unwrap_or("")
             .to_string();
-        if code != 0 || old_pid != pid_1 || pid_2 <= 0 || pid_2 == pid_1 || tok_2 == tok_1 {
+        if code != 0
+            || old_pid != pid_1
+            || pid_2 <= 0
+            || pid_2 == pid_1
+            || tok_2.is_empty()
+            || tok_2 == tok_1
+        {
             return Err(format!(
                 "T18 service restart failed: code={code} out={out} err={err}"
             ));
@@ -1963,14 +2045,14 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
             .and_then(|d| d.get("receipt_count"))
             .and_then(JsonVal::as_i64)
             .unwrap_or(0);
-        // All reported sends are allowed, but the server does not see each send.
+        // Agent asking about another principal gets constant `work_of_others_can_be_hidden`.
         if code != 15
             || uc_verdict != "Withheld"
-            || !uc_ok_raw.contains("network_sends_are_not_recorded")
+            || !uc_ok_raw.contains("work_of_others_can_be_hidden")
             || uc_count != 5
         {
             return Err(format!(
-                "T36 use-cert must be Withheld(5) exit 15: code={code} out={uc_ok_raw} err={err}"
+                "T36 foreign use-cert must be Withheld(work_of_others_can_be_hidden, 5) exit 15: code={code} out={uc_ok_raw} err={err}"
             ));
         }
         let (code, uc_bad_sink, err) = eval_cmd(
@@ -1985,18 +2067,21 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
                 "T36 unauthorized sink must refute exit 13: code={code} out={uc_bad_sink} err={err}"
             ));
         }
-        // T37: Live Non-Use Certificate (`SEC.11`) + delegated subtree-touch refutation. Its
-        // verifier meets cut histories and lost handles in the tests of hosted-plane.
+        // T37: Live Non-Use Certificate (`SEC.11`) + delegated subtree-touch refutation.
+        // Without `--full`, asking about another principal returns `Withheld` with
+        // `work_of_others_can_be_hidden` (while visible touches still refute); asking
+        // about the caller itself (`operator`) still verifies covered untouched subtrees.
         let (code, nu_ok_raw, err) = eval_cmd(
             &mut sh,
             "fos audit non-use-cert agent-audit /workspace/other --json",
         )?;
-        if code != 0
-            || !nu_ok_raw.contains("\"verdict\":\"Verified\"")
+        if code != 15
+            || !nu_ok_raw.contains("\"verdict\":\"Withheld\"")
+            || !nu_ok_raw.contains("work_of_others_can_be_hidden")
             || !nu_ok_raw.contains("\"h-del-1\"")
         {
             return Err(format!(
-                "T37 non-use-cert must verify with retired h-del-1: code={code} out={nu_ok_raw} err={err}"
+                "T37 foreign non-use-cert must withhold with work_of_others_can_be_hidden and h-del-1: code={code} out={nu_ok_raw} err={err}"
             ));
         }
         let (code, nu_place, err) = eval_cmd(
@@ -2005,10 +2090,10 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         )?;
         if code != 15
             || !nu_place.contains("\"verdict\":\"Withheld\"")
-            || !nu_place.contains("place_not_recorded")
+            || !nu_place.contains("work_of_others_can_be_hidden")
         {
             return Err(format!(
-                "T37 a place that no record covers must withhold exit 15: code={code} out={nu_place} err={err}"
+                "T37 foreign non-use-cert on /vault/secrets must withhold with work_of_others_can_be_hidden: code={code} out={nu_place} err={err}"
             ));
         }
         let (code, _, err) = eval_cmd(
@@ -2028,6 +2113,95 @@ fn run_plane_self_test_inner(explicit_bin: Option<&Path>, person: &str) -> Resul
         {
             return Err(format!(
                 "T37 delegated touch of /vault/secrets must refute non-use exit 13: code={code} out={nu_refute} err={err}"
+            ));
+        }
+        let (code, own_use_before_raw, err) =
+            eval_cmd(&mut sh, "fos audit use-cert operator --json")?;
+        let own_use_before_j = parse_json(&own_use_before_raw)
+            .map_err(|e| format!("T37 parse own use-cert before: {e}"))?;
+        let own_use_before = own_use_before_j
+            .get("data")
+            .and_then(|d| d.get("receipt_count"))
+            .and_then(JsonVal::as_i64)
+            .ok_or_else(|| {
+                format!(
+                    "T37 own use-cert before missing receipt_count: code={code} out={own_use_before_raw} err={err}"
+                )
+            })?;
+        if code != 15
+            || !own_use_before_raw.contains("\"verdict\":\"Withheld\"")
+            || !own_use_before_raw.contains("network_sends_are_not_recorded")
+        {
+            return Err(format!(
+                "T37 own use-cert before must report network_sends_are_not_recorded exit 15: code={code} out={own_use_before_raw} err={err}"
+            ));
+        }
+        for own_cmd in [
+            "fos audit record operator read_subtree h-op-1 /workspace/repo",
+            "fos audit record operator send_network h-op-2 /workspace/repo --sink https://api.allowed.example",
+            "fos audit record operator-sub delegate_handle h-op-del-1 /workspace/repo --from operator",
+            "fos audit record operator-sub send_network h-op-del-1 /workspace/repo --sink https://cdn.allowed.example --from operator",
+            "fos audit record operator-sub retire_handle h-op-del-1 /workspace/repo --from operator",
+        ] {
+            let (c, o, e) = eval_cmd(&mut sh, own_cmd)?;
+            if c != 0 || !o.contains("audit recorded seq=") {
+                return Err(format!("T37 `{own_cmd}` failed: code={c} out={o} err={e}"));
+            }
+        }
+        let (code, own_use, err) = eval_cmd(
+            &mut sh,
+            "fos audit use-cert operator --allow-sink https://api.allowed.example --allow-sink https://cdn.allowed.example --json",
+        )?;
+        let own_use_j = parse_json(&own_use).map_err(|e| format!("T37 parse own use-cert: {e}"))?;
+        let own_use_count = own_use_j
+            .get("data")
+            .and_then(|d| d.get("receipt_count"))
+            .and_then(JsonVal::as_i64)
+            .unwrap_or(0);
+        let expected_own_use_count = own_use_before + 5;
+        if code != 15
+            || !own_use.contains("\"verdict\":\"Withheld\"")
+            || !own_use.contains("network_sends_are_not_recorded")
+            || own_use_count != expected_own_use_count
+        {
+            return Err(format!(
+                "T37 own use-cert must report network_sends_are_not_recorded with before+5 ({expected_own_use_count}) receipts exit 15: code={code} before={own_use_before} count={own_use_count} out={own_use} err={err}"
+            ));
+        }
+        let (code, own_bad_sink, err) = eval_cmd(
+            &mut sh,
+            "fos audit use-cert operator --allow-sink https://api.allowed.example --json",
+        )?;
+        if code != 13
+            || !own_bad_sink.contains("\"verdict\":\"Refuted\"")
+            || !own_bad_sink.contains("unauthorized_sink:https://cdn.allowed.example")
+        {
+            return Err(format!(
+                "T37 own use-cert with missing delegated sink must refute exit 13: code={code} out={own_bad_sink} err={err}"
+            ));
+        }
+        let (code, own_nu_ok, err) = eval_cmd(
+            &mut sh,
+            "fos audit non-use-cert operator /workspace/other --json",
+        )?;
+        if code != 0
+            || !own_nu_ok.contains("\"verdict\":\"Verified\"")
+            || !own_nu_ok.contains("\"h-op-del-1\"")
+        {
+            return Err(format!(
+                "T37 own non-use-cert must verify with retired delegated h-op-del-1 exit 0: code={code} out={own_nu_ok} err={err}"
+            ));
+        }
+        let (code, own_nu_place, err) = eval_cmd(
+            &mut sh,
+            "fos audit non-use-cert operator /vault/secrets --json",
+        )?;
+        if code != 15
+            || !own_nu_place.contains("\"verdict\":\"Withheld\"")
+            || !own_nu_place.contains("place_not_recorded")
+        {
+            return Err(format!(
+                "T37 own non-use-cert on uncovered place must withhold place_not_recorded exit 15: code={code} out={own_nu_place} err={err}"
             ));
         }
 

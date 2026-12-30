@@ -7,29 +7,39 @@
 use std::collections::{BTreeSet, HashMap};
 
 use fsqlite::SqliteValue;
-use hosted_plane::approvals::{receipt_of_request, receipt_of_vote};
+use hosted_plane::approvals::{ApprovalBroker, receipt_of_request, receipt_of_vote};
 use hosted_plane::atlas::{
-    HOSTED_SCHEMA_VER, OpLifecycle, VisibilityPolicy, event_visibility_policy_with_operator,
-    is_admitted_mail_method, is_authority_kind, is_import_delivery_shape, is_mailbox_method,
-    is_valid_live_mail_id, mail_delivery_content_digest, method_visibility_policy,
-    request_done_visibility_policy, validate_imported_mail_delivery, workspace_path,
+    HOSTED_SCHEMA_VER, OpLifecycle, VisibilityPolicy, contact_pair_participants,
+    event_visibility_policy_with_operator, is_admitted_mail_method, is_authority_kind,
+    is_import_delivery_shape, is_known_session_event, is_mailbox_method, is_valid_live_mail_id,
+    mail_delivery_content_digest, may_hold_request_fields, method_visibility_policy,
+    request_done_visibility_policy, scoped_operation_receipt, scoped_record_payload,
+    validate_imported_mail_delivery, workspace_path,
 };
+use hosted_plane::bus::Recorded;
+use hosted_plane::config::ConfigTransactor;
+use hosted_plane::contacts::ContactStore;
 use hosted_plane::json::{JsonValue, parse_json};
 pub use hosted_plane::migration::ARCHIVE_IMPORTER_PRINCIPAL;
 use hosted_plane::migration::imported_transcript_record_id;
-use hosted_plane::witness::{GENESIS_HASH, WitnessKind, WitnessRecord, parse_blake3_hex};
+use hosted_plane::session::Sessions;
+use hosted_plane::slots::{SlotChange, SlotGrant, SlotTable};
+use hosted_plane::witness::{
+    GENESIS_HASH, PlaneError, WitnessKind, WitnessRecord, parse_blake3_hex,
+};
 
 use crate::project::ProjectError;
 use crate::store::{Change, Cut, Row, Schema, Step, Store, StoreError};
 
 pub const SCHEMA: Schema = Schema {
     sql: include_str!("hosted.sql"),
-    version: 2,
+    version: 3,
     tables: &[
         ("witness_meta", "singleton"),
         ("events", "seq"),
         ("sessions", "session_id, valid_from_seq"),
         ("leases", "path, valid_from_seq"),
+        ("slots", "slot_id, valid_from_seq"),
         ("mail", "message_id, valid_from_seq"),
         ("mail_admissions", "op_id"),
         ("depot_roots", "domain, root_name, valid_from_seq"),
@@ -44,12 +54,13 @@ pub const SCHEMA: Schema = Schema {
 
 pub const SCOPED_SCHEMA: Schema = Schema {
     sql: include_str!("hosted_scoped.sql"),
-    version: 2,
+    version: 3,
     tables: &[
         ("witness_meta", "singleton"),
         ("events", "seq"),
         ("sessions", "session_id, valid_from_seq"),
         ("leases", "path, valid_from_seq"),
+        ("slots", "slot_id, valid_from_seq"),
         ("mail", "message_id, valid_from_seq"),
         ("mail_admissions", "op_id"),
         ("depot_roots", "domain, root_name, valid_from_seq"),
@@ -117,6 +128,9 @@ const END_LEASE: &str =
     "UPDATE leases SET valid_to_seq = ?1 WHERE path = ?2 AND valid_to_seq IS NULL";
 const END_THIS_LEASE: &str = "UPDATE leases SET valid_to_seq = ?1 \
      WHERE path = ?2 AND lease_id = ?3 AND fence_token = ?4 AND valid_to_seq IS NULL";
+const END_REVOKED_LEASE: &str = "UPDATE leases SET valid_to_seq = ?1 \
+     WHERE path = ?2 AND lease_id = ?3 AND fence_token = ?4 AND holder = ?5 \
+       AND valid_to_seq IS NULL";
 /// A holder who asks again for the same lease changes nothing.
 const END_OTHER_LEASE: &str = "UPDATE leases SET valid_to_seq = ?1 \
      WHERE path = ?2 AND valid_to_seq IS NULL \
@@ -138,6 +152,13 @@ const CONTESTED_LEASE: &str = "INSERT INTO leases \
       valid_from_seq, valid_to_seq) \
      SELECT path, lease_id, holder, fence_token, reason, expires_at_ms, conflicts + 1, ?1, NULL \
      FROM leases WHERE path = ?2 AND valid_to_seq = ?1";
+
+const END_SLOT: &str =
+    "UPDATE slots SET valid_to_seq = ?1 WHERE slot_id = ?2 AND valid_to_seq IS NULL";
+const SLOT: &str = "INSERT INTO slots \
+     (slot_id, pool, holder, session_id, fence_token, expires_at_ms, \
+      valid_from_seq, valid_to_seq) \
+     VALUES (?2, ?3, ?4, ?5, ?6, ?7, ?1, NULL)";
 
 /// Mail admission, allocation, delivery, receipt, and acknowledgement rules mirror
 /// `hosted_plane::atlas::HostedAtlas` so SQL and in-memory projections admit the exact same logs.
@@ -276,14 +297,94 @@ const INSERT_IMPORTED_TRANSCRIPT_NEXT: &str = "INSERT INTO imported_transcripts 
       bytes, file_digest, posture, previous, valid_from_seq, valid_to_seq) \
      VALUES (?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?1, NULL)";
 
-/// Projects the records that follow `from`.
-pub fn project(from: &Cut, records: &[WitnessRecord]) -> Result<Vec<Step>, ProjectError> {
-    let mut steps: Vec<Step> = Vec::with_capacity(records.len());
-    for record in records {
-        let last = steps.last().map_or(from, |step| &step.cut);
-        steps.push(step(last, record)?);
+/// Projects the log of the hosted plane record by record (`STA.03`, `fos-lvb12`).
+///
+/// It keeps the [`Cut`] and what later records are checked against, so each batch goes on where
+/// the last one ended, by the rules of the hosted plane itself.
+#[derive(Clone, Debug)]
+pub struct Projector {
+    cut: Cut,
+    known: Known,
+}
+
+/// What the plane itself keeps of a log to judge the next record. A log that one of these
+/// refuses is one that no hosted plane opens.
+#[derive(Clone, Debug)]
+struct Known {
+    sessions: Sessions,
+    slots: SlotTable,
+    contacts: ContactStore,
+    approvals: ApprovalBroker,
+    config: ConfigTransactor,
+    recorded: Recorded,
+}
+
+impl Default for Known {
+    fn default() -> Self {
+        Self {
+            sessions: Sessions::default(),
+            slots: SlotTable::default(),
+            contacts: ContactStore::default(),
+            approvals: ApprovalBroker::for_hosted(),
+            config: ConfigTransactor::new(ConfigTransactor::default_system_schema()),
+            recorded: Recorded::new(),
+        }
     }
-    Ok(steps)
+}
+
+impl Default for Projector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Projector {
+    /// A projector before the first record of a log.
+    pub fn new() -> Self {
+        Self {
+            cut: SCHEMA.start(),
+            known: Known::default(),
+        }
+    }
+
+    /// The cut from which the next call to [`Self::project`] continues.
+    pub fn cut(&self) -> &Cut {
+        &self.cut
+    }
+
+    /// Projects the records that follow [`Self::cut`]. An error leaves the projector as it was.
+    /// One whose steps `Store::apply` refused must not be used again.
+    pub fn project(&mut self, records: &[WitnessRecord]) -> Result<Vec<Step>, ProjectError> {
+        let mut after = self.clone();
+        let mut steps: Vec<Step> = Vec::with_capacity(records.len());
+        for record in records {
+            let next = step(&after.cut, record, &mut after.known)?;
+            after.cut = next.cut.clone();
+            steps.push(next);
+        }
+        *self = after;
+        Ok(steps)
+    }
+}
+
+/// Projects a log from its first record. For more than one batch use a [`Projector`].
+pub fn project(records: &[WitnessRecord]) -> Result<Vec<Step>, ProjectError> {
+    Projector::new().project(records)
+}
+
+fn slot_row(seq: i64, grant: &SlotGrant) -> Vec<SqliteValue> {
+    vec![
+        SqliteValue::Integer(seq),
+        grant.slot_id.as_str().into(),
+        grant.pool.as_str().into(),
+        grant.holder.as_str().into(),
+        grant
+            .session_id
+            .as_deref()
+            .map_or(SqliteValue::Null, Into::into),
+        SqliteValue::Integer(grant.fence_token as i64),
+        SqliteValue::Integer(grant.expires_at_ms as i64),
+    ]
 }
 
 /// The fields of one record, as values for a statement.
@@ -627,7 +728,7 @@ fn text_of(value: Option<JsonValue>) -> SqliteValue {
     })
 }
 
-fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
+fn step(last: &Cut, record: &WitnessRecord, known: &mut Known) -> Result<Step, ProjectError> {
     let Some(seq) = last.seq.checked_add(1) else {
         return Err(ProjectError::SequenceOverflow { last: last.seq });
     };
@@ -733,6 +834,10 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
         let this = vec![fields.text("message_id")?, principal.clone()];
         changes.push(require_one(CHECK_MAILBOX_COMMIT, this));
     }
+    let contact_change = known
+        .contacts
+        .check(record)
+        .map_err(|_| fields.lacks("contact"))?;
     if matches!(record.kind, WitnessKind::OpIntent | WitnessKind::OpCommit)
         && let Some([op_id, principal, method]) = request_of(record)
     {
@@ -775,6 +880,20 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             Some("lease.release") => {
                 changes.push(change(END_LEASE, vec![at, fields.leased_path()?]));
             }
+            Some("lease.revoke") => {
+                if payload.get("leased_path").is_some() {
+                    return Err(fields.lacks("leased_path"));
+                }
+                let norm_path =
+                    workspace_path(fields.text_str("path")?).map_err(|_| fields.lacks("path"))?;
+                let id_str = fields.text_str("lease_id")?;
+                let (token, holder) = (fields.number("fence_token")?, fields.text("holder")?);
+                // Who may end it is the rule of `known.approvals`.
+                changes.push(require_one(
+                    END_REVOKED_LEASE,
+                    vec![at, norm_path.as_str().into(), id_str.into(), token, holder],
+                ));
+            }
             Some(event @ ("lease.renew" | "lease.expire")) => {
                 let path = fields.leased_path()?;
                 let (id, token) = (fields.text("lease_id")?, fields.number("fence_token")?);
@@ -804,22 +923,7 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             Some("transcript.import") => {
                 changes.extend(project_transcript_import(seq, record)?);
             }
-            Some(
-                "session.end"
-                | "approval.spend"
-                | "approval.return"
-                | "crash.vault_opened"
-                | "crash.vault_closed"
-                | "log.cut"
-                | "log.gap"
-                | "workspace.epoch.advance"
-                | "workspace.idem.compact"
-                | "edit.refused"
-                | "workspace.serve.ready"
-                | "workspace.serve.stopped"
-                | "vault.resealed"
-                | "situation.read",
-            ) => {}
+            Some(event) if is_known_session_event(event) => {}
             Some(unknown) => {
                 return Err(ProjectError::Unknown {
                     seq,
@@ -932,6 +1036,35 @@ fn step(last: &Cut, record: &WitnessRecord) -> Result<Step, ProjectError> {
             changes.extend(end(COMMIT, this, receipt));
         }
     }
+    let refused = |e: PlaneError| ProjectError::Invalid {
+        seq,
+        why: e.to_string(),
+    };
+    known.sessions.apply(record).map_err(refused)?;
+    let approved = known.approvals.apply_for_revoke_check(record);
+    approved.map_err(refused)?;
+    known.config.apply(record).map_err(refused)?;
+    known.recorded.apply(record).map_err(refused)?;
+    match known.slots.apply_change(record).map_err(refused)? {
+        SlotChange::None => {}
+        SlotChange::Acquired(grant) => {
+            changes.push(change(SLOT, slot_row(seq, &grant)));
+        }
+        SlotChange::Renewed(grant) => {
+            changes.push(require_one(
+                END_SLOT,
+                vec![SqliteValue::Integer(seq), grant.slot_id.as_str().into()],
+            ));
+            changes.push(change(SLOT, slot_row(seq, &grant)));
+        }
+        SlotChange::Ended { slot_id } => {
+            changes.push(require_one(
+                END_SLOT,
+                vec![SqliteValue::Integer(seq), slot_id.as_str().into()],
+            ));
+        }
+    }
+    known.contacts.take(contact_change);
     let chain = record.record_hash.clone();
     let cut = Cut { seq, chain };
     Ok(Step { cut, changes })
@@ -947,6 +1080,10 @@ const INSERT_SCOPED_LEASE: &str = "INSERT INTO leases \
      (path, lease_id, holder, fence_token, reason, expires_at_ms, conflicts, \
       valid_from_seq, valid_to_seq) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+const INSERT_SCOPED_SLOT: &str = "INSERT INTO slots \
+     (slot_id, pool, holder, session_id, fence_token, expires_at_ms, \
+      valid_from_seq, valid_to_seq) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 const INSERT_SCOPED_MAIL: &str = "INSERT INTO mail \
      (message_id, event_seq, sender, recipient, idempotency_key, subject, body_digest, \
       deliveries, acked, imported, valid_from_seq, valid_to_seq) \
@@ -1173,6 +1310,21 @@ pub fn assemble_scoped_with_cut(
                         return Ok(());
                     }
                 }
+                VisibilityPolicy::ContactPair => {
+                    let allowed = match &row[7] {
+                        SqliteValue::Text(receipt) => parse_json(receipt)
+                            .ok()
+                            .as_ref()
+                            .and_then(contact_pair_participants)
+                            .is_some_and(|(from, to)| {
+                                scope.principal == from || scope.principal == to
+                            }),
+                        _ => false,
+                    };
+                    if !allowed {
+                        return Ok(());
+                    }
+                }
             }
             visible_ops.push(row.to_vec());
             Ok(())
@@ -1220,7 +1372,16 @@ pub fn assemble_scoped_with_cut(
                         {
                             VisibilityPolicy::OperatorOnly
                         }
-                        Some(m) => method_visibility_policy(m),
+                        // A person can have the name of an agent, and only the end of the
+                        // operation says that it was a person.
+                        Some(m) => match method_visibility_policy(m) {
+                            VisibilityPolicy::PrincipalOnly
+                                if op_operator.get(op_id).copied().flatten() == Some(true) =>
+                            {
+                                VisibilityPolicy::OperatorOnly
+                            }
+                            policy => policy,
+                        },
                     }
                 }
                 WitnessKind::SessionEvent => {
@@ -1265,6 +1426,14 @@ pub fn assemble_scoped_with_cut(
                     }
                     _ => visible_mail_ops.contains(op_id),
                 },
+                VisibilityPolicy::ContactPair => parse_json(payload)
+                    .ok()
+                    .as_ref()
+                    .and_then(|val| {
+                        contact_pair_participants(val)
+                            .or_else(|| val.get("receipt").and_then(contact_pair_participants))
+                    })
+                    .is_some_and(|(from, to)| scope.principal == from || scope.principal == to),
             };
             if !visible {
                 return Ok(());
@@ -1280,7 +1449,26 @@ pub fn assemble_scoped_with_cut(
             if at.is_none_or(|wanted| (pos as usize) <= wanted) {
                 let mut ev = Vec::with_capacity(7);
                 ev.push(SqliteValue::Integer(pos));
-                ev.extend_from_slice(&row[1..7]);
+                ev.extend_from_slice(&row[1..6]);
+                let may_strip = (principal != scope.principal
+                    && (wkind == WitnessKind::LeaseAcquire
+                        || (wkind == WitnessKind::SessionEvent
+                            && matches!(&row[4], SqliteValue::Text(ev_name) if **ev_name == *"lease.revoke"))
+                        || may_hold_request_fields(payload)))
+                    || payload.contains("\"of_request\"");
+                let scoped_payload: SqliteValue = if may_strip {
+                    let parsed = parse_json(payload).map_err(|e| {
+                        StoreError::Unusable(format!(
+                            "invalid event payload JSON at seq {raw_seq}: {e}"
+                        ))
+                    })?;
+                    let shortened =
+                        scoped_record_payload(wkind, principal, &parsed, &scope.principal);
+                    shortened.to_canonical_string().as_str().into()
+                } else {
+                    row[6].clone()
+                };
+                ev.push(scoped_payload);
                 visible_events.push(ev);
             }
             Ok(())
@@ -1323,6 +1511,7 @@ pub fn assemble_scoped_with_cut(
     //    `mail` so hidden rows of other sessions are never scanned.
     let mut scoped_sessions: Vec<Row> = Vec::new();
     let mut scoped_leases: Vec<Row> = Vec::new();
+    let mut scoped_slots: Vec<Row> = Vec::new();
     let mut scoped_mail: Vec<Row> = Vec::new();
     let mut scoped_roots: Vec<Row> = Vec::new();
     let mut scoped_admissions: Vec<Row> = Vec::new();
@@ -1352,9 +1541,34 @@ pub fn assemble_scoped_with_cut(
                 ARCHIVE_IMPORTER_PRINCIPAL.into(),
             ],
         )? {
+            let holder = col_str(&row[2], "leases.holder")?;
+            let reason = col_str(&row[4], "leases.reason")?;
+            let shortened = scoped_record_payload(
+                WitnessKind::LeaseAcquire,
+                holder,
+                &JsonValue::obj(vec![("reason", JsonValue::str_val(reason))]),
+                &scope.principal,
+            );
+            let shown: SqliteValue = shortened
+                .get("reason")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .into();
+            row[4] = shown;
             row[7] = remap_seq(&seq_to_pos, &row[7], "leases.valid_from_seq")?;
             row[8] = remap_end_seq(&seq_to_pos, &row[8], cut_raw_seq, "leases.valid_to_seq")?;
             scoped_leases.push(row);
+        }
+        for mut row in full.query_params(
+            "SELECT slot_id, pool, holder, session_id, fence_token, expires_at_ms, \
+                    valid_from_seq, valid_to_seq \
+             FROM slots WHERE valid_from_seq <= ?1 \
+             ORDER BY slot_id, valid_from_seq",
+            &[SqliteValue::Integer(cut_raw_seq)],
+        )? {
+            row[6] = remap_seq(&seq_to_pos, &row[6], "slots.valid_from_seq")?;
+            row[7] = remap_end_seq(&seq_to_pos, &row[7], cut_raw_seq, "slots.valid_to_seq")?;
+            scoped_slots.push(row);
         }
         let mut first_delivery_by_msg: Vec<(i64, String, String)> = Vec::new();
         for mid in &visible_mail_ids {
@@ -1436,6 +1650,28 @@ pub fn assemble_scoped_with_cut(
             if valid_from > cut_raw_seq {
                 continue;
             }
+            let replacement: Option<SqliteValue> = {
+                let op_principal = col_str(&row[1], "operations.principal")?;
+                if let SqliteValue::Text(receipt_text) = &row[7]
+                    && ((op_principal != scope.principal && may_hold_request_fields(receipt_text))
+                        || receipt_text.contains("\"of_request\""))
+                {
+                    let op_id = col_str(&row[0], "operations.op_id")?;
+                    let parsed = parse_json(receipt_text).map_err(|e| {
+                        StoreError::Unusable(format!(
+                            "invalid operation receipt JSON for `{op_id}`: {e}"
+                        ))
+                    })?;
+                    let shortened =
+                        scoped_operation_receipt(op_principal, &parsed, &scope.principal);
+                    Some(shortened.to_canonical_string().as_str().into())
+                } else {
+                    None
+                }
+            };
+            if let Some(val) = replacement {
+                row[7] = val;
+            }
             row[4] = remap_seq(&seq_to_pos, &row[4], "operations.intent_seq")?;
             row[5] = remap_opt_seq(&seq_to_pos, &row[5], "operations.commit_seq")?;
             row[8] = remap_seq(&seq_to_pos, &row[8], "operations.valid_from_seq")?;
@@ -1455,6 +1691,9 @@ pub fn assemble_scoped_with_cut(
         }
         for row in &scoped_leases {
             w.insert(INSERT_SCOPED_LEASE, row)?;
+        }
+        for row in &scoped_slots {
+            w.insert(INSERT_SCOPED_SLOT, row)?;
         }
         for row in &scoped_mail {
             w.insert(INSERT_SCOPED_MAIL, row)?;
@@ -1507,23 +1746,7 @@ pub(crate) mod tests {
                 .records
                 .last()
                 .map(|record| record.record_hash.as_str());
-            let prev = prev.unwrap_or(GENESIS_HASH);
-            let text = payload.to_canonical_string();
-            let hashed = format!(
-                "FOS-WITNESS-V1\0{seq}\0{prev}\0{op}\0{who}\0{}\0{text}",
-                kind.as_str()
-            );
-            let record_hash = format!("blake3:{}", blake3::hash(hashed.as_bytes()).to_hex());
-            let record = WitnessRecord {
-                seq,
-                prev_hash: prev.to_owned(),
-                op_id: op.to_owned(),
-                principal: who.to_owned(),
-                kind,
-                payload,
-                record_hash,
-            };
-            WitnessRecord::from_json(&record.to_json()).expect("the plane reads the record")
+            sealed(seq, prev.unwrap_or(GENESIS_HASH), who, op, kind, payload)
         }
 
         /// Adds a record that the plane accepts.
@@ -1534,6 +1757,33 @@ pub(crate) mod tests {
                 .expect("the plane applies the record");
             self.records.push(record);
         }
+    }
+
+    /// The record with its right hash, read by the plane's own reader.
+    fn sealed(
+        seq: u64,
+        prev: &str,
+        who: &str,
+        op: &str,
+        kind: WitnessKind,
+        payload: JsonValue,
+    ) -> WitnessRecord {
+        let text = payload.to_canonical_string();
+        let hashed = format!(
+            "FOS-WITNESS-V1\0{seq}\0{prev}\0{op}\0{who}\0{}\0{text}",
+            kind.as_str()
+        );
+        let record_hash = format!("blake3:{}", blake3::hash(hashed.as_bytes()).to_hex());
+        let record = WitnessRecord {
+            seq,
+            prev_hash: prev.to_owned(),
+            op_id: op.to_owned(),
+            principal: who.to_owned(),
+            kind,
+            payload,
+            record_hash,
+        };
+        WitnessRecord::from_json(&record.to_json()).expect("the plane reads the record")
     }
 
     fn object(fields: &[(&str, &str)]) -> JsonValue {
@@ -1583,6 +1833,11 @@ pub(crate) mod tests {
 
     /// `count` records of every kind, in an order that the plane accepts.
     pub(crate) fn generated(seed: u64, count: usize) -> Log {
+        use hosted_plane::approvals::{ApprovalChallenge, Effect};
+        use hosted_plane::slots::{SLOT_ACQUIRE_METHOD, SLOT_RELEASE_METHOD, SLOT_RENEW_METHOD};
+        const SLOT_POOLS: [&str; 2] = ["build", "test"];
+        const SLOT_CAP: u64 = 4;
+
         let mut dice = Dice(seed);
         let mut log = Log::new();
         let mut next_msg = 1u64;
@@ -1591,7 +1846,7 @@ pub(crate) mod tests {
             let who = dice.pick(&AGENTS);
             let path = dice.pick(&PATHS);
             let own = format!("op-{n}");
-            match dice.roll(19) {
+            match dice.roll(23) {
                 0 => {
                     let id = format!("s-{}", dice.roll(4));
                     let payload = object(&[
@@ -1747,24 +2002,80 @@ pub(crate) mod tests {
                     }
                 }
                 11 => {
-                    // A request for an approval. The record of an older plane has no effect.
+                    // A request for an approval: pre-fos-zckc7.3 summary-only, pre-fos-9is0m.2
+                    // without `effect`, or current with a whole `effect`.
                     let op = format!("{who}/ask-{}", dice.roll(4));
-                    let mut payload = object(&[
-                        ("method", "approval.challenge"),
-                        ("operation_id", &op),
-                        ("proposer_id", who),
-                        ("effect_identity", "blake3:1"),
-                        ("target_summary", "docs"),
-                        ("compensation_summary", "none"),
-                        ("presence_nonce", "7"),
-                        ("canonical_digest", "blake3:2"),
-                    ]);
-                    payload = with(payload, "issued_at_ms", JsonValue::Int(n as i64));
-                    payload = with(payload, "expires_at_ms", JsonValue::Int(9_000));
-                    if dice.roll(2) == 0 {
-                        let effect = object(&[("method", "workspace.promote")]);
-                        payload = with(payload, "effect", effect);
-                    }
+                    let issued_at_ms = n as u64;
+                    let expires_at_ms = issued_at_ms + 9_000;
+                    let payload = match dice.roll(3) {
+                        0 => {
+                            let mut payload = object(&[
+                                ("method", "approval.challenge"),
+                                ("operation_id", &op),
+                                ("proposer_id", who),
+                                ("target_summary", "docs"),
+                                ("compensation_summary", "none"),
+                            ]);
+                            payload =
+                                with(payload, "expires_at_ms", JsonValue::from(expires_at_ms));
+                            payload
+                        }
+                        1 => {
+                            let digest = ApprovalChallenge::compute_digest(
+                                &op,
+                                who,
+                                "blake3:1",
+                                "docs",
+                                "none",
+                                "7",
+                                expires_at_ms,
+                            );
+                            ApprovalChallenge {
+                                operation_id: op.clone(),
+                                proposer_id: who.into(),
+                                effect: None,
+                                effect_identity: "blake3:1".into(),
+                                target_summary: "docs".into(),
+                                compensation_summary: "none".into(),
+                                presence_nonce: "7".into(),
+                                issued_at_ms,
+                                expires_at_ms,
+                                canonical_digest: digest,
+                            }
+                            .to_record()
+                        }
+                        _ => {
+                            let effect = Effect {
+                                method: "workspace.promote".into(),
+                                target: "b1".into(),
+                                details: object(&[("branch", "b1")]),
+                            };
+                            let effect_identity = effect.identity();
+                            let target_summary = effect.summary();
+                            let digest = ApprovalChallenge::compute_digest(
+                                &op,
+                                who,
+                                &effect_identity,
+                                &target_summary,
+                                "none",
+                                "7",
+                                expires_at_ms,
+                            );
+                            ApprovalChallenge {
+                                operation_id: op.clone(),
+                                proposer_id: who.into(),
+                                effect: Some(effect),
+                                effect_identity,
+                                target_summary,
+                                compensation_summary: "none".into(),
+                                presence_nonce: "7".into(),
+                                issued_at_ms,
+                                expires_at_ms,
+                                canonical_digest: digest,
+                            }
+                            .to_record()
+                        }
+                    };
                     log.add(who, &op, WitnessKind::OpIntent, payload);
                 }
                 12 => {
@@ -1843,7 +2154,7 @@ pub(crate) mod tests {
                     let commit = settled(method, &letter.message_id);
                     log.add(&letter.recipient, &own, WitnessKind::OpCommit, commit);
                 }
-                _ => {
+                18 => {
                     // Unlisted method fails closed to OperatorOnly for every principal.
                     log.add(
                         who,
@@ -1858,6 +2169,145 @@ pub(crate) mod tests {
                     );
                     log.add(who, &own, WitnessKind::OpCommit, commit);
                 }
+                19 => {
+                    let pool = dice.pick(&SLOT_POOLS);
+                    let owned_session: Option<String> = log
+                        .atlas
+                        .sessions
+                        .values()
+                        .find(|s| s.principal == who)
+                        .map(|s| s.session_id.clone());
+                    let sid = owned_session.filter(|_| dice.roll(2) == 0);
+                    let active_in_pool = log.atlas.slots.in_pool(pool).count() as u64;
+                    if log
+                        .atlas
+                        .slots
+                        .held_by_caller(pool, who, sid.as_deref())
+                        .is_some()
+                        || active_in_pool >= SLOT_CAP
+                    {
+                        continue;
+                    }
+                    let (slot_id, fence_token) = log.atlas.slots.next_numbers().unwrap();
+                    let in_use = active_in_pool + 1;
+                    let expires_at_ms = 5_000 + (n as u64) * 10;
+                    log.add(
+                        who,
+                        &own,
+                        WitnessKind::OpIntent,
+                        object(&[("method", SLOT_ACQUIRE_METHOD), ("pool", pool)]),
+                    );
+                    let receipt = JsonValue::obj(vec![
+                        ("slot_id", JsonValue::str_val(&slot_id)),
+                        ("pool", JsonValue::str_val(pool)),
+                        ("holder", JsonValue::str_val(who)),
+                        ("fence_token", JsonValue::from(fence_token)),
+                        ("expires_at_ms", JsonValue::from(expires_at_ms)),
+                        ("capacity", JsonValue::from(SLOT_CAP)),
+                        ("in_use", JsonValue::from(in_use)),
+                        ("advisory_only", JsonValue::Bool(true)),
+                        ("budget_charged", JsonValue::Bool(false)),
+                    ]);
+                    let commit = JsonValue::obj(vec![
+                        ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                        ("pool", JsonValue::str_val(pool)),
+                        ("slot_id", JsonValue::str_val(&slot_id)),
+                        ("fence_token", JsonValue::from(fence_token)),
+                        (
+                            "session_id",
+                            sid.as_deref().map_or(JsonValue::Null, JsonValue::str_val),
+                        ),
+                        ("expires_at_ms", JsonValue::from(expires_at_ms)),
+                        ("capacity", JsonValue::from(SLOT_CAP)),
+                        ("receipt", receipt),
+                    ]);
+                    log.add(who, &own, WitnessKind::OpCommit, commit);
+                }
+                20 => {
+                    let active: Vec<SlotGrant> = log.atlas.slots.all().cloned().collect();
+                    if active.is_empty() {
+                        continue;
+                    }
+                    let grant = &active[dice.roll(active.len() as u64) as usize];
+                    let in_use = log.atlas.slots.in_pool(&grant.pool).count() as u64;
+                    let new_end = grant.expires_at_ms + 1_000;
+                    let receipt = JsonValue::obj(vec![
+                        ("slot_id", JsonValue::str_val(&grant.slot_id)),
+                        ("pool", JsonValue::str_val(&grant.pool)),
+                        ("holder", JsonValue::str_val(&grant.holder)),
+                        ("fence_token", JsonValue::from(grant.fence_token)),
+                        ("expires_at_ms", JsonValue::from(new_end)),
+                        ("capacity", JsonValue::from(SLOT_CAP)),
+                        ("in_use", JsonValue::from(in_use)),
+                        ("advisory_only", JsonValue::Bool(true)),
+                        ("budget_charged", JsonValue::Bool(false)),
+                    ]);
+                    let commit = JsonValue::obj(vec![
+                        ("method", JsonValue::str_val(SLOT_RENEW_METHOD)),
+                        ("pool", JsonValue::str_val(&grant.pool)),
+                        ("slot_id", JsonValue::str_val(&grant.slot_id)),
+                        ("fence_token", JsonValue::from(grant.fence_token)),
+                        (
+                            "session_id",
+                            grant
+                                .session_id
+                                .as_deref()
+                                .map_or(JsonValue::Null, JsonValue::str_val),
+                        ),
+                        ("expires_at_ms", JsonValue::from(new_end)),
+                        ("capacity", JsonValue::from(SLOT_CAP)),
+                        ("receipt", receipt),
+                    ]);
+                    log.add(&grant.holder, &own, WitnessKind::OpCommit, commit);
+                }
+                21 => {
+                    let active: Vec<SlotGrant> = log.atlas.slots.all().cloned().collect();
+                    if active.is_empty() {
+                        continue;
+                    }
+                    let grant = &active[dice.roll(active.len() as u64) as usize];
+                    let remaining = (log.atlas.slots.in_pool(&grant.pool).count() as u64) - 1;
+                    let receipt = JsonValue::obj(vec![
+                        ("slot_id", JsonValue::str_val(&grant.slot_id)),
+                        ("pool", JsonValue::str_val(&grant.pool)),
+                        ("holder", JsonValue::str_val(&grant.holder)),
+                        ("fence_token", JsonValue::from(grant.fence_token)),
+                        ("released", JsonValue::Bool(true)),
+                        ("in_use", JsonValue::from(remaining)),
+                        ("advisory_only", JsonValue::Bool(true)),
+                        ("budget_charged", JsonValue::Bool(false)),
+                    ]);
+                    let commit = JsonValue::obj(vec![
+                        ("method", JsonValue::str_val(SLOT_RELEASE_METHOD)),
+                        ("pool", JsonValue::str_val(&grant.pool)),
+                        ("slot_id", JsonValue::str_val(&grant.slot_id)),
+                        ("fence_token", JsonValue::from(grant.fence_token)),
+                        (
+                            "session_id",
+                            grant
+                                .session_id
+                                .as_deref()
+                                .map_or(JsonValue::Null, JsonValue::str_val),
+                        ),
+                        ("receipt", receipt),
+                    ]);
+                    log.add(&grant.holder, &own, WitnessKind::OpCommit, commit);
+                }
+                _ => {
+                    let active: Vec<SlotGrant> = log.atlas.slots.all().cloned().collect();
+                    if active.is_empty() {
+                        continue;
+                    }
+                    let grant = &active[dice.roll(active.len() as u64) as usize];
+                    let reason = dice.pick(&["ttl_expired", "session_ended", "session_expired"]);
+                    let end_op = format!("op-slot-end-h{n:032x}");
+                    log.add(
+                        "hosted-plane",
+                        &end_op,
+                        WitnessKind::SessionEvent,
+                        grant.expire_event(reason),
+                    );
+                }
             }
         }
         log
@@ -1870,12 +2320,19 @@ pub(crate) mod tests {
     /// A copy that holds the whole log.
     pub(crate) fn copy(records: &[WitnessRecord], batch: usize) -> Store {
         let mut store = Store::new(&SCHEMA).unwrap();
+        let mut projector = Projector::new();
         for records in records.chunks(batch) {
-            let from = store.cut().unwrap();
-            let steps = project(&from, records).unwrap();
+            let from = projector.cut().clone();
+            let steps = projector.project(records).unwrap();
             store.apply(&from, &steps, |_, _| {}).unwrap();
         }
         store
+    }
+
+    fn projector_after(records: &[WitnessRecord]) -> Projector {
+        let mut projector = Projector::new();
+        projector.project(records).unwrap();
+        projector
     }
 
     fn json(value: &SqliteValue) -> JsonValue {
@@ -1942,6 +2399,15 @@ pub(crate) mod tests {
         let mut names = same(&["path", "lease_id", "holder", "fence_token"]);
         names.extend(same(&["expires_at_ms", "conflicts"]));
         let leases = rows(store, seq, "leases", "path", &names);
+        let names = same(&[
+            "slot_id",
+            "pool",
+            "holder",
+            "session_id",
+            "fence_token",
+            "expires_at_ms",
+        ]);
+        let slots = rows(store, seq, "slots", "slot_id", &names);
         let mut names = same(&[
             "message_id",
             "event_seq",
@@ -1976,6 +2442,7 @@ pub(crate) mod tests {
         JsonValue::obj(vec![
             ("sessions", JsonValue::Array(sessions)),
             ("leases", JsonValue::Array(leases)),
+            ("slots", JsonValue::Array(slots)),
             ("mail", JsonValue::Array(mail)),
             ("depot_roots", JsonValue::Array(roots)),
             ("operations", JsonValue::Array(operations)),
@@ -1991,6 +2458,16 @@ pub(crate) mod tests {
         for name in ["applied_seq", "witness_head_hash", "cut_digest"] {
             assert!(all.remove(name).is_some(), "{name}");
         }
+        // `atlasd`'s SQL schema keeps no contact tables; leave the store unchanged and omit them here.
+        all.remove("contact_policies");
+        all.remove("contact_links");
+        assert_eq!(
+            all.contains_key("slots"),
+            atlas.slots.all().next().is_some(),
+            "hashed Atlas view must include `slots` if and only if at least one slot is active"
+        );
+        all.entry("slots".into())
+            .or_insert_with(|| JsonValue::Array(Vec::new()));
         // The plane does not print a letter's place in its mailbox. An imported letter has none.
         let Some(JsonValue::Array(mail_rows)) = all.get_mut("mail") else {
             unreachable!()
@@ -2017,8 +2494,27 @@ pub(crate) mod tests {
 
     #[test]
     fn a_copy_of_the_whole_log_answers_for_every_prefix_as_the_plane_does() {
+        use hosted_plane::slots::{
+            SLOT_ACQUIRE_METHOD, SLOT_EXPIRE_EVENT, SLOT_RELEASE_METHOD, SLOT_RENEW_METHOD,
+        };
+        let (mut slot_acq, mut slot_ren, mut slot_rel, mut slot_exp) = (0usize, 0, 0, 0);
         for seed in 1..=3 {
             let log = generated(seed, 240);
+            for rec in &log.records {
+                if rec.kind == WitnessKind::OpCommit {
+                    match rec.payload.get("method").and_then(JsonValue::as_str) {
+                        Some(SLOT_ACQUIRE_METHOD) => slot_acq += 1,
+                        Some(SLOT_RENEW_METHOD) => slot_ren += 1,
+                        Some(SLOT_RELEASE_METHOD) => slot_rel += 1,
+                        _ => {}
+                    }
+                } else if rec.kind == WitnessKind::SessionEvent
+                    && rec.payload.get("event").and_then(JsonValue::as_str)
+                        == Some(SLOT_EXPIRE_EVENT)
+                {
+                    slot_exp += 1;
+                }
+            }
             let store = copy(&log.records, 50);
             let mut kinds: Vec<&str> = log.records.iter().map(|r| r.kind.as_str()).collect();
             kinds.sort_unstable();
@@ -2029,6 +2525,10 @@ pub(crate) mod tests {
                 assert_eq!(got, want, "seed {seed}, prefix {n}");
             }
         }
+        assert!(
+            slot_acq > 0 && slot_ren > 0 && slot_rel > 0 && slot_exp > 0,
+            "generated logs must cover all slot transitions: acq={slot_acq} ren={slot_ren} rel={slot_rel} exp={slot_exp}"
+        );
     }
 
     #[test]
@@ -2038,6 +2538,7 @@ pub(crate) mod tests {
         let head = log.records.len() as u64;
         for sql in [
             "UPDATE leases SET conflicts = conflicts + 1 WHERE valid_to_seq IS NULL",
+            "UPDATE slots SET expires_at_ms = expires_at_ms + 1 WHERE valid_to_seq IS NULL",
             "UPDATE mail SET acked = 1 - acked WHERE valid_to_seq IS NULL",
             "UPDATE mail SET event_seq = event_seq + 1 WHERE valid_to_seq IS NULL AND event_seq IS NOT NULL",
             "UPDATE sessions SET valid_from_seq = valid_from_seq - 1",
@@ -2066,6 +2567,7 @@ pub(crate) mod tests {
         let method = |name| object(&[("method", name)]);
         log.add("agent:ada", "op-1", WitnessKind::OpIntent, method("a"));
         let mut store = copy(&log.records, 1);
+        let base_proj = projector_after(&log.records);
         let before = store.digest().unwrap();
         let from = store.cut().unwrap();
         let lease = [("path", "docs"), ("lease_id", "lease-1")];
@@ -2115,7 +2617,7 @@ pub(crate) mod tests {
                 log.atlas.clone().apply(&record).is_err(),
                 "the plane takes {record:?}"
             );
-            let steps = project(&from, &[record]).unwrap();
+            let steps = base_proj.clone().project(&[record]).unwrap();
             let error = store.apply(&from, &steps, |_, _| {}).unwrap_err();
             assert_eq!(error.kind(), want, "{error}");
             assert_eq!(store.digest().unwrap(), before);
@@ -2125,24 +2627,22 @@ pub(crate) mod tests {
     #[test]
     fn a_gap_a_broken_chain_and_a_missing_field_stop_the_projector() {
         let log = generated(2, 6);
-        let start = SCHEMA.start();
-        let gap = project(&start, &log.records[1..]).unwrap_err();
+        let gap = project(&log.records[1..]).unwrap_err();
         assert!(matches!(gap, ProjectError::OutOfOrder { wanted: 1, .. }));
         let other = Cut {
             seq: 0,
             chain: "blake3:1".to_owned(),
         };
-        let chain = project(&other, &log.records).unwrap_err();
+        let chain = step(&other, &log.records[0], &mut Known::default()).unwrap_err();
         assert!(matches!(chain, ProjectError::Unchained { seq: 1 }));
         let empty = Log::new().next("a", "o", WitnessKind::MailAck, JsonValue::obj(vec![]));
-        let field = project(&start, &[empty]).unwrap_err();
+        let field = project(&[empty]).unwrap_err();
         let name = "message_id";
         assert_eq!(field, ProjectError::Field { seq: 1, name });
     }
 
     #[test]
     fn tampered_record_hash_unknown_schema_ver_and_max_seq_overflow_are_refused() {
-        let start = SCHEMA.start();
         let clean = Log::new().next(
             "agent:ada",
             "op-1",
@@ -2154,7 +2654,7 @@ pub(crate) mod tests {
         let mut tampered = clean.clone();
         tampered.payload = object(&[("event", "forged")]);
         assert_eq!(
-            project(&start, &[tampered]).unwrap_err(),
+            project(&[tampered]).unwrap_err(),
             ProjectError::Unchained { seq: 1 }
         );
 
@@ -2165,7 +2665,7 @@ pub(crate) mod tests {
         let future_rec =
             Log::new().next("agent:ada", "op-1", WitnessKind::OpIntent, future_payload);
         assert_eq!(
-            project(&start, &[future_rec]).unwrap_err(),
+            project(&[future_rec]).unwrap_err(),
             ProjectError::Unknown {
                 seq: 1,
                 kind: "schema_ver:2".to_owned(),
@@ -2178,7 +2678,7 @@ pub(crate) mod tests {
             chain: GENESIS_HASH.to_owned(),
         };
         assert_eq!(
-            project(&at_max, &[clean]).unwrap_err(),
+            step(&at_max, &clean, &mut Known::default()).unwrap_err(),
             ProjectError::SequenceOverflow { last: i64::MAX }
         );
     }
@@ -2215,6 +2715,33 @@ pub(crate) mod tests {
             WitnessKind::SessionRegister,
             sess,
         );
+    }
+
+    /// What the plane records of a session that introduced a secret.
+    fn introduced(
+        sid: &str,
+        channel: &str,
+        spawner: Option<&str>,
+        (issued_at_ms, expires_ms): (i64, i64),
+    ) -> JsonValue {
+        let mut payload = object(&[
+            ("session_id", sid),
+            ("alias", sid),
+            ("zone_id", "zone:0"),
+            ("posture", "COOPERATIVE_GATE"),
+            ("secret_digest", &format!("blake3:of-{sid}")),
+            ("channel", channel),
+        ]);
+        let spawner = spawner.map_or(JsonValue::Null, JsonValue::str_val);
+        payload = with(payload, "spawner", spawner);
+        payload = with(payload, "issued_at_ms", JsonValue::Int(issued_at_ms));
+        with(payload, "expires_ms", JsonValue::Int(expires_ms))
+    }
+
+    fn renewed(sid: &str, issued_at_ms: i64, expires_ms: i64) -> JsonValue {
+        let payload = object(&[("event", "session.renew"), ("session_id", sid)]);
+        let payload = with(payload, "issued_at_ms", JsonValue::Int(issued_at_ms));
+        with(payload, "expires_ms", JsonValue::Int(expires_ms))
     }
 
     fn add_committed_mail(
@@ -2274,6 +2801,7 @@ pub(crate) mod tests {
         store: &mut Store,
         cases: &[(&str, &str, &str, WitnessKind, JsonValue)],
     ) {
+        let base_proj = projector_after(&log.records);
         let before = store.digest().unwrap();
         let from = store.cut().unwrap();
         let mut accepted = Vec::new();
@@ -2283,7 +2811,7 @@ pub(crate) mod tests {
                 log.atlas.clone().apply(&rec).is_err(),
                 "plane accepted {label}: {rec:?}"
             );
-            let sql_accepted = match project(&from, &[rec]) {
+            let sql_accepted = match base_proj.clone().project(&[rec]) {
                 Ok(steps) => store.apply(&from, &steps, |_, _| {}).is_ok(),
                 Err(_) => false,
             };
@@ -2510,7 +3038,8 @@ pub(crate) mod tests {
         );
         log.atlas.apply(&valid).unwrap();
         let from = store.cut().unwrap();
-        let steps = project(&from, std::slice::from_ref(&valid)).unwrap();
+        let mut proj = projector_after(&log.records);
+        let steps = proj.project(std::slice::from_ref(&valid)).unwrap();
         store.apply(&from, &steps, |_, _| {}).unwrap();
         log.records.push(valid);
         assert_eq!(
@@ -2623,8 +3152,9 @@ pub(crate) mod tests {
             object(&[("message_id", "msg_1")]),
         );
         let from = store.cut().unwrap();
+        let mut proj = projector_after(&log.records[..from.seq as usize]);
         let tail = &log.records[from.seq as usize..];
-        let steps = project(&from, tail).unwrap();
+        let steps = proj.project(tail).unwrap();
         store.apply(&from, &steps, |_, _| {}).unwrap();
         assert_eq!(
             state(&store, log.records.len() as u64),
@@ -3020,7 +3550,8 @@ pub(crate) mod tests {
                 }
 
                 let mut sql_store = copy(&log.records, 4);
-                let sql_ok = match project(&from, std::slice::from_ref(&rec)) {
+                let mut sql_proj = projector_after(&log.records);
+                let sql_ok = match sql_proj.project(std::slice::from_ref(&rec)) {
                     Ok(steps) => sql_store.apply(&from, &steps, |_, _| {}).is_ok(),
                     Err(_) => false,
                 };
@@ -3139,7 +3670,8 @@ pub(crate) mod tests {
                 let mut plane_clone = log.atlas.clone();
                 let plane_ok = plane_clone.apply(&rec).is_ok();
                 let mut sql_store = copy(&log.records, 4);
-                let sql_ok = match project(&from, std::slice::from_ref(&rec)) {
+                let mut sql_proj = projector_after(&log.records);
+                let sql_ok = match sql_proj.project(std::slice::from_ref(&rec)) {
                     Ok(steps) => sql_store.apply(&from, &steps, |_, _| {}).is_ok(),
                     Err(_) => false,
                 };
@@ -3641,12 +4173,13 @@ pub(crate) mod tests {
             ),
         ];
         let base_plane = HostedAtlas::rebuild_from_records(&records).unwrap();
+        let base_proj = projector_after(&records);
         for (label, rec) in invalid_cases {
             assert!(
                 base_plane.clone().apply(&rec).is_err(),
                 "HostedAtlas accepted invalid import mix: {label}"
             );
-            let ok = match project(&from, &[rec]) {
+            let ok = match base_proj.clone().project(&[rec]) {
                 Ok(steps) => store.apply(&from, &steps, |_, _| {}).is_ok(),
                 Err(_) => false,
             };
@@ -3701,7 +4234,8 @@ pub(crate) mod tests {
                 origin,
             ),
         );
-        let live_ok = match project(&live_from, &[live_with_imported]) {
+        let mut live_proj = projector_after(&live_recs);
+        let live_ok = match live_proj.project(&[live_with_imported]) {
             Ok(steps) => live_store.apply(&live_from, &steps, |_, _| {}).is_ok(),
             Err(_) => false,
         };
@@ -4292,8 +4826,8 @@ pub(crate) mod tests {
             genesis: GENESIS_HASH,
         };
 
-        assert_eq!(SCHEMA.version, 2);
-        assert_eq!(SCOPED_SCHEMA.version, 2);
+        assert_eq!(SCHEMA.version, 3);
+        assert_eq!(SCOPED_SCHEMA.version, 3);
 
         // Write a real version-1 file on `SimDisk` with a v1 `mail_admissions` row (no `method`).
         let disk = SimDisk::default();
@@ -4328,22 +4862,26 @@ pub(crate) mod tests {
             "refusal message must say \"has to be rebuilt\", got: {msg}"
         );
 
-        // Scoped copies likewise refuse version 1 with "has to be rebuilt".
-        let scoped = Store::new_scoped(&SCOPED_SCHEMA).unwrap();
-        assert!(
-            scoped
-                .query("UPDATE witness_meta SET schema_version = 1")
-                .unwrap()
-                .is_empty()
-        );
-        let serr = scoped
-            .scoped_position()
-            .expect_err("scoped copy with schema_version 1 must be refused");
-        assert!(matches!(serr, StoreError::Unusable(_)), "{serr:?}");
-        assert!(
-            serr.to_string().contains("has to be rebuilt"),
-            "scoped refusal must say \"has to be rebuilt\", got: {serr}"
-        );
+        // Scoped copies likewise refuse older schema versions with "has to be rebuilt".
+        for old_ver in [1, 2] {
+            let scoped = Store::new_scoped(&SCOPED_SCHEMA).unwrap();
+            assert!(
+                scoped
+                    .query(&format!(
+                        "UPDATE witness_meta SET schema_version = {old_ver}"
+                    ))
+                    .unwrap()
+                    .is_empty()
+            );
+            let serr = scoped
+                .scoped_position()
+                .expect_err("scoped copy with older schema_version must be refused");
+            assert!(matches!(serr, StoreError::Unusable(_)), "{serr:?}");
+            assert!(
+                serr.to_string().contains("has to be rebuilt"),
+                "scoped refusal for v{old_ver} must say \"has to be rebuilt\", got: {serr}"
+            );
+        }
     }
 
     #[test]
@@ -5136,7 +5674,7 @@ pub(crate) mod tests {
         for (label, want_ok, rec) in cases {
             let plane_ok = HostedAtlas::rebuild_from_records(std::slice::from_ref(&rec)).is_ok();
             let mut store = Store::new(&SCHEMA).unwrap();
-            let sql_ok = match project(&start, std::slice::from_ref(&rec)) {
+            let sql_ok = match project(std::slice::from_ref(&rec)) {
                 Ok(steps) => store.apply(&start, &steps, |_, _| {}).is_ok(),
                 Err(_) => false,
             };
@@ -5349,8 +5887,9 @@ pub(crate) mod tests {
                 ("recipient", "agent:bob"),
             ]),
         );
+        let mut bad_proj = projector_after(&log.records);
         assert_eq!(
-            project(&store.cut().unwrap(), &[bad_rec]).unwrap_err(),
+            bad_proj.project(&[bad_rec]).unwrap_err(),
             ProjectError::Field {
                 seq: log.records.len() as i64 + 1,
                 name: "message_id",
@@ -5485,6 +6024,30 @@ pub(crate) mod tests {
             ]),
         );
 
+        // The change of a person is in the log before the word that a person made it.
+        for (op_id, person) in [("op-gr-op", true), ("op-gr-agent", false)] {
+            p6.add(
+                "shared",
+                op_id,
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("exposure.grant")),
+                    ("amount", JsonValue::Int(100)),
+                ]),
+            );
+            p6.add(
+                "shared",
+                op_id,
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("request.done")),
+                    ("method", JsonValue::str_val("exposure.grant")),
+                    ("operator", JsonValue::Bool(person)),
+                    ("receipt", JsonValue::obj(vec![])),
+                ]),
+            );
+        }
+
         let full = copy(&p6.records, 4);
         let shared_scoped = assemble_scoped(
             &full,
@@ -5506,7 +6069,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             ops_shared,
-            vec!["op-anc-agent".to_owned(), "op-rb-agent".to_owned()],
+            ["op-anc-agent", "op-gr-agent", "op-rb-agent"],
             "non-operator shared must hide operator/legacy atlas.rebuild and operator anchor.capture"
         );
         let ev_ops_shared: Vec<String> = shared_scoped
@@ -5522,7 +6085,7 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             ev_ops_shared,
-            vec!["op-anc-agent".to_owned(), "op-rb-agent".to_owned()],
+            ["op-anc-agent", "op-gr-agent", "op-rb-agent"],
             "non-operator shared events must match visible operations"
         );
         assert_eq!(
@@ -5568,5 +6131,5930 @@ pub(crate) mod tests {
                 .is_empty(),
             "bob must see no shared atlas.rebuild or anchor.capture operations"
         );
+    }
+
+    /// `fos-lvb12`: catches `atlasd::hosted::project` rejecting a genuine `lease.revoke`
+    /// (self or approved foreign), diverging from `HostedAtlas::rebuild_from_records` or
+    /// `assemble_scoped`, or accepting a forged `lease.revoke` (unknown lease, wrong
+    /// fence token, wrong holder, or missing `approval.spend`).
+    #[test]
+    fn fos_lvb12_atlasd_projects_lease_revoke_and_refuses_forged_events() {
+        use hosted_plane::approvals::{
+            ApprovalChallenge, ApprovalVote, ReviewerIdentity, Spend, lease_revoke_effect,
+        };
+
+        let append_rec = |records: &mut Vec<WitnessRecord>,
+                          who: &str,
+                          op_id: &str,
+                          kind: WitnessKind,
+                          payload: JsonValue| {
+            let seq = (records.len() as u64) + 1;
+            let prev = records
+                .last()
+                .map_or_else(|| GENESIS_HASH.to_owned(), |r| r.record_hash.clone());
+            records.push(sealed(seq, &prev, who, op_id, kind, payload));
+        };
+
+        // 1. Genuine foreign revoke (with challenge, vote, spend, intent, event, commit)
+        //    plus a self-revoke without approval.
+        let mut records = Vec::new();
+        append_rec(
+            &mut records,
+            "ann",
+            "op-acq-1",
+            WitnessKind::LeaseAcquire,
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val("src/a")),
+                ("lease_id", JsonValue::str_val("lease-1")),
+                ("fence_token", JsonValue::Int(1)),
+                ("reason", JsonValue::str_val("private")),
+            ]),
+        );
+        let eff = lease_revoke_effect("src/a", "lease-1", 1, "ann");
+        let digest = ApprovalChallenge::compute_digest(
+            "ap-1",
+            "bob",
+            &eff.identity(),
+            &eff.summary(),
+            "re-acquire when free",
+            "nonce-1",
+            9_000_000,
+        );
+        let ch = ApprovalChallenge {
+            operation_id: "ap-1".into(),
+            proposer_id: "bob".into(),
+            effect: Some(eff),
+            effect_identity: lease_revoke_effect("src/a", "lease-1", 1, "ann").identity(),
+            target_summary: lease_revoke_effect("src/a", "lease-1", 1, "ann").summary(),
+            compensation_summary: "re-acquire when free".into(),
+            presence_nonce: "nonce-1".into(),
+            issued_at_ms: 1_000,
+            expires_at_ms: 9_000_000,
+            canonical_digest: digest.clone(),
+        };
+        append_rec(
+            &mut records,
+            "bob",
+            "op-ch-1",
+            WitnessKind::OpIntent,
+            ch.to_record(),
+        );
+        let vote = ApprovalVote {
+            operation_id: "ap-1".into(),
+            presented_compensation_summary: "re-acquire when free".into(),
+            signed_challenge_digest: digest,
+            presence_nonce: "nonce-1".into(),
+            reviewer: ReviewerIdentity {
+                principal_id: "pat".into(),
+                controller_chain: vec![],
+                spawner_id: "init.supervisor".into(),
+            },
+            approved: true,
+            cast_at_ms: 2_000,
+        };
+        append_rec(
+            &mut records,
+            "pat",
+            "op-vote-1",
+            WitnessKind::OpCommit,
+            vote.to_record("bob", 1),
+        );
+        append_rec(
+            &mut records,
+            "bob",
+            "op-rev-1",
+            WitnessKind::SessionEvent,
+            Spend::to_record("ap-1", "lease.revoke", "src/a"),
+        );
+        append_rec(
+            &mut records,
+            "bob",
+            "op-rev-1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("lease.revoke")),
+                ("path", JsonValue::str_val("src/a")),
+                ("lease_id", JsonValue::str_val("lease-1")),
+                ("fence_token", JsonValue::Int(1)),
+                ("holder", JsonValue::str_val("ann")),
+            ]),
+        );
+        append_rec(
+            &mut records,
+            "bob",
+            "op-rev-1",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("lease.revoke")),
+                ("path", JsonValue::str_val("src/a")),
+                ("lease_id", JsonValue::str_val("lease-1")),
+                ("fence_token", JsonValue::Int(1)),
+                ("holder", JsonValue::str_val("ann")),
+                ("revoked_by", JsonValue::str_val("bob")),
+                ("approval_op_id", JsonValue::str_val("ap-1")),
+            ]),
+        );
+        append_rec(
+            &mut records,
+            "bob",
+            "op-rev-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("lease.revoke")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("lease_id", JsonValue::str_val("lease-1")),
+                        ("path", JsonValue::str_val("src/a")),
+                        ("holder", JsonValue::str_val("ann")),
+                        ("revoked_by", JsonValue::str_val("bob")),
+                        ("fence_token", JsonValue::Int(1)),
+                        ("revoked", JsonValue::Bool(true)),
+                        ("undo", JsonValue::str_val("acquire again if free")),
+                    ]),
+                ),
+            ]),
+        );
+        // Self-revoke of ann's second lease without an approval.
+        append_rec(
+            &mut records,
+            "ann",
+            "op-acq-2",
+            WitnessKind::LeaseAcquire,
+            JsonValue::obj(vec![
+                ("path", JsonValue::str_val("src/b")),
+                ("lease_id", JsonValue::str_val("lease-2")),
+                ("fence_token", JsonValue::Int(2)),
+            ]),
+        );
+        append_rec(
+            &mut records,
+            "ann",
+            "op-rev-self",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("lease.revoke")),
+                ("path", JsonValue::str_val("src/b")),
+                ("lease_id", JsonValue::str_val("lease-2")),
+                ("fence_token", JsonValue::Int(2)),
+                ("holder", JsonValue::str_val("ann")),
+                ("revoked_by", JsonValue::str_val("ann")),
+            ]),
+        );
+
+        let atlas = HostedAtlas::rebuild_from_records(&records).unwrap();
+        assert!(atlas.leases.on("src/a").is_none());
+        assert!(atlas.leases.on("src/b").is_none());
+
+        let mut store = Store::new(&SCHEMA).unwrap();
+        let from = store.cut().unwrap();
+        let steps = project(&records).unwrap();
+        store.apply(&from, &steps, |_, _| {}).unwrap();
+        assert_eq!(state(&store, records.len() as u64), oracle(&records));
+        assert!(
+            store
+                .query("SELECT path FROM leases WHERE valid_to_seq IS NULL")
+                .unwrap()
+                .is_empty(),
+            "both revoked leases must be closed in SQL leases table"
+        );
+        let eve_scoped = assemble_scoped(
+            &store,
+            &Scope {
+                principal: "eve".into(),
+                session: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            eve_scoped
+                .query("SELECT path FROM leases WHERE valid_to_seq IS NULL")
+                .unwrap()
+                .is_empty(),
+            "scoped SQL leases table must remap lease.revoke valid_to_seq cleanly"
+        );
+
+        // Scoped redaction (`scoped_record_payload`): other agents see who ended which
+        // lease in `events`, never a foreign lease `reason` or `approval_op_id`, and
+        // `leases.reason` is empty for foreign rows. Each writer keeps its own fields, and
+        // the unscoped operator store stays whole.
+        let join_col = |db: &Store, sql: &str| -> String {
+            db.query(sql)
+                .unwrap()
+                .into_iter()
+                .map(|r| match &r[0] {
+                    SqliteValue::Text(s) => s.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let eve_events = join_col(&eve_scoped, "SELECT payload FROM events ORDER BY seq");
+        assert!(
+            eve_events.contains("\"revoked_by\":\"bob\""),
+            "eve must still see public lease.revoke event: {eve_events}"
+        );
+        assert!(
+            !eve_events.contains("private") && !eve_events.contains("ap-1"),
+            "eve events must hide foreign reason and approval_op_id: {eve_events}"
+        );
+        for row in eve_scoped
+            .query("SELECT reason FROM leases ORDER BY path")
+            .unwrap()
+        {
+            assert_eq!(
+                row,
+                vec![SqliteValue::Text(String::new().into())],
+                "eve leases.reason must be empty for foreign leases"
+            );
+        }
+        let ann_scoped = assemble_scoped(
+            &store,
+            &Scope {
+                principal: "ann".into(),
+                session: None,
+            },
+            None,
+        )
+        .unwrap();
+        let ann_events = join_col(&ann_scoped, "SELECT payload FROM events ORDER BY seq");
+        assert!(
+            ann_events.contains("private") && !ann_events.contains("ap-1"),
+            "ann keeps own LeaseAcquire reason and hides bob's approval_op_id: {ann_events}"
+        );
+        let ann_reasons = join_col(&ann_scoped, "SELECT reason FROM leases ORDER BY path");
+        assert!(
+            ann_reasons.contains("private"),
+            "ann keeps own leases.reason: {ann_reasons}"
+        );
+        let bob_scoped = assemble_scoped(
+            &store,
+            &Scope {
+                principal: "bob".into(),
+                session: None,
+            },
+            None,
+        )
+        .unwrap();
+        let bob_events = join_col(&bob_scoped, "SELECT payload FROM events ORDER BY seq");
+        assert!(
+            bob_events.contains("ap-1") && !bob_events.contains("private"),
+            "bob keeps own lease.revoke approval_op_id and hides ann's reason: {bob_events}"
+        );
+        for row in bob_scoped
+            .query("SELECT reason FROM leases ORDER BY path")
+            .unwrap()
+        {
+            assert_eq!(
+                row,
+                vec![SqliteValue::Text(String::new().into())],
+                "bob leases.reason must be empty for ann's leases"
+            );
+        }
+        let full_events = join_col(&store, "SELECT payload FROM events ORDER BY seq");
+        assert!(
+            full_events.contains("private") && full_events.contains("ap-1"),
+            "unscoped operator store stays whole: {full_events}"
+        );
+        let full_reasons = join_col(&store, "SELECT reason FROM leases ORDER BY path");
+        assert!(full_reasons.contains("private"));
+
+        // 2. Forged `lease.revoke` events must fail in `atlasd` (unknown lease, wrong token,
+        //    no approval, or spent approval lacking challenge/vote).
+        let run_forged = |label: &str, extra_records: Vec<(&str, &str, WitnessKind, JsonValue)>| {
+            let mut log = Vec::new();
+            append_rec(
+                &mut log,
+                "ann",
+                "op-acq",
+                WitnessKind::LeaseAcquire,
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val("src/a")),
+                    ("lease_id", JsonValue::str_val("lease-1")),
+                    ("fence_token", JsonValue::Int(1)),
+                ]),
+            );
+            for (who, op, kind, payload) in extra_records {
+                append_rec(&mut log, who, op, kind, payload);
+            }
+            assert!(
+                HostedAtlas::rebuild_from_records(&log).is_err(),
+                "{label}: HostedAtlas must reject forged lease.revoke"
+            );
+            let mut st = Store::new(&SCHEMA).unwrap();
+            let from = st.cut().unwrap();
+            let res = project(&log)
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|s| st.apply(&from, &s, |_, _| {}).map_err(|e| format!("{e:?}")));
+            assert!(
+                res.is_err(),
+                "{label}: atlasd must reject forged lease.revoke"
+            );
+        };
+
+        run_forged(
+            "unknown lease",
+            vec![(
+                "bob",
+                "op-forged",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("lease.revoke")),
+                    ("path", JsonValue::str_val("src/missing")),
+                    ("lease_id", JsonValue::str_val("lease-9")),
+                    ("fence_token", JsonValue::Int(9)),
+                    ("holder", JsonValue::str_val("bob")),
+                    ("revoked_by", JsonValue::str_val("bob")),
+                ]),
+            )],
+        );
+        run_forged(
+            "wrong fence token",
+            vec![(
+                "bob",
+                "op-forged",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("lease.revoke")),
+                    ("path", JsonValue::str_val("src/a")),
+                    ("lease_id", JsonValue::str_val("lease-1")),
+                    ("fence_token", JsonValue::Int(99)),
+                    ("holder", JsonValue::str_val("ann")),
+                    ("revoked_by", JsonValue::str_val("bob")),
+                    ("approval_op_id", JsonValue::str_val("ap-missing")),
+                ]),
+            )],
+        );
+        run_forged(
+            "foreign without approval",
+            vec![(
+                "bob",
+                "op-forged",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("lease.revoke")),
+                    ("path", JsonValue::str_val("src/a")),
+                    ("lease_id", JsonValue::str_val("lease-1")),
+                    ("fence_token", JsonValue::Int(1)),
+                    ("holder", JsonValue::str_val("ann")),
+                    ("revoked_by", JsonValue::str_val("bob")),
+                ]),
+            )],
+        );
+        run_forged(
+            "foreign with unspent approval_op_id",
+            vec![(
+                "bob",
+                "op-forged",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("lease.revoke")),
+                    ("path", JsonValue::str_val("src/a")),
+                    ("lease_id", JsonValue::str_val("lease-1")),
+                    ("fence_token", JsonValue::Int(1)),
+                    ("holder", JsonValue::str_val("ann")),
+                    ("revoked_by", JsonValue::str_val("bob")),
+                    ("approval_op_id", JsonValue::str_val("ap-never-spent")),
+                ]),
+            )],
+        );
+        run_forged(
+            "foreign with forged spend lacking challenge and vote",
+            vec![
+                (
+                    "bob",
+                    "op-forged",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record("ap-no-vote", "lease.revoke", "src/a"),
+                ),
+                (
+                    "bob",
+                    "op-forged",
+                    WitnessKind::SessionEvent,
+                    JsonValue::obj(vec![
+                        ("event", JsonValue::str_val("lease.revoke")),
+                        ("path", JsonValue::str_val("src/a")),
+                        ("lease_id", JsonValue::str_val("lease-1")),
+                        ("fence_token", JsonValue::Int(1)),
+                        ("holder", JsonValue::str_val("ann")),
+                        ("revoked_by", JsonValue::str_val("bob")),
+                        ("approval_op_id", JsonValue::str_val("ap-no-vote")),
+                    ]),
+                ),
+            ],
+        );
+        // The request and the vote are those of `ap-1`, which ended this lease above.
+        for other in ["AP-1", "ap_1", "%"] {
+            run_forged(
+                other,
+                vec![
+                    ("bob", "op-ch-1", WitnessKind::OpIntent, ch.to_record()),
+                    (
+                        "pat",
+                        "op-vote-1",
+                        WitnessKind::OpCommit,
+                        vote.to_record("bob", 1),
+                    ),
+                    (
+                        "bob",
+                        "op-forged",
+                        WitnessKind::SessionEvent,
+                        Spend::to_record(other, "lease.revoke", "src/a"),
+                    ),
+                    (
+                        "bob",
+                        "op-forged",
+                        WitnessKind::SessionEvent,
+                        JsonValue::obj(vec![
+                            ("event", JsonValue::str_val("lease.revoke")),
+                            ("path", JsonValue::str_val("src/a")),
+                            ("lease_id", JsonValue::str_val("lease-1")),
+                            ("fence_token", JsonValue::Int(1)),
+                            ("holder", JsonValue::str_val("ann")),
+                            ("revoked_by", JsonValue::str_val("bob")),
+                            ("approval_op_id", JsonValue::str_val(other)),
+                        ]),
+                    ),
+                ],
+            );
+        }
+
+        // 3. The five ways that bypassed the old SQL pattern, each paired with a one-field
+        //    control accepted by both `HostedAtlas` and `atlasd`.
+        let run_accepted =
+            |label: &str, extra_records: Vec<(&str, &str, WitnessKind, JsonValue)>| {
+                let mut log = Vec::new();
+                append_rec(
+                    &mut log,
+                    "ann",
+                    "op-acq",
+                    WitnessKind::LeaseAcquire,
+                    JsonValue::obj(vec![
+                        ("path", JsonValue::str_val("src/a")),
+                        ("lease_id", JsonValue::str_val("lease-1")),
+                        ("fence_token", JsonValue::Int(1)),
+                    ]),
+                );
+                for (who, op, kind, payload) in extra_records {
+                    append_rec(&mut log, who, op, kind, payload);
+                }
+                let rebuilt = HostedAtlas::rebuild_from_records(&log)
+                    .unwrap_or_else(|e| panic!("{label}: HostedAtlas refused control: {e:?}"));
+                assert!(
+                    rebuilt.leases.on("src/a").is_none(),
+                    "{label}: control must close src/a in HostedAtlas"
+                );
+                let mut st = Store::new(&SCHEMA).unwrap();
+                let from = st.cut().unwrap();
+                let steps = project(&log)
+                    .unwrap_or_else(|e| panic!("{label}: atlasd project refused control: {e:?}"));
+                st.apply(&from, &steps, |_, _| {})
+                    .unwrap_or_else(|e| panic!("{label}: atlasd apply refused control: {e:?}"));
+                assert!(
+                    st.query("SELECT path FROM leases WHERE valid_to_seq IS NULL")
+                        .unwrap()
+                        .is_empty(),
+                    "{label}: control must close src/a in atlasd"
+                );
+            };
+
+        let make_ch = |op_id: &str,
+                       path: &str,
+                       lease_id: &str,
+                       token: u64,
+                       comp: &str,
+                       nonce: &str,
+                       issued_at_ms: u64,
+                       expires_at_ms: u64|
+         -> ApprovalChallenge {
+            let eff = lease_revoke_effect(path, lease_id, token, "ann");
+            let effect_identity = eff.identity();
+            let target_summary = eff.summary();
+            let digest = ApprovalChallenge::compute_digest(
+                op_id,
+                "bob",
+                &effect_identity,
+                &target_summary,
+                comp,
+                nonce,
+                expires_at_ms,
+            );
+            ApprovalChallenge {
+                operation_id: op_id.into(),
+                proposer_id: "bob".into(),
+                effect: Some(eff),
+                effect_identity,
+                target_summary,
+                compensation_summary: comp.into(),
+                presence_nonce: nonce.into(),
+                issued_at_ms,
+                expires_at_ms,
+                canonical_digest: digest,
+            }
+        };
+        let make_vote = |target: &ApprovalChallenge,
+                         digest: &str,
+                         controller_chain: Vec<String>|
+         -> ApprovalVote {
+            ApprovalVote {
+                operation_id: target.operation_id.clone(),
+                presented_compensation_summary: target.compensation_summary.clone(),
+                signed_challenge_digest: digest.into(),
+                presence_nonce: target.presence_nonce.clone(),
+                reviewer: ReviewerIdentity {
+                    principal_id: "pat".into(),
+                    controller_chain,
+                    spawner_id: "init.supervisor".into(),
+                },
+                approved: true,
+                cast_at_ms: 2_000,
+            }
+        };
+        let rev_payload = |aid: &str| {
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("lease.revoke")),
+                ("path", JsonValue::str_val("src/a")),
+                ("lease_id", JsonValue::str_val("lease-1")),
+                ("fence_token", JsonValue::Int(1)),
+                ("holder", JsonValue::str_val("ann")),
+                ("revoked_by", JsonValue::str_val("bob")),
+                ("approval_op_id", JsonValue::str_val(aid)),
+            ])
+        };
+
+        // Way 1: wildcard `%` in `approval_op_id` with an unrelated vote on `ap-other`
+        // vs 1-field control where the vote targets `%`.
+        let ch_other = make_ch(
+            "ap-other",
+            "src/z",
+            "lease-9",
+            9,
+            "re-acquire when free",
+            "nonce-other",
+            1_000,
+            9_000_000,
+        );
+        let ch_wild = make_ch(
+            "%",
+            "src/a",
+            "lease-1",
+            1,
+            "re-acquire when free",
+            "nonce-wild",
+            1_000,
+            9_000_000,
+        );
+        let vote_other = make_vote(&ch_other, &ch_other.canonical_digest, vec![]);
+        let vote_wild = make_vote(&ch_wild, &ch_wild.canonical_digest, vec![]);
+        run_forged(
+            "way 1: wildcard % approval_op_id with unrelated vote",
+            vec![
+                (
+                    "bob",
+                    "op-ch-other",
+                    WitnessKind::OpIntent,
+                    ch_other.to_record(),
+                ),
+                (
+                    "pat",
+                    "op-vote-other",
+                    WitnessKind::OpCommit,
+                    vote_other.to_record("bob", 1),
+                ),
+                (
+                    "bob",
+                    "op-ch-wild",
+                    WitnessKind::OpIntent,
+                    ch_wild.to_record(),
+                ),
+                (
+                    "bob",
+                    "op-rev-wild",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record("%", "lease.revoke", "src/a"),
+                ),
+                (
+                    "bob",
+                    "op-rev-wild",
+                    WitnessKind::SessionEvent,
+                    rev_payload("%"),
+                ),
+            ],
+        );
+        run_accepted(
+            "way 1 control: vote actually targets %",
+            vec![
+                (
+                    "bob",
+                    "op-ch-other",
+                    WitnessKind::OpIntent,
+                    ch_other.to_record(),
+                ),
+                (
+                    "bob",
+                    "op-ch-wild",
+                    WitnessKind::OpIntent,
+                    ch_wild.to_record(),
+                ),
+                (
+                    "pat",
+                    "op-vote-wild",
+                    WitnessKind::OpCommit,
+                    vote_wild.to_record("bob", 1),
+                ),
+                (
+                    "bob",
+                    "op-rev-wild",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record("%", "lease.revoke", "src/a"),
+                ),
+                (
+                    "bob",
+                    "op-rev-wild",
+                    WitnessKind::SessionEvent,
+                    rev_payload("%"),
+                ),
+            ],
+        );
+
+        // Way 2: approval reused across two `op_id`s (with and without post-revoke
+        // `approval.return`) vs 1-field control naming a fresh approved `ap-2`.
+        let ch2 = make_ch(
+            "ap-2",
+            "src/a",
+            "lease-1",
+            1,
+            "re-acquire when free",
+            "nonce-2",
+            1_000,
+            9_000_000,
+        );
+        let vote2 = make_vote(&ch2, &ch2.canonical_digest, vec![]);
+        let way2_records = |second_aid: &str, with_return: bool| {
+            let mut v = vec![
+                ("bob", "op-ch-1", WitnessKind::OpIntent, ch.to_record()),
+                (
+                    "pat",
+                    "op-vote-1",
+                    WitnessKind::OpCommit,
+                    vote.to_record("bob", 1),
+                ),
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record("ap-1", "lease.revoke", "src/a"),
+                ),
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    rev_payload("ap-1"),
+                ),
+            ];
+            if with_return {
+                v.push((
+                    "bob",
+                    "op-ret-1",
+                    WitnessKind::SessionEvent,
+                    Spend::return_record("ap-1"),
+                ));
+            }
+            v.extend([
+                (
+                    "ann",
+                    "op-reacq",
+                    WitnessKind::LeaseAcquire,
+                    JsonValue::obj(vec![
+                        ("path", JsonValue::str_val("src/a")),
+                        ("lease_id", JsonValue::str_val("lease-1")),
+                        ("fence_token", JsonValue::Int(1)),
+                    ]),
+                ),
+                ("bob", "op-ch-2", WitnessKind::OpIntent, ch2.to_record()),
+                (
+                    "pat",
+                    "op-vote-2",
+                    WitnessKind::OpCommit,
+                    vote2.to_record("bob", 1),
+                ),
+                (
+                    "bob",
+                    "op-rev-2",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record(second_aid, "lease.revoke", "src/a"),
+                ),
+                (
+                    "bob",
+                    "op-rev-2",
+                    WitnessKind::SessionEvent,
+                    rev_payload(second_aid),
+                ),
+            ]);
+            v
+        };
+        run_forged(
+            "way 2: reuse ap-1 across op_ids",
+            way2_records("ap-1", false),
+        );
+        run_forged(
+            "way 2: reuse ap-1 after forged approval.return",
+            way2_records("ap-1", true),
+        );
+        run_accepted(
+            "way 2 control: fresh approved ap-2 on second op_id",
+            way2_records("ap-2", false),
+        );
+
+        // Way 3: forged / dependent vote (`controller_chain`, bad `signed_challenge_digest`,
+        // and nested-receipt non-vote `OpCommit`) vs 1-field independent valid vote controls.
+        let dep_vote = make_vote(&ch, &ch.canonical_digest, vec!["bob".into()]);
+        let bad_digest_vote = make_vote(&ch, "blake3:forged", vec![]);
+        let way3_with_vote = |vote_payload: JsonValue| {
+            vec![
+                ("bob", "op-ch-1", WitnessKind::OpIntent, ch.to_record()),
+                ("pat", "op-vote-1", WitnessKind::OpCommit, vote_payload),
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record("ap-1", "lease.revoke", "src/a"),
+                ),
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    rev_payload("ap-1"),
+                ),
+            ]
+        };
+        run_forged(
+            "way 3a: dependent reviewer controller_chain includes proposer",
+            way3_with_vote(dep_vote.to_record("bob", 1)),
+        );
+        run_forged(
+            "way 3b: bad signed_challenge_digest",
+            way3_with_vote(bad_digest_vote.to_record("bob", 1)),
+        );
+        run_forged(
+            "way 3c: nested-receipt non-vote OpCommit spoofing approval.vote",
+            way3_with_vote(JsonValue::obj(vec![
+                ("method", JsonValue::str_val("lease.acquire")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("approved", JsonValue::Bool(true)),
+                        ("method", JsonValue::str_val("approval.vote")),
+                        ("operation_id", JsonValue::str_val("ap-1")),
+                    ]),
+                ),
+            ])),
+        );
+        run_accepted(
+            "way 3 control: independent valid approval.vote",
+            way3_with_vote(vote.to_record("bob", 1)),
+        );
+
+        // Way 4: re-issued challenge with altered `compensation_summary` clearing prior vote
+        // vs 1-field control keeping the same `compensation_summary`.
+        let way4_records = |reissued_comp: &str| {
+            let reissued = make_ch(
+                "ap-1",
+                "src/a",
+                "lease-1",
+                1,
+                reissued_comp,
+                "nonce-reissue",
+                2_500,
+                9_000_000,
+            );
+            vec![
+                ("bob", "op-ch-1", WitnessKind::OpIntent, ch.to_record()),
+                (
+                    "pat",
+                    "op-vote-1",
+                    WitnessKind::OpCommit,
+                    vote.to_record("bob", 1),
+                ),
+                (
+                    "bob",
+                    "op-ch-reissue",
+                    WitnessKind::OpIntent,
+                    reissued.to_record(),
+                ),
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record("ap-1", "lease.revoke", "src/a"),
+                ),
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    rev_payload("ap-1"),
+                ),
+            ]
+        };
+        run_forged(
+            "way 4: re-issued challenge alters compensation_summary and clears vote",
+            way4_records("no undo"),
+        );
+        run_accepted(
+            "way 4 control: re-issued challenge keeps identical compensation_summary",
+            way4_records("re-acquire when free"),
+        );
+
+        // Way 5: out-of-order `approval.spend` before `approval.challenge` and `approval.vote`
+        // vs control placing `approval.spend` after them.
+        run_forged(
+            "way 5: approval.spend before challenge and vote",
+            vec![
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record("ap-1", "lease.revoke", "src/a"),
+                ),
+                ("bob", "op-ch-1", WitnessKind::OpIntent, ch.to_record()),
+                (
+                    "pat",
+                    "op-vote-1",
+                    WitnessKind::OpCommit,
+                    vote.to_record("bob", 1),
+                ),
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    rev_payload("ap-1"),
+                ),
+            ],
+        );
+        run_accepted(
+            "way 5 control: approval.spend after challenge and vote",
+            vec![
+                ("bob", "op-ch-1", WitnessKind::OpIntent, ch.to_record()),
+                (
+                    "pat",
+                    "op-vote-1",
+                    WitnessKind::OpCommit,
+                    vote.to_record("bob", 1),
+                ),
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record("ap-1", "lease.revoke", "src/a"),
+                ),
+                (
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    rev_payload("ap-1"),
+                ),
+            ],
+        );
+
+        // 4. `leased_path` on `lease.revoke` is refused and leaves a live `Projector`
+        //    unchanged so the valid record at the same seq still projects cleanly.
+        {
+            let mut prefix = Vec::new();
+            append_rec(
+                &mut prefix,
+                "ann",
+                "op-acq-a",
+                WitnessKind::LeaseAcquire,
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val("src/a")),
+                    ("lease_id", JsonValue::str_val("lease-1")),
+                    ("fence_token", JsonValue::Int(1)),
+                ]),
+            );
+            append_rec(
+                &mut prefix,
+                "cat",
+                "op-acq-other",
+                WitnessKind::LeaseAcquire,
+                JsonValue::obj(vec![
+                    ("path", JsonValue::str_val("src/other")),
+                    ("lease_id", JsonValue::str_val("lease-2")),
+                    ("fence_token", JsonValue::Int(2)),
+                ]),
+            );
+            append_rec(
+                &mut prefix,
+                "bob",
+                "op-ch-1",
+                WitnessKind::OpIntent,
+                ch.to_record(),
+            );
+            append_rec(
+                &mut prefix,
+                "pat",
+                "op-vote-1",
+                WitnessKind::OpCommit,
+                vote.to_record("bob", 1),
+            );
+            append_rec(
+                &mut prefix,
+                "bob",
+                "op-rev-1",
+                WitnessKind::SessionEvent,
+                Spend::to_record("ap-1", "lease.revoke", "src/a"),
+            );
+            let mut proj = Projector::new();
+            let prefix_steps = proj.project(&prefix).unwrap();
+            let prefix_seq = proj.cut().seq;
+            for bad_lp in ["src/other", "../escape"] {
+                let mut bad_log = prefix.clone();
+                append_rec(
+                    &mut bad_log,
+                    "bob",
+                    "op-rev-1",
+                    WitnessKind::SessionEvent,
+                    JsonValue::obj(vec![
+                        ("event", JsonValue::str_val("lease.revoke")),
+                        ("path", JsonValue::str_val("src/a")),
+                        ("leased_path", JsonValue::str_val(bad_lp)),
+                        ("lease_id", JsonValue::str_val("lease-1")),
+                        ("fence_token", JsonValue::Int(1)),
+                        ("holder", JsonValue::str_val("ann")),
+                        ("revoked_by", JsonValue::str_val("bob")),
+                        ("approval_op_id", JsonValue::str_val("ap-1")),
+                    ]),
+                );
+                assert!(
+                    HostedAtlas::rebuild_from_records(&bad_log).is_err(),
+                    "HostedAtlas must refuse leased_path={bad_lp}"
+                );
+                let bad_tail = &bad_log[prefix.len()..];
+                assert!(
+                    proj.project(bad_tail).is_err(),
+                    "Projector must refuse leased_path={bad_lp}"
+                );
+                assert_eq!(proj.cut().seq, prefix_seq);
+            }
+            let mut good_log = prefix.clone();
+            append_rec(
+                &mut good_log,
+                "bob",
+                "op-rev-1",
+                WitnessKind::SessionEvent,
+                rev_payload("ap-1"),
+            );
+            let tail_steps = proj.project(&good_log[prefix.len()..]).unwrap();
+            let mut st = Store::new(&SCHEMA).unwrap();
+            let from = st.cut().unwrap();
+            st.apply(&from, &prefix_steps, |_, _| {}).unwrap();
+            let mid = st.cut().unwrap();
+            st.apply(&mid, &tail_steps, |_, _| {}).unwrap();
+            assert_eq!(
+                st.query("SELECT path FROM leases WHERE valid_to_seq IS NULL")
+                    .unwrap(),
+                vec![vec![SqliteValue::Text("src/other".into())]]
+            );
+        }
+
+        // 5. Provably expired approval is refused by both `HostedAtlas` and `atlasd`, paired
+        //    with an unexpired control differing only in `expires_at_ms`.
+        let exp_records = |expires_at_ms: u64| {
+            let ch_exp = make_ch(
+                "ap-exp",
+                "src/a",
+                "lease-1",
+                1,
+                "re-acquire when free",
+                "nonce-exp",
+                1_000,
+                expires_at_ms,
+            );
+            let vote_exp = make_vote(&ch_exp, &ch_exp.canonical_digest, vec![]);
+            let ch_later = make_ch(
+                "ap-later",
+                "src/other",
+                "lease-2",
+                2,
+                "re-acquire when free",
+                "nonce-later",
+                9_500_000,
+                10_500_000,
+            );
+            vec![
+                (
+                    "bob",
+                    "op-exp-ch",
+                    WitnessKind::OpIntent,
+                    ch_exp.to_record(),
+                ),
+                (
+                    "pat",
+                    "op-exp-vote",
+                    WitnessKind::OpCommit,
+                    vote_exp.to_record("bob", 1),
+                ),
+                (
+                    "bob",
+                    "op-later-ch",
+                    WitnessKind::OpIntent,
+                    ch_later.to_record(),
+                ),
+                (
+                    "bob",
+                    "op-exp-rev",
+                    WitnessKind::SessionEvent,
+                    Spend::to_record("ap-exp", "lease.revoke", "src/a"),
+                ),
+                (
+                    "bob",
+                    "op-exp-rev",
+                    WitnessKind::SessionEvent,
+                    rev_payload("ap-exp"),
+                ),
+            ]
+        };
+        run_forged(
+            "expired approval (expires_at_ms=5_000 < 9_500_000)",
+            exp_records(5_000),
+        );
+        run_accepted(
+            "expired approval control (expires_at_ms=10_000_000 > 9_500_000)",
+            exp_records(10_000_000),
+        );
+    }
+
+    /// `fos-lvb12` / point 4: catches `ApprovalBroker::apply_for_revoke_check` ignoring errors
+    /// from `take_in` (or mutating state / `applied_seq` on error): a challenge with a wrong
+    /// `canonical_digest` is refused by the plane's replay (`HostedAtlas`, `ApprovalBroker`)
+    /// and by the store (`atlasd::hosted::project` / `Projector`), leaving broker and
+    /// projector unchanged so the control with the right digest at the same seq passes both.
+    #[test]
+    fn fos_lvb12_wrong_challenge_digest_refused_by_plane_and_store() {
+        use hosted_plane::approvals::{ApprovalBroker, ApprovalChallenge, lease_revoke_effect};
+
+        let eff = lease_revoke_effect("src/a", "lease-1", 1, "ann");
+        let effect_identity = eff.identity();
+        let target_summary = eff.summary();
+        let good_digest = ApprovalChallenge::compute_digest(
+            "ap-dig",
+            "bob",
+            &effect_identity,
+            &target_summary,
+            "re-acquire when free",
+            "nonce-dig",
+            9_000_000,
+        );
+        let make_challenge_rec = |digest: &str| {
+            let ch = ApprovalChallenge {
+                operation_id: "ap-dig".into(),
+                proposer_id: "bob".into(),
+                effect: Some(eff.clone()),
+                effect_identity: effect_identity.clone(),
+                target_summary: target_summary.clone(),
+                compensation_summary: "re-acquire when free".into(),
+                presence_nonce: "nonce-dig".into(),
+                issued_at_ms: 1_000,
+                expires_at_ms: 9_000_000,
+                canonical_digest: digest.into(),
+            };
+            sealed(
+                1,
+                GENESIS_HASH,
+                "bob",
+                "op-ch-dig",
+                WitnessKind::OpIntent,
+                ch.to_record(),
+            )
+        };
+
+        let bad = make_challenge_rec("blake3:wrong");
+        let good = make_challenge_rec(&good_digest);
+
+        assert!(HostedAtlas::rebuild_from_records(std::slice::from_ref(&bad)).is_err());
+        assert!(ApprovalBroker::from_records(std::slice::from_ref(&bad)).is_err());
+        assert!(project(std::slice::from_ref(&bad)).is_err());
+
+        // Refusing the bad challenge leaves both broker (including `applied_seq`) and
+        // `Projector` unchanged so the valid control at the same seq passes cleanly.
+        let mut broker = ApprovalBroker::for_hosted();
+        let before_broker = broker.clone();
+        assert!(broker.apply_for_revoke_check(&bad).is_err());
+        assert_eq!(broker, before_broker);
+        broker.apply_for_revoke_check(&good).unwrap();
+
+        let mut proj = Projector::new();
+        assert!(proj.project(std::slice::from_ref(&bad)).is_err());
+        assert_eq!(proj.cut().seq, 0);
+        let steps = proj.project(std::slice::from_ref(&good)).unwrap();
+        let mut st = Store::new(&SCHEMA).unwrap();
+        let from = st.cut().unwrap();
+        st.apply(&from, &steps, |_, _| {}).unwrap();
+        assert_eq!(state(&st, 1), oracle(std::slice::from_ref(&good)));
+    }
+
+    /// `fos-lvb12`: Contact-policy `PrincipalOnly` and `ContactPair` visibility + tamper
+    /// validation parity between `atlasd::hosted` and `hosted_plane::atlas::HostedAtlas`.
+    #[test]
+    fn fos_lvb12_contact_visibility_and_validation_parity_with_hosted_atlas() {
+        use hosted_plane::session::Caller;
+
+        let mut log = Log::new();
+        register_session(&mut log, "alice", "s-alice");
+        register_session(&mut log, "bob", "s-bob");
+        register_session(&mut log, "carol", "s-carol");
+        register_session(&mut log, "dave", "s-dave");
+
+        // 1. Bob sets policy (`PrincipalOnly`).
+        log.add(
+            "bob",
+            "op-pol-bob",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.contact.policy")),
+                ("principal", JsonValue::str_val("bob")),
+                ("policy", JsonValue::str_val("contacts_only")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("principal", JsonValue::str_val("bob")),
+                        ("policy", JsonValue::str_val("contacts_only")),
+                        ("previous_policy", JsonValue::str_val("open")),
+                        ("changed", JsonValue::Bool(true)),
+                    ]),
+                ),
+            ]),
+        );
+
+        // 2. Alice requests Bob (`ContactPair`: visible to alice & bob only).
+        log.add(
+            "alice",
+            "op-req-ab",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.contact.request")),
+                ("from", JsonValue::str_val("alice")),
+                ("to", JsonValue::str_val("bob")),
+                ("status", JsonValue::str_val("pending")),
+                ("reason", JsonValue::str_val("work")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("from", JsonValue::str_val("alice")),
+                        ("to", JsonValue::str_val("bob")),
+                        ("status", JsonValue::str_val("pending")),
+                        ("reason", JsonValue::str_val("work")),
+                        ("changed", JsonValue::Bool(true)),
+                    ]),
+                ),
+            ]),
+        );
+
+        // 3. Bob approves Alice (`ContactPair`: visible to alice & bob only).
+        log.add(
+            "bob",
+            "op-resp-ab",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.contact.respond")),
+                ("from", JsonValue::str_val("alice")),
+                ("to", JsonValue::str_val("bob")),
+                ("accept", JsonValue::Bool(true)),
+                ("status", JsonValue::str_val("approved")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("from", JsonValue::str_val("alice")),
+                        ("to", JsonValue::str_val("bob")),
+                        ("status", JsonValue::str_val("approved")),
+                        ("approved", JsonValue::Bool(true)),
+                        ("changed", JsonValue::Bool(true)),
+                    ]),
+                ),
+            ]),
+        );
+
+        // 4. Bob blocks Carol without a prior request (`ContactPair`: visible to carol & bob only).
+        log.add(
+            "bob",
+            "op-blk-cb",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.contact.respond")),
+                ("from", JsonValue::str_val("carol")),
+                ("to", JsonValue::str_val("bob")),
+                ("accept", JsonValue::Bool(false)),
+                ("status", JsonValue::str_val("blocked")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("from", JsonValue::str_val("carol")),
+                        ("to", JsonValue::str_val("bob")),
+                        ("status", JsonValue::str_val("blocked")),
+                        ("approved", JsonValue::Bool(false)),
+                        ("changed", JsonValue::Bool(true)),
+                    ]),
+                ),
+            ]),
+        );
+
+        let full = copy(&log.records, 4);
+        assert_eq!(state(&full, log.records.len() as u64), oracle(&log.records));
+        // Batch size 1 splits `request` and `respond` across separate batches; `Projector`
+        // and `query::project_records` must carry `ContactStore` across every batch cleanly.
+        let one_by_one = copy(&log.records, 1);
+        assert_eq!(
+            state(&one_by_one, log.records.len() as u64),
+            oracle(&log.records)
+        );
+        let via_query = crate::query::project_records(&log.records).unwrap();
+        assert_eq!(
+            state(&via_query, log.records.len() as u64),
+            oracle(&log.records)
+        );
+        let atlas = HostedAtlas::rebuild_from_records(&log.records).unwrap();
+
+        let expected: [(&str, &[&str]); 4] = [
+            ("alice", &["op-req-ab", "op-resp-ab"]),
+            (
+                "bob",
+                &["op-blk-cb", "op-pol-bob", "op-req-ab", "op-resp-ab"],
+            ),
+            ("carol", &["op-blk-cb"]),
+            ("dave", &[]),
+        ];
+
+        for (who, want_ops) in expected {
+            let scoped = assemble_scoped(
+                &full,
+                &Scope {
+                    principal: who.into(),
+                    session: None,
+                },
+                None,
+            )
+            .unwrap();
+            let got_ops: Vec<String> = scoped
+                .query("SELECT DISTINCT op_id FROM operations ORDER BY op_id")
+                .unwrap()
+                .into_iter()
+                .map(|r| match &r[0] {
+                    SqliteValue::Text(s) => s.to_string(),
+                    other => panic!("unexpected op_id {other:?}"),
+                })
+                .collect();
+            let want_vec: Vec<String> = want_ops.iter().map(|s| (*s).to_owned()).collect();
+            assert_eq!(got_ops, want_vec, "atlasd scoped operations for `{who}`");
+
+            let got_ev_ops: Vec<String> = scoped
+                .query(
+                    "SELECT DISTINCT op_id FROM events WHERE kind != 'SessionRegister' ORDER BY op_id",
+                )
+                .unwrap()
+                .into_iter()
+                .map(|r| match &r[0] {
+                    SqliteValue::Text(s) => s.to_string(),
+                    other => panic!("unexpected event op_id {other:?}"),
+                })
+                .collect();
+            assert_eq!(got_ev_ops, want_vec, "atlasd scoped events for `{who}`");
+
+            // Dense sequence numbering 1..=N with zero gaps.
+            let seqs: Vec<i64> = scoped
+                .query("SELECT seq FROM events ORDER BY seq")
+                .unwrap()
+                .into_iter()
+                .map(|r| match &r[0] {
+                    SqliteValue::Integer(n) => *n,
+                    other => panic!("unexpected seq {other:?}"),
+                })
+                .collect();
+            let dense: Vec<i64> = (1..=seqs.len() as i64).collect();
+            assert_eq!(seqs, dense, "scoped events for `{who}` must be dense");
+
+            // Exact parity with `HostedAtlas::query_for`.
+            let mut caller = Caller::local(who);
+            caller.operator = false;
+            let mut oracle_ops: Vec<String> = atlas
+                .query_for(&caller)
+                .get("operations")
+                .and_then(JsonValue::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(|o| {
+                    o.get("op_id")
+                        .and_then(JsonValue::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            oracle_ops.sort();
+            assert_eq!(got_ops, oracle_ops, "HostedAtlas parity for `{who}`");
+        }
+
+        // Valid incremental continuation onto `base_proj` succeeds (`bob` transitions from
+        // `contacts_only` -> `auto` with `previous_policy: "contacts_only"`), while a fresh
+        // `Projector::new()` cannot jump into the middle of the log (`OutOfOrder`).
+        let valid_next = log.next(
+            "bob",
+            "op-pol-bob-auto",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.contact.policy")),
+                ("principal", JsonValue::str_val("bob")),
+                ("policy", JsonValue::str_val("auto")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("principal", JsonValue::str_val("bob")),
+                        ("policy", JsonValue::str_val("auto")),
+                        ("previous_policy", JsonValue::str_val("contacts_only")),
+                        ("changed", JsonValue::Bool(true)),
+                    ]),
+                ),
+            ]),
+        );
+        let base_proj = projector_after(&log.records);
+        assert_eq!(base_proj.cut(), &full.cut().unwrap());
+        let mut inc_proj = base_proj.clone();
+        assert!(
+            inc_proj.project(std::slice::from_ref(&valid_next)).is_ok(),
+            "Projector built from prior records must accept valid stateful continuation"
+        );
+        assert!(
+            matches!(
+                Projector::new().project(std::slice::from_ref(&valid_next)),
+                Err(ProjectError::OutOfOrder { wanted: 1, .. })
+            ),
+            "fresh Projector must refuse mid-log record as OutOfOrder"
+        );
+
+        // One damaged log per rule of `ContactStore::check` (stateless AND stateful,
+        // including forged top-level fields with an honest receipt below): every one must
+        // be refused identically as `ChainTampered` by `HostedAtlas` AND refused by
+        // `atlasd` (full `Projector`, `query::project_records`, and incremental `Projector`).
+        let oversized = "x".repeat(hosted_plane::contacts::MAX_CONTACT_REASON_BYTES + 1);
+        let tampered_cases: Vec<(&str, &str, WitnessKind, JsonValue)> = vec![
+            // Forged top-level field with honest receipt below (6 cases).
+            (
+                "policy-forged-owner",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.policy")),
+                    ("principal", JsonValue::str_val("bob")),
+                    ("policy", JsonValue::str_val("block_all")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("principal", JsonValue::str_val("alice")),
+                            ("policy", JsonValue::str_val("block_all")),
+                            ("previous_policy", JsonValue::str_val("open")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-approved-on-new-link",
+                "dave",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("dave")),
+                    ("to", JsonValue::str_val("alice")),
+                    ("status", JsonValue::str_val("approved")),
+                    ("reason", JsonValue::str_val("")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("dave")),
+                            ("to", JsonValue::str_val("alice")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-blocked-on-new-link",
+                "dave",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("dave")),
+                    ("to", JsonValue::str_val("alice")),
+                    ("status", JsonValue::str_val("blocked")),
+                    ("reason", JsonValue::str_val("")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("dave")),
+                            ("to", JsonValue::str_val("alice")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-pending-on-approved-link",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("work")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("approved")),
+                            ("reason", JsonValue::str_val("work")),
+                            ("changed", JsonValue::Bool(false)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-overwrites-reason-on-approved-link",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("status", JsonValue::str_val("approved")),
+                    ("reason", JsonValue::str_val("forged-new-reason")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("approved")),
+                            ("reason", JsonValue::str_val("work")),
+                            ("changed", JsonValue::Bool(false)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "respond-status-mismatch",
+                "bob",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.respond")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("accept", JsonValue::Bool(true)),
+                    ("status", JsonValue::str_val("blocked")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("approved")),
+                            ("approved", JsonValue::Bool(true)),
+                            ("changed", JsonValue::Bool(false)),
+                        ]),
+                    ),
+                ]),
+            ),
+            // Policy validation rules.
+            (
+                "policy-archive-importer",
+                ARCHIVE_IMPORTER_PRINCIPAL,
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.policy")),
+                    ("principal", JsonValue::str_val(ARCHIVE_IMPORTER_PRINCIPAL)),
+                    ("policy", JsonValue::str_val("auto")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("principal", JsonValue::str_val(ARCHIVE_IMPORTER_PRINCIPAL)),
+                            ("policy", JsonValue::str_val("auto")),
+                            ("previous_policy", JsonValue::str_val("open")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "policy-invalid-principal",
+                "bad name",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.policy")),
+                    ("principal", JsonValue::str_val("bad name")),
+                    ("policy", JsonValue::str_val("auto")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("principal", JsonValue::str_val("bad name")),
+                            ("policy", JsonValue::str_val("auto")),
+                            ("previous_policy", JsonValue::str_val("open")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "policy-unknown-value",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.policy")),
+                    ("principal", JsonValue::str_val("alice")),
+                    ("policy", JsonValue::str_val("bogus")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("principal", JsonValue::str_val("alice")),
+                            ("policy", JsonValue::str_val("bogus")),
+                            ("previous_policy", JsonValue::str_val("open")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "policy-wrong-previous-stateful",
+                "bob",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.policy")),
+                    ("principal", JsonValue::str_val("bob")),
+                    ("policy", JsonValue::str_val("auto")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("principal", JsonValue::str_val("bob")),
+                            ("policy", JsonValue::str_val("auto")),
+                            ("previous_policy", JsonValue::str_val("open")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "policy-wrong-changed-stateful",
+                "bob",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.policy")),
+                    ("principal", JsonValue::str_val("bob")),
+                    ("policy", JsonValue::str_val("contacts_only")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("principal", JsonValue::str_val("bob")),
+                            ("policy", JsonValue::str_val("contacts_only")),
+                            ("previous_policy", JsonValue::str_val("contacts_only")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "policy-extra-receipt-field",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.policy")),
+                    ("principal", JsonValue::str_val("alice")),
+                    ("policy", JsonValue::str_val("auto")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("principal", JsonValue::str_val("alice")),
+                            ("policy", JsonValue::str_val("auto")),
+                            ("previous_policy", JsonValue::str_val("open")),
+                            ("changed", JsonValue::Bool(true)),
+                            ("extra", JsonValue::Bool(false)),
+                        ]),
+                    ),
+                ]),
+            ),
+            // Request validation rules.
+            (
+                "request-archive-importer",
+                ARCHIVE_IMPORTER_PRINCIPAL,
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val(ARCHIVE_IMPORTER_PRINCIPAL)),
+                    ("to", JsonValue::str_val("bob")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val(ARCHIVE_IMPORTER_PRINCIPAL)),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-invalid-principal",
+                "bad name",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("bad name")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("bad name")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-forged-from",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("bob")),
+                    ("to", JsonValue::str_val("carol")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("bob")),
+                            ("to", JsonValue::str_val("carol")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-invalid-to",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val("bad name")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val("bad name")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-self",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val("alice")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val("alice")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-oversized-reason",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val("dave")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val(oversized.as_str())),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val("dave")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val(oversized.as_str())),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-pending-on-blocked-link",
+                "carol",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("carol")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("carol")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("blocked")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(false)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-overwrites-reason-on-blocked-link",
+                "carol",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("carol")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("status", JsonValue::str_val("blocked")),
+                    ("reason", JsonValue::str_val("forged")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("carol")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("blocked")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(false)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-wrong-changed-on-blocked-link",
+                "carol",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("carol")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("status", JsonValue::str_val("blocked")),
+                    ("reason", JsonValue::str_val("")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("carol")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("blocked")),
+                            ("reason", JsonValue::str_val("")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-wrong-changed-on-new-link",
+                "dave",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("dave")),
+                    ("to", JsonValue::str_val("alice")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("hi")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("dave")),
+                            ("to", JsonValue::str_val("alice")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val("hi")),
+                            ("changed", JsonValue::Bool(false)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-spoofed-receipt-reason-text",
+                "dave",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("dave")),
+                    ("to", JsonValue::str_val("alice")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("real")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("dave")),
+                            ("to", JsonValue::str_val("alice")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::str_val("spoofed")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-marked-object-receipt-reason",
+                "dave",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("dave")),
+                    ("to", JsonValue::str_val("alice")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("real")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("dave")),
+                            ("to", JsonValue::str_val("alice")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", hosted_plane::reply::untrusted("real", "dave")),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "request-empty-object-receipt-reason",
+                "dave",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("from", JsonValue::str_val("dave")),
+                    ("to", JsonValue::str_val("alice")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("real")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("dave")),
+                            ("to", JsonValue::str_val("alice")),
+                            ("status", JsonValue::str_val("pending")),
+                            ("reason", JsonValue::obj(vec![])),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            // Respond validation rules.
+            (
+                "respond-archive-importer",
+                ARCHIVE_IMPORTER_PRINCIPAL,
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.respond")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val(ARCHIVE_IMPORTER_PRINCIPAL)),
+                    ("accept", JsonValue::Bool(false)),
+                    ("status", JsonValue::str_val("blocked")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val(ARCHIVE_IMPORTER_PRINCIPAL)),
+                            ("status", JsonValue::str_val("blocked")),
+                            ("approved", JsonValue::Bool(false)),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "respond-invalid-principal",
+                "bad name",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.respond")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val("bad name")),
+                    ("accept", JsonValue::Bool(false)),
+                    ("status", JsonValue::str_val("blocked")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val("bad name")),
+                            ("status", JsonValue::str_val("blocked")),
+                            ("approved", JsonValue::Bool(false)),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "respond-invalid-from",
+                "bob",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.respond")),
+                    ("from", JsonValue::str_val("bad name")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("accept", JsonValue::Bool(false)),
+                    ("status", JsonValue::str_val("blocked")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("bad name")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("blocked")),
+                            ("approved", JsonValue::Bool(false)),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "respond-self",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.respond")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val("alice")),
+                    ("accept", JsonValue::Bool(false)),
+                    ("status", JsonValue::str_val("blocked")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val("alice")),
+                            ("status", JsonValue::str_val("blocked")),
+                            ("approved", JsonValue::Bool(false)),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "respond-accept-without-link",
+                "bob",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.respond")),
+                    ("from", JsonValue::str_val("dave")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("accept", JsonValue::Bool(true)),
+                    ("status", JsonValue::str_val("approved")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("dave")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("approved")),
+                            ("approved", JsonValue::Bool(true)),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "respond-forged-to",
+                "alice",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.respond")),
+                    ("from", JsonValue::str_val("dave")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("accept", JsonValue::Bool(false)),
+                    ("status", JsonValue::str_val("blocked")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("dave")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("blocked")),
+                            ("approved", JsonValue::Bool(false)),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "respond-wrong-changed-on-already-approved",
+                "bob",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.respond")),
+                    ("from", JsonValue::str_val("alice")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("accept", JsonValue::Bool(true)),
+                    ("status", JsonValue::str_val("approved")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("alice")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("approved")),
+                            ("approved", JsonValue::Bool(true)),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "respond-wrong-changed-on-already-blocked",
+                "bob",
+                WitnessKind::OpCommit,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val("mail.contact.respond")),
+                    ("from", JsonValue::str_val("carol")),
+                    ("to", JsonValue::str_val("bob")),
+                    ("accept", JsonValue::Bool(false)),
+                    ("status", JsonValue::str_val("blocked")),
+                    (
+                        "receipt",
+                        JsonValue::obj(vec![
+                            ("from", JsonValue::str_val("carol")),
+                            ("to", JsonValue::str_val("bob")),
+                            ("status", JsonValue::str_val("blocked")),
+                            ("approved", JsonValue::Bool(false)),
+                            ("changed", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                ]),
+            ),
+            // Forbidden record kinds for contact mutations.
+            (
+                "contact-op-intent",
+                "alice",
+                WitnessKind::OpIntent,
+                JsonValue::obj(vec![("method", JsonValue::str_val("mail.contact.policy"))]),
+            ),
+            (
+                "contact-request-done",
+                "alice",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("request.done")),
+                    ("method", JsonValue::str_val("mail.contact.request")),
+                    ("operator", JsonValue::Bool(false)),
+                    ("receipt", JsonValue::obj(vec![])),
+                ]),
+            ),
+        ];
+
+        let check_tampered =
+            |log: &Log, base_proj: &Projector, cases: Vec<(&str, &str, WitnessKind, JsonValue)>| {
+                for (label, who, kind, payload) in cases {
+                    let bad_rec = log.next(who, &format!("op-bad-{label}"), kind, payload);
+                    let mut probe_records = log.records.clone();
+                    probe_records.push(bad_rec.clone());
+
+                    assert!(
+                        matches!(
+                            HostedAtlas::rebuild_from_records(&probe_records),
+                            Err(hosted_plane::witness::PlaneError::ChainTampered(_))
+                        ),
+                        "HostedAtlas must refuse `{label}` as ChainTampered"
+                    );
+                    assert!(
+                        Projector::new().project(&probe_records).is_err(),
+                        "atlasd full Projector must refuse `{label}`"
+                    );
+                    assert!(
+                        crate::query::project_records(&probe_records).is_err(),
+                        "atlasd query::project_records must refuse `{label}`"
+                    );
+                    let mut resumed = base_proj.clone();
+                    assert!(
+                        resumed.project(std::slice::from_ref(&bad_rec)).is_err(),
+                        "atlasd incremental Projector must refuse `{label}`"
+                    );
+                    assert_eq!(
+                        resumed.cut(),
+                        base_proj.cut(),
+                        "failed incremental Projector must leave cut unchanged for `{label}`"
+                    );
+                }
+            };
+
+        check_tampered(&log, &base_proj, tampered_cases);
+
+        // Pending-link reason update with wrong `changed` (both directions).
+        log.add(
+            "dave",
+            "op-req-da-pending",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.contact.request")),
+                ("from", JsonValue::str_val("dave")),
+                ("to", JsonValue::str_val("alice")),
+                ("status", JsonValue::str_val("pending")),
+                ("reason", JsonValue::str_val("first")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("from", JsonValue::str_val("dave")),
+                        ("to", JsonValue::str_val("alice")),
+                        ("status", JsonValue::str_val("pending")),
+                        ("reason", JsonValue::str_val("first")),
+                        ("changed", JsonValue::Bool(true)),
+                    ]),
+                ),
+            ]),
+        );
+        let pending_proj = projector_after(&log.records);
+        check_tampered(
+            &log,
+            &pending_proj,
+            vec![
+                (
+                    "request-pending-reason-update-wrong-changed",
+                    "dave",
+                    WitnessKind::OpCommit,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("mail.contact.request")),
+                        ("from", JsonValue::str_val("dave")),
+                        ("to", JsonValue::str_val("alice")),
+                        ("status", JsonValue::str_val("pending")),
+                        ("reason", JsonValue::str_val("second")),
+                        (
+                            "receipt",
+                            JsonValue::obj(vec![
+                                ("from", JsonValue::str_val("dave")),
+                                ("to", JsonValue::str_val("alice")),
+                                ("status", JsonValue::str_val("pending")),
+                                ("reason", JsonValue::str_val("second")),
+                                ("changed", JsonValue::Bool(false)),
+                            ]),
+                        ),
+                    ]),
+                ),
+                (
+                    "request-pending-same-reason-wrong-changed",
+                    "dave",
+                    WitnessKind::OpCommit,
+                    JsonValue::obj(vec![
+                        ("method", JsonValue::str_val("mail.contact.request")),
+                        ("from", JsonValue::str_val("dave")),
+                        ("to", JsonValue::str_val("alice")),
+                        ("status", JsonValue::str_val("pending")),
+                        ("reason", JsonValue::str_val("first")),
+                        (
+                            "receipt",
+                            JsonValue::obj(vec![
+                                ("from", JsonValue::str_val("dave")),
+                                ("to", JsonValue::str_val("alice")),
+                                ("status", JsonValue::str_val("pending")),
+                                ("reason", JsonValue::str_val("first")),
+                                ("changed", JsonValue::Bool(true)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ],
+        );
+        // Valid pending-link reason update (`"first"` -> `"second"`, `changed: true`) succeeds.
+        let valid_pending_update = log.next(
+            "dave",
+            "op-req-da-second",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.contact.request")),
+                ("from", JsonValue::str_val("dave")),
+                ("to", JsonValue::str_val("alice")),
+                ("status", JsonValue::str_val("pending")),
+                ("reason", JsonValue::str_val("second")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("from", JsonValue::str_val("dave")),
+                        ("to", JsonValue::str_val("alice")),
+                        ("status", JsonValue::str_val("pending")),
+                        ("reason", JsonValue::str_val("second")),
+                        ("changed", JsonValue::Bool(true)),
+                    ]),
+                ),
+            ]),
+        );
+        assert!(
+            pending_proj
+                .clone()
+                .project(std::slice::from_ref(&valid_pending_update))
+                .is_ok(),
+            "valid pending-link reason update must succeed"
+        );
+
+        // Multi-record mid-batch failure: projecting `[valid_pending_update, bad_after_valid]`
+        // must fail AND leave both `mid_proj.cut()` and `mid_proj`'s internal `ContactStore`
+        // untouched, so projecting `valid_pending_update` alone afterward still succeeds
+        // (it would fail as `changed: true` on an already-`"second"` reason if leaked).
+        let bad_after_valid_payload = JsonValue::obj(vec![
+            ("method", JsonValue::str_val("mail.contact.request")),
+            ("from", JsonValue::str_val("dave")),
+            ("to", JsonValue::str_val("alice")),
+            ("status", JsonValue::str_val("pending")),
+            ("reason", JsonValue::str_val("second")),
+            (
+                "receipt",
+                JsonValue::obj(vec![
+                    ("from", JsonValue::str_val("dave")),
+                    ("to", JsonValue::str_val("alice")),
+                    ("status", JsonValue::str_val("pending")),
+                    ("reason", JsonValue::str_val("second")),
+                    ("changed", JsonValue::Bool(true)),
+                ]),
+            ),
+        ]);
+        let bad_after_valid = sealed(
+            valid_pending_update.seq + 1,
+            &valid_pending_update.record_hash,
+            "dave",
+            "op-req-da-bad-second",
+            WitnessKind::OpCommit,
+            bad_after_valid_payload,
+        );
+        let mut mid_proj = pending_proj.clone();
+        assert!(
+            mid_proj
+                .project(&[valid_pending_update.clone(), bad_after_valid])
+                .is_err(),
+            "mid-batch tampered contact record must fail Projector::project"
+        );
+        assert_eq!(
+            mid_proj.cut(),
+            pending_proj.cut(),
+            "failed multi-record batch must leave Projector::cut unchanged"
+        );
+        assert!(
+            mid_proj
+                .project(std::slice::from_ref(&valid_pending_update))
+                .is_ok(),
+            "failed multi-record batch must leave Projector's ContactStore unchanged"
+        );
+    }
+
+    /// `fos-s37n`: catches an `atlasd` projector that rejects `SessionEvent("session.renew")`
+    /// as unknown, disagrees with `HostedAtlas` on full-log prefix projections or session
+    /// `event_seqs`, diverges from `HostedAtlas::query_for` on scoped non-operator visibility
+    /// (with hidden mail shifting dense positions), or stops failing closed on unknown
+    /// `SessionEvent` names.
+    #[test]
+    fn session_renew_projects_and_matches_hosted_atlas_views() {
+        let mut log = Log::new();
+        log.add(
+            "agent:ada",
+            "op-ada-register",
+            WitnessKind::SessionRegister,
+            introduced("s-ada-1", "agent", None, (1_000_000, 87_400_000)),
+        );
+        register_session(&mut log, "agent:bob", "s-bob-1");
+
+        // Hidden mail from ada (invisible to bob), shifting raw seq vs bob's scoped seq.
+        add_committed_mail(
+            &mut log,
+            "agent:ada",
+            Some("s-ada-1"),
+            "op-ada-mail",
+            "msg_1",
+            "k-ada-1",
+            ("agent:carol", "private", "blake3:aa"),
+        );
+
+        // Public `session.renew` for ada, followed by `session.end` for bob.
+        log.add(
+            "agent:ada",
+            "op-ada-renew",
+            WitnessKind::SessionEvent,
+            renewed("s-ada-1", 10_000_000, 96_400_000),
+        );
+        log.add(
+            "agent:bob",
+            "op-bob-end",
+            WitnessKind::SessionEvent,
+            object(&[("event", "session.end"), ("session_id", "s-bob-1")]),
+        );
+
+        // 1. Full projection matches `HostedAtlas` at every prefix `0..=len`.
+        let full = copy(&log.records, 2);
+        for n in 0..=log.records.len() {
+            assert_eq!(
+                state(&full, n as u64),
+                oracle(&log.records[..n]),
+                "full SQL vs HostedAtlas diverged at prefix {n}"
+            );
+        }
+
+        // 2. Scoped non-operator view for bob sees `session.renew` (Public) and hides
+        //    ada's private mail, matching `HostedAtlas::query_for(&bob_caller)`.
+        let bob_scoped = assemble_scoped(
+            &full,
+            &Scope {
+                principal: "agent:bob".into(),
+                session: Some("s-bob-1".into()),
+            },
+            None,
+        )
+        .unwrap();
+        let scoped_events: Vec<(i64, String)> = bob_scoped
+            .query("SELECT seq, COALESCE(event, kind) FROM events ORDER BY seq")
+            .unwrap()
+            .into_iter()
+            .map(|r| match (&r[0], &r[1]) {
+                (SqliteValue::Integer(s), SqliteValue::Text(ev)) => (*s, ev.to_string()),
+                other => panic!("unexpected event row {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            scoped_events,
+            vec![
+                (1, "SessionRegister".to_owned()),
+                (2, "SessionRegister".to_owned()),
+                (3, "session.renew".to_owned()),
+                (4, "session.end".to_owned()),
+            ]
+        );
+
+        let atlas = HostedAtlas::rebuild_from_records(&log.records).unwrap();
+        let mut bob_caller = hosted_plane::session::Caller::local("agent:bob");
+        bob_caller.operator = false;
+        bob_caller.session = Some("s-bob-1".into());
+        let oracle_scoped = atlas.query_for(&bob_caller);
+        assert_eq!(
+            oracle_scoped.get("applied_seq").and_then(JsonValue::as_u64),
+            Some(4),
+            "HostedAtlas scoped applied_seq must match atlasd visible count: {oracle_scoped:?}"
+        );
+        let sql_scoped_state = state(&bob_scoped, 4);
+        assert_eq!(
+            sql_scoped_state.get("sessions"),
+            oracle_scoped.get("sessions"),
+            "scoped SQL sessions (including session.renew event_seqs) must match HostedAtlas::query_for"
+        );
+        assert_eq!(
+            sql_scoped_state.get("mail"),
+            oracle_scoped.get("mail"),
+            "scoped SQL mail must hide ada's mail identically to HostedAtlas::query_for"
+        );
+
+        // 3. Negative control: an unknown `SessionEvent` name still fails closed.
+        let unknown = log.next(
+            "agent:ada",
+            "op-unknown-ev",
+            WitnessKind::SessionEvent,
+            object(&[("event", "session.forged_unknown")]),
+        );
+        let mut seen = Projector::new();
+        seen.project(&log.records).unwrap();
+        let err = seen.project(&[unknown]).unwrap_err();
+        assert!(
+            matches!(err, ProjectError::Unknown { ref kind, .. } if kind == "session_event:session.forged_unknown"),
+            "unknown SessionEvent must still fail closed: {err:?}"
+        );
+    }
+
+    /// `fos-s37n`: catches a projector that takes a session record that the plane refuses to
+    /// open a log with: every rule of a renewal, and those of a session with a secret. Each
+    /// refusal must be the plane's own, word for word, at the record that breaks the rule.
+    #[test]
+    fn a_session_record_that_the_plane_refuses_stops_the_projector() {
+        const REGISTER: WitnessKind = WitnessKind::SessionRegister;
+        const EVENT: WitnessKind = WitnessKind::SessionEvent;
+        let mut log = Log::new();
+        for (who, payload) in [
+            (
+                "agent:ada",
+                introduced("s-ada", "agent", None, (1_000_000, 87_400_000)),
+            ),
+            (
+                "person:op",
+                introduced("s-op", "operator", None, (1_000_000, 87_400_000)),
+            ),
+            (
+                "agent:kid",
+                introduced("s-kid", "agent", Some("s-ada"), (2_000_000, 87_400_000)),
+            ),
+            (
+                "agent:bob",
+                introduced("s-bob", "agent", None, (2_000_000, 88_400_000)),
+            ),
+            (
+                "agent:eve",
+                introduced("s-eve", "agent", None, (3_000_000, 3_500_000)),
+            ),
+        ] {
+            log.add(who, &format!("op-{who}"), REGISTER, payload);
+        }
+        let end = object(&[("event", "session.end"), ("session_id", "s-bob")]);
+        log.add("agent:bob", "op-bob-end", EVENT, end);
+
+        let without = |of: JsonValue, name: &str| {
+            let JsonValue::Object(mut fields) = of else {
+                panic!("not an object")
+            };
+            assert!(fields.remove(name).is_some(), "{name}");
+            JsonValue::Object(fields)
+        };
+        let good = || renewed("s-ada", 10_000_000, 96_400_000);
+        let new = || introduced("s-new", "agent", None, (4_000_000, 90_400_000));
+        let same_secret = with(
+            new(),
+            "secret_digest",
+            JsonValue::str_val("blake3:of-s-ada"),
+        );
+        let cases = [
+            (
+                "agent:ada",
+                EVENT,
+                without(good(), "session_id"),
+                "has no number",
+            ),
+            (
+                "agent:ada",
+                EVENT,
+                without(good(), "issued_at_ms"),
+                "has no start",
+            ),
+            (
+                "agent:ada",
+                EVENT,
+                without(good(), "expires_ms"),
+                "has no end",
+            ),
+            (
+                "agent:ada",
+                EVENT,
+                renewed("s-none", 10_000_000, 96_400_000),
+                "unknown session",
+            ),
+            (
+                "person:op",
+                EVENT,
+                renewed("s-op", 10_000_000, 96_400_000),
+                "operator session",
+            ),
+            ("agent:bob", EVENT, good(), "by wrong principal"),
+            (
+                "agent:bob",
+                EVENT,
+                renewed("s-bob", 10_000_000, 96_400_000),
+                "of ended session",
+            ),
+            (
+                "agent:ada",
+                EVENT,
+                renewed("s-ada", 2_999_999, 89_399_999),
+                "predates proven",
+            ),
+            (
+                "agent:eve",
+                EVENT,
+                renewed("s-eve", 10_000_000, 96_400_000),
+                "of expired",
+            ),
+            (
+                "agent:ada",
+                EVENT,
+                renewed("s-ada", 10_000_000, 87_399_999),
+                "shortens expiry",
+            ),
+            (
+                "agent:ada",
+                EVENT,
+                renewed("s-ada", 10_000_000, 90_999_999),
+                "less than one hour",
+            ),
+            (
+                "agent:ada",
+                EVENT,
+                renewed("s-ada", 10_000_000, 96_400_001),
+                "maximum lifetime",
+            ),
+            (
+                "agent:kid",
+                EVENT,
+                renewed("s-kid", 10_000_000, 96_400_000),
+                "ancestor expiry",
+            ),
+            (
+                "agent:new",
+                REGISTER,
+                same_secret,
+                "duplicate session secret",
+            ),
+            (
+                "agent:new",
+                REGISTER,
+                without(new(), "channel"),
+                "missing `channel`",
+            ),
+            (
+                "agent:new",
+                REGISTER,
+                introduced("s-new", "agent", Some("s-none"), (4_000_000, 90_400_000)),
+                "unknown or cyclic spawner",
+            ),
+        ];
+
+        let mut seen = Projector::new();
+        for part in log.records.chunks(2) {
+            seen.project(part).unwrap();
+        }
+        let seq = log.records.len() as i64 + 1;
+        for (who, kind, payload, rule) in cases {
+            let bad = log.next(who, "op-bad", kind, payload);
+            let mut all = log.records.clone();
+            all.push(bad.clone());
+            let why = Sessions::from_records(&all).expect_err(rule).to_string();
+            assert!(why.contains(rule), "the plane refuses `{rule}` with: {why}");
+            let refused = ProjectError::Invalid { seq, why };
+            assert_eq!(
+                project(&all).unwrap_err(),
+                refused,
+                "from the first record: {rule}"
+            );
+            let before = seen.cut().clone();
+            assert_eq!(
+                seen.project(&[bad]).unwrap_err(),
+                refused,
+                "from {seq}: {rule}"
+            );
+            assert_eq!(seen.cut(), &before, "{rule}");
+        }
+
+        // The control: none of the refusals left a trace, and the renewal itself is taken once.
+        let renewal = log.next("agent:ada", "op-renew", EVENT, good());
+        seen.project(std::slice::from_ref(&renewal)).unwrap();
+        log.records.push(renewal);
+        let again = log.next("agent:ada", "op-again", EVENT, good());
+        assert!(
+            matches!(seen.project(&[again]), Err(ProjectError::Invalid { why, .. }) if why.contains("less than one hour")),
+            "the projector must keep the new end of the session"
+        );
+    }
+
+    /// `fos-lvb12`: catches an `atlasd::hosted` projector
+    /// that rejects `slot.expire` as `ProjectError::Unknown`, diverges from `HostedAtlas`
+    /// (`oracle`) on slot `OpIntent`/`OpCommit`/`SessionEvent` records at any prefix, or
+    /// disagrees with `HostedAtlas::query_for` on `VisibilityPolicy::Public` visibility
+    /// and dense renumbering when foreign private mail sits between slot events.
+    #[test]
+    fn fos_lvb12_atlasd_projects_slots_and_agrees_on_public_visibility() {
+        use hosted_plane::atlas::live_mail_message_id;
+        use hosted_plane::session::Caller;
+        use hosted_plane::slots::{
+            SLOT_ACQUIRE_METHOD, SLOT_EXPIRE_EVENT, SLOT_RELEASE_METHOD, SLOT_RENEW_METHOD,
+        };
+
+        let mut log = Log::new();
+        register_session(&mut log, "agent:ada", "s-ada");
+        register_session(&mut log, "agent:bob", "s-bob");
+
+        // Hidden private mail from ada -> bob so a third reader (`agent:cy`) has dense
+        // visible positions that differ from raw Witness sequence numbers.
+        let mail_op = "op-mail-hidden";
+        let mid = live_mail_message_id("agent:ada", mail_op);
+        let digest = mail_content_digest("priv", "blake3:11");
+        log.add(
+            "agent:ada",
+            mail_op,
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "k-priv"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-ada"),
+                ("mail_content_digest", &digest),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            mail_op,
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", &mid),
+                ("idempotency_key", "k-priv"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            mail_op,
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", &mid),
+                ("idempotency_key", "k-priv"),
+                ("recipient", "agent:bob"),
+                ("subject", "priv"),
+                ("body_digest", "blake3:11"),
+            ]),
+        );
+
+        // 1. slot.acquire (`slot-1`, ada)
+        let acq1_receipt = JsonValue::obj(vec![
+            ("slot_id", JsonValue::str_val("slot-1")),
+            ("pool", JsonValue::str_val("build")),
+            ("holder", JsonValue::str_val("agent:ada")),
+            ("fence_token", JsonValue::from(1_u64)),
+            ("expires_at_ms", JsonValue::from(200_000_u64)),
+            ("capacity", JsonValue::from(2_u64)),
+            ("in_use", JsonValue::from(1_u64)),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("budget_charged", JsonValue::Bool(false)),
+        ]);
+        log.add(
+            "agent:ada",
+            "op-slot-acq-1",
+            WitnessKind::OpIntent,
+            object(&[("method", SLOT_ACQUIRE_METHOD), ("pool", "build")]),
+        );
+        log.add(
+            "agent:ada",
+            "op-slot-acq-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-1")),
+                ("fence_token", JsonValue::from(1_u64)),
+                ("session_id", JsonValue::str_val("s-ada")),
+                ("expires_at_ms", JsonValue::from(200_000_u64)),
+                ("capacity", JsonValue::from(2_u64)),
+                ("receipt", acq1_receipt),
+            ]),
+        );
+
+        // 2. slot.renew (`slot-1`, ada)
+        let ren1_receipt = JsonValue::obj(vec![
+            ("slot_id", JsonValue::str_val("slot-1")),
+            ("pool", JsonValue::str_val("build")),
+            ("holder", JsonValue::str_val("agent:ada")),
+            ("fence_token", JsonValue::from(1_u64)),
+            ("expires_at_ms", JsonValue::from(400_000_u64)),
+            ("capacity", JsonValue::from(2_u64)),
+            ("in_use", JsonValue::from(1_u64)),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("budget_charged", JsonValue::Bool(false)),
+        ]);
+        log.add(
+            "agent:ada",
+            "op-slot-ren-1",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", SLOT_RENEW_METHOD),
+                ("pool", "build"),
+                ("slot_id", "slot-1"),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-slot-ren-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_RENEW_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-1")),
+                ("fence_token", JsonValue::from(1_u64)),
+                ("session_id", JsonValue::str_val("s-ada")),
+                ("expires_at_ms", JsonValue::from(400_000_u64)),
+                ("capacity", JsonValue::from(2_u64)),
+                ("receipt", ren1_receipt),
+            ]),
+        );
+
+        // 3. slot.release (`slot-1`, ada)
+        let rel1_receipt = JsonValue::obj(vec![
+            ("slot_id", JsonValue::str_val("slot-1")),
+            ("pool", JsonValue::str_val("build")),
+            ("holder", JsonValue::str_val("agent:ada")),
+            ("fence_token", JsonValue::from(1_u64)),
+            ("released", JsonValue::Bool(true)),
+            ("in_use", JsonValue::from(0_u64)),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("budget_charged", JsonValue::Bool(false)),
+        ]);
+        log.add(
+            "agent:ada",
+            "op-slot-rel-1",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", SLOT_RELEASE_METHOD),
+                ("pool", "build"),
+                ("slot_id", "slot-1"),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-slot-rel-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_RELEASE_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-1")),
+                ("fence_token", JsonValue::from(1_u64)),
+                ("session_id", JsonValue::str_val("s-ada")),
+                ("receipt", rel1_receipt),
+            ]),
+        );
+
+        // 4. slot.acquire (`slot-2`, bob) + automatic `slot.expire` (`SessionEvent`).
+        let acq2_receipt = JsonValue::obj(vec![
+            ("slot_id", JsonValue::str_val("slot-2")),
+            ("pool", JsonValue::str_val("build")),
+            ("holder", JsonValue::str_val("agent:bob")),
+            ("fence_token", JsonValue::from(2_u64)),
+            ("expires_at_ms", JsonValue::from(500_000_u64)),
+            ("capacity", JsonValue::from(2_u64)),
+            ("in_use", JsonValue::from(1_u64)),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("budget_charged", JsonValue::Bool(false)),
+        ]);
+        log.add(
+            "agent:bob",
+            "op-slot-acq-2",
+            WitnessKind::OpIntent,
+            object(&[("method", SLOT_ACQUIRE_METHOD), ("pool", "build")]),
+        );
+        log.add(
+            "agent:bob",
+            "op-slot-acq-2",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-2")),
+                ("fence_token", JsonValue::from(2_u64)),
+                ("session_id", JsonValue::str_val("s-bob")),
+                ("expires_at_ms", JsonValue::from(500_000_u64)),
+                ("capacity", JsonValue::from(2_u64)),
+                ("receipt", acq2_receipt),
+            ]),
+        );
+        log.add(
+            "hosted-plane",
+            "op-slot-end-h0123456789abcdef0123456789abcdef",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val(SLOT_EXPIRE_EVENT)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-2")),
+                ("fence_token", JsonValue::from(2_u64)),
+                ("holder", JsonValue::str_val("agent:bob")),
+                ("expires_at_ms", JsonValue::from(500_000_u64)),
+                ("reason", JsonValue::str_val("ttl_expired")),
+            ]),
+        );
+
+        // 5. Leave `slot-3` (local `session_id: null`) active at the final cut so both full
+        // and scoped `slots` tables hold a live row and row-mutation detection is proven.
+        let acq3_receipt = JsonValue::obj(vec![
+            ("slot_id", JsonValue::str_val("slot-3")),
+            ("pool", JsonValue::str_val("build")),
+            ("holder", JsonValue::str_val("agent:ada")),
+            ("fence_token", JsonValue::from(3_u64)),
+            ("expires_at_ms", JsonValue::from(600_000_u64)),
+            ("capacity", JsonValue::from(2_u64)),
+            ("in_use", JsonValue::from(1_u64)),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("budget_charged", JsonValue::Bool(false)),
+        ]);
+        log.add(
+            "agent:ada",
+            "op-slot-acq-3",
+            WitnessKind::OpIntent,
+            object(&[("method", SLOT_ACQUIRE_METHOD), ("pool", "build")]),
+        );
+        log.add(
+            "agent:ada",
+            "op-slot-acq-3",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-3")),
+                ("fence_token", JsonValue::from(3_u64)),
+                ("session_id", JsonValue::Null),
+                ("expires_at_ms", JsonValue::from(600_000_u64)),
+                ("capacity", JsonValue::from(2_u64)),
+                ("receipt", acq3_receipt),
+            ]),
+        );
+
+        // Full SQL projection matches `HostedAtlas` oracle at every single prefix (batching
+        // across chunks of 3 proves `Projector` preserves `SlotTable` state across batches).
+        let full = copy(&log.records, 3);
+        let head = log.records.len() as u64;
+        for prefix in 1..=log.records.len() {
+            assert_eq!(
+                state(&full, prefix as u64),
+                oracle(&log.records[..prefix]),
+                "prefix {prefix} diverged between atlasd and HostedAtlas"
+            );
+        }
+
+        // Tampering with `slots` in SQL is detected by `state()` vs `oracle()`.
+        let want_head = oracle(&log.records);
+        for sql in [
+            "UPDATE slots SET expires_at_ms = expires_at_ms + 1 WHERE valid_to_seq IS NULL",
+            "DELETE FROM slots WHERE valid_to_seq IS NULL",
+        ] {
+            let tampered = copy(&log.records, 3);
+            assert_eq!(state(&tampered, head), want_head);
+            assert!(tampered.query(sql).unwrap().is_empty());
+            assert_ne!(state(&tampered, head), want_head, "{sql}");
+        }
+
+        // Non-operator third-party reader (`agent:cy`) sees all 5 slot operations, `slot.expire`,
+        // and the live `slot-3` row in `slots`, hides ada's private mail, and densely renumbers
+        // positions identically to `HostedAtlas::query_for`.
+        let cy_scoped = assemble_scoped(
+            &full,
+            &Scope {
+                principal: "agent:cy".into(),
+                session: None,
+            },
+            None,
+        )
+        .unwrap();
+        let atlas = HostedAtlas::rebuild_from_records(&log.records).unwrap();
+        let mut cy = Caller::local("agent:cy");
+        cy.operator = false;
+        let cy_oracle = atlas.query_for(&cy);
+
+        let expected_visible = (log.records.len() - 3) as u64;
+        assert_eq!(
+            cy_oracle.get("applied_seq").and_then(JsonValue::as_u64),
+            Some(expected_visible)
+        );
+        let scoped_events = cy_scoped
+            .query("SELECT seq, op_id, event FROM events ORDER BY seq")
+            .unwrap();
+        assert_eq!(scoped_events.len() as u64, expected_visible);
+        assert!(
+            scoped_events.iter().any(|r| {
+                r[1] == SqliteValue::from("op-slot-end-h0123456789abcdef0123456789abcdef")
+                    && r[2] == SqliteValue::from(SLOT_EXPIRE_EVENT)
+            }),
+            "slot.expire must be public in scoped atlasd view: {scoped_events:?}"
+        );
+        let scoped_slots = cy_scoped
+            .query(
+                "SELECT slot_id, pool, holder, session_id, fence_token, expires_at_ms \
+                 FROM slots WHERE valid_to_seq IS NULL ORDER BY slot_id",
+            )
+            .unwrap();
+        assert_eq!(scoped_slots.len(), 1, "{scoped_slots:?}");
+        assert_eq!(
+            scoped_slots[0],
+            vec![
+                SqliteValue::from("slot-3"),
+                SqliteValue::from("build"),
+                SqliteValue::from("agent:ada"),
+                SqliteValue::Null,
+                SqliteValue::Integer(3),
+                SqliteValue::Integer(600_000),
+            ]
+        );
+        let oracle_slots = cy_oracle
+            .get("slots")
+            .and_then(JsonValue::as_array)
+            .expect("oracle slots");
+        assert_eq!(oracle_slots.len(), 1);
+        assert_eq!(
+            oracle_slots[0].get("slot_id").and_then(JsonValue::as_str),
+            Some("slot-3")
+        );
+        assert_eq!(oracle_slots[0].get("session_id"), Some(&JsonValue::Null));
+        let sql_ops: Vec<(String, i64, i64)> = cy_scoped
+            .query(
+                "SELECT op_id, intent_seq, commit_seq FROM operations \
+                 WHERE valid_to_seq IS NULL ORDER BY op_id",
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| match (&r[0], &r[1], &r[2]) {
+                (SqliteValue::Text(id), SqliteValue::Integer(is), SqliteValue::Integer(cs)) => {
+                    (id.to_string(), *is, *cs)
+                }
+                other => panic!("unexpected op row {other:?}"),
+            })
+            .collect();
+        let oracle_ops: Vec<(String, i64, i64)> = cy_oracle
+            .get("operations")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .map(|o| {
+                (
+                    o.get("op_id")
+                        .and_then(JsonValue::as_str)
+                        .unwrap()
+                        .to_owned(),
+                    o.get("intent_seq").and_then(JsonValue::as_i64).unwrap(),
+                    o.get("commit_seq").and_then(JsonValue::as_i64).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(sql_ops, oracle_ops);
+        assert_eq!(
+            sql_ops
+                .iter()
+                .map(|(id, _, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "op-slot-acq-1",
+                "op-slot-acq-2",
+                "op-slot-acq-3",
+                "op-slot-rel-1",
+                "op-slot-ren-1",
+            ]
+        );
+    }
+
+    /// `fos-lvb12`: catches any rule of
+    /// `SlotTable::apply` that `HostedAtlas` refuses while `atlasd` (`hosted::project`,
+    /// chunked `hosted::Projector`, or `query::project_records`) silently accepts (or vice
+    /// versa), and catches `assemble_scoped` leaking `ARCHIVE_IMPORTER_PRINCIPAL` slots.
+    #[test]
+    fn fos_lvb12_slot_table_rules_refused_by_both_server_and_atlasd() {
+        use hosted_plane::config::MAX_SLOT_POOL_SIZE;
+        use hosted_plane::session::Caller;
+        use hosted_plane::slots::{
+            SLOT_ACQUIRE_METHOD, SLOT_EXPIRE_EVENT, SLOT_RELEASE_METHOD, SLOT_RENEW_METHOD,
+        };
+        use hosted_plane::witness::PlaneError;
+
+        #[allow(clippy::too_many_arguments)]
+        fn acq_commit(
+            pool: &str,
+            slot_id: &str,
+            holder: &str,
+            session_id: Option<&str>,
+            fence_token: u64,
+            expires_at_ms: u64,
+            capacity: u64,
+            in_use: u64,
+            advisory_only: bool,
+            budget_charged: bool,
+        ) -> JsonValue {
+            let receipt = JsonValue::obj(vec![
+                ("slot_id", JsonValue::str_val(slot_id)),
+                ("pool", JsonValue::str_val(pool)),
+                ("holder", JsonValue::str_val(holder)),
+                ("fence_token", JsonValue::from(fence_token)),
+                ("expires_at_ms", JsonValue::from(expires_at_ms)),
+                ("capacity", JsonValue::from(capacity)),
+                ("in_use", JsonValue::from(in_use)),
+                ("advisory_only", JsonValue::Bool(advisory_only)),
+                ("budget_charged", JsonValue::Bool(budget_charged)),
+            ]);
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                ("pool", JsonValue::str_val(pool)),
+                ("slot_id", JsonValue::str_val(slot_id)),
+                ("fence_token", JsonValue::from(fence_token)),
+                (
+                    "session_id",
+                    session_id.map_or(JsonValue::Null, JsonValue::str_val),
+                ),
+                ("expires_at_ms", JsonValue::from(expires_at_ms)),
+                ("capacity", JsonValue::from(capacity)),
+                ("receipt", receipt),
+            ])
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn ren_commit(
+            pool: &str,
+            slot_id: &str,
+            holder: &str,
+            session_id: Option<&str>,
+            fence_token: u64,
+            expires_at_ms: u64,
+            capacity: u64,
+            in_use: u64,
+            advisory_only: bool,
+            budget_charged: bool,
+        ) -> JsonValue {
+            let receipt = JsonValue::obj(vec![
+                ("slot_id", JsonValue::str_val(slot_id)),
+                ("pool", JsonValue::str_val(pool)),
+                ("holder", JsonValue::str_val(holder)),
+                ("fence_token", JsonValue::from(fence_token)),
+                ("expires_at_ms", JsonValue::from(expires_at_ms)),
+                ("capacity", JsonValue::from(capacity)),
+                ("in_use", JsonValue::from(in_use)),
+                ("advisory_only", JsonValue::Bool(advisory_only)),
+                ("budget_charged", JsonValue::Bool(budget_charged)),
+            ]);
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_RENEW_METHOD)),
+                ("pool", JsonValue::str_val(pool)),
+                ("slot_id", JsonValue::str_val(slot_id)),
+                ("fence_token", JsonValue::from(fence_token)),
+                (
+                    "session_id",
+                    session_id.map_or(JsonValue::Null, JsonValue::str_val),
+                ),
+                ("expires_at_ms", JsonValue::from(expires_at_ms)),
+                ("capacity", JsonValue::from(capacity)),
+                ("receipt", receipt),
+            ])
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn rel_commit(
+            pool: &str,
+            slot_id: &str,
+            holder: &str,
+            session_id: Option<&str>,
+            fence_token: u64,
+            released: bool,
+            in_use: u64,
+            advisory_only: bool,
+            budget_charged: bool,
+        ) -> JsonValue {
+            let receipt = JsonValue::obj(vec![
+                ("slot_id", JsonValue::str_val(slot_id)),
+                ("pool", JsonValue::str_val(pool)),
+                ("holder", JsonValue::str_val(holder)),
+                ("fence_token", JsonValue::from(fence_token)),
+                ("released", JsonValue::Bool(released)),
+                ("in_use", JsonValue::from(in_use)),
+                ("advisory_only", JsonValue::Bool(advisory_only)),
+                ("budget_charged", JsonValue::Bool(budget_charged)),
+            ]);
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_RELEASE_METHOD)),
+                ("pool", JsonValue::str_val(pool)),
+                ("slot_id", JsonValue::str_val(slot_id)),
+                ("fence_token", JsonValue::from(fence_token)),
+                (
+                    "session_id",
+                    session_id.map_or(JsonValue::Null, JsonValue::str_val),
+                ),
+                ("receipt", receipt),
+            ])
+        }
+
+        fn exp_event(
+            pool: &str,
+            slot_id: &str,
+            fence_token: u64,
+            holder: &str,
+            expires_at_ms: u64,
+            reason: &str,
+        ) -> JsonValue {
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val(SLOT_EXPIRE_EVENT)),
+                ("pool", JsonValue::str_val(pool)),
+                ("slot_id", JsonValue::str_val(slot_id)),
+                ("fence_token", JsonValue::from(fence_token)),
+                ("holder", JsonValue::str_val(holder)),
+                ("expires_at_ms", JsonValue::from(expires_at_ms)),
+                ("reason", JsonValue::str_val(reason)),
+            ])
+        }
+
+        fn without_key(mut val: JsonValue, key: &str) -> JsonValue {
+            if let JsonValue::Object(ref mut m) = val {
+                m.remove(key);
+            }
+            val
+        }
+
+        // Valid baseline log:
+        // - slot-1 (ada, s-ada): acquired, renewed, released
+        // - slot-2 (bob, s-bob): acquired, expired
+        // - slot-3 (ada, s-ada): active (pool "build", fence 3, expires 500)
+        // - slot-4 (cy, null local): active (pool "build", fence 4, expires 600)
+        let mut base = Log::new();
+        register_session(&mut base, "agent:ada", "s-ada");
+        register_session(&mut base, "agent:bob", "s-bob");
+        base.add(
+            "agent:ada",
+            "op-1",
+            WitnessKind::OpCommit,
+            acq_commit(
+                "build",
+                "slot-1",
+                "agent:ada",
+                Some("s-ada"),
+                1,
+                200,
+                3,
+                1,
+                true,
+                false,
+            ),
+        );
+        base.add(
+            "agent:ada",
+            "op-2",
+            WitnessKind::OpCommit,
+            ren_commit(
+                "build",
+                "slot-1",
+                "agent:ada",
+                Some("s-ada"),
+                1,
+                300,
+                3,
+                1,
+                true,
+                false,
+            ),
+        );
+        base.add(
+            "agent:ada",
+            "op-3",
+            WitnessKind::OpCommit,
+            rel_commit(
+                "build",
+                "slot-1",
+                "agent:ada",
+                Some("s-ada"),
+                1,
+                true,
+                0,
+                true,
+                false,
+            ),
+        );
+        base.add(
+            "agent:bob",
+            "op-4",
+            WitnessKind::OpCommit,
+            acq_commit(
+                "build",
+                "slot-2",
+                "agent:bob",
+                Some("s-bob"),
+                2,
+                400,
+                3,
+                1,
+                true,
+                false,
+            ),
+        );
+        base.add(
+            "hosted-plane",
+            "op-slot-end-h00000000000000000000000000000001",
+            WitnessKind::SessionEvent,
+            exp_event("build", "slot-2", 2, "agent:bob", 400, "ttl_expired"),
+        );
+        base.add(
+            "agent:ada",
+            "op-5",
+            WitnessKind::OpCommit,
+            acq_commit(
+                "build",
+                "slot-3",
+                "agent:ada",
+                Some("s-ada"),
+                3,
+                500,
+                3,
+                1,
+                true,
+                false,
+            ),
+        );
+        base.add(
+            "agent:cy",
+            "op-6",
+            WitnessKind::OpCommit,
+            acq_commit(
+                "build", "slot-4", "agent:cy", None, 4, 600, 3, 2, true, false,
+            ),
+        );
+
+        assert_eq!(base.records.len(), 9);
+        let base_store = copy(&base.records, 3);
+        let base_digest = base_store.digest().unwrap();
+        let digest_at_8 = copy(&base.records[..8], 2).digest().unwrap();
+        assert_eq!(
+            state(&base_store, base.records.len() as u64),
+            oracle(&base.records)
+        );
+
+        // One damaged log per rule of `SlotTable::apply` across acquire, renew, release, expire,
+        // each naming the exact error text expected from both server and atlasd.
+        let bad_cases: Vec<(&str, &str, WitnessRecord)> = vec![
+            // --- slot.acquire rules ---
+            (
+                "acquire: invalid pool name",
+                "invalid slot pool name",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a1",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "Bad.Pool",
+                        "slot-5",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        3,
+                        1,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: invalid slot_id (leading zero)",
+                "invalid slot_id",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a2",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-05",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: invalid slot_id (zero)",
+                "invalid slot_id",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a2b",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-0",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: non-sequential slot_id (reused released slot-1)",
+                "slot_id and fence_token must advance by 1",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a4",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-1",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: non-sequential fence_token (reused 4)",
+                "slot_id and fence_token must advance by 1",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a5",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "agent:bob",
+                        Some("s-bob"),
+                        4,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: skipped slot_id (slot-6 after slot-4)",
+                "slot_id and fence_token must advance by 1",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a5b",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-6",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: skipped fence_token (6 after 4)",
+                "slot_id and fence_token must advance by 1",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a5c",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "agent:bob",
+                        Some("s-bob"),
+                        6,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: i64::MAX jump",
+                "slot_id and fence_token must advance by 1",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a5d",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        &format!("slot-{}", i64::MAX),
+                        "agent:bob",
+                        Some("s-bob"),
+                        i64::MAX as u64,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: system/archive-importer principal",
+                "slot holder cannot be under system/",
+                base.next(
+                    ARCHIVE_IMPORTER_PRINCIPAL,
+                    "op-bad-a0a",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        ARCHIVE_IMPORTER_PRINCIPAL,
+                        None,
+                        5,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: arbitrary system/ principal",
+                "slot holder cannot be under system/",
+                base.next(
+                    "system/probe",
+                    "op-bad-a0b",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "system/probe",
+                        None,
+                        5,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: expires_at_ms > i64::MAX",
+                "missing or invalid integer field `expires_at_ms`",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a6",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        (i64::MAX as u64) + 1,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: capacity > MAX_SLOT_POOL_SIZE",
+                "invalid slot pool capacity",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a7b",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        MAX_SLOT_POOL_SIZE + 1,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: missing session_id key",
+                "missing session_id",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a8a",
+                    WitnessKind::OpCommit,
+                    without_key(
+                        acq_commit(
+                            "build",
+                            "slot-5",
+                            "agent:bob",
+                            Some("s-bob"),
+                            5,
+                            700,
+                            3,
+                            3,
+                            true,
+                            false,
+                        ),
+                        "session_id",
+                    ),
+                ),
+            ),
+            (
+                "acquire: empty string session_id",
+                "invalid session_id",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a8b",
+                    WitnessKind::OpCommit,
+                    with(
+                        acq_commit(
+                            "build",
+                            "slot-5",
+                            "agent:bob",
+                            Some("s-bob"),
+                            5,
+                            700,
+                            3,
+                            3,
+                            true,
+                            false,
+                        ),
+                        "session_id",
+                        JsonValue::str_val(""),
+                    ),
+                ),
+            ),
+            (
+                "acquire: duplicate active slot for same (pool, session)",
+                "duplicate active slot for pool and session",
+                base.next(
+                    "agent:ada",
+                    "op-bad-a9a",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "agent:ada",
+                        Some("s-ada"),
+                        5,
+                        700,
+                        3,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: duplicate active slot for same (pool, local null session)",
+                "duplicate active slot for pool and session",
+                base.next(
+                    "agent:cy",
+                    "op-bad-a9b",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build", "slot-5", "agent:cy", None, 5, 700, 3, 3, true, false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: over-capacity (3 > 2)",
+                "slot.acquire exceeds declared capacity",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a10",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        2,
+                        3,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: missing receipt object",
+                "missing slot.acquire receipt object",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a11",
+                    WitnessKind::OpCommit,
+                    without_key(
+                        acq_commit(
+                            "build",
+                            "slot-5",
+                            "agent:bob",
+                            Some("s-bob"),
+                            5,
+                            700,
+                            3,
+                            3,
+                            true,
+                            false,
+                        ),
+                        "receipt",
+                    ),
+                ),
+            ),
+            (
+                "acquire: receipt disagrees on in_use",
+                "slot.acquire receipt disagrees with commit fields",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a12a",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        3,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: receipt advisory_only=false",
+                "slot.acquire receipt disagrees with commit fields",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a12b",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        3,
+                        3,
+                        false,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "acquire: receipt budget_charged=true",
+                "slot.acquire receipt disagrees with commit fields",
+                base.next(
+                    "agent:bob",
+                    "op-bad-a12c",
+                    WitnessKind::OpCommit,
+                    acq_commit(
+                        "build",
+                        "slot-5",
+                        "agent:bob",
+                        Some("s-bob"),
+                        5,
+                        700,
+                        3,
+                        3,
+                        true,
+                        true,
+                    ),
+                ),
+            ),
+            // --- slot.renew rules ---
+            (
+                "renew: invalid pool name",
+                "invalid slot pool name",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r1",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "Bad.Pool",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        3,
+                        700,
+                        3,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "renew: capacity > MAX_SLOT_POOL_SIZE",
+                "invalid slot pool capacity",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r2b",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        3,
+                        700,
+                        MAX_SLOT_POOL_SIZE + 1,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "renew: missing session_id key",
+                "missing session_id",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r3",
+                    WitnessKind::OpCommit,
+                    without_key(
+                        ren_commit(
+                            "build",
+                            "slot-3",
+                            "agent:ada",
+                            Some("s-ada"),
+                            3,
+                            700,
+                            3,
+                            2,
+                            true,
+                            false,
+                        ),
+                        "session_id",
+                    ),
+                ),
+            ),
+            (
+                "renew: over-capacity (2 active > capacity 1)",
+                "slot.renew exceeds declared capacity",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r4",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        3,
+                        700,
+                        1,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "renew: inactive slot",
+                "slot.renew names a slot that is not active",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r5",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "build",
+                        "slot-1",
+                        "agent:ada",
+                        Some("s-ada"),
+                        1,
+                        700,
+                        3,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "renew: wrong holder",
+                "slot.renew does not match active grant",
+                base.next(
+                    "agent:bob",
+                    "op-bad-r6a",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "build",
+                        "slot-3",
+                        "agent:bob",
+                        Some("s-ada"),
+                        3,
+                        700,
+                        3,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "renew: wrong session_id (other session)",
+                "slot.renew does not match active grant",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r6b",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-other"),
+                        3,
+                        700,
+                        3,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "renew: wrong session_id (null for session-owned slot)",
+                "slot.renew does not match active grant",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r6c",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        None,
+                        3,
+                        700,
+                        3,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "renew: wrong fence_token",
+                "slot.renew does not match active grant",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r6d",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        99,
+                        700,
+                        3,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "renew: shortened expires_at_ms",
+                "slot.renew shortened expires_at_ms",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r7",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        3,
+                        499,
+                        3,
+                        2,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "renew: receipt disagrees on in_use",
+                "slot.renew receipt disagrees with commit fields",
+                base.next(
+                    "agent:ada",
+                    "op-bad-r8",
+                    WitnessKind::OpCommit,
+                    ren_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        3,
+                        700,
+                        3,
+                        1,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            // --- slot.release rules ---
+            (
+                "release: invalid pool name",
+                "invalid slot pool name",
+                base.next(
+                    "agent:ada",
+                    "op-bad-l1",
+                    WitnessKind::OpCommit,
+                    rel_commit(
+                        "Bad.Pool",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        3,
+                        true,
+                        1,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "release: missing session_id key",
+                "missing session_id",
+                base.next(
+                    "agent:ada",
+                    "op-bad-l2",
+                    WitnessKind::OpCommit,
+                    without_key(
+                        rel_commit(
+                            "build",
+                            "slot-3",
+                            "agent:ada",
+                            Some("s-ada"),
+                            3,
+                            true,
+                            1,
+                            true,
+                            false,
+                        ),
+                        "session_id",
+                    ),
+                ),
+            ),
+            (
+                "release: inactive slot",
+                "slot.release names a slot that is not active",
+                base.next(
+                    "agent:bob",
+                    "op-bad-l3",
+                    WitnessKind::OpCommit,
+                    rel_commit(
+                        "build",
+                        "slot-2",
+                        "agent:bob",
+                        Some("s-bob"),
+                        2,
+                        true,
+                        1,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "release: wrong holder",
+                "slot.release does not match active grant",
+                base.next(
+                    "agent:bob",
+                    "op-bad-l4a",
+                    WitnessKind::OpCommit,
+                    rel_commit(
+                        "build",
+                        "slot-3",
+                        "agent:bob",
+                        Some("s-ada"),
+                        3,
+                        true,
+                        1,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "release: wrong session_id (other session)",
+                "slot.release does not match active grant",
+                base.next(
+                    "agent:ada",
+                    "op-bad-l4b",
+                    WitnessKind::OpCommit,
+                    rel_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-other"),
+                        3,
+                        true,
+                        1,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "release: wrong session_id (null for session-owned slot)",
+                "slot.release does not match active grant",
+                base.next(
+                    "agent:ada",
+                    "op-bad-l4c",
+                    WitnessKind::OpCommit,
+                    rel_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        None,
+                        3,
+                        true,
+                        1,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "release: wrong fence_token",
+                "slot.release does not match active grant",
+                base.next(
+                    "agent:ada",
+                    "op-bad-l4d",
+                    WitnessKind::OpCommit,
+                    rel_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        99,
+                        true,
+                        1,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "release: receipt released=false",
+                "slot.release receipt disagrees with commit fields",
+                base.next(
+                    "agent:ada",
+                    "op-bad-l5a",
+                    WitnessKind::OpCommit,
+                    rel_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        3,
+                        false,
+                        1,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            (
+                "release: receipt disagrees on in_use",
+                "slot.release receipt disagrees with commit fields",
+                base.next(
+                    "agent:ada",
+                    "op-bad-l5b",
+                    WitnessKind::OpCommit,
+                    rel_commit(
+                        "build",
+                        "slot-3",
+                        "agent:ada",
+                        Some("s-ada"),
+                        3,
+                        true,
+                        0,
+                        true,
+                        false,
+                    ),
+                ),
+            ),
+            // --- slot.expire rules ---
+            (
+                "expire: invalid pool name",
+                "invalid slot pool name",
+                base.next(
+                    "hosted-plane",
+                    "op-slot-end-h00000000000000000000000000000010",
+                    WitnessKind::SessionEvent,
+                    exp_event("Bad.Pool", "slot-3", 3, "agent:ada", 500, "ttl_expired"),
+                ),
+            ),
+            (
+                "expire: invalid slot_id",
+                "invalid slot_id",
+                base.next(
+                    "hosted-plane",
+                    "op-slot-end-h00000000000000000000000000000011",
+                    WitnessKind::SessionEvent,
+                    exp_event("build", "slot-03", 3, "agent:ada", 500, "ttl_expired"),
+                ),
+            ),
+            (
+                "expire: unknown reason",
+                "unknown slot.expire reason",
+                base.next(
+                    "hosted-plane",
+                    "op-slot-end-h00000000000000000000000000000012",
+                    WitnessKind::SessionEvent,
+                    exp_event("build", "slot-3", 3, "agent:ada", 500, "manual_kill"),
+                ),
+            ),
+            (
+                "expire: inactive slot",
+                "slot.expire names a slot that is not active",
+                base.next(
+                    "hosted-plane",
+                    "op-slot-end-h00000000000000000000000000000013",
+                    WitnessKind::SessionEvent,
+                    exp_event("build", "slot-2", 2, "agent:bob", 400, "ttl_expired"),
+                ),
+            ),
+            (
+                "expire: mismatched holder",
+                "slot.expire does not match active grant",
+                base.next(
+                    "hosted-plane",
+                    "op-slot-end-h00000000000000000000000000000014",
+                    WitnessKind::SessionEvent,
+                    exp_event("build", "slot-3", 3, "agent:bob", 500, "ttl_expired"),
+                ),
+            ),
+            (
+                "expire: mismatched fence_token",
+                "slot.expire does not match active grant",
+                base.next(
+                    "hosted-plane",
+                    "op-slot-end-h00000000000000000000000000000015",
+                    WitnessKind::SessionEvent,
+                    exp_event("build", "slot-3", 99, "agent:ada", 500, "ttl_expired"),
+                ),
+            ),
+            (
+                "expire: mismatched expires_at_ms",
+                "slot.expire does not match active grant",
+                base.next(
+                    "hosted-plane",
+                    "op-slot-end-h00000000000000000000000000000016",
+                    WitnessKind::SessionEvent,
+                    exp_event("build", "slot-3", 3, "agent:ada", 999, "ttl_expired"),
+                ),
+            ),
+            (
+                "expire: wrong principal (agent:bob)",
+                "slot.expire must be written by hosted-plane",
+                base.next(
+                    "agent:bob",
+                    "op-slot-end-h00000000000000000000000000000017",
+                    WitnessKind::SessionEvent,
+                    exp_event("build", "slot-3", 3, "agent:ada", 500, "ttl_expired"),
+                ),
+            ),
+            (
+                "expire: wrong principal (system/archive-importer)",
+                "slot.expire must be written by hosted-plane",
+                base.next(
+                    ARCHIVE_IMPORTER_PRINCIPAL,
+                    "op-slot-end-h00000000000000000000000000000018",
+                    WitnessKind::SessionEvent,
+                    exp_event("build", "slot-3", 3, "agent:ada", 500, "ttl_expired"),
+                ),
+            ),
+        ];
+
+        let bad_seq = (base.records.len() as i64) + 1;
+        for (idx, (label, expected_why, bad_rec)) in bad_cases.into_iter().enumerate() {
+            let mut damaged = base.records.clone();
+            damaged.push(bad_rec);
+
+            let expected_server = format!("slot record at seq {bad_seq}: {expected_why}");
+
+            // 1. Server (`HostedAtlas::rebuild_from_records`) MUST refuse with the exact reason.
+            let Err(server_err) = HostedAtlas::rebuild_from_records(&damaged) else {
+                panic!("server accepted damaged log: {label}");
+            };
+            let PlaneError::ChainTampered(ref server_msg) = server_err else {
+                panic!("{label}: expected ChainTampered from server, got {server_err:?}");
+            };
+            assert_eq!(
+                server_msg, &expected_server,
+                "{label}: unexpected server refusal text"
+            );
+            let expected_atlasd = server_err.to_string();
+
+            // 2. Single-shot `hosted::project` MUST refuse with matching `ProjectError::Invalid`.
+            let Err(proj_err) = project(&damaged) else {
+                panic!("hosted::project accepted damaged log: {label}");
+            };
+            assert_eq!(
+                proj_err,
+                ProjectError::Invalid {
+                    seq: bad_seq,
+                    why: expected_atlasd.clone(),
+                },
+                "{label}: hosted::project error mismatch"
+            );
+
+            // 3. `atlasd::query::project_records` MUST refuse with matching `QueryError::Log`.
+            let Err(q_err) = crate::query::project_records(&damaged) else {
+                panic!("query::project_records accepted damaged log: {label}");
+            };
+            assert!(
+                matches!(
+                    q_err,
+                    crate::query::QueryError::Log(ProjectError::Invalid { seq, ref why })
+                        if seq == bad_seq && *why == expected_atlasd
+                ),
+                "{label}: expected QueryError::Log(Invalid {{ seq: {bad_seq}, why: {expected_atlasd:?} }}), got {q_err:?}"
+            );
+
+            // 4. Chunked `Projector` (batch = 3) MUST refuse in the trailing batch with matching
+            //    text and leave the prior committed `Store` untouched.
+            let mut store = Store::new(&SCHEMA).unwrap();
+            let mut projector = Projector::new();
+            let mut failed = false;
+            for chunk in damaged.chunks(3) {
+                let from = store.cut().unwrap();
+                match projector.project(chunk) {
+                    Ok(steps) => store.apply(&from, &steps, |_, _| {}).unwrap(),
+                    Err(ProjectError::Invalid { seq, why })
+                        if seq == bad_seq && why == expected_atlasd =>
+                    {
+                        failed = true;
+                        break;
+                    }
+                    Err(other) => panic!("{label}: unexpected chunk error {other:?}"),
+                }
+            }
+            assert!(failed, "{label}: chunked projector did not fail");
+            assert_eq!(
+                store.digest().unwrap(),
+                base_digest,
+                "{label}: store digest moved on refused trailing batch"
+            );
+
+            // Also verify mid-batch refusal (batch = 2 puts valid seq 9 and bad seq 10
+            // together; the whole batch must be rejected, leaving `store` at seq 8).
+            if idx == 0 {
+                let mut mid_store = Store::new(&SCHEMA).unwrap();
+                let mut mid_proj = Projector::new();
+                let mut mid_failed = false;
+                for chunk in damaged.chunks(2) {
+                    let from = mid_store.cut().unwrap();
+                    match mid_proj.project(chunk) {
+                        Ok(steps) => mid_store.apply(&from, &steps, |_, _| {}).unwrap(),
+                        Err(ProjectError::Invalid { seq, why })
+                            if seq == bad_seq && why == expected_atlasd =>
+                        {
+                            mid_failed = true;
+                            break;
+                        }
+                        Err(other) => panic!("{label}: unexpected mid-batch error {other:?}"),
+                    }
+                }
+                assert!(mid_failed, "{label}: mid-batch projector did not fail");
+                assert_eq!(
+                    mid_store.digest().unwrap(),
+                    digest_at_8,
+                    "{label}: mid-batch refusal must not apply partial chunk"
+                );
+                // Reusing `mid_proj` on valid seq 9 alone must succeed and reach `base_digest`,
+                // proving `mid_proj.slots` was NOT mutated when the 2-record batch failed.
+                let from_8 = mid_store.cut().unwrap();
+                let valid_step_9 = mid_proj
+                    .project(&base.records[8..9])
+                    .expect("mid_proj.slots must stay clean after failed mid-batch");
+                mid_store.apply(&from_8, &valid_step_9, |_, _| {}).unwrap();
+                assert_eq!(
+                    mid_store.digest().unwrap(),
+                    base_digest,
+                    "{label}: clean seq 9 after failed mid-batch must match base_digest"
+                );
+            }
+        }
+
+        // Empty-log `fence_token == 0` and empty-log jump (`slot-2`, token 2) are both refused.
+        let empty = Log::new();
+        for (label, slot_id, tok) in [("zero-fence", "slot-1", 0u64), ("empty-jump", "slot-2", 2)] {
+            let bad = vec![empty.next(
+                "agent:bob",
+                &format!("op-bad-{label}"),
+                WitnessKind::OpCommit,
+                acq_commit(
+                    "build",
+                    slot_id,
+                    "agent:bob",
+                    None,
+                    tok,
+                    700,
+                    1,
+                    1,
+                    true,
+                    false,
+                ),
+            )];
+            let expected = "slot record at seq 1: slot_id and fence_token must advance by 1";
+            let server_err = HostedAtlas::rebuild_from_records(&bad).unwrap_err();
+            assert_eq!(
+                server_err,
+                PlaneError::ChainTampered(expected.to_owned()),
+                "{label}"
+            );
+            assert_eq!(
+                project(&bad).unwrap_err(),
+                ProjectError::Invalid {
+                    seq: 1,
+                    why: server_err.to_string(),
+                },
+                "{label}"
+            );
+        }
+
+        // 5. Scoped `slots` matches `HostedAtlas::query_for` for all active public slots
+        //    (no `system/` slot can ever exist in a valid log).
+        let scoped_base = assemble_scoped(
+            &base_store,
+            &Scope {
+                principal: "agent:bob".into(),
+                session: Some("s-bob".into()),
+            },
+            None,
+        )
+        .unwrap();
+        let scoped_slot_ids: Vec<String> = scoped_base
+            .query("SELECT slot_id FROM slots WHERE valid_to_seq IS NULL ORDER BY slot_id")
+            .unwrap()
+            .into_iter()
+            .map(|r| match &r[0] {
+                SqliteValue::Text(s) => s.to_string(),
+                other => panic!("unexpected slot_id {other:?}"),
+            })
+            .collect();
+        assert_eq!(scoped_slot_ids, vec!["slot-3", "slot-4"]);
+        let atlas_base = HostedAtlas::rebuild_from_records(&base.records).unwrap();
+        let mut bob = Caller::local("agent:bob");
+        bob.operator = false;
+        bob.session = Some("s-bob".into());
+        let bob_oracle_ids: Vec<String> = atlas_base
+            .query_for(&bob)
+            .get("slots")
+            .and_then(JsonValue::as_array)
+            .unwrap()
+            .iter()
+            .map(|s| {
+                s.get("slot_id")
+                    .and_then(JsonValue::as_str)
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(scoped_slot_ids, bob_oracle_ids);
+    }
+
+    #[test]
+    fn plane_and_store_agree_on_single_field_kind_event_and_method_mutations() {
+        use hosted_plane::bus::HostedState;
+        use hosted_plane::config::{ConfigTransactor, ConfigValue};
+        use hosted_plane::slots::{SLOT_ACQUIRE_METHOD, SLOT_EXPIRE_EVENT};
+        use hosted_plane::witness::{HostedWitness, ProfileJail};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+
+        let plane_accepts = |records: &[WitnessRecord]| -> bool {
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("fos-parity-{}-{id}", std::process::id()));
+            drop(fs::remove_dir_all(&dir));
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut raw = String::new();
+            for rec in records {
+                raw.push_str(&rec.to_json().to_canonical_string());
+                raw.push('\n');
+            }
+            fs::write(dir.join("witness.log"), raw).unwrap();
+            let ok = ProfileJail::open(&dir).and_then(HostedState::open).is_ok();
+            drop(fs::remove_dir_all(&dir));
+            ok
+        };
+
+        let store_accepts = |records: &[WitnessRecord]| -> bool {
+            let Ok(steps) = project(records) else {
+                return false;
+            };
+            let Ok(mut store) = Store::new(&SCHEMA) else {
+                return false;
+            };
+            store.apply(&SCHEMA.start(), &steps, |_, _| {}).is_ok()
+        };
+
+        let reseal = |records: &[WitnessRecord]| -> Vec<WitnessRecord> {
+            let mut out = Vec::with_capacity(records.len());
+            let mut prev = GENESIS_HASH.to_owned();
+            for (idx, rec) in records.iter().enumerate() {
+                let next = sealed(
+                    (idx as u64) + 1,
+                    &prev,
+                    &rec.principal,
+                    &rec.op_id,
+                    rec.kind,
+                    rec.payload.clone(),
+                );
+                prev = next.record_hash.clone();
+                out.push(next);
+            }
+            out
+        };
+
+        let mutate_kind = |records: &[WitnessRecord], idx: usize, kind: WitnessKind| {
+            let mut mutated = records.to_vec();
+            mutated[idx].kind = kind;
+            reseal(&mutated)
+        };
+
+        let mutate_field =
+            |records: &[WitnessRecord], idx: usize, key: &str, value: Option<JsonValue>| {
+                let mut mutated = records.to_vec();
+                let JsonValue::Object(ref mut fields) = mutated[idx].payload else {
+                    panic!("record payload must be an object");
+                };
+                match value {
+                    Some(v) => {
+                        fields.insert(key.to_owned(), v);
+                    }
+                    None => {
+                        fields.remove(key);
+                    }
+                }
+                reseal(&mutated)
+            };
+
+        // Build a valid config.commit payload through ConfigTransactor itself.
+        let cfg_payload = {
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("fos-cfg-seed-{}-{id}", std::process::id()));
+            drop(fs::remove_dir_all(&dir));
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let jail = ProfileJail::open(&dir).unwrap();
+            let mut w = HostedWitness::open(&jail, "witness.log").unwrap();
+            let mut cfg = ConfigTransactor::new(ConfigTransactor::default_system_schema());
+            let mut changes = BTreeMap::new();
+            changes.insert("slots.build".to_owned(), ConfigValue::Uint(2));
+            cfg.commit_batch(&mut w, "op-cfg-1", "admin:sys", GENESIS_HASH, changes)
+                .unwrap();
+            let payload = w.records()[0].payload.clone();
+            drop(w);
+            drop(fs::remove_dir_all(&dir));
+            payload
+        };
+
+        // Base log exercising every WitnessKind and replay domain the plane writes.
+        let mut base = Log::new();
+        // 0: SessionRegister
+        base.add(
+            "agent:ada",
+            "op-s1",
+            WitnessKind::SessionRegister,
+            object(&[
+                ("session_id", "s-ada"),
+                ("alias", "ada"),
+                ("zone_id", "zone:0"),
+                ("posture", "COOPERATIVE_GATE"),
+            ]),
+        );
+        // 1: DepotPublish
+        base.add(
+            "agent:ada",
+            "op-dep-1",
+            WitnessKind::DepotPublish,
+            with(
+                object(&[
+                    ("domain", "oci"),
+                    ("root_name", "r1"),
+                    (
+                        "digest",
+                        "blake3:0000000000000000000000000000000000000000000000000000000000000001",
+                    ),
+                ]),
+                "generation",
+                JsonValue::Int(1),
+            ),
+        );
+        // 2: LeaseAcquire
+        let mut lease_acq = object(&[
+            ("path", "src/a.rs"),
+            ("lease_id", "lease-1"),
+            ("reason", "edit"),
+        ]);
+        lease_acq = with(lease_acq, "fence_token", JsonValue::Int(1));
+        lease_acq = with(lease_acq, "expires_at_ms", JsonValue::Int(10_000));
+        base.add(
+            "agent:ada",
+            "op-lease-1",
+            WitnessKind::LeaseAcquire,
+            lease_acq,
+        );
+        // 3: LeaseConflict
+        base.add(
+            "agent:bob",
+            "op-lease-conflict-1",
+            WitnessKind::LeaseConflict,
+            object(&[("path", "src/a.rs")]),
+        );
+        // 4: SessionEvent(lease.renew)
+        let mut lease_ren = object(&[
+            ("event", "lease.renew"),
+            ("path", "src/a.rs"),
+            ("lease_id", "lease-1"),
+        ]);
+        lease_ren = with(lease_ren, "fence_token", JsonValue::Int(1));
+        lease_ren = with(lease_ren, "expires_at_ms", JsonValue::Int(20_000));
+        base.add(
+            "agent:ada",
+            "op-lease-ren-1",
+            WitnessKind::SessionEvent,
+            lease_ren,
+        );
+        // 5: SessionEvent(lease.release)
+        base.add(
+            "agent:ada",
+            "op-lease-rel-1",
+            WitnessKind::SessionEvent,
+            object(&[("event", "lease.release"), ("path", "src/a.rs")]),
+        );
+        // 6..=11: Mail lifecycle (OpIntent, MailIntent, MailDeliver, OpCommit, MailAck, request.done)
+        let body_digest = "blake3:0000000000000000000000000000000000000000000000000000000000000002";
+        let content_digest = mail_content_digest("hi", body_digest);
+        base.add(
+            "agent:ada",
+            "op-mail-1",
+            WitnessKind::OpIntent,
+            object(&[
+                ("method", "mail.send"),
+                ("idempotency_key", "k-m1"),
+                ("recipient", "agent:bob"),
+                ("sender_session", "s-ada"),
+                ("mail_content_digest", &content_digest),
+            ]),
+        );
+        base.add(
+            "agent:ada",
+            "op-mail-1",
+            WitnessKind::MailIntent,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "k-m1"),
+                ("recipient", "agent:bob"),
+            ]),
+        );
+        base.add(
+            "agent:ada",
+            "op-mail-1",
+            WitnessKind::MailDeliver,
+            object(&[
+                ("message_id", "msg_1"),
+                ("idempotency_key", "k-m1"),
+                ("recipient", "agent:bob"),
+                ("subject", "hi"),
+                ("body_digest", body_digest),
+            ]),
+        );
+        let mail_receipt = with(
+            with(
+                object(&[
+                    ("message_id", "msg_1"),
+                    ("sender", "agent:ada"),
+                    ("recipient", "agent:bob"),
+                    ("idempotency_key", "k-m1"),
+                    ("body_digest", body_digest),
+                ]),
+                "delivered_count",
+                JsonValue::Int(1),
+            ),
+            "replayed",
+            JsonValue::Bool(false),
+        );
+        base.add(
+            "agent:ada",
+            "op-mail-1",
+            WitnessKind::OpCommit,
+            with(object(&[("method", "mail.send")]), "receipt", mail_receipt),
+        );
+        base.add(
+            "agent:ada",
+            "op-mail-1",
+            WitnessKind::MailAck,
+            object(&[("message_id", "msg_1")]),
+        );
+        let mail_replay = with(
+            with(
+                object(&[
+                    ("message_id", "msg_1"),
+                    ("sender", "agent:ada"),
+                    ("recipient", "agent:bob"),
+                    ("idempotency_key", "k-m1"),
+                    ("body_digest", body_digest),
+                ]),
+                "delivered_count",
+                JsonValue::Int(1),
+            ),
+            "replayed",
+            JsonValue::Bool(true),
+        );
+        base.add(
+            "agent:ada",
+            "op-mail-replay-1",
+            WitnessKind::SessionEvent,
+            with(
+                object(&[("event", "request.done"), ("method", "mail.send")]),
+                "receipt",
+                mail_replay,
+            ),
+        );
+        // 12..=14: Build slot lifecycle (OpIntent, OpCommit, SessionEvent(slot.expire))
+        base.add(
+            "agent:ada",
+            "op-slot-acq-1",
+            WitnessKind::OpIntent,
+            object(&[("method", SLOT_ACQUIRE_METHOD), ("pool", "build")]),
+        );
+        let slot_receipt = JsonValue::obj(vec![
+            ("slot_id", JsonValue::str_val("slot-1")),
+            ("pool", JsonValue::str_val("build")),
+            ("holder", JsonValue::str_val("agent:ada")),
+            ("fence_token", JsonValue::from(1_u64)),
+            ("expires_at_ms", JsonValue::from(5_000_u64)),
+            ("capacity", JsonValue::from(2_u64)),
+            ("in_use", JsonValue::from(1_u64)),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("budget_charged", JsonValue::Bool(false)),
+        ]);
+        base.add(
+            "agent:ada",
+            "op-slot-acq-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-1")),
+                ("fence_token", JsonValue::from(1_u64)),
+                ("session_id", JsonValue::str_val("s-ada")),
+                ("expires_at_ms", JsonValue::from(5_000_u64)),
+                ("capacity", JsonValue::from(2_u64)),
+                ("receipt", slot_receipt),
+            ]),
+        );
+        base.add(
+            "hosted-plane",
+            "op-slot-end-h00000000000000000000000000000001",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val(SLOT_EXPIRE_EVENT)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-1")),
+                ("fence_token", JsonValue::from(1_u64)),
+                ("holder", JsonValue::str_val("agent:ada")),
+                ("expires_at_ms", JsonValue::from(5_000_u64)),
+                ("reason", JsonValue::str_val("ttl_expired")),
+            ]),
+        );
+        // 15: OpCommit(config.commit)
+        base.add("admin:sys", "op-cfg-1", WitnessKind::OpCommit, cfg_payload);
+        // 16: OpCommit(exposure.grant)
+        base.add(
+            "admin:sys",
+            "op-exp-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("exposure.grant")),
+                ("amount", JsonValue::from(50_u64)),
+            ]),
+        );
+        // 17: OpCommit(anchor.capture)
+        let first_hash = base.records[0].record_hash.clone();
+        base.add(
+            "agent:ada",
+            "op-anc-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("anchor.capture")),
+                ("anchor_id", JsonValue::str_val("a1")),
+                ("cut_seq", JsonValue::from(1_u64)),
+                ("cut_hash", JsonValue::str_val(&first_hash)),
+                ("table", JsonValue::str_val("atlas")),
+                (
+                    "result_hash",
+                    JsonValue::str_val(
+                        "blake3:0000000000000000000000000000000000000000000000000000000000000003",
+                    ),
+                ),
+                (
+                    "anchor_digest",
+                    JsonValue::str_val(
+                        "blake3:0000000000000000000000000000000000000000000000000000000000000004",
+                    ),
+                ),
+                ("scoped_principal", JsonValue::str_val("agent:ada")),
+            ]),
+        );
+        // 18: OpCommit(mail.contact.policy)
+        let pol_receipt = JsonValue::obj(vec![
+            ("principal", JsonValue::str_val("agent:ada")),
+            ("policy", JsonValue::str_val("contacts_only")),
+            ("previous_policy", JsonValue::str_val("open")),
+            ("changed", JsonValue::Bool(true)),
+        ]);
+        base.add(
+            "agent:ada",
+            "op-pol-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("mail.contact.policy")),
+                ("principal", JsonValue::str_val("agent:ada")),
+                ("policy", JsonValue::str_val("contacts_only")),
+                ("receipt", pol_receipt),
+            ]),
+        );
+        // 19: SessionEvent(situation.read)
+        base.add(
+            "agent:ada",
+            "op-ev-1",
+            WitnessKind::SessionEvent,
+            object(&[("event", "situation.read")]),
+        );
+
+        assert!(
+            plane_accepts(&base.records),
+            "plane must accept valid base log"
+        );
+        assert!(
+            store_accepts(&base.records),
+            "store must accept valid base log"
+        );
+
+        let table: Vec<(&str, Vec<WitnessRecord>, Option<bool>)> = vec![
+            // Single-field `kind` mutations across every record kind.
+            (
+                "SessionRegister kind -> SessionEvent",
+                mutate_kind(&base.records, 0, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "SessionRegister kind -> OpCommit",
+                mutate_kind(&base.records, 0, WitnessKind::OpCommit),
+                Some(false),
+            ),
+            (
+                "DepotPublish kind -> SessionEvent",
+                mutate_kind(&base.records, 1, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "LeaseAcquire kind -> SessionEvent",
+                mutate_kind(&base.records, 2, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "LeaseAcquire kind -> OpCommit",
+                mutate_kind(&base.records, 2, WitnessKind::OpCommit),
+                Some(false),
+            ),
+            (
+                "LeaseConflict kind -> SessionEvent",
+                mutate_kind(&base.records, 3, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "lease.renew kind -> OpCommit",
+                mutate_kind(&base.records, 4, WitnessKind::OpCommit),
+                Some(false),
+            ),
+            (
+                "lease.release kind -> OpCommit",
+                mutate_kind(&base.records, 5, WitnessKind::OpCommit),
+                Some(false),
+            ),
+            (
+                "mail OpIntent kind -> SessionEvent",
+                mutate_kind(&base.records, 6, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "MailIntent kind -> SessionEvent",
+                mutate_kind(&base.records, 7, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "MailDeliver kind -> SessionEvent",
+                mutate_kind(&base.records, 8, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "mail OpCommit kind -> SessionEvent",
+                mutate_kind(&base.records, 9, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "MailAck kind -> SessionEvent",
+                mutate_kind(&base.records, 10, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "request.done kind -> OpCommit",
+                mutate_kind(&base.records, 11, WitnessKind::OpCommit),
+                Some(false),
+            ),
+            (
+                "slot OpIntent kind -> SessionEvent",
+                mutate_kind(&base.records, 12, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "slot OpIntent kind -> OpCommit",
+                mutate_kind(&base.records, 12, WitnessKind::OpCommit),
+                Some(false),
+            ),
+            (
+                "slot OpCommit kind -> SessionEvent",
+                mutate_kind(&base.records, 13, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "slot OpCommit kind -> OpIntent",
+                mutate_kind(&base.records, 13, WitnessKind::OpIntent),
+                Some(false),
+            ),
+            (
+                "slot.expire kind -> OpCommit",
+                mutate_kind(&base.records, 14, WitnessKind::OpCommit),
+                Some(false),
+            ),
+            (
+                "config.commit kind -> SessionEvent",
+                mutate_kind(&base.records, 15, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "config.commit kind -> OpIntent",
+                mutate_kind(&base.records, 15, WitnessKind::OpIntent),
+                Some(true),
+            ),
+            (
+                "exposure.grant kind -> SessionEvent",
+                mutate_kind(&base.records, 16, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "exposure.grant kind -> OpIntent",
+                mutate_kind(&base.records, 16, WitnessKind::OpIntent),
+                Some(true),
+            ),
+            (
+                "anchor.capture kind -> SessionEvent",
+                mutate_kind(&base.records, 17, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "mail.contact.policy kind -> OpIntent",
+                mutate_kind(&base.records, 18, WitnessKind::OpIntent),
+                Some(false),
+            ),
+            (
+                "mail.contact.policy kind -> SessionEvent",
+                mutate_kind(&base.records, 18, WitnessKind::SessionEvent),
+                Some(false),
+            ),
+            (
+                "SessionEvent situation.read kind -> OpCommit",
+                mutate_kind(&base.records, 19, WitnessKind::OpCommit),
+                Some(false),
+            ),
+            // Single-field `event` mutations on SessionEvent records.
+            (
+                "SessionEvent event -> unknown name",
+                mutate_field(
+                    &base.records,
+                    19,
+                    "event",
+                    Some(JsonValue::str_val("unknown.future_event")),
+                ),
+                Some(false),
+            ),
+            (
+                "SessionEvent event -> empty string",
+                mutate_field(&base.records, 19, "event", Some(JsonValue::str_val(""))),
+                Some(false),
+            ),
+            (
+                "SessionEvent event -> slot.expired typo",
+                mutate_field(
+                    &base.records,
+                    19,
+                    "event",
+                    Some(JsonValue::str_val("slot.expired")),
+                ),
+                Some(false),
+            ),
+            (
+                "SessionEvent event removed",
+                mutate_field(&base.records, 19, "event", None),
+                Some(false),
+            ),
+            (
+                "SessionEvent event -> integer",
+                mutate_field(&base.records, 19, "event", Some(JsonValue::Int(7))),
+                Some(false),
+            ),
+            (
+                "SessionEvent event -> edit.refused",
+                mutate_field(
+                    &base.records,
+                    19,
+                    "event",
+                    Some(JsonValue::str_val("edit.refused")),
+                ),
+                Some(true),
+            ),
+            (
+                "SessionEvent event -> session.end without fields",
+                mutate_field(
+                    &base.records,
+                    19,
+                    "event",
+                    Some(JsonValue::str_val("session.end")),
+                ),
+                Some(false),
+            ),
+            (
+                "SessionEvent event -> lease.release without path",
+                mutate_field(
+                    &base.records,
+                    19,
+                    "event",
+                    Some(JsonValue::str_val("lease.release")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot.expire event -> slot.expired",
+                mutate_field(
+                    &base.records,
+                    14,
+                    "event",
+                    Some(JsonValue::str_val("slot.expired")),
+                ),
+                Some(false),
+            ),
+            (
+                "request.done event -> request.finished",
+                mutate_field(
+                    &base.records,
+                    11,
+                    "event",
+                    Some(JsonValue::str_val("request.finished")),
+                ),
+                Some(false),
+            ),
+            (
+                "lease.renew event -> lease.revoke",
+                mutate_field(
+                    &base.records,
+                    4,
+                    "event",
+                    Some(JsonValue::str_val("lease.revoke")),
+                ),
+                Some(false),
+            ),
+            // Single-field `method` mutations across commits and request.done.
+            (
+                "slot commit method -> config.commit",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("config.commit")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> config.rollback",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("config.rollback")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> config.trial_confirmed",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("config.trial_confirmed")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> config.image_trial",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("config.image_trial")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> config.authority_spend",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("config.authority_spend")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> exposure.grant",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("exposure.grant")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> exposure.reserve",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("exposure.reserve")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> exposure.cancel",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("exposure.cancel")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> exposure.reconcile",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("exposure.reconcile")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> anchor.capture",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("anchor.capture")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> mail.send",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("mail.send")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> mail.ack",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("mail.ack")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method -> mail.contact.policy",
+                mutate_field(
+                    &base.records,
+                    13,
+                    "method",
+                    Some(JsonValue::str_val("mail.contact.policy")),
+                ),
+                Some(false),
+            ),
+            (
+                "slot commit method removed",
+                mutate_field(&base.records, 13, "method", None),
+                Some(false),
+            ),
+            (
+                "config.commit method -> exposure.grant",
+                mutate_field(
+                    &base.records,
+                    15,
+                    "method",
+                    Some(JsonValue::str_val("exposure.grant")),
+                ),
+                Some(false),
+            ),
+            (
+                "config.commit method -> config.rollback",
+                mutate_field(
+                    &base.records,
+                    15,
+                    "method",
+                    Some(JsonValue::str_val("config.rollback")),
+                ),
+                Some(true),
+            ),
+            (
+                "config.commit method -> config.trial_confirmed",
+                mutate_field(
+                    &base.records,
+                    15,
+                    "method",
+                    Some(JsonValue::str_val("config.trial_confirmed")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> config.commit",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("config.commit")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> exposure.reserve",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("exposure.reserve")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> lease.acquire",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("lease.acquire")),
+                ),
+                Some(true),
+            ),
+            (
+                "exposure.grant method -> config.rollback",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("config.rollback")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> config.image_trial",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("config.image_trial")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> config.authority_spend",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("config.authority_spend")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> exposure.cancel",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("exposure.cancel")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> exposure.reconcile",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("exposure.reconcile")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> anchor.capture",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("anchor.capture")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> mail.send",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("mail.send")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> mail.reply",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("mail.reply")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> mail.ack",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("mail.ack")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> mail.mark_read",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("mail.mark_read")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method -> mail.contact.policy",
+                mutate_field(
+                    &base.records,
+                    16,
+                    "method",
+                    Some(JsonValue::str_val("mail.contact.policy")),
+                ),
+                Some(false),
+            ),
+            (
+                "exposure.grant method removed",
+                mutate_field(&base.records, 16, "method", None),
+                Some(false),
+            ),
+            (
+                "anchor.capture method -> config.commit",
+                mutate_field(
+                    &base.records,
+                    17,
+                    "method",
+                    Some(JsonValue::str_val("config.commit")),
+                ),
+                Some(false),
+            ),
+            (
+                "mail.contact.policy method -> exposure.grant",
+                mutate_field(
+                    &base.records,
+                    18,
+                    "method",
+                    Some(JsonValue::str_val("exposure.grant")),
+                ),
+                Some(false),
+            ),
+            (
+                "request.done method -> mail.contact.policy",
+                mutate_field(
+                    &base.records,
+                    11,
+                    "method",
+                    Some(JsonValue::str_val("mail.contact.policy")),
+                ),
+                Some(false),
+            ),
+        ];
+
+        for (label, records, expected) in table {
+            let plane_ok = plane_accepts(&records);
+            let store_ok = store_accepts(&records);
+            assert_eq!(
+                plane_ok, store_ok,
+                "plane ({plane_ok}) and store ({store_ok}) disagreed on `{label}`"
+            );
+            if let Some(want) = expected {
+                assert_eq!(
+                    plane_ok, want,
+                    "unexpected parity outcome on `{label}`: got {plane_ok}, want {want}"
+                );
+            }
+        }
+
+        // Also walk a generated mixed log, mutating one field per record.
+        let made = generated(7, 24).records;
+        assert!(plane_accepts(&made) && store_accepts(&made));
+        for (idx, rec) in made.iter().enumerate() {
+            match rec.kind {
+                WitnessKind::SessionEvent => {
+                    let mutated = mutate_field(
+                        &made,
+                        idx,
+                        "event",
+                        Some(JsonValue::str_val("unlisted.generated_event")),
+                    );
+                    let plane_ok = plane_accepts(&mutated);
+                    let store_ok = store_accepts(&mutated);
+                    assert_eq!(
+                        plane_ok, store_ok,
+                        "generated idx {idx} event mutation mismatch"
+                    );
+                    assert!(
+                        !plane_ok,
+                        "generated idx {idx} unknown event must be refused"
+                    );
+                }
+                WitnessKind::OpCommit => {
+                    for target_method in ["config.commit", "exposure.grant"] {
+                        let mutated = mutate_field(
+                            &made,
+                            idx,
+                            "method",
+                            Some(JsonValue::str_val(target_method)),
+                        );
+                        let plane_ok = plane_accepts(&mutated);
+                        let store_ok = store_accepts(&mutated);
+                        assert_eq!(
+                            plane_ok, store_ok,
+                            "generated idx {idx} method->{target_method} mismatch"
+                        );
+                        assert!(
+                            !plane_ok,
+                            "generated idx {idx} method->{target_method} must be refused"
+                        );
+                    }
+                }
+                _ => {
+                    let mutated = mutate_kind(&made, idx, WitnessKind::SessionEvent);
+                    let plane_ok = plane_accepts(&mutated);
+                    let store_ok = store_accepts(&mutated);
+                    assert_eq!(
+                        plane_ok, store_ok,
+                        "generated idx {idx} ({:?}) kind->SessionEvent mismatch",
+                        rec.kind
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_store_strips_foreign_request_keys_and_matches_equal_rights_peers() {
+        use hosted_plane::slots::SLOT_ACQUIRE_METHOD;
+
+        let mut log = Log::new();
+        for (who, op, sid, alias) in [
+            ("agent:ada", "op-reg-ada", "s-ada", "ada"),
+            ("agent:cy", "op-reg-cy", "s-cy", "cy"),
+            ("agent:dan", "op-reg-dan", "s-dan", "dan"),
+        ] {
+            log.add(
+                who,
+                op,
+                WitnessKind::SessionRegister,
+                object(&[
+                    ("session_id", sid),
+                    ("alias", alias),
+                    ("zone_id", "zone:0"),
+                    ("posture", "COOPERATIVE_GATE"),
+                ]),
+            );
+        }
+
+        // Public slot records with caller-private idempotency_key and request digests.
+        let req_digest = "blake3:1111111111111111111111111111111111111111111111111111111111111111";
+        let req_digest_v1 =
+            "blake3:2222222222222222222222222222222222222222222222222222222222222222";
+        log.add(
+            "agent:ada",
+            "op-slot-ada-1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("idempotency_key", JsonValue::str_val("ada-secret-slot-key")),
+                ("request_digest", JsonValue::str_val(req_digest)),
+                ("request_digest_v1", JsonValue::str_val(req_digest_v1)),
+            ]),
+        );
+        let slot_receipt = JsonValue::obj(vec![
+            ("slot_id", JsonValue::str_val("slot-1")),
+            ("pool", JsonValue::str_val("build")),
+            ("holder", JsonValue::str_val("agent:ada")),
+            ("fence_token", JsonValue::from(1_u64)),
+            ("expires_at_ms", JsonValue::from(9_000_u64)),
+            ("capacity", JsonValue::from(4_u64)),
+            ("in_use", JsonValue::from(1_u64)),
+            ("advisory_only", JsonValue::Bool(true)),
+            ("budget_charged", JsonValue::Bool(false)),
+        ]);
+        log.add(
+            "agent:ada",
+            "op-slot-ada-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val(SLOT_ACQUIRE_METHOD)),
+                ("pool", JsonValue::str_val("build")),
+                ("slot_id", JsonValue::str_val("slot-1")),
+                ("fence_token", JsonValue::from(1_u64)),
+                ("session_id", JsonValue::str_val("s-ada")),
+                ("expires_at_ms", JsonValue::from(9_000_u64)),
+                ("capacity", JsonValue::from(4_u64)),
+                ("idempotency_key", JsonValue::str_val("ada-secret-slot-key")),
+                ("request_digest", JsonValue::str_val(req_digest)),
+                ("receipt", slot_receipt),
+            ]),
+        );
+
+        // Public workspace.fork sub-operation carrying `of_request` and receipt request keys.
+        let of_req_digest =
+            "blake3:3333333333333333333333333333333333333333333333333333333333333333";
+        let legacy_receipt_digest =
+            "blake3:4444444444444444444444444444444444444444444444444444444444444444";
+        let of_req = JsonValue::obj(vec![
+            ("op_id", JsonValue::str_val("ada-req-1")),
+            ("principal", JsonValue::str_val("agent:ada")),
+            ("method", JsonValue::str_val("workspace.fork")),
+            ("digest", JsonValue::str_val(of_req_digest)),
+        ]);
+        log.add(
+            "agent:ada",
+            "op-fork-sub-1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                ("of_request", of_req),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-fork-sub-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b1")),
+                        (
+                            "idempotency_key",
+                            JsonValue::str_val("ada-legacy-receipt-key"),
+                        ),
+                        ("request_digest", JsonValue::str_val(legacy_receipt_digest)),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "ada-req-1",
+            WitnessKind::SessionEvent,
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("request.done")),
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b1")),
+                        (
+                            "idempotency_key",
+                            JsonValue::str_val("ada-done-receipt-key"),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+
+        // Isolated public receipts covering `request_digest_v1`, `of_request`, `edit_key_v1`,
+        // and `edit_args_digest` on their own so no key can mask another in `operations.receipt`.
+        let receipt_rdv1 =
+            "blake3:5555555555555555555555555555555555555555555555555555555555555555";
+        let receipt_of_req_digest =
+            "blake3:6666666666666666666666666666666666666666666666666666666666666666";
+        let hidden_top_of_req_digest =
+            "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hidden_receipt_of_req_digest =
+            "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let edit_key_v1 = "blake3:7777777777777777777777777777777777777777777777777777777777777777";
+        let edit_args_digest =
+            "blake3:8888888888888888888888888888888888888888888888888888888888888888";
+        let edit_args_only =
+            "blake3:9999999999999999999999999999999999999999999999999999999999999999";
+        log.add(
+            "agent:ada",
+            "op-fork-rdv1-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b2")),
+                        ("request_digest_v1", JsonValue::str_val(receipt_rdv1)),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-fork-ofreq-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b3")),
+                        (
+                            "of_request",
+                            JsonValue::obj(vec![
+                                ("op_id", JsonValue::str_val("ada-req-rec-1")),
+                                ("principal", JsonValue::str_val("agent:ada")),
+                                ("method", JsonValue::str_val("workspace.fork")),
+                                ("digest", JsonValue::str_val(receipt_of_req_digest)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-fork-top-hidden-1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "of_request",
+                    JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val("ada-hidden-top-req-1")),
+                        ("principal", JsonValue::str_val("agent:ada")),
+                        ("method", JsonValue::str_val("workspace.swarm.run")),
+                        ("digest", JsonValue::str_val(hidden_top_of_req_digest)),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-fork-hidden-ofreq-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.fork")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("branch", JsonValue::str_val("b4")),
+                        (
+                            "of_request",
+                            JsonValue::obj(vec![
+                                ("op_id", JsonValue::str_val("ada-hidden-rec-req-1")),
+                                ("principal", JsonValue::str_val("agent:ada")),
+                                ("method", JsonValue::str_val("workspace.swarm.run")),
+                                ("digest", JsonValue::str_val(hidden_receipt_of_req_digest)),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-edit-ada-1",
+            WitnessKind::OpIntent,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.edit")),
+                ("path", JsonValue::str_val("src/a.rs")),
+                ("edit_key_v1", JsonValue::str_val(edit_key_v1)),
+                ("edit_args_digest", JsonValue::str_val(edit_args_digest)),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-edit-ada-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.edit")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("workspace.edit")),
+                        ("path", JsonValue::str_val("src/a.rs")),
+                        ("edit_key_v1", JsonValue::str_val(edit_key_v1)),
+                        ("edit_args_digest", JsonValue::str_val(edit_args_digest)),
+                    ]),
+                ),
+            ]),
+        );
+        log.add(
+            "agent:ada",
+            "op-edit-args-only-1",
+            WitnessKind::OpCommit,
+            JsonValue::obj(vec![
+                ("method", JsonValue::str_val("workspace.edit")),
+                (
+                    "receipt",
+                    JsonValue::obj(vec![
+                        ("action", JsonValue::str_val("workspace.edit")),
+                        ("path", JsonValue::str_val("src/b.rs")),
+                        ("edit_args_digest", JsonValue::str_val(edit_args_only)),
+                    ]),
+                ),
+            ]),
+        );
+
+        let full = copy(&log.records, 4);
+        let scoped_cy = assemble_scoped(
+            &full,
+            &Scope {
+                principal: "agent:cy".into(),
+                session: Some("s-cy".into()),
+            },
+            None,
+        )
+        .unwrap();
+        let scoped_dan = assemble_scoped(
+            &full,
+            &Scope {
+                principal: "agent:dan".into(),
+                session: Some("s-dan".into()),
+            },
+            None,
+        )
+        .unwrap();
+        let scoped_ada = assemble_scoped(
+            &full,
+            &Scope {
+                principal: "agent:ada".into(),
+                session: Some("s-ada".into()),
+            },
+            None,
+        )
+        .unwrap();
+
+        // Two readers with the same rights obtain the exact same scoped copy digest.
+        assert_eq!(
+            scoped_cy.digest().unwrap(),
+            scoped_dan.digest().unwrap(),
+            "two readers with equal rights must get the same scoped store digest"
+        );
+        assert_ne!(
+            scoped_ada.digest().unwrap(),
+            scoped_cy.digest().unwrap(),
+            "caller keeps its own request keys so its scoped digest differs"
+        );
+
+        let forbidden = [
+            "\"idempotency_key\"",
+            "\"request_digest\"",
+            "\"request_digest_v1\"",
+            "\"edit_key_v1\"",
+            "\"edit_args_digest\"",
+            "ada-secret-slot-key",
+            "ada-legacy-receipt-key",
+            "ada-done-receipt-key",
+            "ada-hidden-top-req-1",
+            "ada-hidden-rec-req-1",
+            req_digest,
+            req_digest_v1,
+            of_req_digest,
+            legacy_receipt_digest,
+            receipt_rdv1,
+            receipt_of_req_digest,
+            hidden_top_of_req_digest,
+            hidden_receipt_of_req_digest,
+            edit_key_v1,
+            edit_args_digest,
+            edit_args_only,
+        ];
+
+        // Foreign readers keep `op_id` on public records, keep `{op_id, principal, method}`
+        // (never `digest`) on foreign visible `of_request` links, strip foreign hidden
+        // `of_request` links whole, and see none of the stripped request/edit keys.
+        let cy_events = scoped_cy
+            .query("SELECT op_id, payload FROM events ORDER BY seq")
+            .unwrap();
+        let cy_ev_ops: Vec<&str> = cy_events
+            .iter()
+            .map(|r| col_str(&r[0], "events.op_id").unwrap())
+            .collect();
+        for op_id in [
+            "op-slot-ada-1",
+            "op-fork-sub-1",
+            "ada-req-1",
+            "op-fork-rdv1-1",
+            "op-fork-ofreq-1",
+            "op-fork-top-hidden-1",
+            "op-fork-hidden-ofreq-1",
+            "op-edit-ada-1",
+            "op-edit-args-only-1",
+        ] {
+            assert!(
+                cy_ev_ops.contains(&op_id),
+                "scoped events must keep `{op_id}`"
+            );
+        }
+        let mut saw_visible_top_of_req = false;
+        let mut saw_visible_nested_of_req = false;
+        for row in &cy_events {
+            let op_id = col_str(&row[0], "events.op_id").unwrap();
+            let payload = col_str(&row[1], "events.payload").unwrap();
+            for secret in forbidden {
+                assert!(
+                    !payload.contains(secret),
+                    "scoped events payload leaked `{secret}`: {payload}"
+                );
+            }
+            let parsed = parse_json(payload).unwrap();
+            if op_id == "op-fork-sub-1" && parsed.get("receipt").is_none() {
+                assert_eq!(
+                    parsed.get("of_request"),
+                    Some(&JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val("ada-req-1")),
+                        ("principal", JsonValue::str_val("agent:ada")),
+                        ("method", JsonValue::str_val("workspace.fork")),
+                    ])),
+                    "scoped events must keep visible foreign top-level of_request without digest"
+                );
+                saw_visible_top_of_req = true;
+            }
+            if op_id == "op-fork-ofreq-1" {
+                assert_eq!(
+                    parsed.get("receipt").and_then(|r| r.get("of_request")),
+                    Some(&JsonValue::obj(vec![
+                        ("op_id", JsonValue::str_val("ada-req-rec-1")),
+                        ("principal", JsonValue::str_val("agent:ada")),
+                        ("method", JsonValue::str_val("workspace.fork")),
+                    ])),
+                    "scoped events must keep visible foreign nested of_request without digest"
+                );
+                saw_visible_nested_of_req = true;
+            }
+            if op_id == "op-fork-top-hidden-1" {
+                assert!(
+                    parsed.get("of_request").is_none(),
+                    "scoped events must strip hidden foreign top-level of_request whole: {payload}"
+                );
+            }
+            if op_id == "op-fork-hidden-ofreq-1" {
+                assert!(
+                    parsed
+                        .get("receipt")
+                        .and_then(|r| r.get("of_request"))
+                        .is_none(),
+                    "scoped events must strip hidden foreign nested of_request whole: {payload}"
+                );
+            }
+        }
+        assert!(saw_visible_top_of_req && saw_visible_nested_of_req);
+        let cy_ops = scoped_cy
+            .query("SELECT op_id, receipt FROM operations ORDER BY op_id, valid_from_seq")
+            .unwrap();
+        let cy_op_ids: Vec<&str> = cy_ops
+            .iter()
+            .map(|r| col_str(&r[0], "operations.op_id").unwrap())
+            .collect();
+        for op_id in [
+            "op-slot-ada-1",
+            "op-fork-sub-1",
+            "op-fork-rdv1-1",
+            "op-fork-ofreq-1",
+            "op-fork-top-hidden-1",
+            "op-fork-hidden-ofreq-1",
+            "op-edit-ada-1",
+            "op-edit-args-only-1",
+        ] {
+            assert!(
+                cy_op_ids.contains(&op_id),
+                "scoped operations must keep `{op_id}`"
+            );
+        }
+        let mut saw_op_visible_of_req = false;
+        for row in &cy_ops {
+            let op_id = col_str(&row[0], "operations.op_id").unwrap();
+            if let SqliteValue::Text(receipt) = &row[1] {
+                for secret in forbidden {
+                    assert!(
+                        !receipt.contains(secret),
+                        "scoped operations receipt leaked `{secret}`: {receipt}"
+                    );
+                }
+                let parsed = parse_json(receipt).unwrap();
+                if op_id == "op-fork-ofreq-1" {
+                    assert_eq!(
+                        parsed.get("of_request"),
+                        Some(&JsonValue::obj(vec![
+                            ("op_id", JsonValue::str_val("ada-req-rec-1")),
+                            ("principal", JsonValue::str_val("agent:ada")),
+                            ("method", JsonValue::str_val("workspace.fork")),
+                        ])),
+                        "scoped operations.receipt must keep visible foreign of_request without digest"
+                    );
+                    saw_op_visible_of_req = true;
+                }
+                if op_id == "op-fork-hidden-ofreq-1" {
+                    assert!(
+                        parsed.get("of_request").is_none(),
+                        "scoped operations.receipt must strip hidden foreign of_request whole: {receipt}"
+                    );
+                }
+            }
+        }
+        assert!(saw_op_visible_of_req);
+
+        // Caller (`agent:ada`) and full operator copy retain all request keys, `of_request`,
+        // `edit_key_v1`, and `edit_args_digest` in both `events` and `operations.receipt`.
+        for (who, store) in [("ada", &scoped_ada), ("operator", &full)] {
+            let joined_events: String = store
+                .query("SELECT payload FROM events ORDER BY seq")
+                .unwrap()
+                .into_iter()
+                .map(|r| col_str(&r[0], "events.payload").unwrap().to_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for expected in forbidden {
+                assert!(
+                    joined_events.contains(expected),
+                    "{who} must retain `{expected}` in events"
+                );
+            }
+            assert!(
+                joined_events.contains("\"of_request\""),
+                "{who} must retain `of_request` in events"
+            );
+            let joined_receipts: String = store
+                .query("SELECT receipt FROM operations WHERE receipt IS NOT NULL ORDER BY op_id, valid_from_seq")
+                .unwrap()
+                .into_iter()
+                .map(|r| col_str(&r[0], "operations.receipt").unwrap().to_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for expected in [
+                "\"idempotency_key\"",
+                "\"request_digest\"",
+                "\"request_digest_v1\"",
+                "\"of_request\"",
+                "\"edit_key_v1\"",
+                "\"edit_args_digest\"",
+                "ada-legacy-receipt-key",
+                "ada-done-receipt-key",
+                "ada-req-rec-1",
+                "ada-hidden-rec-req-1",
+                legacy_receipt_digest,
+                receipt_rdv1,
+                receipt_of_req_digest,
+                hidden_receipt_of_req_digest,
+                edit_key_v1,
+                edit_args_digest,
+                edit_args_only,
+            ] {
+                assert!(
+                    joined_receipts.contains(expected),
+                    "{who} must retain `{expected}` in operations.receipt"
+                );
+            }
+        }
     }
 }

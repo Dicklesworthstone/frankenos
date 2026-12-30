@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 #[rustfmt::skip]
 mod table;
 pub(crate) use table::{CONTRACTS, Method};
+use table::{PREVIEW_REPORT, REPLAY_FIELDS};
 
 /// What a call can do to the world (plan §2.1, C11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -258,12 +259,15 @@ impl Contract {
         JsonValue::Object(args)
     }
 
-    /// The result of this method on its way. The answer to a repetition also has the
-    /// first receipt.
+    /// The result of this method on its way. A preview carries `PreviewReport`, and the
+    /// answer to a repetition carries `ReplayFields` alongside the first receipt.
     fn data_carried(&self, data: JsonValue, way: Way) -> JsonValue {
         let JsonValue::Object(mut data) = data else {
             return way.untyped(data);
         };
+        if data.get("dry_run") == Some(&JsonValue::Bool(true)) && data.contains_key("effect") {
+            return Type::Record(PREVIEW_REPORT).carried(JsonValue::Object(data), way);
+        }
         let of = match self.method {
             // Its receipt is that of the operation that it was asked about.
             Method::OpReconcile => data.get("method").and_then(JsonValue::as_str),
@@ -274,9 +278,27 @@ impl Contract {
             Some(of) => of.carried(receipt, way),
             None => way.untyped(receipt),
         });
+        let replay = (self.method != Method::OpReconcile && receipt.is_some()).then(|| {
+            let mut extra = BTreeMap::new();
+            for param in REPLAY_FIELDS {
+                if param.name != "receipt"
+                    && let Some(value) = data.remove(param.name)
+                {
+                    extra.insert(param.name.to_string(), param.ty.carried(value, way));
+                }
+            }
+            extra
+        });
         let mut carried = self.data.carried(JsonValue::Object(data), way);
-        if let (Some(receipt), JsonValue::Object(carried)) = (receipt, &mut carried) {
-            carried.insert("receipt".into(), receipt);
+        if let JsonValue::Object(carried) = &mut carried {
+            if let Some(extra) = replay {
+                for (key, value) in extra {
+                    carried.insert(key, value);
+                }
+            }
+            if let Some(receipt) = receipt {
+                carried.insert("receipt".into(), receipt);
+            }
         }
         carried
     }
@@ -972,6 +994,116 @@ mod tests {
             wrong_dry_run.is_empty(),
             "methods whose dry_run declaration/schema disagrees with actual preview support:\n{}",
             wrong_dry_run.join("\n")
+        );
+    }
+
+    #[test]
+    fn preview_report_and_replay_fields_preserve_wire_types_on_way_out() {
+        // Service preview keeps `u32` generation as a JSON number while encoding `u64` region_id
+        // as a canonical decimal string.
+        let svc_preview = JsonValue::obj(vec![(
+            "data",
+            parse_json(
+                r#"{"dry_run":true,"effect":{"method":"service.restart","target":"web","details":{"region_id":7,"generation":2}},"needs_approval":false}"#,
+            )
+            .unwrap(),
+        )]);
+        let svc_out = Way::Out.reply(svc_preview, Some(Method::ServiceRestart));
+        let svc_details = svc_out
+            .get("data")
+            .and_then(|d| d.get("effect"))
+            .and_then(|e| e.get("details"))
+            .unwrap();
+        assert_eq!(svc_details.get("generation"), Some(&JsonValue::Int(2)));
+        assert_eq!(svc_details.get("region_id"), Some(&JsonValue::str_val("7")));
+
+        // Config preview preserves `Scalar` integers inside `effect.details.changes`.
+        let cfg_preview = JsonValue::obj(vec![(
+            "data",
+            parse_json(
+                r#"{"dry_run":true,"effect":{"method":"config.rollback","target":"revision 0","details":{"authority_head":"blake3:00","changes":{"slots.alpha":{"from":3,"to":null}}}},"needs_approval":true}"#,
+            )
+            .unwrap(),
+        )]);
+        let cfg_out = Way::Out.reply(cfg_preview, Some(Method::ConfigRollback));
+        let alpha = cfg_out
+            .get("data")
+            .and_then(|d| d.get("effect"))
+            .and_then(|e| e.get("details"))
+            .and_then(|d| d.get("changes"))
+            .and_then(|c| c.get("slots.alpha"))
+            .unwrap();
+        assert_eq!(alpha.get("from"), Some(&JsonValue::Int(3)));
+        assert_eq!(alpha.get("to"), Some(&JsonValue::Null));
+
+        // Workspace edit preview encodes its `u64` metrics in `effect.details` as decimal strings.
+        let edit_preview = JsonValue::obj(vec![(
+            "data",
+            parse_json(
+                r#"{"dry_run":true,"effect":{"method":"workspace.edit","target":"a","details":{"agent":"ann","path":{"state":"Known","value":{"label":"Internal","origin":"ann","untrusted":"a"}},"cost":1,"charged":0,"would_spend":1,"budget_available_after":99,"post_digest":"blake3:11","edit_args_digest":"blake3:22","idempotency_epoch":0,"session":null,"witness_seq":5}},"needs_approval":false}"#,
+            )
+            .unwrap(),
+        )]);
+        let edit_out = Way::Out.reply(edit_preview, Some(Method::WorkspaceEdit));
+        let edit_details = edit_out
+            .get("data")
+            .and_then(|d| d.get("effect"))
+            .and_then(|e| e.get("details"))
+            .unwrap();
+        for (key, expected) in [
+            ("cost", "1"),
+            ("charged", "0"),
+            ("would_spend", "1"),
+            ("budget_available_after", "99"),
+            ("idempotency_epoch", "0"),
+            ("witness_seq", "5"),
+        ] {
+            assert_eq!(
+                edit_details.get(key),
+                Some(&JsonValue::str_val(expected)),
+                "{key}: {edit_details:?}"
+            );
+        }
+
+        // Keyed replay carries `ReplayFields` (`execution_count` as decimal string) alongside the
+        // method's receipt (`fence_token` as decimal string).
+        let replay = JsonValue::obj(vec![(
+            "data",
+            parse_json(
+                r#"{"op_id":"op-1","replayed":true,"effect_repeated":false,"request_compared":true,"execution_count":1,"lease_id":"l1","path":"a","holder":"ann","fence_token":9,"advisory_only":true,"receipt":{"lease_id":"l1","path":"a","holder":"ann","fence_token":9,"advisory_only":true}}"#,
+            )
+            .unwrap(),
+        )]);
+        let rep_out = Way::Out.reply(replay, Some(Method::LeaseAcquire));
+        let rep_data = rep_out.get("data").unwrap();
+        assert_eq!(
+            rep_data.get("execution_count"),
+            Some(&JsonValue::str_val("1"))
+        );
+        assert_eq!(rep_data.get("fence_token"), Some(&JsonValue::str_val("9")));
+        assert_eq!(
+            rep_data.get("receipt").and_then(|r| r.get("fence_token")),
+            Some(&JsonValue::str_val("9"))
+        );
+
+        // `service.restart` carries `Epistemic<Text>` `active_token` without disturbing `Known` or `Withheld`.
+        let restart = JsonValue::obj(vec![(
+            "data",
+            parse_json(
+                r#"{"name":"web","reaped_old":true,"old_pid":10,"old_region":1,"new_pid":11,"new_region":2,"generation":2,"restarts":1,"ping_ok":true,"active_token":{"state":"Known","value":"fos-service-tok"},"witness_seq":4}"#,
+            )
+            .unwrap(),
+        )]);
+        let rst_out = Way::Out.reply(restart, Some(Method::ServiceRestart));
+        let rst_data = rst_out.get("data").unwrap();
+        assert_eq!(rst_data.get("generation"), Some(&JsonValue::Int(2)));
+        assert_eq!(rst_data.get("new_region"), Some(&JsonValue::str_val("2")));
+        assert_eq!(
+            rst_data
+                .get("active_token")
+                .and_then(|t| t.get("state"))
+                .and_then(JsonValue::as_str),
+            Some("Known")
         );
     }
 }

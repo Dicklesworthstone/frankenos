@@ -468,8 +468,6 @@ impl LeaseState {
                 "revoke_dispatches",
                 JsonValue::Int(self.revoke_dispatches as i64),
             ),
-            ("status_lookups", JsonValue::Int(self.status_lookups as i64)),
-            ("total_requests", JsonValue::Int(self.total_requests as i64)),
             ("embedding", jstr(self.embedding)),
             ("epoch", jstr(&self.epoch.to_string())),
         ]);
@@ -3546,22 +3544,109 @@ pub fn compare_hosted_transcript(exchanges: &[Exchange]) -> Result<BTreeMap<Stri
     Ok(counts)
 }
 
+const ACCEPT_IDLE_MIN: Duration = Duration::from_micros(200);
+const ACCEPT_IDLE_MAX: Duration = Duration::from_millis(10);
+const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn bind_sample_listener(sock_path: &Path) -> Result<UnixListener, String> {
+    if sock_path.exists() {
+        return Err(format!(
+            "refusing to bind over existing socket path {}",
+            sock_path.display()
+        ));
+    }
+    let listener = UnixListener::bind(sock_path)
+        .map_err(|e| format!("failed to bind UnixListener {}: {e}", sock_path.display()))?;
+    if let Err(e) = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)) {
+        let left = fs::remove_file(sock_path)
+            .map_or_else(|e| format!("; it is still there: {e}"), |()| String::new());
+        return Err(format!(
+            "failed to set 0600 permissions on socket {}: {e}{left}",
+            sock_path.display()
+        ));
+    }
+    if let Err(e) = listener.set_nonblocking(true) {
+        let left = fs::remove_file(sock_path)
+            .map_or_else(|e| format!("; it is still there: {e}"), |()| String::new());
+        return Err(format!(
+            "failed to set nonblocking on socket {}: {e}{left}",
+            sock_path.display()
+        ));
+    }
+    Ok(listener)
+}
+
+/// Accept the next peer until `stop` is raised, sleeping with bounded backoff
+/// so an idle server does not spin a CPU. Restores blocking mode and read/write
+/// timeouts on every accepted stream (macOS inherits `O_NONBLOCK` from the listener).
+fn accept_sample_stream(
+    listener: &UnixListener,
+    stop: &AtomicBool,
+    idle: &mut Duration,
+    mut on_tick: impl FnMut(),
+) -> Option<UnixStream> {
+    loop {
+        on_tick();
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                *idle = ACCEPT_IDLE_MIN;
+                if stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                if stream.set_nonblocking(false).is_err()
+                    || stream.set_read_timeout(Some(STREAM_IO_TIMEOUT)).is_err()
+                    || stream.set_write_timeout(Some(STREAM_IO_TIMEOUT)).is_err()
+                {
+                    continue;
+                }
+                return Some(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                thread::sleep(*idle);
+                *idle = (*idle * 2).min(ACCEPT_IDLE_MAX);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                thread::sleep(ACCEPT_IDLE_MAX);
+            }
+        }
+    }
+}
+
+fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let w = workers.swap_remove(i);
+            if w.join().is_err() {
+                eprintln!("hosted sample: the worker of a connection panicked");
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 pub struct ServerGuard {
-    sock_path: PathBuf,
     stopping: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
-        // Waking the listener conveys no authority to stop a service. Only
-        // the local lifetime owner can set the shutdown bit.
+        // Only the local lifetime owner sets the shutdown flag; the listener
+        // polls non-blockingly, so shutdown never touches or connects to a
+        // socket path that may have been unlinked or replaced by another owner.
         self.stopping.store(true, Ordering::Release);
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "it fails only if the listener that it wakes is gone already"
-        )]
-        let _ = UnixStream::connect(&self.sock_path);
         if let Some(h) = self.handle.take()
             && h.join().is_err()
         {
@@ -3761,13 +3846,16 @@ fn serve_one_connection(
     clock_anchor: Option<(Instant, Duration)>,
 ) {
     let mut line = String::new();
+    let timeout = Some(STREAM_IO_TIMEOUT);
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(timeout).is_err()
+        || stream.set_write_timeout(timeout).is_err()
+    {
+        return;
+    }
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
-    let timeout = Some(Duration::from_secs(5));
-    if cloned.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
-        return;
-    }
     let mut reader = BufReader::new(cloned).take(1 << 20);
     if reader.read_line(&mut line).is_err() || !line.ends_with('\n') || line.trim().is_empty() {
         return;
@@ -3778,7 +3866,13 @@ fn serve_one_connection(
         let Ok(mut state) = state_lock.lock() else {
             return;
         };
-        let reply = match parse_json(trimmed) {
+        let dispatches_before = (
+            state.effect_dispatches,
+            state.acquire_dispatches,
+            state.revoke_dispatches,
+            state.epoch,
+        );
+        let mut reply = match parse_json(trimmed) {
             Ok(req) if cli_only && !allowed_cli_request(&req) => state.err_envelope(
                 "cli",
                 "unavailable",
@@ -3850,11 +3944,27 @@ fn serve_one_connection(
                 false,
             ),
         };
-        if let Err(e) = state.write_counter_file() {
-            // Who reads the file counts what this server has done. An answer would say that
-            // the count is right, so the peer gets none and has to ask what happened.
+        let dispatches_changed = (
+            state.effect_dispatches,
+            state.acquire_dispatches,
+            state.revoke_dispatches,
+            state.epoch,
+        ) != dispatches_before;
+        if dispatches_changed && let Err(e) = state.write_counter_file() {
+            // The mutation is already committed in state and durable store; deliver
+            // the committed reply with a warning rather than dropping the connection.
             eprintln!("hosted sample: {e}");
-            return;
+            if let JsonValue::Object(map) = &mut reply
+                && let Some(JsonValue::Array(warnings)) = map.get_mut("warnings")
+            {
+                warnings.push(jobj(vec![
+                    ("code", jstr("COUNTER_WRITE_FAILED")),
+                    (
+                        "message",
+                        jstr("the change was committed, but updating the counter file failed"),
+                    ),
+                ]));
+            }
         }
         reply
     };
@@ -3952,22 +4062,7 @@ fn start_sample_with_config(
     }
     initial_state.write_counter_file()?;
 
-    if sock_path.exists() {
-        return Err(format!(
-            "refusing to bind over existing socket path {}",
-            sock_path.display()
-        ));
-    }
-    let listener = UnixListener::bind(sock_path)
-        .map_err(|e| format!("failed to bind UnixListener {}: {e}", sock_path.display()))?;
-    if let Err(e) = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)) {
-        let left = fs::remove_file(sock_path)
-            .map_or_else(|e| format!("; it is still there: {e}"), |()| String::new());
-        return Err(format!(
-            "failed to set 0600 permissions on socket {}: {e}{left}",
-            sock_path.display()
-        ));
-    }
+    let listener = bind_sample_listener(sock_path)?;
 
     let submissions = Arc::new(AtomicU64::new(0));
     let observed = Arc::clone(&submissions);
@@ -3981,13 +4076,10 @@ fn start_sample_with_config(
         let delivered = Arc::new(AtomicU64::new(0));
         let opaque = Arc::new(AtomicU64::new(0));
         let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
-        for conn in listener.incoming() {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            let Ok(stream) = conn else {
-                break;
-            };
+        let mut idle = ACCEPT_IDLE_MIN;
+        while let Some(stream) = accept_sample_stream(&listener, &stop, &mut idle, || {
+            reap_finished_workers(&mut workers);
+        }) {
             if concurrent {
                 let st = Arc::clone(&state_lock);
                 let del = Arc::clone(&delivered);
@@ -4016,7 +4108,6 @@ fn start_sample_with_config(
     });
     Ok((
         ServerGuard {
-            sock_path: sock_path.to_path_buf(),
             stopping,
             handle: Some(server),
         },
@@ -5073,22 +5164,7 @@ pub fn check_vector_pair_parity(
 /// Feed identical contract vectors AND the exact same rejected opaque channel to BOTH real
 /// Lab (in-process deterministic queue) and real Hosted (Unix-domain socket) transports (`fos-hao`).
 pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParityReport, String> {
-    if sock_path.exists() {
-        return Err(format!(
-            "refusing to bind over existing socket path {}",
-            sock_path.display()
-        ));
-    }
-    let listener = UnixListener::bind(sock_path)
-        .map_err(|e| format!("failed to bind UnixListener {}: {e}", sock_path.display()))?;
-    if let Err(e) = fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600)) {
-        let left = fs::remove_file(sock_path)
-            .map_or_else(|e| format!("; it is still there: {e}"), |()| String::new());
-        return Err(format!(
-            "failed to set 0600 permissions on socket {}: {e}{left}",
-            sock_path.display()
-        ));
-    }
+    let listener = bind_sample_listener(sock_path)?;
     let hosted_delivered = Arc::new(AtomicU64::new(0));
     let hosted_opaque_delivered = Arc::new(AtomicU64::new(0));
     let srv_delivered = Arc::clone(&hosted_delivered);
@@ -5098,23 +5174,12 @@ pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParit
 
     let server = thread::spawn(move || {
         let mut state = LeaseState::new_for("Hosted");
-        for conn in listener.incoming() {
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            let Ok(mut stream) = conn else {
-                break;
-            };
+        let mut idle = ACCEPT_IDLE_MIN;
+        while let Some(mut stream) = accept_sample_stream(&listener, &stop, &mut idle, || {}) {
             let mut line = String::new();
             let Ok(cloned) = stream.try_clone() else {
                 continue;
             };
-            let timeout = Some(Duration::from_secs(5));
-            if cloned.set_read_timeout(timeout).is_err()
-                || stream.set_write_timeout(timeout).is_err()
-            {
-                continue;
-            }
             let mut reader = BufReader::new(cloned).take(1 << 20);
             if reader.read_line(&mut line).is_err()
                 || !line.ends_with('\n')
@@ -5149,7 +5214,6 @@ pub fn compare_lab_and_hosted_vectors(sock_path: &Path) -> Result<TransportParit
         }
     });
     let _guard = ServerGuard {
-        sock_path: sock_path.to_path_buf(),
         stopping,
         handle: Some(server),
     };

@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 /// How long a session lasts. Its client introduces a new secret afterwards.
 pub const LIFETIME_MS: u64 = 24 * 3_600_000;
+/// Minimum expiry extension required before `session.renew` writes a Witness record.
+pub const RENEW_MIN_ADVANCE_MS: u64 = 3_600_000;
 /// A person approves something and is done. Nobody has to end a session that was
 /// left over.
 pub const OPERATOR_LIFETIME_MS: u64 = 10 * 60_000;
@@ -32,6 +34,8 @@ const SYSTEM_LIMIT: Duration = Duration::from_secs(10);
 
 /// What a record of `SessionEvent` says when a session ends.
 const END: &str = "session.end";
+/// What a record of `SessionEvent` says when a session renews.
+const RENEW: &str = "session.renew";
 
 const SECRET: &str = "fos-session-";
 /// How the token of a service begins, which the plane gives to its worker.
@@ -53,21 +57,21 @@ pub(crate) fn service_token(digits: &str) -> String {
 
 /// A secret of a session in this form, or none.
 fn well_formed(secret: &str) -> bool {
-    begins_with(SECRET, secret)
-}
-
-fn begins_with(kind: &str, secret: &str) -> bool {
-    let digits = secret.strip_prefix(kind).unwrap_or("");
+    let digits = secret.strip_prefix(SECRET).unwrap_or("");
     let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
     digits.len() == SECRET_DIGITS && digits.bytes().all(hex)
 }
 
 /// Whether a secret of a session or the token of a service is somewhere in these bytes. Their
-/// form is enough, so an earlier one is found too, and one of another profile.
+/// form is enough, so an earlier one is found too, and one of another profile. Capital letters
+/// make it useless here, but whoever reads it can undo them, so they count as well.
 pub(crate) fn shows_secret(bytes: &[u8]) -> bool {
     [SECRET, SERVICE].iter().any(|kind| {
         let mut parts = bytes.windows(kind.len() + SECRET_DIGITS);
-        parts.any(|part| std::str::from_utf8(part).is_ok_and(|text| begins_with(kind, text)))
+        parts.any(|part| {
+            let (name, digits) = part.split_at(kind.len());
+            name.eq_ignore_ascii_case(kind.as_bytes()) && digits.iter().all(u8::is_ascii_hexdigit)
+        })
     })
 }
 
@@ -292,6 +296,7 @@ pub struct Session {
     pub spawner: Option<String>,
     pub operator: bool,
     pub issued_ms: Option<u64>,
+    pub last_renewed_ms: Option<u64>,
     pub expires_ms: u64,
     /// What `kept_of` left of the process that introduced it and of those above, or
     /// nothing if the system did not say.
@@ -303,6 +308,15 @@ pub struct Session {
 }
 
 impl Session {
+    /// Earliest host clock time at which this session may count: its registration time,
+    /// or its latest renewal time once renewed.
+    fn earliest_valid_ms(&self) -> Option<u64> {
+        match (self.issued_ms, self.last_renewed_ms) {
+            (Some(issued), Some(renewed)) => Some(issued.max(renewed)),
+            (issued, renewed) => issued.or(renewed),
+        }
+    }
+
     /// Whether something that it asked for can still be open.
     fn counts(&self, now_ms: u64) -> bool {
         self.expires_ms.saturating_add(MAX_APPROVAL_TTL_MS) > now_ms
@@ -318,6 +332,27 @@ impl Session {
     }
 }
 
+/// Outcome of planning a `session.renew` for a live agent session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PreparedRenew {
+    pub(crate) session_id: String,
+    pub(crate) issued_at_ms: u64,
+    pub(crate) expires_ms: u64,
+    pub(crate) write_record: bool,
+    pub(crate) limited_by_ancestor: bool,
+    pub(crate) clock_behind_log: bool,
+}
+
+/// Payload for a `WitnessKind::SessionEvent` record of `session.renew`.
+pub(crate) fn renew_record(plan: &PreparedRenew) -> JsonValue {
+    JsonValue::obj(vec![
+        ("event", JsonValue::str_val(RENEW)),
+        ("session_id", JsonValue::str_val(&plan.session_id)),
+        ("issued_at_ms", JsonValue::from(plan.issued_at_ms)),
+        ("expires_ms", JsonValue::from(plan.expires_ms)),
+    ])
+}
+
 /// Server-observed clock time proven by a Witness record, if the record carries
 /// one explicitly. Never computed from a future expiry time.
 pub(crate) fn proven_time_ms(rec: &WitnessRecord) -> Option<u64> {
@@ -326,6 +361,11 @@ pub(crate) fn proven_time_ms(rec: &WitnessRecord) -> Option<u64> {
     match (rec.kind, method) {
         (WitnessKind::SessionRegister, _)
             if field("secret_digest").and_then(JsonValue::as_str).is_some() =>
+        {
+            field("issued_at_ms").and_then(JsonValue::as_u64)
+        }
+        (WitnessKind::SessionEvent, _)
+            if field("event").and_then(JsonValue::as_str) == Some(RENEW) =>
         {
             field("issued_at_ms").and_then(JsonValue::as_u64)
         }
@@ -383,6 +423,8 @@ pub struct Sessions {
     /// Direct children of each session key (`spawner -> child keys`) so legacy
     /// `session_id` reuse updates only its children.
     children_of: BTreeMap<String, Vec<String>>,
+    /// Latest server-observed timestamp proven by any Witness record applied so far.
+    max_proven_ms: Option<u64>,
     applied_seq: u64,
     #[cfg(test)]
     replay_steps: StepCounter,
@@ -436,6 +478,10 @@ impl Sessions {
     }
 
     fn expire_through(&mut self, proven_ms: u64) {
+        self.max_proven_ms = Some(
+            self.max_proven_ms
+                .map_or(proven_ms, |latest| latest.max(proven_ms)),
+        );
         while let Some(&(expires_ms, _)) = self.unexpired_by_end.first() {
             if expires_ms > proven_ms {
                 break;
@@ -623,6 +669,7 @@ impl Sessions {
                         spawner: spawner.clone(),
                         operator,
                         issued_ms,
+                        last_renewed_ms: None,
                         expires_ms,
                         processes: processes.filter_map(Process::from_json).collect(),
                         ended: false,
@@ -652,18 +699,111 @@ impl Sessions {
                     )));
                 }
             }
+        } else if rec.kind == WitnessKind::SessionEvent && text("event") == Some(RENEW) {
+            let id = text("session_id")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| damaged("number"))?;
+            let issued_ms = rec
+                .payload
+                .get("issued_at_ms")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| damaged("start"))?;
+            let expires_ms = rec
+                .payload
+                .get("expires_ms")
+                .and_then(JsonValue::as_u64)
+                .ok_or_else(|| damaged("end"))?;
+            let Some(session) = self.by_id.get(id) else {
+                return Err(PlaneError::ChainTampered(format!(
+                    "renewal of unknown session `{id}` at seq {}",
+                    rec.seq
+                )));
+            };
+            if session.operator {
+                return Err(PlaneError::ChainTampered(format!(
+                    "operator session `{id}` cannot be renewed at seq {}",
+                    rec.seq
+                )));
+            }
+            if session.principal != rec.principal {
+                return Err(PlaneError::ChainTampered(format!(
+                    "renewal of session `{id}` by wrong principal at seq {}",
+                    rec.seq
+                )));
+            }
+            if self.line(id).any(|s| s.ended) {
+                return Err(PlaneError::ChainTampered(format!(
+                    "renewal of ended session `{id}` at seq {}",
+                    rec.seq
+                )));
+            }
+            if self.max_proven_ms.is_some_and(|latest| issued_ms < latest) {
+                return Err(PlaneError::ChainTampered(format!(
+                    "renewal of session `{id}` predates proven log time at seq {}",
+                    rec.seq
+                )));
+            }
+            if self.line(id).any(|s| {
+                s.expired_for_good
+                    || s.expires_ms <= issued_ms
+                    || s.earliest_valid_ms().is_some_and(|start| issued_ms < start)
+            }) {
+                return Err(PlaneError::ChainTampered(format!(
+                    "renewal of expired or not-yet-issued session `{id}` at seq {}",
+                    rec.seq
+                )));
+            }
+            let old_expires_ms = session.expires_ms;
+            if expires_ms < old_expires_ms {
+                return Err(PlaneError::ChainTampered(format!(
+                    "renewal of session `{id}` shortens expiry at seq {}",
+                    rec.seq
+                )));
+            }
+            if expires_ms.saturating_sub(old_expires_ms) < RENEW_MIN_ADVANCE_MS {
+                return Err(PlaneError::ChainTampered(format!(
+                    "renewal of session `{id}` advances expiry by less than one hour at seq {}",
+                    rec.seq
+                )));
+            }
+            if expires_ms > issued_ms.saturating_add(LIFETIME_MS) {
+                return Err(PlaneError::ChainTampered(format!(
+                    "renewal of session `{id}` exceeds maximum lifetime at seq {}",
+                    rec.seq
+                )));
+            }
+            if let Some(parent) = session.spawner.as_deref()
+                && self
+                    .line(parent)
+                    .any(|ancestor| expires_ms > ancestor.expires_ms)
+            {
+                return Err(PlaneError::ChainTampered(format!(
+                    "renewal of session `{id}` exceeds ancestor expiry at seq {}",
+                    rec.seq
+                )));
+            }
+            self.expire_through(issued_ms);
+            self.unexpired_by_end
+                .remove(&(old_expires_ms, id.to_owned()));
+            if let Some(session) = self.by_id.get_mut(id) {
+                session.expires_ms = expires_ms;
+                session.last_renewed_ms = Some(issued_ms);
+            }
+            self.unexpired_by_end.insert((expires_ms, id.to_owned()));
         } else if let Some(proven_ms) = proven_time_ms(rec) {
             self.expire_through(proven_ms);
         }
-        if rec.kind == WitnessKind::SessionEvent
-            && text("event") == Some(END)
-            && let Some(id) = text("session_id")
-            && let Some(session) = self.by_id.get_mut(id)
-            && !session.ended
-        {
-            session.ended = true;
-            let (p, op) = (session.principal.clone(), session.operator);
-            self.remove_unended_index(&p, op, id);
+        if rec.kind == WitnessKind::SessionEvent && text("event") == Some(END) {
+            let id = text("session_id")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| damaged("number"))?;
+            if let Some(session) = self.by_id.get_mut(id)
+                && !session.ended
+            {
+                session.ended = true;
+                let (p, op) = (session.principal.clone(), session.operator);
+                self.remove_unended_index(&p, op, id);
+            }
         }
         self.applied_seq = rec.seq;
         Ok(())
@@ -682,19 +822,32 @@ impl Sessions {
 
     /// A session lasts no longer than the one that started it, never revives once
     /// a later log record proves time reached its end, and never counts on a clock
-    /// set back to before it was issued.
+    /// set back to before it was issued or last renewed.
     pub(crate) fn alive(&self, id: &str, now_ms: u64) -> Result<(), WorkflowError> {
+        self.not_ended_or_expired(id, now_ms)?;
+        if self.clock_before_start(id, now_ms) {
+            return Err(Self::clock_behind_refusal());
+        }
+        Ok(())
+    }
+
+    fn not_ended_or_expired(&self, id: &str, now_ms: u64) -> Result<(), WorkflowError> {
+        if self.lookup(id).is_none() {
+            return Err(refuse(
+                "SESSION_UNKNOWN",
+                "nobody introduced this session here. Do so with `session.register`",
+            ));
+        }
         if self.line(id).any(|session| session.ended) {
             return Err(refuse(
                 "SESSION_ENDED",
                 "this session has ended. Introduce a new secret with `session.register`",
             ));
         }
-        if self.line(id).any(|session| {
-            session.expired_for_good
-                || session.issued_ms.is_some_and(|start| now_ms < start)
-                || session.expires_ms <= now_ms
-        }) {
+        if self
+            .line(id)
+            .any(|session| session.expired_for_good || session.expires_ms <= now_ms)
+        {
             return Err(refuse(
                 "SESSION_EXPIRED",
                 "this session has expired. Introduce a new secret with `session.register`",
@@ -703,11 +856,64 @@ impl Sessions {
         Ok(())
     }
 
+    fn clock_before_start(&self, id: &str, now_ms: u64) -> bool {
+        self.line(id).any(|session| {
+            session
+                .earliest_valid_ms()
+                .is_some_and(|start| now_ms < start)
+        })
+    }
+
+    pub(crate) fn clock_behind_refusal() -> WorkflowError {
+        refuse(
+            "SESSION_CLOCK_BEHIND",
+            "the host clock stands before the start or last renewal of this session (or its ancestor). Wait for the clock to catch up, or end this session on `nerve.sock` or `oper.sock` with `session.end` (for an agent with a saved secret, `nervec fos --nerve nerve/plane.nerve session end --plane-socket <nerve.sock> --principal <name>`)",
+        )
+    }
+
+    /// Whether `id` (or an ancestor in its line) has ended, is provably expired
+    /// (`expired_for_good` or `expires_ms <= now_ms`), or is unknown.
+    ///
+    /// Unlike [`Self::alive`], a clock set back before `issued_ms` returns `None`:
+    /// it makes the session unusable until the clock recovers, but is not proof of
+    /// permanent expiry.
+    pub(crate) fn terminal_slot_reason(&self, id: &str, now_ms: u64) -> Option<&'static str> {
+        if self.lookup(id).is_none() {
+            return Some("session_expired");
+        }
+        if self.line(id).any(|session| session.ended) {
+            return Some("session_ended");
+        }
+        if self
+            .line(id)
+            .any(|session| session.expired_for_good || session.expires_ms <= now_ms)
+        {
+            return Some("session_expired");
+        }
+        None
+    }
+
     pub fn get(&self, id: &str) -> Option<&Session> {
         self.by_id.get(id)
     }
 
-    /// The session on this channel that has the name and can still be used.
+    /// Whether an agent introduced this session, and not a person on `oper.sock`.
+    pub(crate) fn of_an_agent(&self, id: &str) -> bool {
+        self.lookup(id).is_some_and(|session| !session.operator)
+    }
+
+    /// Whether this session and every session that started it are still not over:
+    /// not ended, not proven expired, and `now_ms < expires_ms`. Unlike `alive`,
+    /// this does not require `now_ms >= earliest_valid_ms()`, so stepping the clock
+    /// back before a session began (or was last renewed) neither frees its name nor
+    /// hides it from `session.end`.
+    fn not_over(&self, id: &str, now_ms: u64) -> bool {
+        self.line(id).all(|session| {
+            !session.ended && !session.expired_for_good && session.expires_ms > now_ms
+        })
+    }
+
+    /// The session on this channel that holds this name (still not over).
     pub fn held_by(
         &self,
         principal: &str,
@@ -719,8 +925,7 @@ impl Sessions {
             .get(&(principal.to_owned(), operator))?;
         keys.iter().find_map(|id| {
             let session = self.by_id.get(id)?;
-            self.alive(id, now_ms).ok()?;
-            Some((id.as_str(), session))
+            self.not_over(id, now_ms).then_some((id.as_str(), session))
         })
     }
 
@@ -741,6 +946,38 @@ impl Sessions {
         peer: Peer,
         now_ms: u64,
     ) -> Result<Caller, WorkflowError> {
+        let (caller, clock_behind) =
+            self.identify(secret, principal, operator, peer, now_ms, false)?;
+        if clock_behind {
+            return Err(Self::clock_behind_refusal());
+        }
+        Ok(caller)
+    }
+
+    /// Who sent a `session.end` request with this secret. Allows a session whose clock
+    /// currently stands before its start or last renewal (`clock_behind = true`) so its
+    /// owner can still end its own session without being locked out, while continuing to
+    /// refuse ended, expired, unknown, or mismatched sessions.
+    pub(crate) fn caller_for_end(
+        &self,
+        secret: Option<&str>,
+        principal: &str,
+        operator: bool,
+        peer: Peer,
+        now_ms: u64,
+    ) -> Result<(Caller, bool), WorkflowError> {
+        self.identify(secret, principal, operator, peer, now_ms, true)
+    }
+
+    fn identify(
+        &self,
+        secret: Option<&str>,
+        principal: &str,
+        operator: bool,
+        peer: Peer,
+        now_ms: u64,
+        allow_clock_behind: bool,
+    ) -> Result<(Caller, bool), WorkflowError> {
         let Some(secret) = secret else {
             return Err(refuse(
                 "SESSION_REQUIRED",
@@ -753,7 +990,11 @@ impl Sessions {
                 "nobody introduced this secret here. Do so with `session.register`",
             ));
         };
-        self.alive(id, now_ms)?;
+        self.not_ended_or_expired(id, now_ms)?;
+        let clock_behind = self.clock_before_start(id, now_ms);
+        if clock_behind && !allow_clock_behind {
+            return Err(Self::clock_behind_refusal());
+        }
         let mut line = self.line(id);
         let own = line.next().filter(|own| own.principal == principal);
         let Some(own) = own.filter(|own| own.operator == operator) else {
@@ -762,13 +1003,88 @@ impl Sessions {
                 "this session belongs to another principal or to another socket",
             ));
         };
-        Ok(Caller {
-            principal: own.principal.clone(),
-            spawners: line.map(|session| session.principal.clone()).collect(),
-            operator,
-            peer,
-            session: Some(id.clone()),
-            introduces: None,
+        Ok((
+            Caller {
+                principal: own.principal.clone(),
+                spawners: line.map(|session| session.principal.clone()).collect(),
+                operator,
+                peer,
+                session: Some(id.clone()),
+                introduces: None,
+            },
+            clock_behind,
+        ))
+    }
+
+    /// Plan a `session.renew` for a live agent session. Clamps the proposed expiry
+    /// to every ancestor's current expiry, and writes a Witness record only when
+    /// the expiry advances by at least `RENEW_MIN_ADVANCE_MS` (one hour).
+    pub(crate) fn plan_renew(
+        &self,
+        caller: &Caller,
+        now_ms: u64,
+    ) -> Result<PreparedRenew, WorkflowError> {
+        if caller.operator {
+            return Err(refuse(
+                "WRONG_CHANNEL",
+                "`session.renew` is accepted only on the agent sockets",
+            ));
+        }
+        let Some(id) = caller.session.as_deref() else {
+            return Err(refuse(
+                "SESSION_REQUIRED",
+                "every request carries the secret of its session in `session`. Introduce one with `session.register`",
+            ));
+        };
+        self.alive(id, now_ms)?;
+        let Some(session) = self.by_id.get(id) else {
+            return Err(refuse(
+                "SESSION_NOT_FOUND",
+                "nobody of this name has a session",
+            ));
+        };
+        if session.principal != caller.principal || session.operator {
+            return Err(refuse(
+                "SESSION_MISMATCH",
+                "this session belongs to another principal or to another socket",
+            ));
+        }
+        if self.max_proven_ms.is_some_and(|latest| now_ms < latest) {
+            return Ok(PreparedRenew {
+                session_id: id.to_owned(),
+                issued_at_ms: now_ms,
+                expires_ms: session.expires_ms,
+                write_record: false,
+                limited_by_ancestor: false,
+                clock_behind_log: true,
+            });
+        }
+        let wanted = now_ms.saturating_add(LIFETIME_MS);
+        let mut clamped = wanted;
+        let mut limited_by_ancestor = false;
+        if let Some(parent) = session.spawner.as_deref() {
+            for ancestor in self.line(parent) {
+                if ancestor.expires_ms < clamped {
+                    clamped = ancestor.expires_ms;
+                    limited_by_ancestor = true;
+                }
+            }
+        }
+        let next_expires = clamped.max(session.expires_ms);
+        let advance = next_expires.saturating_sub(session.expires_ms);
+        let write_record = advance >= RENEW_MIN_ADVANCE_MS;
+        let expires_ms = if write_record {
+            next_expires
+        } else {
+            session.expires_ms
+        };
+        Ok(PreparedRenew {
+            session_id: id.to_owned(),
+            issued_at_ms: now_ms,
+            expires_ms,
+            write_record,
+            limited_by_ancestor,
+            clock_behind_log: false,
         })
     }
 
@@ -1537,9 +1853,13 @@ mod tests {
         let secret = secret(0xa7);
         let around = format!("x = \"{secret}\";");
         assert!(shows_secret(around.as_bytes()));
-        for text in ["", SECRET, &around[..60], &around.replace('a', "A")] {
+        for text in ["", SECRET, &around[..60]] {
             assert!(!shows_secret(text.as_bytes()), "{text}");
         }
+        for text in [around.replace('a', "A"), around.to_uppercase()] {
+            assert!(shows_secret(text.as_bytes()), "{text}");
+        }
+        assert!(well_formed(&secret) && !well_formed(&secret.replace('a', "A")));
         // The token of a service is one as well, and no secret of a session.
         let token = service_token(&"0f".repeat(SECRET_DIGITS / 2));
         assert!(!well_formed(&token));
@@ -1562,10 +1882,10 @@ mod tests {
         let after_exp = NOW + LIFETIME_MS + 1_000;
         let stepped_back = NOW + LIFETIME_MS - 1_000;
 
-        // Before its own creation time, a session must not count.
+        // Before its own creation time, a session is refused as clock-behind (not expired).
         assert_eq!(
             log.refused(Some(&secret(1)), "ann", false, NOW - 1),
-            "SESSION_EXPIRED"
+            "SESSION_CLOCK_BEHIND"
         );
 
         // Once ann's name is taken by a new session after expiry, the superseded
@@ -1700,7 +2020,7 @@ mod tests {
                 .caller(Some(&secret(1)), "ann", false, Peer::default(), NOW - 1)
                 .unwrap_err()
                 .code,
-            "SESSION_EXPIRED"
+            "SESSION_CLOCK_BEHIND"
         );
         assert!(
             replayed
@@ -1756,7 +2076,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             log.refused(Some(&secret(4)), "kid", false, child_start - 1),
-            "SESSION_EXPIRED"
+            "SESSION_CLOCK_BEHIND"
         );
         assert_eq!(
             log.refused(Some(&secret(3)), "carol", false, child_start - 1),
@@ -2145,6 +2465,863 @@ mod tests {
                 Err(PlaneError::ChainTampered(_))
             ),
             "backwards Witness seq must be refused"
+        );
+    }
+
+    /// `fos-s37n`: catches a `session.renew` implementation that (1) allows renewal
+    /// after expiry or revives an expired session when the clock is set back after a
+    /// later log record proved time passed, (2) renews a child past its ancestor or
+    /// omits `limited_by_ancestor` / writes a no-op record when advancing by less than
+    /// `RENEW_MIN_ADVANCE_MS`, (3) fails to let a child renew after its parent renews
+    /// first, (4) accepts an operator session or another principal's session, or (5)
+    /// fails to return `ChainTampered` on replay of a forged `session.renew` record
+    /// (unknown, ended, expired, backdated after proven expiry, operator, wrong
+    /// principal, before start, shortened end, end past `issued_at_ms + LIFETIME_MS`,
+    /// end past an ancestor's end, or missing required fields).
+    #[test]
+    fn fos_s37n_session_renew_rules_and_forged_log_refusals() {
+        let mk_renew = |seq: u64, principal: &str, payload: JsonValue| WitnessRecord {
+            seq,
+            prev_hash: String::new(),
+            op_id: format!("op-ren-{seq}"),
+            principal: principal.to_owned(),
+            kind: WitnessKind::SessionEvent,
+            payload,
+            record_hash: String::new(),
+        };
+
+        let mut log = Log::default();
+        let parent_id = log.introduce_at("ann", 1, None, AGENT, NOW).unwrap();
+        let child_start = NOW + 30 * 60_000;
+        let child_id = log
+            .introduce_at("bob", 2, Some(1), AGENT, child_start)
+            .unwrap();
+        let op_id = log
+            .introduce_at("op", 3, None, (true, AGENT.1), NOW)
+            .unwrap();
+
+        let ann = log
+            .sessions
+            .caller(Some(&secret(1)), "ann", false, Peer::default(), NOW)
+            .unwrap();
+        let bob = log
+            .sessions
+            .caller(Some(&secret(2)), "bob", false, Peer::default(), child_start)
+            .unwrap();
+        let op = log
+            .sessions
+            .caller(Some(&secret(3)), "op", true, Peer::default(), NOW)
+            .unwrap();
+
+        // 1. Anti-spam threshold: < 1h advances nothing; == 1h writes a record.
+        let early = log
+            .sessions
+            .plan_renew(&ann, NOW + RENEW_MIN_ADVANCE_MS - 1)
+            .unwrap();
+        assert!(!early.write_record);
+        assert!(!early.limited_by_ancestor);
+        assert_eq!(early.expires_ms, NOW + LIFETIME_MS);
+
+        let exact = log
+            .sessions
+            .plan_renew(&ann, NOW + RENEW_MIN_ADVANCE_MS)
+            .unwrap();
+        assert!(exact.write_record);
+        assert!(!exact.limited_by_ancestor);
+        assert_eq!(exact.expires_ms, NOW + RENEW_MIN_ADVANCE_MS + LIFETIME_MS);
+
+        // 2. Child cannot renew beyond unrenewed parent: limited warning, no write.
+        let t_2h = NOW + 2 * RENEW_MIN_ADVANCE_MS;
+        let clamped = log.sessions.plan_renew(&bob, t_2h).unwrap();
+        assert!(!clamped.write_record);
+        assert!(clamped.limited_by_ancestor);
+        assert_eq!(clamped.expires_ms, NOW + LIFETIME_MS);
+
+        // Replay also refuses a forged child renewal exceeding the parent's current end.
+        let child_over_parent = mk_renew(
+            log.seq + 1,
+            "bob",
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val(RENEW)),
+                ("session_id", JsonValue::str_val(&child_id)),
+                ("issued_at_ms", JsonValue::from(t_2h)),
+                ("expires_ms", JsonValue::from(NOW + LIFETIME_MS + 1)),
+            ]),
+        );
+        assert!(
+            matches!(
+                log.sessions.clone().apply(&child_over_parent),
+                Err(PlaneError::ChainTampered(_))
+            ),
+            "forged child renewal past ancestor expiry must fail closed"
+        );
+
+        // 3. Parent renews first, then child can renew (both partially clamped and unclamped).
+        let parent_plan = log.sessions.plan_renew(&ann, t_2h).unwrap();
+        assert!(parent_plan.write_record && !parent_plan.limited_by_ancestor);
+        assert_eq!(parent_plan.expires_ms, t_2h + LIFETIME_MS);
+        log.add("ann", WitnessKind::SessionEvent, renew_record(&parent_plan));
+        assert_eq!(
+            log.sessions.get(&parent_id).unwrap().expires_ms,
+            t_2h + LIFETIME_MS
+        );
+
+        let child_partial = log
+            .sessions
+            .plan_renew(&bob, NOW + 3 * RENEW_MIN_ADVANCE_MS)
+            .unwrap();
+        assert!(child_partial.write_record && child_partial.limited_by_ancestor);
+        assert_eq!(child_partial.expires_ms, t_2h + LIFETIME_MS);
+
+        let child_plan = log.sessions.plan_renew(&bob, t_2h).unwrap();
+        assert!(child_plan.write_record && !child_plan.limited_by_ancestor);
+        assert_eq!(child_plan.expires_ms, t_2h + LIFETIME_MS);
+        log.add("bob", WitnessKind::SessionEvent, renew_record(&child_plan));
+        assert_eq!(Sessions::from_records(&log.records).unwrap(), log.sessions);
+
+        // 4. Operator, missing session, and wrong principal refusals.
+        assert_eq!(
+            log.sessions.plan_renew(&op, t_2h).unwrap_err().code,
+            "WRONG_CHANNEL"
+        );
+        let no_sess = Caller {
+            operator: false,
+            session: None,
+            ..Caller::local("ann")
+        };
+        assert_eq!(
+            log.sessions.plan_renew(&no_sess, t_2h).unwrap_err().code,
+            "SESSION_REQUIRED"
+        );
+        let wrong_principal = Caller {
+            principal: "eve".into(),
+            spawners: vec![],
+            operator: false,
+            peer: Peer::default(),
+            session: Some(parent_id.clone()),
+            introduces: None,
+        };
+        assert_eq!(
+            log.sessions
+                .plan_renew(&wrong_principal, t_2h)
+                .unwrap_err()
+                .code,
+            "SESSION_MISMATCH"
+        );
+
+        // 5. Forged `session.renew` records fail closed with `ChainTampered` on replay.
+        let next_seq = log.seq + 1;
+        let t_4h = NOW + 4 * RENEW_MIN_ADVANCE_MS;
+        let old_end = t_2h + LIFETIME_MS;
+        let forged_cases = [
+            (
+                "past_max_lifetime",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("issued_at_ms", JsonValue::from(t_4h)),
+                    ("expires_ms", JsonValue::from(t_4h + LIFETIME_MS + 1)),
+                ]),
+            ),
+            (
+                "shortens_expiry",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("issued_at_ms", JsonValue::from(t_4h)),
+                    ("expires_ms", JsonValue::from(old_end - 1)),
+                ]),
+            ),
+            (
+                "repeated_zero_advance",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("issued_at_ms", JsonValue::from(t_2h)),
+                    ("expires_ms", JsonValue::from(old_end)),
+                ]),
+            ),
+            (
+                "zero_advance_later_ts",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("issued_at_ms", JsonValue::from(t_4h)),
+                    ("expires_ms", JsonValue::from(old_end)),
+                ]),
+            ),
+            (
+                "sub_hour_advance",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("issued_at_ms", JsonValue::from(t_4h)),
+                    (
+                        "expires_ms",
+                        JsonValue::from(old_end + RENEW_MIN_ADVANCE_MS - 1),
+                    ),
+                ]),
+            ),
+            (
+                "unknown_session",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val("sess_999")),
+                    ("issued_at_ms", JsonValue::from(t_4h)),
+                    ("expires_ms", JsonValue::from(t_4h + LIFETIME_MS)),
+                ]),
+            ),
+            (
+                "operator_session",
+                "op",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&op_id)),
+                    ("issued_at_ms", JsonValue::from(NOW + 60_000)),
+                    ("expires_ms", JsonValue::from(NOW + LIFETIME_MS)),
+                ]),
+            ),
+            (
+                "wrong_principal",
+                "eve",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("issued_at_ms", JsonValue::from(t_4h)),
+                    ("expires_ms", JsonValue::from(t_4h + LIFETIME_MS)),
+                ]),
+            ),
+            (
+                "issued_before_start",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("issued_at_ms", JsonValue::from(NOW - 1)),
+                    ("expires_ms", JsonValue::from(old_end)),
+                ]),
+            ),
+            (
+                "issued_at_expiry",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("issued_at_ms", JsonValue::from(old_end)),
+                    ("expires_ms", JsonValue::from(old_end + LIFETIME_MS)),
+                ]),
+            ),
+            (
+                "missing_expires_ms",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("issued_at_ms", JsonValue::from(t_4h)),
+                ]),
+            ),
+            (
+                "missing_issued_at_ms",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&parent_id)),
+                    ("expires_ms", JsonValue::from(t_4h + LIFETIME_MS)),
+                ]),
+            ),
+            (
+                "missing_session_id",
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("issued_at_ms", JsonValue::from(t_4h)),
+                    ("expires_ms", JsonValue::from(t_4h + LIFETIME_MS)),
+                ]),
+            ),
+        ];
+        for (label, principal, payload) in forged_cases {
+            let bad = mk_renew(next_seq, principal, payload);
+            assert!(
+                matches!(
+                    log.sessions.clone().apply(&bad),
+                    Err(PlaneError::ChainTampered(_))
+                ),
+                "forged `{label}` must return ChainTampered"
+            );
+        }
+        // Positive boundary control: exact 1-hour advance replays cleanly.
+        let exact_hour_advance = mk_renew(
+            next_seq,
+            "ann",
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val(RENEW)),
+                ("session_id", JsonValue::str_val(&parent_id)),
+                ("issued_at_ms", JsonValue::from(t_4h)),
+                (
+                    "expires_ms",
+                    JsonValue::from(old_end + RENEW_MIN_ADVANCE_MS),
+                ),
+            ]),
+        );
+        let mut after_exact_hour = log.sessions.clone();
+        after_exact_hour
+            .apply(&exact_hour_advance)
+            .expect("exact 1h advance must replay cleanly");
+        assert_eq!(
+            after_exact_hour.get(&parent_id).unwrap().expires_ms,
+            old_end + RENEW_MIN_ADVANCE_MS
+        );
+
+        // Ended parent (and its child) reject replay of `session.renew`.
+        let mut ended_sessions = log.sessions.clone();
+        let end_rec = WitnessRecord {
+            seq: log.seq + 1,
+            prev_hash: String::new(),
+            op_id: "op-end-ann".into(),
+            principal: "ann".into(),
+            kind: WitnessKind::SessionEvent,
+            payload: JsonValue::obj(vec![
+                ("event", JsonValue::str_val(END)),
+                ("session_id", JsonValue::str_val(&parent_id)),
+            ]),
+            record_hash: String::new(),
+        };
+        ended_sessions.apply(&end_rec).unwrap();
+        assert_eq!(
+            ended_sessions.plan_renew(&ann, t_4h).unwrap_err().code,
+            "SESSION_ENDED"
+        );
+        assert_eq!(
+            ended_sessions.plan_renew(&bob, t_4h).unwrap_err().code,
+            "SESSION_ENDED"
+        );
+        // Even with the clock set before start, an ended session stays `SESSION_ENDED`
+        // for both `caller` and `caller_for_end`.
+        assert_eq!(
+            ended_sessions
+                .caller(Some(&secret(1)), "ann", false, Peer::default(), NOW - 1)
+                .unwrap_err()
+                .code,
+            "SESSION_ENDED"
+        );
+        assert_eq!(
+            ended_sessions
+                .caller_for_end(Some(&secret(1)), "ann", false, Peer::default(), NOW - 1)
+                .unwrap_err()
+                .code,
+            "SESSION_ENDED"
+        );
+        for (who, sid) in [("ann", &parent_id), ("bob", &child_id)] {
+            let bad = mk_renew(
+                log.seq + 2,
+                who,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(sid)),
+                    ("issued_at_ms", JsonValue::from(t_4h)),
+                    ("expires_ms", JsonValue::from(t_4h + LIFETIME_MS)),
+                ]),
+            );
+            assert!(
+                matches!(
+                    ended_sessions.clone().apply(&bad),
+                    Err(PlaneError::ChainTampered(_))
+                ),
+                "renewal of ended lineage `{who}` must fail closed"
+            );
+        }
+
+        // 6. Expiry + clock set back: once a later record proves time reached `old_end`,
+        //    both `plan_renew` and a backdated `session.renew` record stay refused.
+        log.introduce_at("eve", 4, None, AGENT, old_end).unwrap();
+        assert_eq!(
+            log.sessions.plan_renew(&ann, t_4h).unwrap_err().code,
+            "SESSION_EXPIRED"
+        );
+        assert_eq!(
+            log.sessions.plan_renew(&bob, t_4h).unwrap_err().code,
+            "SESSION_EXPIRED"
+        );
+        let backdated = mk_renew(
+            log.seq + 1,
+            "ann",
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val(RENEW)),
+                ("session_id", JsonValue::str_val(&parent_id)),
+                ("issued_at_ms", JsonValue::from(t_4h)),
+                ("expires_ms", JsonValue::from(t_4h + LIFETIME_MS)),
+            ]),
+        );
+        assert!(
+            matches!(
+                log.sessions.clone().apply(&backdated),
+                Err(PlaneError::ChainTampered(_))
+            ),
+            "backdated renewal after proven expiry must fail closed"
+        );
+
+        // 7. A valid `session.renew` itself proves its `issued_at_ms` and retires other
+        //    already-expired sessions for good even if the clock is rolled back later.
+        let mut clock_log = Log::default();
+        clock_log.introduce_at("dan", 10, None, AGENT, NOW).unwrap();
+        let hal_start = NOW + 12 * RENEW_MIN_ADVANCE_MS;
+        clock_log
+            .introduce_at("hal", 11, None, AGENT, hal_start)
+            .unwrap();
+        let dan = clock_log
+            .sessions
+            .caller(Some(&secret(10)), "dan", false, Peer::default(), NOW)
+            .unwrap();
+        let hal = clock_log
+            .sessions
+            .caller(Some(&secret(11)), "hal", false, Peer::default(), hal_start)
+            .unwrap();
+        let hal_renew = clock_log
+            .sessions
+            .plan_renew(&hal, NOW + LIFETIME_MS)
+            .unwrap();
+        assert!(hal_renew.write_record);
+        clock_log.add("hal", WitnessKind::SessionEvent, renew_record(&hal_renew));
+        assert_eq!(
+            clock_log
+                .sessions
+                .plan_renew(&dan, NOW + 2 * RENEW_MIN_ADVANCE_MS)
+                .unwrap_err()
+                .code,
+            "SESSION_EXPIRED"
+        );
+
+        // 8. Updating `unexpired_by_end` on renewal: once a later record proves time
+        //    reached the session's original 24h expiry, a renewed session must NOT be
+        //    marked `expired_for_good` and must keep its name slot (catches deleting
+        //    `unexpired_by_end.remove(&(old_expires_ms, id))`).
+        let mut slot_log = Log::default();
+        let slot_ann_id = slot_log.introduce_at("ann", 20, None, AGENT, NOW).unwrap();
+        let slot_ann = slot_log
+            .sessions
+            .caller(Some(&secret(20)), "ann", false, Peer::default(), NOW)
+            .unwrap();
+        let slot_plan = slot_log.sessions.plan_renew(&slot_ann, t_2h).unwrap();
+        assert!(slot_plan.write_record);
+        slot_log.add("ann", WitnessKind::SessionEvent, renew_record(&slot_plan));
+        // Prove time reached `NOW + LIFETIME_MS` (the old expiry, still < `t_2h + LIFETIME_MS`).
+        slot_log
+            .introduce_at("eve", 21, None, AGENT, NOW + LIFETIME_MS)
+            .unwrap();
+        let replayed_slot = Sessions::from_records(&slot_log.records).unwrap();
+        for view in [&slot_log.sessions, &replayed_slot] {
+            assert!(
+                !view.get(&slot_ann_id).unwrap().expired_for_good,
+                "renewed session must not expire on its superseded original end"
+            );
+            assert!(
+                view.caller(
+                    Some(&secret(20)),
+                    "ann",
+                    false,
+                    Peer::default(),
+                    NOW + LIFETIME_MS
+                )
+                .is_ok()
+            );
+            assert_eq!(
+                view.held_by("ann", false, NOW + LIFETIME_MS)
+                    .map(|(id, _)| id),
+                Some(slot_ann_id.as_str())
+            );
+        }
+
+        // 9. Monotonic proven-time floor & post-renewal time floor:
+        //    (a) When the clock stands before the latest time proven in the log, live
+        //        `plan_renew` returns `write_record: false`, `clock_behind_log: true` with
+        //        the end unchanged, and a forged backdated renewal record fails replay.
+        //    (b) Once renewed at time `T`, the session (and its children) are refused
+        //        before `T`, matching a fresh session before its registration.
+        let mut mono_log = Log::default();
+        let mono_ann_id = mono_log.introduce_at("ann", 30, None, AGENT, NOW).unwrap();
+        mono_log
+            .introduce_at("bob", 31, Some(30), AGENT, NOW + 30 * 60_000)
+            .unwrap();
+        let t_high = NOW + 23 * RENEW_MIN_ADVANCE_MS;
+        let t_back = NOW + 5 * RENEW_MIN_ADVANCE_MS;
+        mono_log
+            .introduce_at("eve", 32, None, AGENT, t_high)
+            .unwrap();
+
+        let mono_ann = mono_log
+            .sessions
+            .caller(Some(&secret(30)), "ann", false, Peer::default(), t_back)
+            .unwrap();
+        let behind = mono_log.sessions.plan_renew(&mono_ann, t_back).unwrap();
+        assert!(!behind.write_record);
+        assert!(behind.clock_behind_log);
+        assert!(!behind.limited_by_ancestor);
+        assert_eq!(behind.expires_ms, NOW + LIFETIME_MS);
+
+        let forged_predates = mk_renew(
+            mono_log.seq + 1,
+            "ann",
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val(RENEW)),
+                ("session_id", JsonValue::str_val(&mono_ann_id)),
+                ("issued_at_ms", JsonValue::from(t_back)),
+                ("expires_ms", JsonValue::from(t_back + LIFETIME_MS)),
+            ]),
+        );
+        assert!(
+            matches!(
+                mono_log.sessions.clone().apply(&forged_predates),
+                Err(PlaneError::ChainTampered(_))
+            ),
+            "renewal predating latest proven log time must fail closed on replay"
+        );
+
+        // Once the clock catches up to `t_high`, renewal succeeds and advances the floor to `t_high`.
+        let caught_up = mono_log.sessions.plan_renew(&mono_ann, t_high).unwrap();
+        assert!(caught_up.write_record);
+        assert!(!caught_up.clock_behind_log);
+        assert_eq!(caught_up.expires_ms, t_high + LIFETIME_MS);
+        mono_log.add("ann", WitnessKind::SessionEvent, renew_record(&caught_up));
+
+        let replayed_mono = Sessions::from_records(&mono_log.records).unwrap();
+        for view in [&mono_log.sessions, &replayed_mono] {
+            assert_eq!(
+                view.get(&mono_ann_id).unwrap().last_renewed_ms,
+                Some(t_high)
+            );
+            assert_eq!(
+                view.caller(Some(&secret(30)), "ann", false, Peer::default(), t_high - 1)
+                    .unwrap_err()
+                    .code,
+                "SESSION_CLOCK_BEHIND"
+            );
+            assert_eq!(
+                view.caller(Some(&secret(31)), "bob", false, Peer::default(), t_high - 1)
+                    .unwrap_err()
+                    .code,
+                "SESSION_CLOCK_BEHIND"
+            );
+            assert_eq!(
+                view.plan_renew(&mono_ann, t_high - 1).unwrap_err().code,
+                "SESSION_CLOCK_BEHIND"
+            );
+            let (end_caller, clock_behind) = view
+                .caller_for_end(Some(&secret(30)), "ann", false, Peer::default(), t_high - 1)
+                .expect("owner may authenticate session.end while clock is behind");
+            assert!(clock_behind);
+            assert_eq!(end_caller.session.as_deref(), Some(mono_ann_id.as_str()));
+            assert!(
+                view.caller(Some(&secret(30)), "ann", false, Peer::default(), t_high)
+                    .is_ok()
+            );
+            assert!(
+                view.caller(Some(&secret(31)), "bob", false, Peer::default(), t_high)
+                    .is_ok()
+            );
+        }
+
+        // 10. `approval.challenge` (`issued_at_ms`) and `approval.vote` (`cast_at_ms`)
+        //     also advance `max_proven_ms`, blocking backdated renewals both live and on replay.
+        for (kind, method_name, time_key) in [
+            (WitnessKind::OpIntent, "approval.challenge", "issued_at_ms"),
+            (WitnessKind::OpCommit, "approval.vote", "cast_at_ms"),
+        ] {
+            let mut ap_log = Log::default();
+            let ap_ann_id = ap_log.introduce_at("ann", 35, None, AGENT, NOW).unwrap();
+            let ap_ann = ap_log
+                .sessions
+                .caller(Some(&secret(35)), "ann", false, Peer::default(), NOW)
+                .unwrap();
+            ap_log.add(
+                "eve",
+                kind,
+                JsonValue::obj(vec![
+                    ("method", JsonValue::str_val(method_name)),
+                    (time_key, JsonValue::from(t_high)),
+                ]),
+            );
+            let behind = ap_log.sessions.plan_renew(&ap_ann, t_back).unwrap();
+            assert!(!behind.write_record, "{method_name}");
+            assert!(behind.clock_behind_log, "{method_name}");
+            assert_eq!(behind.expires_ms, NOW + LIFETIME_MS, "{method_name}");
+            let forged = mk_renew(
+                ap_log.seq + 1,
+                "ann",
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val(RENEW)),
+                    ("session_id", JsonValue::str_val(&ap_ann_id)),
+                    ("issued_at_ms", JsonValue::from(t_back)),
+                    ("expires_ms", JsonValue::from(t_back + LIFETIME_MS)),
+                ]),
+            );
+            assert!(
+                matches!(
+                    ap_log.sessions.clone().apply(&forged),
+                    Err(PlaneError::ChainTampered(_))
+                ),
+                "renewal predating `{method_name}` proven time must fail closed"
+            );
+        }
+
+        // 11. Legacy session registered without `issued_at_ms` (`issued_ms: None`) can be
+        //     renewed cleanly; after renewal, `last_renewed_ms` becomes its time floor.
+        let legacy_reg = WitnessRecord {
+            seq: 1,
+            prev_hash: String::new(),
+            op_id: "op-legacy-reg".into(),
+            principal: "legacy".into(),
+            kind: WitnessKind::SessionRegister,
+            payload: JsonValue::obj(vec![
+                ("session_id", JsonValue::str_val("sess_legacy")),
+                ("secret_digest", JsonValue::str_val(digest_of(&secret(39)))),
+                ("channel", JsonValue::str_val("agent")),
+                ("expires_ms", JsonValue::from(NOW + LIFETIME_MS)),
+            ]),
+            record_hash: String::new(),
+        };
+        let mut legacy_sessions = Sessions::default();
+        legacy_sessions.apply(&legacy_reg).unwrap();
+        assert_eq!(legacy_sessions.get("sess_legacy").unwrap().issued_ms, None);
+        let legacy_caller = legacy_sessions
+            .caller(Some(&secret(39)), "legacy", false, Peer::default(), t_2h)
+            .unwrap();
+        let legacy_plan = legacy_sessions.plan_renew(&legacy_caller, t_2h).unwrap();
+        assert!(legacy_plan.write_record);
+        assert_eq!(legacy_plan.expires_ms, t_2h + LIFETIME_MS);
+        let legacy_renew_rec = mk_renew(2, "legacy", renew_record(&legacy_plan));
+        legacy_sessions.apply(&legacy_renew_rec).unwrap();
+        let legacy_replayed = Sessions::from_records(&[legacy_reg, legacy_renew_rec]).unwrap();
+        for view in [&legacy_sessions, &legacy_replayed] {
+            assert_eq!(view.get("sess_legacy").unwrap().last_renewed_ms, Some(t_2h));
+            assert_eq!(
+                view.caller(
+                    Some(&secret(39)),
+                    "legacy",
+                    false,
+                    Peer::default(),
+                    t_2h - 1
+                )
+                .unwrap_err()
+                .code,
+                "SESSION_CLOCK_BEHIND"
+            );
+            assert!(
+                view.caller(Some(&secret(39)), "legacy", false, Peer::default(), t_2h)
+                    .is_ok()
+            );
+        }
+    }
+
+    /// `fos-9is0m.1`: catches `held_by` asking `alive` so that stepping the clock back
+    /// before a session's registration or renewal time lets another caller hijack its name
+    /// (ending the session) or hides it from `session.end`, for root, child, and operator
+    /// sessions, while `alive` refuses use with `SESSION_CLOCK_BEHIND` and `caller_for_end`
+    /// still authenticates the owner.
+    #[test]
+    fn fos_9is0m_1_held_by_keeps_name_before_start_for_self_and_child() {
+        let mut log = Log::default();
+        let ann_id = log.introduce_at("ann", 1, None, AGENT, NOW).unwrap();
+        let child_start = NOW + 30 * 60_000;
+        let bob_id = log
+            .introduce_at("bob", 2, Some(1), AGENT, child_start)
+            .unwrap();
+
+        // 1. Before ann began (`NOW - 1`): ann and child bob keep their names (strangers
+        //    get `SESSION_NAME_TAKEN`), owners get `SESSION_CLOCK_BEHIND` on normal calls
+        //    and same-secret `session.register`, and `caller_for_end` succeeds.
+        assert_eq!(
+            log.sessions
+                .held_by("ann", false, NOW - 1)
+                .map(|(id, _)| id),
+            Some(ann_id.as_str())
+        );
+        assert_eq!(
+            log.sessions
+                .held_by("bob", false, NOW - 1)
+                .map(|(id, _)| id),
+            Some(bob_id.as_str())
+        );
+        assert_eq!(
+            log.introduce_at("ann", 40, None, AGENT, NOW - 1),
+            Err("SESSION_NAME_TAKEN")
+        );
+        assert_eq!(
+            log.introduce_at("bob", 41, None, AGENT, NOW - 1),
+            Err("SESSION_NAME_TAKEN")
+        );
+        assert_eq!(
+            log.introduce_at("ann", 1, None, AGENT, NOW - 1),
+            Err("SESSION_CLOCK_BEHIND")
+        );
+        assert_eq!(
+            log.refused(Some(&secret(1)), "ann", false, NOW - 1),
+            "SESSION_CLOCK_BEHIND"
+        );
+        assert_eq!(
+            log.refused(Some(&secret(2)), "bob", false, NOW - 1),
+            "SESSION_CLOCK_BEHIND"
+        );
+
+        // 1b. Same rule on the operator channel (`operator = true`): short operator lifetime
+        //     stays held when clock steps back before start, blocks strangers, refuses owner
+        //     with `SESSION_CLOCK_BEHIND`, allows `caller_for_end`, and releases on expiry/end.
+        let mut op_log = Log::default();
+        let op_id = op_log
+            .introduce_at("op", 3, None, (true, &[]), NOW)
+            .unwrap();
+        assert_eq!(
+            op_log
+                .sessions
+                .held_by("op", true, NOW - 1)
+                .map(|(id, _)| id),
+            Some(op_id.as_str())
+        );
+        assert_eq!(
+            op_log.introduce_at("op", 45, None, (true, &[]), NOW - 1),
+            Err("SESSION_NAME_TAKEN")
+        );
+        assert_eq!(
+            op_log.introduce_at("op", 3, None, (true, &[]), NOW - 1),
+            Err("SESSION_CLOCK_BEHIND")
+        );
+        assert_eq!(
+            op_log.refused(Some(&secret(3)), "op", true, NOW - 1),
+            "SESSION_CLOCK_BEHIND"
+        );
+        let (_, op_behind) = op_log
+            .sessions
+            .caller_for_end(Some(&secret(3)), "op", true, Peer::default(), NOW - 1)
+            .expect("operator owner may authenticate own session.end while clock is behind");
+        assert!(op_behind);
+        assert!(
+            op_log
+                .sessions
+                .held_by("op", true, NOW + OPERATOR_LIFETIME_MS)
+                .is_none()
+        );
+        op_log.end(&op_id);
+        assert!(op_log.sessions.held_by("op", true, NOW - 1).is_none());
+        assert_eq!(
+            op_log
+                .sessions
+                .caller_for_end(Some(&secret(3)), "op", true, Peer::default(), NOW - 1)
+                .unwrap_err()
+                .code,
+            "SESSION_ENDED"
+        );
+
+        // 2. Between ann's start and child bob's start (`child_start - 1`): bob's name is
+        //    still held, while bob gets `SESSION_CLOCK_BEHIND` and ann works.
+        assert_eq!(
+            log.sessions
+                .held_by("bob", false, child_start - 1)
+                .map(|(id, _)| id),
+            Some(bob_id.as_str())
+        );
+        assert_eq!(
+            log.introduce_at("bob", 42, None, AGENT, child_start - 1),
+            Err("SESSION_NAME_TAKEN")
+        );
+        assert_eq!(
+            log.introduce_at("bob", 2, None, AGENT, child_start - 1),
+            Err("SESSION_CLOCK_BEHIND")
+        );
+        assert_eq!(
+            log.refused(Some(&secret(2)), "bob", false, child_start - 1),
+            "SESSION_CLOCK_BEHIND"
+        );
+        assert_eq!(
+            log.refused(Some(&secret(1)), "ann", false, child_start - 1),
+            "ok"
+        );
+
+        // 3. After ann renews at `t_2h`, stepping back to `t_2h - 1` keeps both names held
+        //    while `alive` refuses using ann (and child bob) with `SESSION_CLOCK_BEHIND`.
+        let t_2h = NOW + 2 * RENEW_MIN_ADVANCE_MS;
+        let ann_caller = log
+            .sessions
+            .caller(Some(&secret(1)), "ann", false, Peer::default(), t_2h)
+            .unwrap();
+        let ren_plan = log.sessions.plan_renew(&ann_caller, t_2h).unwrap();
+        assert!(ren_plan.write_record);
+        log.add("ann", WitnessKind::SessionEvent, renew_record(&ren_plan));
+
+        assert_eq!(
+            log.sessions
+                .held_by("ann", false, t_2h - 1)
+                .map(|(id, _)| id),
+            Some(ann_id.as_str())
+        );
+        assert_eq!(
+            log.sessions
+                .held_by("bob", false, t_2h - 1)
+                .map(|(id, _)| id),
+            Some(bob_id.as_str())
+        );
+        assert_eq!(
+            log.introduce_at("ann", 43, None, AGENT, t_2h - 1),
+            Err("SESSION_NAME_TAKEN")
+        );
+        assert_eq!(
+            log.introduce_at("bob", 44, None, AGENT, t_2h - 1),
+            Err("SESSION_NAME_TAKEN")
+        );
+        assert_eq!(
+            log.refused(Some(&secret(1)), "ann", false, t_2h - 1),
+            "SESSION_CLOCK_BEHIND"
+        );
+        assert_eq!(
+            log.refused(Some(&secret(2)), "bob", false, t_2h - 1),
+            "SESSION_CLOCK_BEHIND"
+        );
+
+        // 4. Negative controls: once end is reached, ended, or proven expired, `held_by`
+        //    releases the name for self and child, and `caller_for_end` refuses.
+        assert!(
+            log.sessions
+                .held_by("bob", false, NOW + LIFETIME_MS)
+                .is_none()
+        );
+        assert!(
+            log.sessions
+                .held_by("ann", false, t_2h + LIFETIME_MS)
+                .is_none()
+        );
+
+        log.end(&ann_id);
+        assert!(log.sessions.held_by("ann", false, NOW - 1).is_none());
+        assert!(log.sessions.held_by("bob", false, NOW - 1).is_none());
+        assert_eq!(
+            log.sessions
+                .caller_for_end(Some(&secret(1)), "ann", false, Peer::default(), NOW - 1)
+                .unwrap_err()
+                .code,
+            "SESSION_ENDED"
+        );
+
+        let mut exp_log = Log::default();
+        exp_log.introduce_at("ann", 50, None, AGENT, NOW).unwrap();
+        exp_log
+            .introduce_at("bob", 51, Some(50), AGENT, child_start)
+            .unwrap();
+        exp_log
+            .introduce_at("eve", 52, None, AGENT, NOW + LIFETIME_MS)
+            .unwrap();
+        assert!(exp_log.sessions.held_by("ann", false, NOW - 1).is_none());
+        assert!(exp_log.sessions.held_by("bob", false, NOW - 1).is_none());
+        assert_eq!(
+            exp_log
+                .sessions
+                .caller_for_end(Some(&secret(50)), "ann", false, Peer::default(), NOW - 1)
+                .unwrap_err()
+                .code,
+            "SESSION_EXPIRED"
         );
     }
 }

@@ -7,7 +7,8 @@
 #![forbid(unsafe_code)]
 
 use nervec::plane_session::{
-    Deadline, Next, OPERATOR_SOCK, PlaneSession, SocketPathTooLong, check_unix_socket_path, unique,
+    Deadline, Next, OPERATOR_SOCK, PlaneSession, SessionStoreRefused, SocketPathTooLong,
+    check_unix_socket_path, session_store_refused, socket_path_too_long, unique,
 };
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -461,12 +462,31 @@ pub enum PlaneError {
         limit: usize,
     },
     SocketPathTooLong(SocketPathTooLong),
+    SessionStoreRefused(SessionStoreRefused),
     BeforeDispatch(String),
+    BeforeDispatchDeadline(String),
+    BeforeDispatchIntegrity {
+        code: &'static str,
+        detail: String,
+    },
+    /// `session.register` was dispatched and lost its reply (timeout, transport cut,
+    /// or broken reply): the requested operation itself was never sent, though the
+    /// plane may have opened a session that remains open.
+    SessionIntroUncertain {
+        code: &'static str,
+        class: &'static str,
+        retryable: bool,
+        detail: String,
+    },
     Transport(String),
+    DeadlineExceeded(String),
     MismatchedRequestId {
         expected: String,
         observed: String,
     },
+    /// Complete JSON reply with matching `request_id` whose envelope or receipt violates
+    /// the interface contract of `workspace.swarm.status` or `workspace.edit.status`.
+    ProtocolViolation(String),
     MalformedReply(String),
     Remote {
         code: String,
@@ -481,7 +501,11 @@ impl PlaneError {
     pub fn after_dispatch(&self) -> bool {
         matches!(
             self,
-            Self::Transport(_) | Self::MismatchedRequestId { .. } | Self::MalformedReply(_)
+            Self::Transport(_)
+                | Self::DeadlineExceeded(_)
+                | Self::MismatchedRequestId { .. }
+                | Self::ProtocolViolation(_)
+                | Self::MalformedReply(_)
         )
     }
 }
@@ -953,12 +977,17 @@ pub fn recovery_query(principal: &str, method: &str, op_id: &str) -> Option<Stri
     }
 }
 
-/// The commands that get an approval for a request that was refused without one.
+/// The commands that get an approval for a request that was refused without one. `None` when the reply's words
+/// cannot stand in a command line: each command is one line, and what is quoted in it is one argument.
 pub fn how_to_ask(raw_envelope: &str, principal: &str, op_id: &str) -> Option<String> {
     let reply = parse_json(raw_envelope).ok()?;
     let effect = reply.get("error")?.get("evidence")?;
     let method = effect.get("effect_method")?.as_str()?;
     let args = effect.get("effect_args")?.as_str()?;
+    let one_line = |text: &str| !text.chars().any(char::is_control);
+    if !(is_plain_word(method) && is_plain_word(op_id) && one_line(args) && one_line(principal)) {
+        return None;
+    }
     let quoted = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
     let (args, who) = (quoted(args), quoted(principal));
     Some(format!(
@@ -1096,12 +1125,20 @@ impl fmt::Display for PlaneError {
                 )
             }
             Self::SocketPathTooLong(err) => fmt::Display::fmt(err, f),
-            Self::BeforeDispatch(msg) | Self::Transport(msg) => f.write_str(msg),
+            Self::SessionStoreRefused(err) => fmt::Display::fmt(err, f),
+            Self::BeforeDispatch(msg)
+            | Self::BeforeDispatchDeadline(msg)
+            | Self::BeforeDispatchIntegrity { detail: msg, .. }
+            | Self::SessionIntroUncertain { detail: msg, .. }
+            | Self::Transport(msg)
+            | Self::DeadlineExceeded(msg) => f.write_str(msg),
             // What the peer sent instead is its text, not ours.
             Self::MismatchedRequestId { expected, .. } => {
                 write!(f, "MISMATCHED_REQUEST_ID: expected `{expected}`")
             }
-            Self::MalformedReply(msg) => write!(f, "MALFORMED_REPLY: {msg}"),
+            Self::ProtocolViolation(msg) | Self::MalformedReply(msg) => {
+                write!(f, "MALFORMED_REPLY: {msg}")
+            }
             Self::Remote { code, message, .. } => write!(f, "{code}: {message}"),
         }
     }
@@ -1209,34 +1246,70 @@ fn valid_edit_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: bo
             return false;
         };
         let req_cost = args.get("cost").and_then(JsonVal::as_i64).unwrap_or(1);
+        let Some(effect) = data.get("effect") else {
+            return false;
+        };
+        let Some(details) = effect.get("details") else {
+            return false;
+        };
+        let path = details.get("path").and_then(|v| {
+            if v.get("state").and_then(JsonVal::as_str) != Some("Known") {
+                return None;
+            }
+            let u = v.get("value")?;
+            let origin_ok = u
+                .get("origin")
+                .and_then(JsonVal::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let label_ok = u
+                .get("label")
+                .and_then(JsonVal::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !origin_ok || !label_ok {
+                return None;
+            }
+            u.get("untrusted").and_then(JsonVal::as_str)
+        });
+        let would_spend_ok = details
+            .get("would_spend")
+            .is_none_or(|w| w.as_i64() == Some(req_cost));
         let (
             Some(dry_run),
+            Some(needs_approval),
+            Some(eff_method),
+            Some(eff_target),
             Some(agent),
             Some(path),
             Some(seq),
             Some(cost),
             Some(charged),
             Some(avail),
-            Some(replayed),
         ) = (
             data.get("dry_run").and_then(JsonVal::as_bool),
-            data.get("agent").and_then(JsonVal::as_str),
-            data.get("path").and_then(JsonVal::as_str),
-            data.get("witness_seq").and_then(JsonVal::as_i64),
-            data.get("cost").and_then(JsonVal::as_i64),
-            data.get("charged").and_then(JsonVal::as_i64),
-            data.get("budget_available_after").and_then(JsonVal::as_i64),
-            data.get("replayed").and_then(JsonVal::as_bool),
+            data.get("needs_approval").and_then(JsonVal::as_bool),
+            effect.get("method").and_then(JsonVal::as_str),
+            effect.get("target").and_then(JsonVal::as_str),
+            details.get("agent").and_then(JsonVal::as_str),
+            path,
+            details.get("witness_seq").and_then(JsonVal::as_i64),
+            details.get("cost").and_then(JsonVal::as_i64),
+            details.get("charged").and_then(JsonVal::as_i64),
+            details
+                .get("budget_available_after")
+                .and_then(JsonVal::as_i64),
         )
         else {
             return false;
         };
         return dry_run
-            && !replayed
+            && !needs_approval
+            && eff_method == "workspace.edit"
+            && eff_target == req_path
             && agent == actor
             && path == req_path
             && seq >= 0
             && cost == req_cost
+            && would_spend_ok
             && cost >= 0
             && charged == 0
             && avail >= 0;
@@ -1285,14 +1358,6 @@ fn valid_edit_receipt(data: &JsonVal, request: &JsonVal, actor: &str, status: bo
         && charged == if replayed { 0 } else { cost }
 }
 
-/// Whether the plane may have got the request that ended like this.
-fn may_be_heard(reply: &Result<PlaneReply, PlaneError>) -> bool {
-    match reply {
-        Ok(_) | Err(PlaneError::Remote { .. }) => true,
-        Err(lost) => lost.after_dispatch(),
-    }
-}
-
 /// Strict `request_id`-correlating Unix socket client for `hosted-plane` `nerve.sock`.
 #[derive(Clone, Debug)]
 pub struct PlaneClient {
@@ -1302,6 +1367,7 @@ pub struct PlaneClient {
     next_op: Arc<AtomicU64>,
     last_op: String,
     heard: bool,
+    lost_reply: bool,
     /// Of a person who approves something. An agent's is in a file.
     own_session: Option<PlaneSession>,
     /// For the requests from now on.
@@ -1317,6 +1383,7 @@ impl PlaneClient {
             next_op: Arc::new(AtomicU64::new(1)),
             last_op: String::new(),
             heard: false,
+            lost_reply: false,
             own_session: None,
             deadline: Deadline::default(),
         }
@@ -1339,17 +1406,50 @@ impl PlaneClient {
         &self.last_op
     }
 
-    /// Whether the plane may have got anything from this client. Then it may keep a session.
+    /// Whether the plane may have opened a session for this client.
     pub fn was_heard(&self) -> bool {
         self.heard
+    }
+
+    /// Whether the most recent call lost its reply (timeout or broken transport).
+    pub fn had_lost_reply(&self) -> bool {
+        self.lost_reply
+    }
+
+    /// End an unsaved person session if the plane may have heard its introduction, without
+    /// ever sending `session.register` to open a new session just to close it.
+    pub fn end_person_session(&mut self, principal: &str) {
+        if !self.heard {
+            return;
+        }
+        let secret = self.own_session.as_ref().and_then(PlaneSession::secret);
+        let op_seq = self.next_op.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let op_id = format!("fos-sh-op-{pid}-{}-{op_seq}", self.client_tag);
+        // The session of a person is written nowhere, so no file names another socket.
+        drop(self.exchange(
+            &self.sock_path,
+            principal,
+            secret,
+            &op_id,
+            "session.end",
+            JsonVal::obj(vec![]),
+        ));
     }
 
     /// The secret of a session of `principal` that the server knows, for a program
     /// that speaks to the server itself.
     pub fn secret_for(&mut self, principal: &str) -> Result<String, PlaneError> {
         self.call(principal, "service.list", JsonVal::obj(vec![]))?;
-        let session = PlaneSession::of(&self.sock_path, principal);
-        let session = session.map_err(|e| PlaneError::BeforeDispatch(e.to_string()))?;
+        let session = PlaneSession::of(&self.sock_path, principal).map_err(|e| {
+            if let Some(too_long) = socket_path_too_long(&e) {
+                PlaneError::SocketPathTooLong(too_long.clone())
+            } else if let Some(refused) = session_store_refused(&e) {
+                PlaneError::SessionStoreRefused(refused.clone())
+            } else {
+                PlaneError::BeforeDispatch(e.to_string())
+            }
+        })?;
         let secret = session.secret().map(str::to_string);
         secret.ok_or_else(|| PlaneError::BeforeDispatch("the session was not kept".into()))
     }
@@ -1366,14 +1466,33 @@ impl PlaneClient {
         let op_id = format!("fos-sh-op-{pid}-{}-{op_seq}", self.client_tag);
         self.last_op.clear();
 
+        // The name of a caller is also the name of the file with their secret. One that fits in
+        // no request is no fault of that file.
+        let next_seq = self.next_req.load(Ordering::Relaxed);
+        let (_, _, bare_wire) =
+            self.encode_request(next_seq, principal, None, &op_id, method, args.clone());
+        if bare_wire.len() > MAX_FRAME_BYTES {
+            return Err(PlaneError::RequestTooLarge {
+                encoded_bytes: bare_wire.len(),
+                limit: MAX_FRAME_BYTES,
+            });
+        }
         let unsent = |what: &str, e: &dyn fmt::Display| {
             PlaneError::BeforeDispatch(format!("{what} {}: {e}", self.sock_path.display()))
         };
+        let map_session_err = |what: &str, e: io::Error| {
+            if let Some(too_long) = socket_path_too_long(&e) {
+                PlaneError::SocketPathTooLong(too_long.clone())
+            } else if let Some(refused) = session_store_refused(&e) {
+                PlaneError::SessionStoreRefused(refused.clone())
+            } else {
+                unsent(what, &e)
+            }
+        };
         let mut session = match &self.own_session {
             Some(own) => own.clone(),
-            None => {
-                PlaneSession::of(&self.sock_path, principal).map_err(|e| unsent("connect", &e))?
-            }
+            None => PlaneSession::of(&self.sock_path, principal)
+                .map_err(|e| map_session_err("connect", e))?,
         };
         if session.secret().is_none() {
             // A caller without a saved session will resend with a 76-byte session secret
@@ -1397,11 +1516,23 @@ impl PlaneClient {
                 });
             }
         }
+        let target_sock = session
+            .socket()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.sock_path.clone());
+        check_unix_socket_path(&target_sock).map_err(PlaneError::SocketPathTooLong)?;
         self.last_op.clone_from(&op_id);
+        self.lost_reply = false;
         loop {
             let secret = session.secret();
-            let reply = self.exchange(principal, secret, &op_id, method, args.clone());
-            self.heard |= may_be_heard(&reply);
+            let reply = self.exchange(
+                &target_sock,
+                principal,
+                secret,
+                &op_id,
+                method,
+                args.clone(),
+            );
             let code = match &reply {
                 Err(PlaneError::RequestTooLarge { .. }) => {
                     // Nothing was sent, so there is no operation of this name.
@@ -1411,19 +1542,156 @@ impl PlaneClient {
                 Err(PlaneError::Remote { code, .. }) => Some(code.as_str()),
                 _ => None,
             };
-            let next = session.after(code);
-            if next.map_err(|e| unsent("a session with", &e))? == Next::Answer {
+            let next = match session.after(code) {
+                Ok(next) => next,
+                Err(e) => {
+                    self.last_op.clear();
+                    return Err(map_session_err("a session with", e));
+                }
+            };
+            if next == Next::Answer {
+                let session_absent = matches!(
+                    code,
+                    Some(
+                        "SESSION_UNKNOWN"
+                            | "SESSION_REQUIRED"
+                            | "SESSION_EXPIRED"
+                            | "SESSION_ENDED"
+                    )
+                );
+                if !session_absent {
+                    match reply {
+                        Ok(rep) => {
+                            self.heard = true;
+                            return Ok(rep);
+                        }
+                        Err(err @ PlaneError::Remote { .. }) => {
+                            self.heard = true;
+                            return Err(err);
+                        }
+                        Err(err) if err.after_dispatch() => {
+                            self.lost_reply = true;
+                            if self.own_session.is_none() {
+                                self.heard = true;
+                                return Err(err);
+                            }
+                            if !self.heard {
+                                // This unsaved session has never been introduced with
+                                // `session.register`, so the plane cannot have accepted
+                                // the request or opened a session for it.
+                                self.last_op.clear();
+                                return Err(match err {
+                                    PlaneError::DeadlineExceeded(detail) => {
+                                        PlaneError::BeforeDispatchDeadline(format!(
+                                            "a session with {}: {detail}; nothing was changed",
+                                            self.sock_path.display()
+                                        ))
+                                    }
+                                    PlaneError::Transport(detail) => {
+                                        PlaneError::BeforeDispatch(format!(
+                                            "a session with {}: {detail}; nothing was changed",
+                                            self.sock_path.display()
+                                        ))
+                                    }
+                                    PlaneError::MismatchedRequestId { expected, .. } => {
+                                        PlaneError::BeforeDispatchIntegrity {
+                                            code: "MISMATCHED_REQUEST_ID",
+                                            detail: format!(
+                                                "a session with {}: expected request_id `{expected}`; nothing was changed",
+                                                self.sock_path.display()
+                                            ),
+                                        }
+                                    }
+                                    PlaneError::ProtocolViolation(msg)
+                                    | PlaneError::MalformedReply(msg) => {
+                                        PlaneError::BeforeDispatchIntegrity {
+                                            code: "MALFORMED_REPLY",
+                                            detail: format!(
+                                                "a session with {}: {msg}; nothing was changed",
+                                                self.sock_path.display()
+                                            ),
+                                        }
+                                    }
+                                    other => unsent("a session with", &other),
+                                });
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
                 return reply;
             }
             let own_op = format!("fos-sh-session-{:016x}", unique());
-            let (secret, args) = (session.secret(), JsonVal::obj(vec![]));
-            let known = self.exchange(principal, secret, &own_op, "session.register", args);
-            self.heard |= may_be_heard(&known);
+            let (secret, reg_args) = (session.secret(), JsonVal::obj(vec![]));
+            let known = self.exchange(
+                &target_sock,
+                principal,
+                secret,
+                &own_op,
+                "session.register",
+                reg_args,
+            );
             match known {
-                Ok(_) => {}
-                Err(refused @ PlaneError::Remote { .. }) => return Err(refused),
-                // Only the introduction was sent, not the request.
-                Err(lost) => return Err(unsent("a session with", &lost)),
+                Ok(_) => {
+                    self.heard = true;
+                }
+                Err(refused @ PlaneError::Remote { .. }) => {
+                    self.last_op.clear();
+                    return Err(refused);
+                }
+                Err(
+                    err @ (PlaneError::RequestTooLarge { .. } | PlaneError::SocketPathTooLong(_)),
+                ) => {
+                    self.last_op.clear();
+                    return Err(err);
+                }
+                // Only the introduction was sent, not the request itself, though the plane
+                // may have opened a session that remains open.
+                Err(lost) if lost.after_dispatch() => {
+                    self.heard = true;
+                    self.lost_reply = true;
+                    self.last_op.clear();
+                    let (code, class, retryable, detail) = match lost {
+                        PlaneError::DeadlineExceeded(detail) => {
+                            ("DEADLINE_EXCEEDED", "deadline", true, detail)
+                        }
+                        PlaneError::Transport(detail) => {
+                            ("TRANSPORT_INTERRUPTED", "unavailable", true, detail)
+                        }
+                        PlaneError::MismatchedRequestId { expected, .. } => (
+                            "MISMATCHED_REQUEST_ID",
+                            "integrity",
+                            false,
+                            format!("expected request_id `{expected}`"),
+                        ),
+                        PlaneError::ProtocolViolation(msg) | PlaneError::MalformedReply(msg) => {
+                            ("MALFORMED_REPLY", "integrity", false, msg)
+                        }
+                        other => (
+                            "TRANSPORT_INTERRUPTED",
+                            "unavailable",
+                            true,
+                            other.to_string(),
+                        ),
+                    };
+                    return Err(PlaneError::SessionIntroUncertain {
+                        code,
+                        class,
+                        retryable,
+                        detail: format!(
+                            "a session with {}: {detail}; the request was not sent, though a session may remain open",
+                            self.sock_path.display()
+                        ),
+                    });
+                }
+                Err(lost) => {
+                    self.last_op.clear();
+                    return Err(PlaneError::BeforeDispatch(format!(
+                        "a session with {}: {lost}; nothing was changed",
+                        self.sock_path.display()
+                    )));
+                }
             }
         }
     }
@@ -1458,13 +1726,14 @@ impl PlaneClient {
 
     fn exchange(
         &self,
+        sock: &Path,
         principal: &str,
         secret: Option<&str>,
         op_id: &str,
         method: &str,
         args: JsonVal,
     ) -> Result<PlaneReply, PlaneError> {
-        check_unix_socket_path(&self.sock_path).map_err(PlaneError::SocketPathTooLong)?;
+        check_unix_socket_path(sock).map_err(PlaneError::SocketPathTooLong)?;
         let req_seq = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (req_id, req, wire) =
             self.encode_request(req_seq, principal, secret, op_id, method, args);
@@ -1475,9 +1744,8 @@ impl PlaneClient {
             });
         }
 
-        let mut stream = UnixStream::connect(&self.sock_path).map_err(|e| {
-            PlaneError::BeforeDispatch(format!("connect {}: {e}", self.sock_path.display()))
-        })?;
+        let mut stream = UnixStream::connect(sock)
+            .map_err(|e| PlaneError::BeforeDispatch(format!("connect {}: {e}", sock.display())))?;
         stream
             .set_read_timeout(Some(self.deadline.patience()))
             .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
@@ -1496,7 +1764,15 @@ impl PlaneClient {
             .by_ref()
             .take((MAX_REPLY_FRAME_BYTES + 1) as u64)
             .read_line(&mut line)
-            .map_err(|e| PlaneError::Transport(format!("read failed: {e}")))?;
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    PlaneError::DeadlineExceeded(format!(
+                        "deadline exceeded waiting for reply after {}ms: {e}",
+                        self.deadline.ms()
+                    ))
+                }
+                _ => PlaneError::Transport(format!("read failed: {e}")),
+            })?;
         if n > MAX_REPLY_FRAME_BYTES {
             return Err(PlaneError::Transport(
                 "nerve.sock reply exceeded MAX_REPLY_FRAME_BYTES".into(),
@@ -1523,6 +1799,15 @@ impl PlaneClient {
             });
         }
 
+        let status_contract = matches!(method, "workspace.swarm.status" | "workspace.edit.status");
+        let contract_err = |msg: String| {
+            if status_contract {
+                PlaneError::ProtocolViolation(msg)
+            } else {
+                PlaneError::MalformedReply(msg)
+            }
+        };
+
         let posture = match parsed
             .get("meta")
             .and_then(|m| m.get("posture").or_else(|| m.get("mediation_posture")))
@@ -1530,7 +1815,7 @@ impl PlaneClient {
             None | Some(JsonVal::Null) => String::new(),
             Some(JsonVal::Str(s)) if !s.is_empty() => s.clone(),
             Some(_) => {
-                return Err(PlaneError::MalformedReply(
+                return Err(contract_err(
                     "reply `meta.posture` must be a non-empty string".into(),
                 ));
             }
@@ -1563,21 +1848,22 @@ impl PlaneClient {
                 } else {
                     "invalid edit envelope"
                 };
-                return Err(PlaneError::MalformedReply(msg.into()));
+                return Err(contract_err(msg.into()));
             }
         }
         if ok.is_none() {
-            return Err(PlaneError::MalformedReply(
-                "missing result disposition".into(),
-            ));
+            return Err(contract_err("missing result disposition".into()));
         }
         if ok == Some(false) {
             let error = |field| {
                 let value = parsed.get("error").and_then(|e| e.get(field));
                 let text = value.and_then(JsonVal::as_str).map(String::from);
-                text.ok_or_else(|| PlaneError::MalformedReply(format!("missing error {field}")))
+                text.ok_or_else(|| contract_err(format!("missing error {field}")))
             };
             let (code, class) = (error("code")?, error("class")?);
+            if CLASSES.iter().all(|(name, _)| *name != class) {
+                return Err(contract_err(format!("unknown error class `{class}`")));
+            }
             let message = parsed
                 .get("error")
                 .and_then(|e| e.get("message"))
@@ -1595,18 +1881,14 @@ impl PlaneClient {
         let data = parsed
             .get("data")
             .cloned()
-            .ok_or_else(|| PlaneError::MalformedReply("missing data payload".into()))?;
+            .ok_or_else(|| contract_err("missing data payload".into()))?;
         if swarm && !valid_swarm_receipt(&data, &req, principal, method == "workspace.swarm.status")
         {
-            return Err(PlaneError::MalformedReply(
-                "inconsistent swarm receipt".into(),
-            ));
+            return Err(contract_err("inconsistent swarm receipt".into()));
         }
         if edit_op && !valid_edit_receipt(&data, &req, principal, method == "workspace.edit.status")
         {
-            return Err(PlaneError::MalformedReply(
-                "inconsistent edit receipt".into(),
-            ));
+            return Err(contract_err("inconsistent edit receipt".into()));
         }
         Ok(PlaneReply {
             raw_envelope: trimmed,
@@ -1674,11 +1956,15 @@ mod tests {
         let shown = parse_json(out.trim()).unwrap();
         let class = shown.get("error").and_then(|e| e.get("class")).cloned();
         assert_eq!((code, class), (5, Some(JsonVal::s("denied"))));
-        // A class that is not in the dictionary, and a refusal without one.
-        let (code, ..) = answered("fos service list", Some(&refused("new")));
-        assert_eq!(code, 16);
+        // A class that is not in the dictionary, and a refusal without one, break the
+        // Appendix D.2 contract: exit 14 (`integrity`) on reads, exit 11 (`OUTCOME_UNKNOWN`)
+        // on mutating commands.
+        let (code, _, err) = answered("fos service list", Some(&refused("new")));
+        assert_eq!(code, 14, "{err}");
+        let (code, ..) = answered("fos service stop example", Some(&refused("new")));
+        assert_eq!(code, 11);
         let bare = r#"{"ok":false,"meta":{"request_id":"{}"},"error":{"code":"ANY"}}"#;
-        assert_eq!(answered("fos service list", Some(bare)).0, 7);
+        assert_eq!(answered("fos service list", Some(bare)).0, 14);
     }
 
     /// The arguments that the plane gets from this command.
@@ -1709,6 +1995,37 @@ mod tests {
         assert_eq!(text("operation_id"), Some(name));
         assert_eq!(text("effect_method"), Some("service.stop"));
         assert_eq!(text("effect_args"), Some(r#"{"name":"it's; $(b)"}"#));
+    }
+
+    #[test]
+    fn fos_zckc7_6_no_advice_from_words_that_are_no_command_line() {
+        let refusal = |method: &str, args: &str| {
+            let evidence = JsonVal::obj(vec![
+                ("effect_method", JsonVal::s(method)),
+                ("effect_args", JsonVal::s(args)),
+            ]);
+            let error = JsonVal::obj(vec![("evidence", evidence)]);
+            let mut reply = String::new();
+            JsonVal::obj(vec![("error", error)]).write_json(&mut reply);
+            reply
+        };
+        let good = refusal("service.stop", r#"{"name":"web"}"#);
+        assert!(how_to_ask(&good, "ann", "op-1").is_some());
+        for (reply, who, op_id) in [
+            (refusal("service.stop; touch x", "{}"), "ann", "op-1"),
+            (refusal("$(touch x)", "{}"), "ann", "op-1"),
+            (refusal("--full", "{}"), "ann", "op-1"),
+            (refusal("", "{}"), "ann", "op-1"),
+            (refusal("service.stop", "{}\n2. touch x"), "ann", "op-1"),
+            (good.clone(), "ann\ntouch x", "op-1"),
+            (good.clone(), "ann", "op-1; touch x"),
+        ] {
+            assert_eq!(
+                how_to_ask(&reply, who, op_id),
+                None,
+                "{reply} {who} {op_id}"
+            );
+        }
     }
 
     #[test]
@@ -1791,8 +2108,15 @@ mod tests {
         for (command, question) in cases {
             for reply in [None, Some("not json"), Some(other)] {
                 let at = format!("{command}, {reply:?}");
+                let expected_exit = if question.is_some() {
+                    11
+                } else if reply.is_none() {
+                    7
+                } else {
+                    14
+                };
                 let (code, out, err) = answered(command, reply);
-                assert_eq!(code, if question.is_some() { 11 } else { 7 }, "{at}: {err}");
+                assert_eq!(code, expected_exit, "{at}: {err}");
                 assert!(
                     out.is_empty() && !err.contains("obey me"),
                     "{at}: {out}{err}"
@@ -1801,7 +2125,7 @@ mod tests {
                 assert!(!err.contains("my-own-key"), "{at}: {err}");
 
                 let (code, out, _) = answered(&format!("{command} --json"), reply);
-                assert_eq!(code, if question.is_some() { 11 } else { 7 }, "{at}");
+                assert_eq!(code, expected_exit, "{at}");
                 assert!(!out.contains("my-own-key"), "{at}: {out}");
                 let JsonVal::Obj(fields) = parse_json(out.trim()).unwrap() else {
                     panic!("{at}: {out}");
@@ -1818,7 +2142,8 @@ mod tests {
                     assert_eq!((wrote, again), (Some("unknown"), Some(false)), "{at}");
                     assert!(named.unwrap().starts_with(question), "{at}: {named:?}");
                 } else {
-                    assert_eq!((wrote, again), (Some("none"), Some(true)), "{at}");
+                    let expected_retry = reply.is_none();
+                    assert_eq!((wrote, again), (Some("none"), Some(expected_retry)), "{at}");
                     assert_eq!(named, None, "{at}");
                 }
             }
@@ -2444,5 +2769,213 @@ mod tests {
             "bob",
             false
         ));
+    }
+
+    /// Complete correlated replies on `workspace.swarm.status` and
+    /// `workspace.edit.status` that violate the interface return `PlaneError::ProtocolViolation`
+    /// (exit 14, not retryable), including missing `error.code`, unknown `error.class`, and
+    /// inconsistent swarm/edit receipts, while cut lines stay `Transport` (exit 7), invalid JSON
+    /// and other methods' contract breaks stay `MalformedReply` (exit 14 on reads, exit 11 on
+    /// mutating commands).
+    #[test]
+    fn status_contract_violations_return_typed_protocol_violation_variant() {
+        let dir = Path::new("/tmp").join(format!(
+            "fos-sh-protocol-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let sock = dir.join("nerve.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        fn full_meta(req_id: &str) -> String {
+            format!(
+                "{{\"request_id\":\"{req_id}\",\"embedding\":\"Hosted\",\"adapter\":\"unix-domain-socket\",\"surface\":\"fos\",\"kernel_fencing\":false,\"posture\":\"COOPERATIVE_GATE\"}}"
+            )
+        }
+        let replies: [fn(&str) -> String; 16] = [
+            // 0: empty posture string on swarm.status
+            |id| {
+                format!(
+                    "{{\"ok\":true,\"meta\":{{\"request_id\":\"{id}\",\"posture\":\"\"}},\"data\":{{}}}}\n"
+                )
+            },
+            // 1: numeric posture on edit.status
+            |id| {
+                format!(
+                    "{{\"ok\":true,\"meta\":{{\"request_id\":\"{id}\",\"posture\":123}},\"data\":{{}}}}\n"
+                )
+            },
+            // 2: missing `ok` on swarm.status
+            |id| format!("{{\"meta\":{},\"data\":{{}}}}\n", full_meta(id)),
+            // 3: missing `data` on edit.status
+            |id| format!("{{\"ok\":true,\"meta\":{}}}\n", full_meta(id)),
+            // 4: missing `error.class` on swarm.status
+            |id| {
+                format!(
+                    "{{\"ok\":false,\"meta\":{},\"error\":{{\"code\":\"ANY\",\"message\":\"m\"}}}}\n",
+                    full_meta(id)
+                )
+            },
+            // 5: bad envelope (`embedding: Simulated`) on edit.status
+            |id| {
+                format!(
+                    "{{\"ok\":true,\"meta\":{{\"request_id\":\"{id}\",\"embedding\":\"Simulated\",\"adapter\":\"unix-domain-socket\",\"surface\":\"fos\",\"kernel_fencing\":false,\"posture\":\"COOPERATIVE_GATE\"}},\"data\":{{}}}}\n"
+                )
+            },
+            // 6: missing `error.code` on swarm.status
+            |id| {
+                format!(
+                    "{{\"ok\":false,\"meta\":{},\"error\":{{\"class\":\"denied\",\"message\":\"m\"}}}}\n",
+                    full_meta(id)
+                )
+            },
+            // 7: unknown `error.class` on swarm.status
+            |id| {
+                format!(
+                    "{{\"ok\":false,\"meta\":{},\"error\":{{\"code\":\"ANY\",\"class\":\"bogus\",\"message\":\"m\"}}}}\n",
+                    full_meta(id)
+                )
+            },
+            // 8: unknown `error.class` on edit.status
+            |id| {
+                format!(
+                    "{{\"ok\":false,\"meta\":{},\"error\":{{\"code\":\"ANY\",\"class\":\"bogus\",\"message\":\"m\"}}}}\n",
+                    full_meta(id)
+                )
+            },
+            // 9: inconsistent swarm receipt on swarm.status
+            |id| {
+                format!(
+                    "{{\"ok\":true,\"meta\":{},\"data\":{{\"run_id\":\"wrong\",\"principal\":\"alice\",\"replayed\":false}}}}\n",
+                    full_meta(id)
+                )
+            },
+            // 10: inconsistent edit receipt on edit.status
+            |id| {
+                format!(
+                    "{{\"ok\":true,\"meta\":{},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"bob\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":2,\"charged\":2,\"budget_available_after\":98,\"replayed\":false}}}}\n",
+                    full_meta(id)
+                )
+            },
+            // 11: invalid JSON on swarm.status -> MalformedReply (not ProtocolViolation)
+            |_| "not json\n".to_string(),
+            // 12: cut line (no newline) on edit.status -> Transport
+            |id| format!("{{\"ok\":true,\"meta\":{},\"data\":{{}}}}", full_meta(id)),
+            // 13: missing `data` on workspace.situation -> MalformedReply
+            |id| {
+                format!(
+                    "{{\"ok\":true,\"meta\":{{\"request_id\":\"{id}\",\"posture\":\"COOPERATIVE_GATE\"}}}}\n"
+                )
+            },
+            // 14: unknown `error.class` on workspace.situation -> MalformedReply
+            |id| {
+                format!(
+                    "{{\"ok\":false,\"meta\":{{\"request_id\":\"{id}\"}},\"error\":{{\"code\":\"ANY\",\"class\":\"bogus\",\"message\":\"m\"}}}}\n"
+                )
+            },
+            // 15: inconsistent edit receipt on mutating `workspace.edit` -> MalformedReply (not ProtocolViolation)
+            |id| {
+                format!(
+                    "{{\"ok\":true,\"meta\":{},\"data\":{{\"op_id\":\"op-1\",\"agent\":\"bob\",\"path\":\"src/app.rs\",\"witness_seq\":5,\"cost\":2,\"charged\":2,\"budget_available_after\":98,\"replayed\":false}}}}\n",
+                    full_meta(id)
+                )
+            },
+        ];
+
+        let srv = thread::spawn(move || {
+            for build in replies {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(conn.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req = parse_json(line.trim()).unwrap();
+                let req_id = req.get("request_id").and_then(JsonVal::as_str).unwrap();
+                let wire = build(req_id);
+                conn.write_all(wire.as_bytes()).unwrap();
+            }
+        });
+
+        let mut client = PlaneClient::new(sock.clone());
+        let swarm_args = || JsonVal::obj(vec![("run_id", JsonVal::s("r1"))]);
+        let edit_args = || JsonVal::obj(vec![("idempotency_key", JsonVal::s("k1"))]);
+
+        for (idx, method) in [
+            "workspace.swarm.status",
+            "workspace.edit.status",
+            "workspace.swarm.status",
+            "workspace.edit.status",
+            "workspace.swarm.status",
+            "workspace.edit.status",
+            "workspace.swarm.status",
+            "workspace.swarm.status",
+            "workspace.edit.status",
+            "workspace.swarm.status",
+            "workspace.edit.status",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let args = if method == "workspace.swarm.status" {
+                swarm_args()
+            } else {
+                edit_args()
+            };
+            let err = client
+                .call("alice", method, args)
+                .expect_err("contract violation must fail");
+            assert!(
+                matches!(err, PlaneError::ProtocolViolation(_)),
+                "case {idx} ({method}): expected ProtocolViolation, got {err:?}"
+            );
+        }
+
+        let bad_json = client
+            .call("alice", "workspace.swarm.status", swarm_args())
+            .expect_err("non-json must fail");
+        assert!(
+            matches!(bad_json, PlaneError::MalformedReply(_)),
+            "non-json must stay MalformedReply, got {bad_json:?}"
+        );
+        let cut = client
+            .call("alice", "workspace.edit.status", edit_args())
+            .expect_err("cut line must fail");
+        assert!(
+            matches!(cut, PlaneError::Transport(_)),
+            "cut line must stay Transport, got {cut:?}"
+        );
+        let other = client
+            .call("operator", "workspace.situation", JsonVal::obj(vec![]))
+            .expect_err("missing data on other command must fail");
+        assert!(
+            matches!(other, PlaneError::MalformedReply(_)),
+            "other command must stay MalformedReply, got {other:?}"
+        );
+        let bad_class_other = client
+            .call("operator", "workspace.situation", JsonVal::obj(vec![]))
+            .expect_err("unknown error.class on other command must fail");
+        assert!(
+            matches!(bad_class_other, PlaneError::MalformedReply(_)),
+            "unknown error.class on other command must return MalformedReply, got {bad_class_other:?}"
+        );
+        let mut_edit_bad = client
+            .call(
+                "alice",
+                "workspace.edit",
+                JsonVal::obj(vec![
+                    ("path", JsonVal::s("src/app.rs")),
+                    ("content", JsonVal::s("x")),
+                    ("cost", JsonVal::wide(2)),
+                ]),
+            )
+            .expect_err("inconsistent receipt on mutating workspace.edit must fail");
+        assert!(
+            matches!(mut_edit_bad, PlaneError::MalformedReply(_)),
+            "mutating workspace.edit must stay MalformedReply, got {mut_edit_bad:?}"
+        );
+
+        srv.join().unwrap();
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

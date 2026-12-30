@@ -1,9 +1,9 @@
 interface fos.workspace@3;
 
 // What an agent works with in a workspace of the hosted plane. The rest is in plane.nerve.
-// A repeated call of a method with `idempotency key` may get the stored receipt. Its data then
-// also has `replayed`, `receipt`, `op_id`, `execution_count`, `effect_repeated` and
-// `request_compared`.
+// A preview (`dry_run: true`) is answered with `PreviewReport` (except `atlas.rebuild`, which
+// declares `dry_run` on `AtlasRebuildReport`). A repeated call of a method with `idempotency key`
+// may return the stored receipt merged with `ReplayFields`.
 
 record Budget {
   total_grant: u64,
@@ -100,8 +100,32 @@ record AtlasLease {
   path: Epistemic<Untrusted<Text>>,
   holder: PrincipalRef,
   fence_token: u64,
-  expires_at_ms: u64,
+  expires_at_ms: Option<u64>,
   conflicts: u64,
+}
+
+record AtlasSlot {
+  slot_id: LeaseId,
+  pool: Name,
+  holder: PrincipalRef,
+  session_id: Option<Name>,
+  fence_token: u64,
+  expires_at_ms: u64,
+}
+
+record ImportedMail {
+  archive_kind: Name,
+  project_slug: Name,
+  archive_message_id: u64,
+  created: Text,
+  path: Epistemic<Untrusted<Text>>,
+  file_digest: Hash,
+  claimed_sender: Text,
+  recipient_kind: Name,
+  thread_id: Option<Text>,
+  topic: Option<Text>,
+  importance: Name,
+  ack_required: bool,
 }
 
 record AtlasMail {
@@ -113,6 +137,7 @@ record AtlasMail {
   body_digest: Hash,
   acked: bool,
   delivered_count: u64,
+  imported: Option<ImportedMail>,
 }
 
 record AtlasOperation {
@@ -134,6 +159,18 @@ record AtlasSession {
   event_seqs: [u64],
 }
 
+record AtlasContactPolicy {
+  principal: PrincipalRef,
+  policy: Name,
+}
+
+record AtlasContactLink {
+  from: PrincipalRef,
+  to: PrincipalRef,
+  status: Name,
+  reason_digest: Hash,
+}
+
 record AtlasView {
   applied_seq: u64,
   /// Absent on scoped replies that may withhold other sessions' mail.
@@ -141,9 +178,14 @@ record AtlasView {
   cut_digest: Hash,
   sessions: [AtlasSession],
   leases: [AtlasLease],
+  slots: [AtlasSlot],
   mail: [AtlasMail],
   operations: [AtlasOperation],
   depot_roots: [AtlasRoot],
+  /// Present on operator views only; absent on agent-scoped replies.
+  contact_policies: Option<[AtlasContactPolicy]>,
+  /// Present on operator views only; absent on agent-scoped replies.
+  contact_links: Option<[AtlasContactLink]>,
 }
 
 record AtlasQueryReport {
@@ -196,7 +238,7 @@ record ForkEditReceipt {
 /// A lease of another agent that the caller overrode with `force`.
 record OverriddenLease {
   lease_id: LeaseId,
-  leased_path: RelPath,
+  leased_path: Epistemic<Untrusted<Text>>,
   holder: PrincipalRef,
   fence_token: u64,
 }
@@ -280,21 +322,27 @@ record ModifiedFile {
   lines_removed: u64,
 }
 
+record RemovedFile {
+  path: Epistemic<Untrusted<Text>>,
+  primary_digest: Hash,
+  lines_removed: u64,
+}
+
 record BranchComparison {
   branch: Name,
   agent: PrincipalRef,
   status: Name,
   base_tree_digest: Hash,
-  branch_tree_digest: Hash,
-  branch_file_count: u64,
+  branch_tree_digest: Option<Hash>,
+  branch_file_count: Option<u64>,
   stale_against_primary: bool,
   edit_count: u64,
   budget_spent: u64,
-  total_lines_added: u64,
-  total_lines_removed: u64,
-  added: [AddedFile],
-  modified: [ModifiedFile],
-  removed: [Epistemic<Untrusted<Text>>],
+  total_lines_added: Option<u64>,
+  total_lines_removed: Option<u64>,
+  added: Option<[AddedFile]>,
+  modified: Option<[ModifiedFile]>,
+  removed: Option<[RemovedFile]>,
 }
 
 record OverlappingPath {
@@ -384,7 +432,7 @@ record ServiceRestartReceipt {
   restarts: u32,
   ping_ok: bool,
   retired_token: Option<Text>,
-  active_token: Option<Text>,
+  active_token: Option<Epistemic<Text>>,
   token_digest: Option<Hash>,
   witness_seq: Option<u64>,
 }
@@ -403,17 +451,19 @@ record ServiceFaultReceipt {
 
 record SettingChange {
   from: Option<Scalar>,
-  to: Scalar,
+  to: Option<Scalar>,
 }
 
 record ChangedFile {
   path: Epistemic<Untrusted<Text>>,
   before: Option<Hash>,
   after: Option<Hash>,
+  agent: Option<PrincipalRef>,
+  edit: Option<Name>,
 }
 
-/// What the server worked out about a request. A promotion has the fields about files, a change of
-/// settings `changes`, a rollback also `authority_head`, and a stop of a service names its process.
+/// What the server worked out about a request, both for an approval challenge and for a
+/// `dry_run: true` preview. Each method populates only the optional fields relevant to its effect.
 record EffectDetails {
   agent: Option<PrincipalRef>,
   force: Option<bool>,
@@ -426,12 +476,92 @@ record EffectDetails {
   changes: Option<Map<SettingChange>>,
   region_id: Option<u64>,
   generation: Option<u32>,
+  path: Option<Epistemic<Untrusted<Text>>>,
+  lease_id: Option<LeaseId>,
+  fence_token: Option<u64>,
+  holder: Option<PrincipalRef>,
+  by: Option<PrincipalRef>,
+  workspace: Option<DirHandle>,
+  base_tree_digest: Option<Hash>,
+  fork_id: Option<Hash>,
+  edits: Option<u64>,
+  state: Option<Name>,
+  window_ms: Option<u64>,
+  expected_head: Option<Hash>,
+  trial_head: Option<Hash>,
+  health_credited: Option<bool>,
+  keys_forgotten: Option<u64>,
+  keys_digest: Option<Hash>,
+  last_edit: Option<Name>,
+  retained_unresolved: Option<u64>,
+  amount: Option<u64>,
+  session_id: Option<Name>,
+  ref_id: Option<Name>,
+  client_id: Option<PrincipalRef>,
+  secret_id: Option<Name>,
+  allowed_destination: Option<Name>,
+  adapter: Option<Name>,
+  ops: Option<[Name]>,
+  remaining_uses: Option<u64>,
+  value: Option<Text>,
+  expected_version: Option<u64>,
+  passphrase: Option<Text>,
+  clearance: Option<Name>,
+  expected_capture_seq: Option<u64>,
+  crash_id: Option<Name>,
+  key: Option<Text>,
+  vault_key: Option<Text>,
+  lock: Option<bool>,
+  delegator_key_id: Option<Name>,
+  new_key_id: Option<Name>,
+  agent_principal: Option<PrincipalRef>,
+  pubkey_fp: Option<Name>,
+  enrollment_id: Option<Name>,
+  login_key_id: Option<Name>,
+  login_fp: Option<Name>,
+  approval_key_id: Option<Name>,
+  approval_fp: Option<Name>,
+  recovery_key_id: Option<Name>,
+  recovery_fp: Option<Name>,
+  host_id: Option<Name>,
+  host_challenge: Option<Name>,
+  measured_image_digest: Option<Hash>,
+  key_id: Option<Name>,
+  epoch: Option<u64>,
+  cost: Option<u64>,
+  charged: Option<u64>,
+  would_spend: Option<u64>,
+  budget_available_after: Option<u64>,
+  post_digest: Option<Hash>,
+  edit_args_digest: Option<Hash>,
+  idempotency_epoch: Option<u64>,
+  session: Option<Name>,
+  witness_seq: Option<u64>,
 }
 
 record RequestedEffect {
   method: Name,
   target: Text,
   details: EffectDetails,
+}
+
+/// Reply returned by a `dry_run: true` preview (except `atlas.rebuild`, which returns
+/// `AtlasRebuildReport` with `dry_run: true`).
+record PreviewReport {
+  dry_run: bool,
+  effect: RequestedEffect,
+  needs_approval: bool,
+}
+
+/// Wrapper fields merged onto the stored receipt when a keyed operation is repeated with the
+/// same `op_id` or `idempotency_key`.
+record ReplayFields {
+  op_id: Name,
+  replayed: bool,
+  effect_repeated: bool,
+  request_compared: bool,
+  execution_count: u64,
+  receipt: WitnessPayload,
 }
 
 record ApprovalChallengeReceipt {
@@ -576,7 +706,7 @@ record AuditCertReport {
   retired_handles_included: Option<[Name]>,
   covers: AuditCoverage,
   verdict: Name,
-  reason: Text,
+  reason: Option<Text>,
 }
 
 record CrashRow {
@@ -588,10 +718,11 @@ record CrashRow {
   exit_code: Option<u32>,
   trap_or_signal: Text,
   region_id: Option<u64>,
-  backtrace_state: Name,
+  backtrace_state: Option<Name>,
   nested_fault_metadata_only: bool,
   record_digest: Hash,
   viewer_clearance: Name,
+  boot_slot: Option<Name>,
 }
 
 record CrashSummaryReport {
@@ -705,7 +836,7 @@ record SituationCapsuleReport {
   witness_hash: Hash,
   live_capture_seq: u64,
   live_budget_spent: u64,
-  fields: Map<Epistemic<Text>>,
+  fields: Map<Epistemic<Option<Text>>>,
   receipt_digest: Hash,
   receipt_verified: bool,
 }
@@ -801,7 +932,8 @@ service Workspace {
     content: Text,
     cost: u64 = 1,
     key_session: Option<Name>,
-    key_epoch: Option<u64>
+    key_epoch: Option<u64>,
+    fence_token: Option<u64>
   ) -> EditReceipt {
     effect R1;
     requires workspace: dir(write);

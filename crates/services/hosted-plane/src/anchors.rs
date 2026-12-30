@@ -44,6 +44,7 @@ pub enum UnknownReason {
         requested_seq: u64,
         head_seq: u64,
     },
+    LogEndUnsettled,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,8 +101,9 @@ pub(crate) fn verify_prefix_chain(
 }
 
 /// Evaluate a query strictly at `cut_seq` against `witness` (`STA.10`, `fos-kv9h`, `fos-ppr6`).
-/// Returns typed `Unknown` for truncated history, uncaptured live tables, or future cuts—
-/// NEVER silently falling back to live state.
+/// Returns typed `Unknown` for uncaptured live tables, an unsettled Witness log tail,
+/// future cuts, or truncated history—NEVER silently falling back to live state or
+/// certifying a cut over an unsettled log end.
 pub fn query_as_of(
     witness: &HostedWitness,
     retention_floor_seq: u64,
@@ -118,6 +120,11 @@ pub fn query_as_of(
             reason: UnknownReason::UncapturedLiveTable {
                 table: table.to_string(),
             },
+        });
+    }
+    if witness.unsettled().is_some() {
+        return Ok(AsOfOutcome::Unknown {
+            reason: UnknownReason::LogEndUnsettled,
         });
     }
     if cut_seq > witness.head_seq() {
@@ -712,6 +719,9 @@ pub const EXPORT_REQUIRED_COMPONENTS: [&str; 3] =
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedExportClosure {
+    /// The log in it is a copy with only the records that one agent may read, so nobody can check on it
+    /// whether the end of a foreign lease was approved.
+    pub scoped: bool,
     pub prefix_seq: u64,
     pub head_hash: String,
     pub granted_units: u64,
@@ -724,11 +734,13 @@ pub struct VerifiedExportClosure {
 
 /// Deterministically export a verified checkpoint closure for `1..=prefix_seq` (`fos-2abt`).
 /// Calling twice on the same prefix yields byte-for-byte identical `canonical_bytes`.
+/// Refuses while `witness` has an unsettled tail.
 pub fn export_checkpoint_closure(
     witness: &HostedWitness,
     prefix_seq: u64,
     granted_units: u64,
 ) -> Result<VerifiedExportClosure, PlaneError> {
+    witness.require_settled()?;
     export_checkpoint_closure_records(witness.records(), prefix_seq, granted_units)
 }
 
@@ -738,13 +750,63 @@ pub fn export_checkpoint_closure_records(
     prefix_seq: u64,
     granted_units: u64,
 ) -> Result<VerifiedExportClosure, PlaneError> {
+    export_closure(records, prefix_seq, granted_units, false)
+}
+
+/// Export the copy of the log that one agent may read. The bundle says that it is one.
+pub(crate) fn export_scoped_closure_records(
+    records: &[WitnessRecord],
+    prefix_seq: u64,
+    granted_units: u64,
+) -> Result<VerifiedExportClosure, PlaneError> {
+    export_closure(records, prefix_seq, granted_units, true)
+}
+
+fn rebuild(records: &[WitnessRecord], scoped: bool) -> Result<HostedAtlas, PlaneError> {
+    if scoped {
+        HostedAtlas::rebuild_from_scoped_records(records)
+    } else {
+        HostedAtlas::rebuild_from_records(records)
+    }
+}
+
+/// The digest over a bundle's head and components. A scoped bundle has a domain of its own, so taking its mark
+/// away, or giving one to another bundle, breaks the digest.
+fn closure_digest(
+    scoped: bool,
+    prefix_seq: u64,
+    head_hash: &str,
+    granted_units: u64,
+    component_digests: &JsonValue,
+) -> String {
+    let domain = if scoped {
+        "FOS-EXPORT-CLOSURE-SCOPED-V1"
+    } else {
+        "FOS-EXPORT-CLOSURE-V1"
+    };
+    let components = component_digests.to_canonical_string();
+    blake3_hex(
+        format!("{domain}\0{prefix_seq}\0{head_hash}\0{granted_units}\0{components}").as_bytes(),
+    )
+}
+
+fn export_closure(
+    records: &[WitnessRecord],
+    prefix_seq: u64,
+    granted_units: u64,
+    scoped: bool,
+) -> Result<VerifiedExportClosure, PlaneError> {
     let head_hash = verify_prefix_chain(records, prefix_seq)?;
     let prefix = &records[..(prefix_seq as usize)];
-    let atlas = HostedAtlas::rebuild_from_records(prefix)?;
+    let atlas = rebuild(prefix, scoped)?;
     let allowance = AllowanceLedger::replay_from_records(prefix, granted_units);
 
     let witness_segment = JsonValue::Array(prefix.iter().map(WitnessRecord::to_json).collect());
-    let atlas_checkpoint = atlas.to_query_json();
+    let atlas_checkpoint = if scoped {
+        atlas.to_scoped_checkpoint_json()
+    } else {
+        atlas.to_query_json()
+    };
     let allowance_ledger = allowance.to_json();
 
     let ws_digest = blake3_hex(witness_segment.to_canonical_string().as_bytes());
@@ -756,18 +818,18 @@ pub fn export_checkpoint_closure_records(
         ("atlas_checkpoint", JsonValue::str_val(&ac_digest)),
         ("witness_segment", JsonValue::str_val(&ws_digest)),
     ]);
-    let closure_digest = blake3_hex(
-        format!(
-            "FOS-EXPORT-CLOSURE-V1\0{prefix_seq}\0{head_hash}\0{granted_units}\0{}",
-            component_digests.to_canonical_string()
-        )
-        .as_bytes(),
+    let closure_digest = closure_digest(
+        scoped,
+        prefix_seq,
+        &head_hash,
+        granted_units,
+        &component_digests,
     );
 
     let prefix_seq_i64 = u64_to_json_i64(prefix_seq, "prefix_seq")?;
     let granted_units_i64 = u64_to_json_i64(granted_units, "granted_units")?;
     let _ = u64_to_json_i64(allowance.spent_units, "spent_units")?;
-    let bundle_json = JsonValue::obj(vec![
+    let mut bundle = vec![
         ("schema", JsonValue::Int(1)),
         ("prefix_seq", JsonValue::Int(prefix_seq_i64)),
         ("head_hash", JsonValue::str_val(&head_hash)),
@@ -782,9 +844,11 @@ pub fn export_checkpoint_closure_records(
                 ("witness_segment", witness_segment),
             ]),
         ),
-    ]);
-    let canonical_bytes = bundle_json.to_canonical_string().into_bytes();
+    ];
+    bundle.extend(scoped.then_some(("scoped", JsonValue::Bool(true))));
+    let canonical_bytes = JsonValue::obj(bundle).to_canonical_string().into_bytes();
     Ok(VerifiedExportClosure {
+        scoped,
         prefix_seq,
         head_hash,
         granted_units,
@@ -799,8 +863,9 @@ pub fn export_checkpoint_closure_records(
 /// Independently verify an exported checkpoint closure byte buffer (`fos-2abt`).
 /// Fails closed if ANY referenced component is missing, altered, or inconsistent with replay.
 pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, PlaneError> {
-    const ALLOWED_TOP_KEYS: [&str; 7] = [
+    const ALLOWED_TOP_KEYS: [&str; 8] = [
         "schema",
+        "scoped",
         "prefix_seq",
         "head_hash",
         "granted_units",
@@ -831,6 +896,15 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
             "unsupported export schema version".into(),
         ));
     }
+    let scoped = match doc.get("scoped") {
+        None => false,
+        Some(JsonValue::Bool(true)) => true,
+        Some(_) => {
+            return Err(PlaneError::ChainTampered(
+                "`scoped` is `true` or it is not there".into(),
+            ));
+        }
+    };
     let prefix_seq = doc
         .get("prefix_seq")
         .and_then(|v| v.as_u64())
@@ -917,12 +991,12 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
             JsonValue::str_val(&verified_digests["witness_segment"]),
         ),
     ]);
-    let recomputed_closure = blake3_hex(
-        format!(
-            "FOS-EXPORT-CLOSURE-V1\0{prefix_seq}\0{head_hash}\0{granted_units}\0{}",
-            recomputed_comp_obj.to_canonical_string()
-        )
-        .as_bytes(),
+    let recomputed_closure = closure_digest(
+        scoped,
+        prefix_seq,
+        &head_hash,
+        granted_units,
+        &recomputed_comp_obj,
     );
     if !ct_eq(recomputed_closure.as_bytes(), declared_closure.as_bytes()) {
         return Err(PlaneError::ChainTampered("ClosureDigestMismatch".into()));
@@ -953,13 +1027,13 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
     }
 
     // Independently rebuild Atlas & AllowanceLedger from the verified Witness prefix!
-    let replayed_atlas = HostedAtlas::rebuild_from_records(&records)?;
-    let replayed_atlas_digest = blake3_hex(
-        replayed_atlas
-            .to_query_json()
-            .to_canonical_string()
-            .as_bytes(),
-    );
+    let replayed_atlas = rebuild(&records, scoped)?;
+    let expected_atlas = if scoped {
+        replayed_atlas.to_scoped_checkpoint_json()
+    } else {
+        replayed_atlas.to_query_json()
+    };
+    let replayed_atlas_digest = blake3_hex(expected_atlas.to_canonical_string().as_bytes());
     if !ct_eq(
         replayed_atlas_digest.as_bytes(),
         verified_digests["atlas_checkpoint"].as_bytes(),
@@ -1010,6 +1084,7 @@ pub fn verify_export_closure(raw_bytes: &[u8]) -> Result<VerifiedExportClosure, 
     }
 
     Ok(VerifiedExportClosure {
+        scoped,
         prefix_seq,
         head_hash,
         granted_units,
@@ -1069,10 +1144,16 @@ pub fn restore_into_fresh_profile(
             "restored Witness record hash diverged from export".into(),
         ));
     }
-    let atlas = HostedAtlas::rebuild_from_records(witness.records())?;
-    atlas.persist(&jail, "atlas.json")?;
+    let atlas = rebuild(witness.records(), verified.scoped)?;
+    let expected_atlas = if verified.scoped {
+        atlas.persist_scoped(&jail, "atlas.json")?;
+        atlas.to_scoped_checkpoint_json()
+    } else {
+        atlas.persist(&jail, "atlas.json")?;
+        atlas.to_query_json()
+    };
     let allowance = AllowanceLedger::replay_from_records(witness.records(), verified.granted_units);
-    let atlas_digest = blake3_hex(atlas.to_query_json().to_canonical_string().as_bytes());
+    let atlas_digest = blake3_hex(expected_atlas.to_canonical_string().as_bytes());
     if atlas_digest != verified.atlas_digest {
         return Err(PlaneError::ChainTampered(
             "restored Atlas digest mismatch".into(),
@@ -1133,7 +1214,10 @@ pub fn run_sta10_sta11_integrated(
             &format!("div-op-{i}"),
             "agent:forger",
             WitnessKind::SessionEvent,
-            JsonValue::obj(vec![("note", JsonValue::str_val("divergent"))]),
+            JsonValue::obj(vec![
+                ("event", JsonValue::str_val("situation.read")),
+                ("note", JsonValue::str_val("divergent")),
+            ]),
         )?;
     }
     let divergent_rejected = matches!(
@@ -1561,5 +1645,114 @@ mod tests {
             Some(&JsonValue::Wide(wide)),
             "remaining_units wrapped negative: {json:?}"
         );
+    }
+
+    /// Catches `query_as_of`, `capture_anchor`, `verify_anchor`, or `export_checkpoint_closure`
+    /// certifying or issuing an anchor while `witness.unsettled()` holds.
+    #[test]
+    fn fos_60757_unsettled_witness_yields_unknown_anchor_outcomes() {
+        let root = crate::witness::short_test_dir("anc-unsettled");
+        if root.exists() {
+            fs::remove_dir_all(&root).expect("clean prior dir");
+        }
+        fs::create_dir_all(&root).expect("create temp dir");
+        let jail = ProfileJail::open(&root).expect("jail");
+        let mut witness = HostedWitness::open(&jail, "witness.jsonl").expect("witness");
+        for i in 1..=2u64 {
+            witness
+                .append(
+                    &format!("op-ok-{i}"),
+                    "agent:alpha",
+                    WitnessKind::SessionEvent,
+                    JsonValue::obj(vec![
+                        ("event", JsonValue::str_val("situation.read")),
+                        ("note", JsonValue::str_val(format!("v{i}"))),
+                    ]),
+                )
+                .expect("append settled record");
+        }
+        let anchor = capture_anchor(&witness, 1, 2, "atlas_state").expect("capture settled anchor");
+        assert!(matches!(
+            verify_anchor(&witness, 1, &anchor).expect("verify settled anchor"),
+            AsOfOutcome::Verified { .. }
+        ));
+
+        // Fail sync repeatedly so the failed append leaves `witness` unsettled.
+        settle_tests::fail(&[DiskStep::Sync; 64]);
+        let err = witness
+            .append(
+                "op-unsettled",
+                "agent:alpha",
+                WitnessKind::SessionEvent,
+                JsonValue::obj(vec![
+                    ("event", JsonValue::str_val("situation.read")),
+                    ("note", JsonValue::str_val("uncertain")),
+                ]),
+            )
+            .expect_err("failed sync must not succeed");
+        assert!(matches!(err, PlaneError::OutcomeUnknown(_)), "{err:?}");
+        assert!(witness.unsettled().is_some());
+
+        // While unsettled, as-of queries at earlier, head, and future cuts all return
+        // `Unknown(LogEndUnsettled)`, while static input/live-table checks still fire.
+        for cut in [1, 2, 99] {
+            assert_eq!(
+                query_as_of(&witness, 1, cut, "atlas_state").expect("query_as_of unsettled"),
+                AsOfOutcome::Unknown {
+                    reason: UnknownReason::LogEndUnsettled,
+                },
+                "cut {cut} must be Unknown(LogEndUnsettled) while unsettled"
+            );
+        }
+        assert_eq!(
+            query_as_of(&witness, 1, 2, "live_procs").expect("live table stays uncaptured"),
+            AsOfOutcome::Unknown {
+                reason: UnknownReason::UncapturedLiveTable {
+                    table: "live_procs".into(),
+                },
+            }
+        );
+        assert!(matches!(
+            query_as_of(&witness, 1, 2, ""),
+            Err(PlaneError::InvalidInput(_))
+        ));
+
+        // No new anchor or verified export closure may be issued over an unsettled end.
+        assert!(matches!(
+            capture_anchor(&witness, 1, 2, "atlas_state"),
+            Err(PlaneError::InvalidInput(ref msg)) if msg.contains("LogEndUnsettled")
+        ));
+        assert_eq!(
+            verify_anchor(&witness, 1, &anchor).expect("verify_anchor unsettled"),
+            AsOfOutcome::Unknown {
+                reason: UnknownReason::LogEndUnsettled,
+            }
+        );
+        let mut forged = anchor.clone();
+        forged.anchor_digest = "0".repeat(64);
+        assert!(
+            matches!(
+                verify_anchor(&witness, 1, &forged),
+                Err(PlaneError::ChainTampered(_))
+            ),
+            "tampered anchor digest must still fail closed while unsettled"
+        );
+        assert!(matches!(
+            export_checkpoint_closure(&witness, witness.head_seq(), 5),
+            Err(PlaneError::ChangesRefused(_))
+        ));
+
+        // Once sync recovers and the log settles, anchor operations verify again.
+        settle_tests::fail(&[]);
+        witness.settle();
+        assert!(witness.unsettled().is_none());
+        assert!(matches!(
+            verify_anchor(&witness, 1, &anchor).expect("verify after settle"),
+            AsOfOutcome::Verified { ref result_hash, .. } if result_hash == &anchor.result_hash
+        ));
+        assert!(capture_anchor(&witness, 1, 2, "atlas_state").is_ok());
+        assert!(export_checkpoint_closure(&witness, witness.head_seq(), 5).is_ok());
+
+        fs::remove_dir_all(&root).expect("clean temp dir");
     }
 }

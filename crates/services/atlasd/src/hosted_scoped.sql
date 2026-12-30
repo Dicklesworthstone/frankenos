@@ -41,6 +41,18 @@ CREATE TABLE leases (
     PRIMARY KEY (path, valid_from_seq)
 );
 CREATE UNIQUE INDEX one_lease ON leases (path) WHERE valid_to_seq IS NULL;
+CREATE TABLE slots (
+    slot_id TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    session_id TEXT,
+    fence_token INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    valid_from_seq INTEGER NOT NULL,
+    valid_to_seq INTEGER,
+    PRIMARY KEY (slot_id, valid_from_seq)
+);
+CREATE UNIQUE INDEX one_slot ON slots (slot_id) WHERE valid_to_seq IS NULL;
 CREATE TABLE mail (
     message_id TEXT NOT NULL,
     event_seq INTEGER,

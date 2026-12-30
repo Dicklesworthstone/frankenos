@@ -275,10 +275,22 @@ pub(super) fn situation_tool() -> Result<J, PlaneError> {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "fields": {"nerve_type":"Option<FieldSet>","type":"string","wire_encoding":"utf8-string"},
-                "workspace": {"nerve_type":"DirHandle","type":"string","wire_encoding":"capability-handle","enum":["bound"]}
+                "fields": {
+                    "anyOf": [
+                        {"type":"string","minLength":1,"maxLength":256,"pattern":"^[!-~]{1,256}$"},
+                        {"type":"null"}
+                    ],
+                    "nerve_type":"Option<FieldSet>","wire_encoding":"utf8-string"
+                },
+                "workspace": {
+                    "anyOf": [
+                        {"type":"string","minLength":1,"enum":["bound"]},
+                        {"type":"null"}
+                    ],
+                    "nerve_type":"DirHandle","wire_encoding":"capability-handle"
+                }
             },
-            "required": ["workspace"]
+            "required": []
         }"#,
     )
     .map_err(PlaneError::InvalidInput)?;
@@ -1636,9 +1648,17 @@ fn dispatch(
             }
         }
     } else if can_read && name == SITUATION {
-        if string(args, "workspace") != Some("bound")
+        let bound = args
+            .get("workspace")
+            .is_none_or(|v| *v == J::Null || v.as_str() == Some("bound"));
+        if !bound
             || !only(args, &["workspace", "fields"])
-            || args.get("fields").is_some_and(|v| v.as_str().is_none())
+            || args.get("fields").is_some_and(|v| {
+                let keys = |keys: &str| {
+                    (1..=256).contains(&keys.len()) && keys.bytes().all(|b| b.is_ascii_graphic())
+                };
+                *v != J::Null && !v.as_str().is_some_and(keys)
+            })
         {
             return Some(bad());
         }
@@ -5760,6 +5780,43 @@ mod tests {
                 .get("structuredContent")
                 .unwrap()
                 .clone();
+            // No report keys may also be said with a null, as for every other method. A number is none.
+            // Without a handle, or with a null, it is the bound workspace. No other handle exists here.
+            let bound = Some(text("bound"));
+            for (id, workspace, fields, taken) in [
+                (51, bound.clone(), J::Null, true),
+                (52, bound, J::Int(7), false),
+                (53, None, J::Null, true),
+                (54, Some(J::Null), J::Null, true),
+                (55, Some(text("other")), J::Null, false),
+                (56, Some(J::Int(1)), J::Null, false),
+                // Report keys have the form that the schema of the tool names.
+                (57, None, text(""), false),
+                (58, None, text("budget_total, branches"), false),
+                (59, None, text(&"k".repeat(257)), false),
+            ] {
+                let mut args = vec![("fields", fields)];
+                args.extend(workspace.map(|handle| ("workspace", handle)));
+                let args = J::obj(args);
+                let params = J::obj(vec![("name", text(SITUATION)), ("arguments", args)]);
+                let request = J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(id)),
+                    ("method", text("tools/call")),
+                    ("params", params),
+                ]);
+                let reply = mcp_rpc(&mut obs, &request);
+                if !taken {
+                    assert_eq!(jsonrpc_error_code(&reply), Some(-32602), "{reply:?}");
+                    continue;
+                }
+                let env = reply.get("result").and_then(|r| r.get("structuredContent"));
+                let env = env.unwrap_or_else(|| panic!("{reply:?}")).clone();
+                assert_eq!(
+                    strip_request_id(env),
+                    strip_request_id(obs_tool_env.clone())
+                );
+            }
             assert_eq!(strip_request_id(obs_env), strip_request_id(obs_tool_env));
 
             // Observer cannot read any session journal.
@@ -9732,17 +9789,17 @@ mod tests {
         ("file_reservation_paths", "lease.acquire", true),
         ("renew_file_reservations", "lease.renew", true),
         ("release_file_reservations", "lease.release", true),
-        ("force_release_file_reservation", "lease.revoke", false),
+        ("force_release_file_reservation", "lease.revoke", true),
         ("check_file_reservation_conflicts", "lease.check", true),
-        ("acquire_build_slot", "slot.acquire", false),
-        ("renew_build_slot", "slot.renew", false),
-        ("release_build_slot", "slot.release", false),
-        ("request_contact", "mail.contact.request", false),
-        ("respond_contact", "mail.contact.respond", false),
-        ("set_contact_policy", "mail.contact.policy", false),
-        ("list_contacts", "mail.contact.list", false),
+        ("acquire_build_slot", "slot.acquire", true),
+        ("renew_build_slot", "slot.renew", true),
+        ("release_build_slot", "slot.release", true),
+        ("request_contact", "mail.contact.request", true),
+        ("respond_contact", "mail.contact.respond", true),
+        ("set_contact_policy", "mail.contact.policy", true),
+        ("list_contacts", "mail.contact.list", true),
         ("search_messages", "mail.search", true),
-        ("whois", "agent.show", false),
+        ("whois", "agent.show", true),
     ];
 
     /// `fos-lvb12.1` / `fos-u8ad`: walk all 23 hand-written §23.7 rows over the real
@@ -9755,8 +9812,8 @@ mod tests {
     #[test]
     fn fos_lvb12_1_every_compat_alias_runs_native_or_refuses_unsupported_over_mcp_sock() {
         const EXPECTED_ALIAS_ROWS: usize = 23;
-        const EXPECTED_LIVE_ROWS: usize = 11;
-        const EXPECTED_UNSUPPORTED_ROWS: usize = 12;
+        const EXPECTED_LIVE_ROWS: usize = 20;
+        const EXPECTED_UNSUPPORTED_ROWS: usize = 3;
 
         let expected_pairs: Vec<(&str, &str)> = HANDWRITTEN_COMPAT_ALIASES
             .iter()
@@ -9971,6 +10028,41 @@ mod tests {
                             J::obj(vec![("path", text("docs/x"))]),
                         )
                     }
+                    "force_release_file_reservation" => {
+                        let mut revoke_ids = Vec::new();
+                        for (sock, secret) in [(&sock_a, &ann_secret_a), (&sock_n, &ann_secret_n)] {
+                            let args = J::obj(vec![("path", text("docs/revoke"))]);
+                            let taken = request_as(
+                                sock,
+                                ("ann", secret.as_str(), true),
+                                &tool_req(148, "op-prep-revoke", "fos_lease_acquire", args),
+                            )
+                            .unwrap();
+                            let failed = taken.get("result").and_then(|r| r.get("isError"));
+                            assert_eq!(failed, Some(&J::Bool(false)), "{taken:?}");
+                            let lid = taken
+                                .get("result")
+                                .and_then(|r| r.get("structuredContent"))
+                                .and_then(|e| e.get("data"))
+                                .and_then(|d| string(d, "lease_id"))
+                                .unwrap()
+                                .to_owned();
+                            revoke_ids.push(lid);
+                        }
+                        assert_eq!(revoke_ids[0], revoke_ids[1]);
+                        (
+                            ("ann", ann_secret_a.as_str(), true),
+                            ("ann", ann_secret_n.as_str(), true),
+                            J::obj(vec![
+                                ("path", text("docs/revoke")),
+                                ("file_reservation_id", text(&revoke_ids[0])),
+                            ]),
+                            J::obj(vec![
+                                ("path", text("docs/revoke")),
+                                ("lease_id", text(&revoke_ids[1])),
+                            ]),
+                        )
+                    }
                     "check_file_reservation_conflicts" => (
                         ("bob", bob_secret_a.as_str(), true),
                         ("bob", bob_secret_n.as_str(), true),
@@ -9986,6 +10078,128 @@ mod tests {
                             J::Array(vec![text("src/net/a.rs"), text("docs/x")]),
                         )]),
                     ),
+                    "acquire_build_slot" => {
+                        for srv in [&guard_a.server, &guard_n.server] {
+                            let srv = srv.as_ref().unwrap();
+                            let mut st = srv.state().lock().unwrap();
+                            let head = st
+                                .answer_at(
+                                    1_700_000_000_000,
+                                    "admin:sys",
+                                    "op-slot-cfg-get",
+                                    "config.get",
+                                    &J::obj(vec![]),
+                                )
+                                .get("data")
+                                .and_then(|d| string(d, "authority_head"))
+                                .unwrap()
+                                .to_owned();
+                            let committed = st.answer_at(
+                                1_700_000_000_000,
+                                "admin:sys",
+                                "op-slot-cfg-set",
+                                "config.commit",
+                                &J::obj(vec![
+                                    ("expected_head", text(&head)),
+                                    ("changes", J::obj(vec![("slots.build", J::Int(2))])),
+                                ]),
+                            );
+                            assert_eq!(committed.get("ok"), Some(&J::Bool(true)), "{committed:?}");
+                        }
+                        (
+                            ("ann", ann_secret_a.as_str(), true),
+                            ("ann", ann_secret_n.as_str(), true),
+                            J::obj(vec![
+                                ("agent_name", text("ann")),
+                                ("slot", text("build")),
+                                ("ttl_seconds", J::Int(120)),
+                                ("exclusive", J::Bool(true)),
+                                ("idempotency_key", text("k-row-slot-acq")),
+                            ]),
+                            J::obj(vec![
+                                ("pool", text("build")),
+                                ("ttl_ms", text("120000")),
+                                ("idempotency_key", text("k-row-slot-acq")),
+                            ]),
+                        )
+                    }
+                    "renew_build_slot" => (
+                        ("ann", ann_secret_a.as_str(), true),
+                        ("ann", ann_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("agent_name", text("ann")),
+                            ("slot", text("build")),
+                            ("extend_seconds", J::Int(600)),
+                            ("idempotency_key", text("k-row-slot-ren")),
+                        ]),
+                        J::obj(vec![
+                            ("pool", text("build")),
+                            ("ttl_ms", text("600000")),
+                            ("idempotency_key", text("k-row-slot-ren")),
+                        ]),
+                    ),
+                    "release_build_slot" => (
+                        ("ann", ann_secret_a.as_str(), true),
+                        ("ann", ann_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("agent_name", text("ann")),
+                            ("slot", text("build")),
+                            ("idempotency_key", text("k-row-slot-rel")),
+                        ]),
+                        J::obj(vec![
+                            ("pool", text("build")),
+                            ("idempotency_key", text("k-row-slot-rel")),
+                        ]),
+                    ),
+                    "request_contact" => (
+                        ("ann", ann_secret_a.as_str(), true),
+                        ("ann", ann_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("from_agent", text("ann")),
+                            ("to_agent", text("bob")),
+                            ("reason", text("coord")),
+                            ("idempotency_key", text("k-row-contact-req")),
+                        ]),
+                        J::obj(vec![
+                            ("to", text("bob")),
+                            ("reason", text("coord")),
+                            ("idempotency_key", text("k-row-contact-req")),
+                        ]),
+                    ),
+                    "respond_contact" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("to_agent", text("bob")),
+                            ("from_agent", text("ann")),
+                            ("accept", J::Bool(true)),
+                            ("idempotency_key", text("k-row-contact-resp")),
+                        ]),
+                        J::obj(vec![
+                            ("from", text("ann")),
+                            ("accept", J::Bool(true)),
+                            ("idempotency_key", text("k-row-contact-resp")),
+                        ]),
+                    ),
+                    "set_contact_policy" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("agent_name", text("bob")),
+                            ("policy", text("contacts_only")),
+                            ("idempotency_key", text("k-row-contact-pol")),
+                        ]),
+                        J::obj(vec![
+                            ("policy", text("contacts_only")),
+                            ("idempotency_key", text("k-row-contact-pol")),
+                        ]),
+                    ),
+                    "list_contacts" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![("agent_name", text("bob"))]),
+                        J::obj(vec![]),
+                    ),
                     "search_messages" => (
                         ("bob", bob_secret_a.as_str(), true),
                         ("bob", bob_secret_n.as_str(), true),
@@ -9995,6 +10209,15 @@ mod tests {
                             ("limit", J::Int(20)),
                             ("include_bodies", J::Bool(false)),
                         ]),
+                    ),
+                    "whois" => (
+                        ("bob", bob_secret_a.as_str(), true),
+                        ("bob", bob_secret_n.as_str(), true),
+                        J::obj(vec![
+                            ("agent_name", text("ann")),
+                            ("include_recent_commits", J::Bool(false)),
+                        ]),
+                        J::obj(vec![("name", text("ann"))]),
                     ),
                     other => {
                         panic!("unexpected live compat alias `{other}` -> `{expected_target}`")
@@ -10073,11 +10296,94 @@ mod tests {
                 } else if legacy == "release_file_reservations" {
                     assert_eq!(data.get("released"), Some(&J::Bool(true)), "{alias_rep:?}");
                     assert_eq!(string(data, "path"), Some("docs/x"), "{alias_rep:?}");
+                } else if legacy == "force_release_file_reservation" {
+                    assert_eq!(data.get("revoked"), Some(&J::Bool(true)), "{alias_rep:?}");
+                    assert_eq!(string(data, "path"), Some("docs/revoke"), "{alias_rep:?}");
+                    assert_eq!(string(data, "revoked_by"), Some("ann"), "{alias_rep:?}");
+                    assert!(
+                        string(data, "undo").is_some_and(|u| !u.is_empty()),
+                        "{alias_rep:?}"
+                    );
                 } else if legacy == "check_file_reservation_conflicts" {
                     let entries = data.get("entries").and_then(J::as_array).unwrap();
                     let states: Vec<_> = entries.iter().map(|e| string(e, "status")).collect();
                     assert_eq!(states, [Some("held"), Some("free")], "{alias_rep:?}");
                     assert_eq!(string(&entries[0], "holder"), Some("ann"), "{alias_rep:?}");
+                } else if legacy == "acquire_build_slot" {
+                    assert_eq!(string(data, "slot_id"), Some("slot-1"), "{alias_rep:?}");
+                    assert_eq!(string(data, "pool"), Some("build"), "{alias_rep:?}");
+                    assert_eq!(string(data, "capacity"), Some("2"), "{alias_rep:?}");
+                    assert_eq!(string(data, "in_use"), Some("1"), "{alias_rep:?}");
+                    assert_eq!(
+                        data.get("advisory_only"),
+                        Some(&J::Bool(true)),
+                        "{alias_rep:?}"
+                    );
+                    assert_eq!(
+                        data.get("budget_charged"),
+                        Some(&J::Bool(false)),
+                        "{alias_rep:?}"
+                    );
+                } else if legacy == "renew_build_slot" {
+                    assert_eq!(
+                        string(data, "expires_at_ms"),
+                        Some("1700000600000"),
+                        "{alias_rep:?}"
+                    );
+                    assert_eq!(
+                        data.get("budget_charged"),
+                        Some(&J::Bool(false)),
+                        "{alias_rep:?}"
+                    );
+                } else if legacy == "release_build_slot" {
+                    assert_eq!(data.get("released"), Some(&J::Bool(true)), "{alias_rep:?}");
+                    assert_eq!(string(data, "in_use"), Some("0"), "{alias_rep:?}");
+                    assert_eq!(
+                        data.get("budget_charged"),
+                        Some(&J::Bool(false)),
+                        "{alias_rep:?}"
+                    );
+                } else if legacy == "request_contact" {
+                    assert_eq!(string(data, "from"), Some("ann"), "{alias_rep:?}");
+                    assert_eq!(string(data, "to"), Some("bob"), "{alias_rep:?}");
+                    assert_eq!(string(data, "status"), Some("pending"), "{alias_rep:?}");
+                    assert_eq!(data.get("changed"), Some(&J::Bool(true)), "{alias_rep:?}");
+                } else if legacy == "respond_contact" {
+                    assert_eq!(string(data, "from"), Some("ann"), "{alias_rep:?}");
+                    assert_eq!(string(data, "to"), Some("bob"), "{alias_rep:?}");
+                    assert_eq!(string(data, "status"), Some("approved"), "{alias_rep:?}");
+                    assert_eq!(data.get("approved"), Some(&J::Bool(true)), "{alias_rep:?}");
+                    assert_eq!(data.get("changed"), Some(&J::Bool(true)), "{alias_rep:?}");
+                } else if legacy == "set_contact_policy" {
+                    assert_eq!(string(data, "principal"), Some("bob"), "{alias_rep:?}");
+                    assert_eq!(
+                        string(data, "policy"),
+                        Some("contacts_only"),
+                        "{alias_rep:?}"
+                    );
+                    assert_eq!(
+                        string(data, "previous_policy"),
+                        Some("open"),
+                        "{alias_rep:?}"
+                    );
+                    assert_eq!(data.get("changed"), Some(&J::Bool(true)), "{alias_rep:?}");
+                } else if legacy == "list_contacts" {
+                    assert_eq!(string(data, "principal"), Some("bob"), "{alias_rep:?}");
+                    assert_eq!(
+                        string(data, "policy"),
+                        Some("contacts_only"),
+                        "{alias_rep:?}"
+                    );
+                    assert_eq!(string(data, "count"), Some("1"), "{alias_rep:?}");
+                    assert_eq!(
+                        data.get("truncated"),
+                        Some(&J::Bool(false)),
+                        "{alias_rep:?}"
+                    );
+                    let inc = data.get("incoming").and_then(J::as_array).unwrap();
+                    assert_eq!(inc.len(), 1, "{alias_rep:?}");
+                    assert_eq!(string(&inc[0], "from"), Some("ann"), "{alias_rep:?}");
+                    assert_eq!(string(&inc[0], "status"), Some("approved"), "{alias_rep:?}");
                 } else if legacy == "search_messages" {
                     // Found by its body, in other letters, after the letter was acknowledged.
                     assert_eq!(string(data, "count"), Some("1"), "{alias_rep:?}");
@@ -10089,6 +10395,15 @@ mod tests {
                         !wire.contains("alias-body"),
                         "nobody asked for bodies: {wire}"
                     );
+                } else if legacy == "whois" {
+                    assert_eq!(string(data, "name"), Some("ann"), "{alias_rep:?}");
+                    assert_eq!(data.get("live"), Some(&J::Bool(true)), "{alias_rep:?}");
+                    let leases = data.get("leases").unwrap();
+                    assert_eq!(string(leases, "shown"), Some("1"), "{alias_rep:?}");
+                    assert_eq!(string(leases, "total"), Some("1"), "{alias_rep:?}");
+                    let slots = data.get("slots").unwrap();
+                    assert_eq!(string(slots, "shown"), Some("0"), "{alias_rep:?}");
+                    assert_eq!(string(slots, "total"), Some("0"), "{alias_rep:?}");
                 } else if legacy == "mark_message_read" {
                     assert_eq!(data.get("read"), Some(&J::Bool(true)), "{alias_rep:?}");
                     assert_eq!(string(data, "acked_cursor"), Some("0"), "{alias_rep:?}");
@@ -10281,9 +10596,9 @@ mod tests {
             ("ann", &ann_secret_a, true),
             &tool_req(
                 203,
-                "op-invoke-whois",
+                "op-invoke-register-agent",
                 INVOKE,
-                J::obj(vec![("name", text("whois"))]),
+                J::obj(vec![("name", text("register_agent"))]),
             ),
         )
         .unwrap();
@@ -10354,6 +10669,7 @@ mod tests {
             "fetch_inbox",
             "file_reservation_paths",
             "whois",
+            "register_agent",
         ]
         .into_iter()
         .enumerate()
@@ -12182,7 +12498,7 @@ mod tests {
                         ("body_md", text("x")),
                     ]),
                 ),
-                ("whois", J::obj(vec![])),
+                ("register_agent", J::obj(vec![])),
             ] {
                 let rep = call((60 + idx) as i64, bad_op, alias, args);
                 assert_eq!(
@@ -12194,7 +12510,7 @@ mod tests {
 
         // Item 5 also on stateless `2026-07-28`: `_meta` carries serverInfo without `fos/op_id`.
         let mut peer = opened(&sock, &[]).unwrap();
-        for (idx, alias) in ["send_message", "whois"].into_iter().enumerate() {
+        for (idx, alias) in ["send_message", "register_agent"].into_iter().enumerate() {
             let rep = mcp_rpc(
                 &mut peer,
                 &J::obj(vec![
@@ -12266,7 +12582,10 @@ mod tests {
             81,
             "op-inv-unsup-null",
             INVOKE,
-            J::obj(vec![("name", text("whois")), ("arguments", J::Null)]),
+            J::obj(vec![
+                ("name", text("register_agent")),
+                ("arguments", J::Null),
+            ]),
         );
         assert_eq!(
             inv_unsup_null
@@ -12300,7 +12619,7 @@ mod tests {
                 Some("INVALID_ARGUMENT"),
                 "{native_bad:?}"
             );
-            for alias in ["fetch_inbox", "whois"] {
+            for alias in ["fetch_inbox", "register_agent"] {
                 let rep = call(
                     (90 + idx) as i64,
                     &format!("op-inv-bad-{idx}"),
@@ -13059,6 +13378,2077 @@ mod tests {
             read_log(&root).len(),
             log_before,
             "refused calls must append zero Witness records"
+        );
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// `fos-lvb12`: live `mcp.sock` enforcement through the four legacy contact aliases
+    /// (`set_contact_policy`, `request_contact`, `respond_contact`, `list_contacts`) and
+    /// `send_message`: uniform `CONTACT_BLOCKED` (exit 5), unknown policy refusal (exit 2),
+    /// unhonourable legacy arguments (`ttl_seconds`, cross-project `to_agent`) refused by name,
+    /// block-without-request and `CONTACT_REQUEST_NOT_FOUND` (exit 3), and asker listing scope.
+    #[test]
+    fn fos_lvb12_contact_compat_aliases_enforce_policy_and_refusals_over_mcp_sock() {
+        let (root, ws, srv, ann_secret) = start_workspace_plane("lvb12-mcp-contact");
+        let bob_secret = FosUnixClient::new(srv.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        let sock = srv.mcp_socket().to_path_buf();
+        let mut guard = PlaneGuard {
+            root,
+            ws,
+            server: Some(srv),
+        };
+        let call = |id: i64, who: (&str, &str), op_id: &str, name: &str, arguments: J| -> J {
+            let req = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(id)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text(name)),
+                        ("arguments", arguments),
+                        ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+                    ]),
+                ),
+            ]);
+            request_as(&sock, (who.0, who.1, true), &req).unwrap()
+        };
+        fn env(rep: &J) -> &J {
+            rep.get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .expect("structuredContent")
+        }
+
+        // 1. Unknown policy via `set_contact_policy` fails closed (INVALID_ARGUMENT, exit 2).
+        let bad_pol = call(
+            1,
+            ("bob", &bob_secret),
+            "op-mcp-bad-pol",
+            "set_contact_policy",
+            J::obj(vec![("policy", text("bogus"))]),
+        );
+        assert_eq!(
+            bad_pol
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            env(&bad_pol).get("error").and_then(|e| string(e, "code")),
+            Some("INVALID_ARGUMENT")
+        );
+        assert_eq!(crate::reply::exit_code(env(&bad_pol)), 2);
+
+        // 2. Bob sends Ann one parent letter while open, then sets `contacts_only` via legacy
+        //    alias -> BOTH Ann's `send_message` AND Ann's `reply_message` are CONTACT_BLOCKED
+        //    (exit 5), matching native `fos_mail_send` and `fos_mail_reply` byte-for-byte.
+        let bob_parent = call(
+            12,
+            ("bob", &bob_secret),
+            "op-mcp-bob-parent",
+            "send_message",
+            J::obj(vec![
+                ("to", J::Array(vec![text("ann")])),
+                ("subject", text("parent")),
+                ("body_md", text("hello ann")),
+                ("idempotency_key", text("k-mcp-parent")),
+            ]),
+        );
+        assert_eq!(
+            bob_parent
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{bob_parent:?}"
+        );
+        let parent_id = string(env(&bob_parent).get("data").unwrap(), "message_id")
+            .unwrap()
+            .to_owned();
+
+        let set_pol = call(
+            2,
+            ("bob", &bob_secret),
+            "op-mcp-set-pol",
+            "set_contact_policy",
+            J::obj(vec![("policy", text("contacts_only"))]),
+        );
+        assert_eq!(
+            set_pol
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{set_pol:?}"
+        );
+
+        let blocked_alias = call(
+            3,
+            ("ann", &ann_secret),
+            "op-mcp-send-blk",
+            "send_message",
+            J::obj(vec![
+                ("to", J::Array(vec![text("bob")])),
+                ("subject", text("s")),
+                ("body_md", text("b")),
+                ("idempotency_key", text("k-blk")),
+            ]),
+        );
+        let blocked_native = call(
+            3,
+            ("ann", &ann_secret),
+            "op-mcp-send-blk",
+            "fos_mail_send",
+            J::obj(vec![
+                ("recipient", text("bob")),
+                ("subject", text("s")),
+                ("body", text("b")),
+                ("idempotency_key", text("k-blk")),
+            ]),
+        );
+        assert_eq!(blocked_alias, blocked_native);
+        assert_eq!(
+            env(&blocked_alias)
+                .get("error")
+                .and_then(|e| string(e, "code")),
+            Some("CONTACT_BLOCKED")
+        );
+        assert_eq!(crate::reply::exit_code(env(&blocked_alias)), 5);
+
+        let blocked_reply_alias = call(
+            13,
+            ("ann", &ann_secret),
+            "op-mcp-rpl-blk",
+            "reply_message",
+            J::obj(vec![
+                ("message_id", text(&parent_id)),
+                ("body_md", text("blocked reply")),
+                ("idempotency_key", text("k-rpl-blk")),
+            ]),
+        );
+        let blocked_reply_native = call(
+            13,
+            ("ann", &ann_secret),
+            "op-mcp-rpl-blk",
+            "fos_mail_reply",
+            J::obj(vec![
+                ("message_id", text(&parent_id)),
+                ("body", text("blocked reply")),
+                ("idempotency_key", text("k-rpl-blk")),
+            ]),
+        );
+        assert_eq!(blocked_reply_alias, blocked_reply_native);
+        assert_eq!(
+            env(&blocked_reply_alias)
+                .get("error")
+                .and_then(|e| string(e, "code")),
+            Some("CONTACT_BLOCKED")
+        );
+        assert_eq!(crate::reply::exit_code(env(&blocked_reply_alias)), 5);
+
+        // 3. Unhonourable legacy args (`ttl_seconds`, cross-project `to_agent`) fail closed by name.
+        let bad_ttl = call(
+            4,
+            ("ann", &ann_secret),
+            "op-mcp-bad-ttl",
+            "request_contact",
+            J::obj(vec![
+                ("to_agent", text("bob")),
+                ("ttl_seconds", J::Int(3600)),
+            ]),
+        );
+        assert_eq!(
+            env(&bad_ttl)
+                .get("error")
+                .and_then(|e| e.get("evidence"))
+                .and_then(|e| string(e, "argument")),
+            Some("ttl_seconds"),
+            "{bad_ttl:?}"
+        );
+        let bad_cross = call(
+            5,
+            ("ann", &ann_secret),
+            "op-mcp-bad-cross",
+            "request_contact",
+            J::obj(vec![("to_agent", text("project:other#bob"))]),
+        );
+        assert_eq!(
+            env(&bad_cross)
+                .get("error")
+                .and_then(|e| e.get("evidence"))
+                .and_then(|e| string(e, "argument")),
+            Some("to_agent"),
+            "{bad_cross:?}"
+        );
+
+        // 4. Handshake via aliases (`request_contact` + `respond_contact`) unblocks `send_message`.
+        let req_ok = call(
+            6,
+            ("ann", &ann_secret),
+            "op-mcp-req-ok",
+            "request_contact",
+            J::obj(vec![("to_agent", text("bob")), ("reason", text("mcp"))]),
+        );
+        assert_eq!(
+            req_ok
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{req_ok:?}"
+        );
+        let resp_ok = call(
+            7,
+            ("bob", &bob_secret),
+            "op-mcp-resp-ok",
+            "respond_contact",
+            J::obj(vec![("from_agent", text("ann")), ("accept", J::Bool(true))]),
+        );
+        assert_eq!(
+            resp_ok
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{resp_ok:?}"
+        );
+        let send_ok = call(
+            8,
+            ("ann", &ann_secret),
+            "op-mcp-send-ok",
+            "send_message",
+            J::obj(vec![
+                ("to", J::Array(vec![text("bob")])),
+                ("subject", text("s")),
+                ("body_md", text("allowed now")),
+                ("idempotency_key", text("k-ok")),
+            ]),
+        );
+        assert_eq!(
+            send_ok
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{send_ok:?}"
+        );
+        let reply_ok = call(
+            14,
+            ("ann", &ann_secret),
+            "op-mcp-rpl-ok",
+            "reply_message",
+            J::obj(vec![
+                ("message_id", text(&parent_id)),
+                ("body_md", text("allowed reply now")),
+                ("idempotency_key", text("k-rpl-ok")),
+            ]),
+        );
+        assert_eq!(
+            reply_ok
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{reply_ok:?}"
+        );
+
+        // 5. Block stranger without prior request succeeds; accept without prior link returns CONTACT_REQUEST_NOT_FOUND (3).
+        let blk_stranger = call(
+            9,
+            ("bob", &bob_secret),
+            "op-mcp-blk-stranger",
+            "respond_contact",
+            J::obj(vec![
+                ("from_agent", text("stranger")),
+                ("accept", J::Bool(false)),
+            ]),
+        );
+        assert_eq!(
+            blk_stranger
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{blk_stranger:?}"
+        );
+        let acc_missing = call(
+            10,
+            ("bob", &bob_secret),
+            "op-mcp-acc-missing",
+            "respond_contact",
+            J::obj(vec![
+                ("from_agent", text("nobody")),
+                ("accept", J::Bool(true)),
+            ]),
+        );
+        assert_eq!(
+            env(&acc_missing)
+                .get("error")
+                .and_then(|e| string(e, "code")),
+            Some("CONTACT_REQUEST_NOT_FOUND"),
+            "{acc_missing:?}"
+        );
+        assert_eq!(crate::reply::exit_code(env(&acc_missing)), 3);
+
+        // 6. Ann's `list_contacts` sees her approved link to Bob, never Bob's `contacts_only` policy.
+        let ann_list = call(
+            11,
+            ("ann", &ann_secret),
+            "op-mcp-ann-list",
+            "list_contacts",
+            J::obj(vec![("agent_name", text("ann"))]),
+        );
+        assert_eq!(
+            ann_list
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{ann_list:?}"
+        );
+        let data = env(&ann_list).get("data").unwrap();
+        assert_eq!(string(data, "policy"), Some("open"));
+        assert_eq!(string(data, "count"), Some("1"));
+        assert!(!ann_list.to_canonical_string().contains("contacts_only"));
+
+        // Valid `cursor` pagination over `mcp.sock` `list_contacts`.
+        let ann_page0 = call(
+            15,
+            ("ann", &ann_secret),
+            "op-mcp-ann-page0",
+            "list_contacts",
+            J::obj(vec![("cursor", text("0")), ("limit", J::Int(1))]),
+        );
+        assert_eq!(
+            ann_page0
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{ann_page0:?}"
+        );
+        assert_eq!(
+            string(env(&ann_page0).get("data").unwrap(), "count"),
+            Some("1")
+        );
+        let ann_page1 = call(
+            16,
+            ("ann", &ann_secret),
+            "op-mcp-ann-page1",
+            "list_contacts",
+            J::obj(vec![("cursor", text("1")), ("limit", J::Int(1))]),
+        );
+        assert_eq!(
+            ann_page1
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{ann_page1:?}"
+        );
+        assert_eq!(
+            string(env(&ann_page1).get("data").unwrap(), "count"),
+            Some("0")
+        );
+
+        // 6b. `dry_run: true` with invalid/missing legacy args must fail early with
+        //     `DRY_RUN_UNSUPPORTED` (matching native), not `INVALID_ARGUMENT`.
+        for (idx, (alias, native, bad_args)) in [
+            (
+                "send_message",
+                "fos_mail_send",
+                J::obj(vec![("dry_run", J::Bool(true))]),
+            ),
+            (
+                "reply_message",
+                "fos_mail_reply",
+                J::obj(vec![("dry_run", J::Bool(true))]),
+            ),
+            (
+                "request_contact",
+                "fos_mail_contact_request",
+                J::obj(vec![
+                    ("dry_run", J::Bool(true)),
+                    ("ttl_seconds", J::Int(60)),
+                ]),
+            ),
+            (
+                "respond_contact",
+                "fos_mail_contact_respond",
+                J::obj(vec![
+                    ("dry_run", J::Bool(true)),
+                    ("ttl_seconds", J::Int(60)),
+                ]),
+            ),
+            (
+                "set_contact_policy",
+                "fos_mail_contact_policy",
+                J::obj(vec![
+                    ("dry_run", J::Bool(true)),
+                    ("agent_name", text("eve")),
+                ]),
+            ),
+            (
+                "list_contacts",
+                "fos_mail_contact_list",
+                J::obj(vec![
+                    ("dry_run", J::Bool(true)),
+                    ("agent_name", text("eve")),
+                ]),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dr_op = format!("op-mcp-dry-{idx}");
+            let dr_alias = call(
+                (60 + idx) as i64,
+                ("ann", &ann_secret),
+                &dr_op,
+                alias,
+                bad_args,
+            );
+            let dr_native = call(
+                (60 + idx) as i64,
+                ("ann", &ann_secret),
+                &dr_op,
+                native,
+                J::obj(vec![("dry_run", J::Bool(true))]),
+            );
+            assert_eq!(
+                env(&dr_alias).get("error").and_then(|e| string(e, "code")),
+                Some("DRY_RUN_UNSUPPORTED"),
+                "{alias} with dry_run:true must return DRY_RUN_UNSUPPORTED: {dr_alias:?}"
+            );
+            assert_eq!(
+                dr_alias, dr_native,
+                "{alias} dry_run refusal must match {native}"
+            );
+        }
+
+        // 7. Live over `mcp.sock`: `list_contacts` and
+        //    `search_messages` hand `cursor` on verbatim without a second parser, so every
+        //    invalid cursor returns the exact same whole refusal as native
+        //    `fos_mail_contact_list` / `fos_mail_search` (apart from the argument's name).
+        for (idx, bad_cur) in [
+            text("01"),
+            text("+1"),
+            text("00"),
+            text("-1"),
+            text("not-a-number"),
+            J::Int(4),
+            J::Int(-1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lc_op = format!("op-mcp-lc-cur-{idx}");
+            let bad_lc = call(
+                (20 + idx) as i64,
+                ("ann", &ann_secret),
+                &lc_op,
+                "list_contacts",
+                J::obj(vec![("cursor", bad_cur.clone())]),
+            );
+            let bad_lc_native = call(
+                (20 + idx) as i64,
+                ("ann", &ann_secret),
+                &lc_op,
+                "fos_mail_contact_list",
+                J::obj(vec![("cursor", bad_cur.clone())]),
+            );
+            assert_eq!(
+                env(&bad_lc).get("error").and_then(|e| string(e, "code")),
+                Some("INVALID_ARGUMENT"),
+                "list_contacts cursor `{bad_cur:?}`: {bad_lc:?}"
+            );
+            assert_eq!(
+                bad_lc, bad_lc_native,
+                "list_contacts refusal must match fos_mail_contact_list for `{bad_cur:?}`"
+            );
+
+            let sm_op = format!("op-mcp-sm-cur-{idx}");
+            let bad_sm = call(
+                (40 + idx) as i64,
+                ("ann", &ann_secret),
+                &sm_op,
+                "search_messages",
+                J::obj(vec![("query", text("parent")), ("cursor", bad_cur.clone())]),
+            );
+            let bad_sm_native = call(
+                (40 + idx) as i64,
+                ("ann", &ann_secret),
+                &sm_op,
+                "fos_mail_search",
+                J::obj(vec![
+                    ("query", text("parent")),
+                    ("before_cursor", bad_cur.clone()),
+                ]),
+            );
+            assert_eq!(
+                env(&bad_sm).get("error").and_then(|e| string(e, "code")),
+                Some("INVALID_ARGUMENT"),
+                "search_messages cursor `{bad_cur:?}`: {bad_sm:?}"
+            );
+            assert_eq!(
+                bad_sm
+                    .to_canonical_string()
+                    .replace("before_cursor", "cursor"),
+                bad_sm_native
+                    .to_canonical_string()
+                    .replace("before_cursor", "cursor"),
+                "search_messages refusal must match fos_mail_search apart from argument name for `{bad_cur:?}`"
+            );
+        }
+
+        // 8. `#60301` §5: `fos_catalogue_invoke` routes all 4 contact aliases (including
+        //    `arguments: null` as `{}` and non-object `arguments` -> `INVALID_ARGUMENT`).
+        let inv_null = call(
+            30,
+            ("ann", &ann_secret),
+            "op-mcp-inv-null",
+            INVOKE,
+            J::obj(vec![
+                ("name", text("list_contacts")),
+                ("arguments", J::Null),
+            ]),
+        );
+        let inv_omitted = call(
+            30,
+            ("ann", &ann_secret),
+            "op-mcp-inv-null",
+            INVOKE,
+            J::obj(vec![("name", text("list_contacts"))]),
+        );
+        assert_eq!(inv_null, inv_omitted);
+        assert_eq!(
+            inv_null
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false)
+        );
+        let inv_pol = call(
+            31,
+            ("ann", &ann_secret),
+            "op-mcp-inv-pol",
+            INVOKE,
+            J::obj(vec![
+                ("name", text("set_contact_policy")),
+                ("arguments", J::obj(vec![("policy", text("auto"))])),
+            ]),
+        );
+        assert_eq!(
+            inv_pol
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{inv_pol:?}"
+        );
+        let inv_req = call(
+            32,
+            ("ann", &ann_secret),
+            "op-mcp-inv-req",
+            INVOKE,
+            J::obj(vec![
+                ("name", text("request_contact")),
+                (
+                    "arguments",
+                    J::obj(vec![
+                        ("to_agent", text("carol")),
+                        ("reason", text("via inv")),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            inv_req
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{inv_req:?}"
+        );
+        let inv_resp = call(
+            33,
+            ("bob", &bob_secret),
+            "op-mcp-inv-resp",
+            INVOKE,
+            J::obj(vec![
+                ("name", text("respond_contact")),
+                (
+                    "arguments",
+                    J::obj(vec![
+                        ("from_agent", text("carol")),
+                        ("accept", J::Bool(false)),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(
+            inv_resp
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{inv_resp:?}"
+        );
+
+        let native_bad_args = call(
+            34,
+            ("ann", &ann_secret),
+            "op-mcp-inv-bad",
+            INVOKE,
+            J::obj(vec![
+                ("name", text("fos_mail_contact_list")),
+                ("arguments", J::Int(42)),
+            ]),
+        );
+        assert_eq!(
+            env(&native_bad_args)
+                .get("error")
+                .and_then(|e| string(e, "code")),
+            Some("INVALID_ARGUMENT")
+        );
+        for alias in [
+            "set_contact_policy",
+            "request_contact",
+            "respond_contact",
+            "list_contacts",
+        ] {
+            let bad_inv = call(
+                34,
+                ("ann", &ann_secret),
+                "op-mcp-inv-bad",
+                INVOKE,
+                J::obj(vec![("name", text(alias)), ("arguments", J::Int(42))]),
+            );
+            assert_eq!(
+                bad_inv, native_bad_args,
+                "fos_catalogue_invoke non-object arguments on `{alias}` must match native INVALID_ARGUMENT"
+            );
+        }
+
+        // 9. `#60301` §5: unauthenticated observer channel refuses all 4 contact aliases
+        //    with `PERMISSION_DENIED` bit-for-bit identically to native `fos_mail_contact_list`.
+        let mut obs = opened(
+            &sock,
+            &[
+                J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(0)),
+                    ("method", text("initialize")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("protocolVersion", text(LEGACY)),
+                            ("capabilities", J::obj(vec![])),
+                            (
+                                "clientInfo",
+                                J::obj(vec![("name", text("obs")), ("version", text("1"))]),
+                            ),
+                        ]),
+                    ),
+                ]),
+                J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("method", text("notifications/initialized")),
+                ]),
+            ],
+        )
+        .unwrap();
+        let obs_call = |peer: &mut BufReader<UnixStream>, op_id: &str, name: &str| {
+            mcp_rpc(
+                peer,
+                &J::obj(vec![
+                    ("jsonrpc", text("2.0")),
+                    ("id", J::Int(40)),
+                    ("method", text("tools/call")),
+                    (
+                        "params",
+                        J::obj(vec![
+                            ("name", text(name)),
+                            ("arguments", J::obj(vec![])),
+                            ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+                        ]),
+                    ),
+                ]),
+            )
+        };
+        let obs_native = obs_call(&mut obs, "op-obs-contact-n", "fos_mail_contact_list");
+        assert_eq!(
+            env(&obs_native)
+                .get("error")
+                .and_then(|e| string(e, "code")),
+            Some("PERMISSION_DENIED"),
+            "{obs_native:?}"
+        );
+        for (i, alias) in [
+            "set_contact_policy",
+            "request_contact",
+            "respond_contact",
+            "list_contacts",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let obs_alias = obs_call(&mut obs, &format!("op-obs-contact-{i}"), alias);
+            assert_eq!(
+                obs_alias, obs_native,
+                "observer calling `{alias}` must match native PERMISSION_DENIED bit-for-bit"
+            );
+        }
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// `fos-s37n`: exercises `fos_session_renew` over real `mcp.sock`
+    /// covering `< 1h` no-op, clamped child (`SESSION_RENEW_LIMITED`), real `>= 1h`
+    /// Witness-writing renewal for parent and child, clock-behind-log warning
+    /// (`SESSION_RENEW_CLOCK_BEHIND`), and refusal before a session's renewal time.
+    #[test]
+    fn fos_s37n_session_renew_over_mcp_socket_writes_record_and_clamps() {
+        use crate::session::{LIFETIME_MS, RENEW_MIN_ADVANCE_MS};
+        use crate::witness::now_ms;
+        use depotd::blake3_hex;
+
+        let mk_secret = |n: u8| format!("fos-session-{}", format!("{n:02x}").repeat(32));
+        let digest_of = |sec: &str| blake3_hex(format!("fos-session-digest-v1\0{sec}").as_bytes());
+        let seed_session = |witness: &mut HostedWitness,
+                            op_id: &str,
+                            who: &str,
+                            sid: &str,
+                            sec: &str,
+                            spawner: Option<&str>,
+                            issued: u64,
+                            expires: u64| {
+            witness
+                .append(
+                    op_id,
+                    who,
+                    WitnessKind::SessionRegister,
+                    J::obj(vec![
+                        ("session_id", text(sid)),
+                        ("alias", text(who)),
+                        ("zone_id", text(&format!("hosted_zone_{sid}"))),
+                        ("posture", text("COOPERATIVE_GATE")),
+                        ("secret_digest", text(&digest_of(sec))),
+                        ("spawner", spawner.map_or(J::Null, text)),
+                        ("channel", text("agent")),
+                        ("issued_at_ms", J::from(issued)),
+                        ("expires_ms", J::from(expires)),
+                        (
+                            "peer",
+                            J::obj(vec![("uid", J::Null), ("processes", J::Null)]),
+                        ),
+                    ]),
+                )
+                .unwrap();
+        };
+        let wire_u64 = |v: &J| -> Option<u64> { v.as_str()?.parse::<u64>().ok() };
+        let call_renew =
+            |peer: &mut BufReader<UnixStream>, id: i64, op_id: &str, via_catalogue: bool| -> J {
+                let (name, arguments) = if via_catalogue {
+                    (
+                        INVOKE,
+                        J::obj(vec![
+                            ("name", text("fos_session_renew")),
+                            ("arguments", J::obj(vec![])),
+                        ]),
+                    )
+                } else {
+                    ("fos_session_renew", J::obj(vec![]))
+                };
+                let reply = mcp_rpc(
+                    peer,
+                    &J::obj(vec![
+                        ("jsonrpc", text("2.0")),
+                        ("id", J::Int(id)),
+                        ("method", text("tools/call")),
+                        (
+                            "params",
+                            J::obj(vec![
+                                ("name", text(name)),
+                                ("arguments", arguments),
+                                ("_meta", J::obj(vec![("fos/op_id", text(op_id))])),
+                            ]),
+                        ),
+                    ]),
+                );
+                let res = reply.get("result").expect("tools/call result");
+                assert_eq!(
+                    res.get("isError").and_then(J::as_bool),
+                    Some(false),
+                    "{reply:?}"
+                );
+                res.get("structuredContent")
+                    .expect("structuredContent")
+                    .clone()
+            };
+        fn warn_codes(env: &J) -> Vec<&str> {
+            env.get("warnings")
+                .and_then(J::as_array)
+                .map(|ws| {
+                    ws.iter()
+                        .filter_map(|w| w.get("code").and_then(J::as_str))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        // 1. Live `mcp.sock` renewal: no-op (< 1h), clamped child, parent write, child write.
+        let (root, _) = profile("s37n-mcp-renew");
+        let ws = root.with_extension("ws");
+        fs::create_dir(&ws).unwrap();
+        let ws = fs::canonicalize(ws).unwrap();
+        workspace_init(&root, &ws, 1000, 2, 1).unwrap();
+
+        let now = now_ms();
+        let two_hours_ago = now.saturating_sub(2 * RENEW_MIN_ADVANCE_MS);
+        let old_end = two_hours_ago + LIFETIME_MS;
+        let ann_sec = mk_secret(0x91);
+        let bob_sec = mk_secret(0x92);
+        let carol_sec = mk_secret(0x93);
+        {
+            let jail = ProfileJail::open(&root).unwrap();
+            let mut witness = HostedWitness::open(&jail, WITNESS_FILE).unwrap();
+            seed_session(
+                &mut witness,
+                "seed-ann",
+                "ann",
+                "sess_100",
+                &ann_sec,
+                None,
+                two_hours_ago,
+                old_end,
+            );
+            seed_session(
+                &mut witness,
+                "seed-bob",
+                "bob",
+                "sess_101",
+                &bob_sec,
+                Some("sess_100"),
+                two_hours_ago,
+                old_end,
+            );
+            seed_session(
+                &mut witness,
+                "seed-carol",
+                "carol",
+                "sess_102",
+                &carol_sec,
+                None,
+                now.saturating_sub(60_000),
+                now.saturating_sub(60_000) + LIFETIME_MS,
+            );
+        }
+
+        let server =
+            HostedServer::start_with_workspace(ProfileJail::open(&root).unwrap(), ws.clone())
+                .unwrap();
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(server),
+        };
+        let sock = guard.server.as_ref().unwrap().mcp_socket().to_path_buf();
+
+        // Carol (< 1h old): `renewed: false`, no record written (direct tool name).
+        let before = read_log(&root).len();
+        let (mut carol_peer, _) =
+            open_initialized(&sock, "2025-11-25", Some(("carol", &carol_sec)));
+        let carol_env = call_renew(&mut carol_peer, 2, "mcp-ren-carol", false);
+        let carol_data = carol_env.get("data").unwrap();
+        assert_eq!(carol_data.get("renewed"), Some(&J::Bool(false)));
+        assert!(carol_data.get("witness_seq").is_none());
+        assert!(warn_codes(&carol_env).is_empty());
+        assert_eq!(read_log(&root).len(), before);
+
+        // Bob (child of unrenewed ann): clamped with `SESSION_RENEW_LIMITED`, no record written.
+        let (mut bob_peer, _) = open_initialized(&sock, "2025-11-25", Some(("bob", &bob_sec)));
+        let bob_clamped = call_renew(&mut bob_peer, 3, "mcp-ren-bob-clamped", true);
+        let bob_cd = bob_clamped.get("data").unwrap();
+        assert_eq!(bob_cd.get("renewed"), Some(&J::Bool(false)));
+        assert_eq!(bob_cd.get("expires_ms").and_then(wire_u64), Some(old_end));
+        assert!(bob_cd.get("witness_seq").is_none());
+        assert_eq!(warn_codes(&bob_clamped), vec!["SESSION_RENEW_LIMITED"]);
+        assert_eq!(read_log(&root).len(), before);
+
+        // Ann (2h old): writes a real `session.renew` record via `mcp.sock` (`fos_catalogue_invoke`).
+        let (mut ann_peer, _) = open_initialized(&sock, "2025-11-25", Some(("ann", &ann_sec)));
+        let ann_env = call_renew(&mut ann_peer, 4, "mcp-ren-ann", true);
+        let ann_data = ann_env.get("data").unwrap();
+        assert_eq!(
+            ann_data.get("session_id").and_then(J::as_str),
+            Some("sess_100")
+        );
+        assert_eq!(ann_data.get("renewed"), Some(&J::Bool(true)));
+        assert!(ann_data.get("witness_seq").and_then(wire_u64).is_some());
+        let ann_new_end = ann_data.get("expires_ms").and_then(wire_u64).unwrap();
+        assert!(ann_new_end >= old_end + RENEW_MIN_ADVANCE_MS);
+        assert!(warn_codes(&ann_env).is_empty());
+        assert_eq!(read_log(&root).len(), before + 1);
+
+        // Bob renews after parent ann: writes a real `session.renew` record up to ann's new end.
+        let bob_ok = call_renew(&mut bob_peer, 5, "mcp-ren-bob-ok", true);
+        let bob_data = bob_ok.get("data").unwrap();
+        assert_eq!(
+            bob_data.get("session_id").and_then(J::as_str),
+            Some("sess_101")
+        );
+        assert_eq!(bob_data.get("renewed"), Some(&J::Bool(true)));
+        assert!(bob_data.get("witness_seq").and_then(wire_u64).is_some());
+        assert_eq!(
+            bob_data.get("expires_ms").and_then(wire_u64),
+            Some(ann_new_end)
+        );
+        assert_eq!(read_log(&root).len(), before + 2);
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+
+        // 2. Clock-behind-log warning (`SESSION_RENEW_CLOCK_BEHIND`) and refusal before renewal
+        //    time `T` over real `mcp.sock` (no thread-local clock override needed).
+        let (root2, _) = profile("s37n-mcp-behind");
+        let ws2 = root2.with_extension("ws");
+        fs::create_dir(&ws2).unwrap();
+        let ws2 = fs::canonicalize(ws2).unwrap();
+        workspace_init(&root2, &ws2, 1000, 2, 1).unwrap();
+
+        let now2 = now_ms();
+        let past2 = now2.saturating_sub(2 * RENEW_MIN_ADVANCE_MS);
+        let future2 = now2 + 2 * RENEW_MIN_ADVANCE_MS;
+        let ann2_sec = mk_secret(0x94);
+        let dan2_sec = mk_secret(0x95);
+        let eve2_sec = mk_secret(0x96);
+        {
+            let jail2 = ProfileJail::open(&root2).unwrap();
+            let mut witness2 = HostedWitness::open(&jail2, WITNESS_FILE).unwrap();
+            seed_session(
+                &mut witness2,
+                "seed2-ann",
+                "ann",
+                "sess_200",
+                &ann2_sec,
+                None,
+                past2,
+                past2 + LIFETIME_MS,
+            );
+            seed_session(
+                &mut witness2,
+                "seed2-dan",
+                "dan",
+                "sess_201",
+                &dan2_sec,
+                None,
+                past2,
+                past2 + LIFETIME_MS,
+            );
+            seed_session(
+                &mut witness2,
+                "seed2-eve",
+                "eve",
+                "sess_202",
+                &eve2_sec,
+                None,
+                future2,
+                future2 + LIFETIME_MS,
+            );
+            witness2
+                .append(
+                    "seed2-dan-renew",
+                    "dan",
+                    WitnessKind::SessionEvent,
+                    J::obj(vec![
+                        ("event", text("session.renew")),
+                        ("session_id", text("sess_201")),
+                        ("issued_at_ms", J::from(future2)),
+                        ("expires_ms", J::from(future2 + LIFETIME_MS)),
+                    ]),
+                )
+                .unwrap();
+        }
+        let server2 =
+            HostedServer::start_with_workspace(ProfileJail::open(&root2).unwrap(), ws2.clone())
+                .unwrap();
+        let mut guard2 = PlaneGuard {
+            root: root2.clone(),
+            ws: ws2,
+            server: Some(server2),
+        };
+        let sock2 = guard2.server.as_ref().unwrap().mcp_socket().to_path_buf();
+
+        let before2 = read_log(&root2).len();
+        let (mut ann2_peer, _) = open_initialized(&sock2, "2025-11-25", Some(("ann", &ann2_sec)));
+        let behind_env = call_renew(&mut ann2_peer, 2, "mcp-ren-behind", true);
+        let behind_data = behind_env.get("data").unwrap();
+        assert_eq!(behind_data.get("renewed"), Some(&J::Bool(false)));
+        assert_eq!(
+            behind_data.get("expires_ms").and_then(wire_u64),
+            Some(past2 + LIFETIME_MS)
+        );
+        assert!(behind_data.get("witness_seq").is_none());
+        assert_eq!(warn_codes(&behind_env), vec!["SESSION_RENEW_CLOCK_BEHIND"]);
+        assert_eq!(read_log(&root2).len(), before2);
+
+        // Dan was renewed at `future2 > now2`, so opening MCP as Dan at `now2` is refused.
+        let mut dan_peer = opened(&sock2, &[]).unwrap();
+        let dan_init = mcp_rpc(
+            &mut dan_peer,
+            &init_with_version(1, Some(text("2025-11-25")), Some(("dan", &dan2_sec))),
+        );
+        assert_eq!(jsonrpc_error_code(&dan_init), Some(-32600), "{dan_init:?}");
+        assert!(
+            dan_init
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(J::as_str)
+                .is_some_and(|m| m.contains("SESSION_CLOCK_BEHIND")),
+            "session renewed in the future must be refused before its renewal time: {dan_init:?}"
+        );
+        assert!(guard2.server.take().unwrap().shutdown().unwrap());
+    }
+
+    /// `fos-lvb12` (`#59962`): catches build-slot compatibility aliases
+    /// (`acquire_build_slot`, `renew_build_slot`, `release_build_slot`) that accept
+    /// `exclusive: false`, invalid/missing `slot`, mismatched `agent_name`/`project_key`,
+    /// unknown arguments, or non-null `sender_token` (must fail closed with zero Witness
+    /// writes), clamp out-of-range `ttl_seconds` / `extend_seconds` (`0` or `86_401`),
+    /// omit Agent Mail's `3600` s acquire default (differing from native `1800` s), omit
+    /// explicit `ttl_ms` translation on `renew_build_slot` (verified via
+    /// `translate_compat_args`), or break `dry_run` / `claim_posture` pass-through.
+    #[test]
+    fn fos_lvb12_build_slot_compat_aliases_refusals_and_defaults() {
+        let (root, ws, server, ann_secret) = start_workspace_plane("lvb12-slot-aliases");
+        let now = 1_700_000_000_000_u64;
+        {
+            let mut st = server.state().lock().unwrap();
+            let head = st
+                .answer_at(
+                    now,
+                    "admin:sys",
+                    "op-cfg-get-alias",
+                    "config.get",
+                    &J::obj(vec![]),
+                )
+                .get("data")
+                .and_then(|d| string(d, "authority_head"))
+                .unwrap()
+                .to_owned();
+            let committed = st.answer_at(
+                now,
+                "admin:sys",
+                "op-cfg-set-alias",
+                "config.commit",
+                &J::obj(vec![
+                    ("expected_head", text(&head)),
+                    ("changes", J::obj(vec![("slots.build", J::Int(2))])),
+                ]),
+            );
+            assert_eq!(committed.get("ok"), Some(&J::Bool(true)), "{committed:?}");
+        }
+        let sock = server.mcp_socket().to_path_buf();
+        let ws_str = ws.to_string_lossy().into_owned();
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(server),
+        };
+        let call = |id: i64, op_id: &str, name: &str, args: J| {
+            let params = J::obj(vec![
+                ("name", text(name)),
+                ("arguments", args),
+                ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+            ]);
+            let request = J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(id)),
+                ("method", text("tools/call")),
+                ("params", params),
+            ]);
+            request_as(&sock, ("ann", &ann_secret, true), &request).unwrap()
+        };
+
+        let log_before = read_log(&root).len();
+
+        // Refusal cases: shared build slot, missing/bad slot name, mismatched identity or
+        // project_key, unknown args, and out-of-range TTL bounds (0 s and 86,401 s).
+        let refused_cases = [
+            (
+                "acquire_build_slot",
+                J::obj(vec![("slot", text("build")), ("exclusive", J::Bool(false))]),
+                "INVALID_ARGUMENT",
+                "exclusive",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![("slot", text("build")), ("exclusive", text("yes"))]),
+                "INVALID_ARGUMENT",
+                "exclusive",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![]),
+                "INVALID_ARGUMENT",
+                "slot",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![("slot", text("Bad.Pool"))]),
+                "INVALID_ARGUMENT",
+                "slot",
+            ),
+            (
+                "renew_build_slot",
+                J::obj(vec![("slot", text("-bad"))]),
+                "INVALID_ARGUMENT",
+                "slot",
+            ),
+            (
+                "release_build_slot",
+                J::obj(vec![("slot", J::Int(7))]),
+                "INVALID_ARGUMENT",
+                "slot",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![("slot", text("build")), ("agent_name", text("bob"))]),
+                "INVALID_ARGUMENT",
+                "agent_name",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("project_key", text("/definitely/wrong/workspace")),
+                ]),
+                "INVALID_ARGUMENT",
+                "project_key",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("unknown_acq_arg", J::Int(1)),
+                ]),
+                "INVALID_ARGUMENT",
+                "unknown_acq_arg",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("sender_token", text("tok-1")),
+                ]),
+                "INVALID_ARGUMENT",
+                "sender_token",
+            ),
+            (
+                "renew_build_slot",
+                J::obj(vec![("slot", text("build")), ("agent_name", text("bob"))]),
+                "INVALID_ARGUMENT",
+                "agent_name",
+            ),
+            (
+                "renew_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("project_key", text("/definitely/wrong/workspace")),
+                ]),
+                "INVALID_ARGUMENT",
+                "project_key",
+            ),
+            (
+                "renew_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("sender_token", text("tok-2")),
+                ]),
+                "INVALID_ARGUMENT",
+                "sender_token",
+            ),
+            (
+                "release_build_slot",
+                J::obj(vec![("slot", text("build")), ("agent_name", text("bob"))]),
+                "INVALID_ARGUMENT",
+                "agent_name",
+            ),
+            (
+                "release_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("project_key", text("/definitely/wrong/workspace")),
+                ]),
+                "INVALID_ARGUMENT",
+                "project_key",
+            ),
+            (
+                "release_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("sender_token", text("tok-3")),
+                ]),
+                "INVALID_ARGUMENT",
+                "sender_token",
+            ),
+            (
+                "renew_build_slot",
+                J::obj(vec![("slot", text("build")), ("ttl_seconds", J::Int(60))]),
+                "INVALID_ARGUMENT",
+                "ttl_seconds",
+            ),
+            (
+                "release_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("extend_seconds", J::Int(60)),
+                ]),
+                "INVALID_ARGUMENT",
+                "extend_seconds",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![("slot", text("build")), ("ttl_seconds", J::Int(0))]),
+                "INVALID_ARGUMENT",
+                "ttl",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("ttl_seconds", J::Int(86_401)),
+                ]),
+                "INVALID_ARGUMENT",
+                "ttl",
+            ),
+            (
+                "renew_build_slot",
+                J::obj(vec![("slot", text("build")), ("extend_seconds", J::Int(0))]),
+                "INVALID_ARGUMENT",
+                "ttl",
+            ),
+            (
+                "renew_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("extend_seconds", J::Int(86_401)),
+                ]),
+                "INVALID_ARGUMENT",
+                "ttl",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![("slot", text("build")), ("dry_run", J::Bool(true))]),
+                "DRY_RUN_UNSUPPORTED",
+                "dry_run",
+            ),
+            (
+                "acquire_build_slot",
+                J::obj(vec![
+                    ("slot", text("build")),
+                    ("claim_posture", text("KERNEL_ENFORCED")),
+                ]),
+                "UNSUPPORTED_POSTURE_CLAIM",
+                "KERNEL_ENFORCED",
+            ),
+        ];
+        for (idx, (alias, args, expected_code, must_mention)) in
+            refused_cases.into_iter().enumerate()
+        {
+            let rep = call(
+                (10 + idx) as i64,
+                &format!("op-slot-ref-{idx}"),
+                alias,
+                args,
+            );
+            let err = rep
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .unwrap_or_else(|| panic!("{alias} case {idx} must refuse: {rep:?}"));
+            assert_eq!(
+                string(err, "code"),
+                Some(expected_code),
+                "{alias} case {idx}: {rep:?}"
+            );
+            assert_eq!(string(err, "wrote"), Some("none"), "{alias} case {idx}");
+            let wire = err.to_canonical_string();
+            assert!(
+                wire.contains(must_mention),
+                "{alias} case {idx} error should reference `{must_mention}`: {wire}"
+            );
+            assert!(
+                !wire.contains(&ws_str) && !wire.contains("/definitely/wrong/workspace"),
+                "{alias} case {idx} must not disclose workspace path: {wire}"
+            );
+        }
+        assert_eq!(
+            read_log(&root).len(),
+            log_before,
+            "all refused build-slot alias calls must append zero Witness records"
+        );
+
+        // Default acquire TTL = 3600 s (`3_600_000` ms) with matching `project_key` and
+        // `idempotency_key` pass-through.
+        let acq_args = J::obj(vec![
+            ("project_key", text(&ws_str)),
+            ("agent_name", text("ann")),
+            ("slot", text("build")),
+            ("idempotency_key", text("k-mcp-acq")),
+        ]);
+        let acq = call(
+            50,
+            "op-slot-def-acq",
+            "acquire_build_slot",
+            acq_args.clone(),
+        );
+        assert_eq!(
+            acq.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{acq:?}"
+        );
+        let acq_data = acq
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        let expected_acq_end = (now + 3_600_000).to_string();
+        assert_eq!(
+            string(acq_data, "expires_at_ms"),
+            Some(expected_acq_end.as_str()),
+            "acquire_build_slot default TTL must be 3600s: {acq:?}"
+        );
+        assert_eq!(acq_data.get("budget_charged"), Some(&J::Bool(false)));
+        let acquired_slot_id = string(acq_data, "slot_id").unwrap().to_owned();
+
+        // Replaying `acquire_build_slot` with a fresh `op_id` and the same `idempotency_key`
+        // must return the replayed receipt (not `LEASE_CONFLICT`), and changing `ttl_seconds`
+        // under the same `idempotency_key` must fail closed with `IDEMPOTENCY_CONFLICT`.
+        let log_after_acq = read_log(&root).len();
+        let acq_replay = call(55, "op-slot-def-acq-replay", "acquire_build_slot", acq_args);
+        assert_eq!(
+            acq_replay
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "acquire_build_slot replay must forward idempotency_key: {acq_replay:?}"
+        );
+        let acq_replay_data = acq_replay
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        assert_eq!(acq_replay_data.get("replayed"), Some(&J::Bool(true)));
+        assert_eq!(acq_replay_data.get("still_live"), Some(&J::Bool(true)));
+        assert_eq!(
+            string(acq_replay_data, "slot_id"),
+            Some(acquired_slot_id.as_str())
+        );
+        let acq_conflict = call(
+            56,
+            "op-slot-def-acq-conflict",
+            "acquire_build_slot",
+            J::obj(vec![
+                ("project_key", text(&ws_str)),
+                ("agent_name", text("ann")),
+                ("slot", text("build")),
+                ("ttl_seconds", J::Int(120)),
+                ("idempotency_key", text("k-mcp-acq")),
+            ]),
+        );
+        let acq_conflict_err = acq_conflict
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("error"))
+            .unwrap_or_else(|| panic!("acquire conflict must refuse: {acq_conflict:?}"));
+        assert_eq!(
+            string(acq_conflict_err, "code"),
+            Some("IDEMPOTENCY_CONFLICT"),
+            "{acq_conflict:?}"
+        );
+        assert_eq!(string(acq_conflict_err, "wrote"), Some("none"));
+        assert_eq!(
+            read_log(&root).len(),
+            log_after_acq,
+            "acquire replay and idempotency conflict must append zero Witness records"
+        );
+
+        // Explicit `slot_id` pass-through: a nonexistent `slot_id` on `renew_build_slot`
+        // or `release_build_slot` must reach native `slot.renew`/`slot.release` and fail
+        // with `LEASE_NOT_HELD` (proving `slot_id` is forwarded rather than dropped).
+        for (req_id, op_id, alias) in [
+            (53, "op-slot-bad-id-ren", "renew_build_slot"),
+            (54, "op-slot-bad-id-rel", "release_build_slot"),
+        ] {
+            let bad_id = call(
+                req_id,
+                op_id,
+                alias,
+                J::obj(vec![
+                    ("project_key", text(&ws_str)),
+                    ("agent_name", text("ann")),
+                    ("slot", text("build")),
+                    ("slot_id", text("slot-999")),
+                ]),
+            );
+            let err_code = bad_id
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .and_then(|e| string(e, "code"));
+            assert_eq!(
+                err_code,
+                Some("LEASE_NOT_HELD"),
+                "{alias} must forward explicit slot_id: {bad_id:?}"
+            );
+        }
+
+        // Verify directly that `translate_compat_args` populates explicit `ttl_ms = "1800000"`
+        // for `renew_build_slot` when `extend_seconds` is omitted (since native `DEFAULT_LEASE_MS`
+        // is also 1800 s, end-to-end expiry alone cannot distinguish omitting `ttl_ms`), converts
+        // explicit non-default `extend_seconds`, and forwards `idempotency_key` on all three aliases.
+        let translated_acq = crate::migration::translate_compat_args(
+            "acquire_build_slot",
+            crate::methods::Method::SlotAcquire,
+            &J::obj(vec![
+                ("slot", text("build")),
+                ("idempotency_key", text("k-tr-acq")),
+            ]),
+            "ann",
+            None,
+            "op-slot-tr-acq",
+        )
+        .expect("acquire_build_slot translation with idempotency_key");
+        assert_eq!(string(&translated_acq, "ttl_ms"), Some("3600000"));
+        assert_eq!(
+            string(&translated_acq, "idempotency_key"),
+            Some("k-tr-acq"),
+            "acquire_build_slot must forward idempotency_key: {translated_acq:?}"
+        );
+
+        let translated_ren = crate::migration::translate_compat_args(
+            "renew_build_slot",
+            crate::methods::Method::SlotRenew,
+            &J::obj(vec![
+                ("slot", text("build")),
+                ("slot_id", text(&acquired_slot_id)),
+                ("idempotency_key", text("k-tr-ren")),
+            ]),
+            "ann",
+            None,
+            "op-slot-tr-ren",
+        )
+        .expect("renew_build_slot translation with omitted extend_seconds");
+        assert_eq!(
+            string(&translated_ren, "ttl_ms"),
+            Some("1800000"),
+            "renew_build_slot must explicitly translate omitted extend_seconds to ttl_ms=1800000: {translated_ren:?}"
+        );
+        assert_eq!(
+            string(&translated_ren, "slot_id"),
+            Some(acquired_slot_id.as_str()),
+            "renew_build_slot must forward explicit slot_id: {translated_ren:?}"
+        );
+        assert_eq!(
+            string(&translated_ren, "idempotency_key"),
+            Some("k-tr-ren"),
+            "renew_build_slot must forward idempotency_key: {translated_ren:?}"
+        );
+
+        let translated_ren_explicit = crate::migration::translate_compat_args(
+            "renew_build_slot",
+            crate::methods::Method::SlotRenew,
+            &J::obj(vec![
+                ("slot", text("build")),
+                ("slot_id", text(&acquired_slot_id)),
+                ("extend_seconds", J::Int(2_400)),
+                ("idempotency_key", text("k-tr-ren-exp")),
+            ]),
+            "ann",
+            None,
+            "op-slot-tr-ren-exp",
+        )
+        .expect("renew_build_slot translation with explicit extend_seconds");
+        assert_eq!(
+            string(&translated_ren_explicit, "ttl_ms"),
+            Some("2400000"),
+            "renew_build_slot must translate explicit extend_seconds=2400 to ttl_ms=2400000: {translated_ren_explicit:?}"
+        );
+        assert_eq!(
+            string(&translated_ren_explicit, "idempotency_key"),
+            Some("k-tr-ren-exp")
+        );
+
+        let translated_rel = crate::migration::translate_compat_args(
+            "release_build_slot",
+            crate::methods::Method::SlotRelease,
+            &J::obj(vec![
+                ("slot", text("build")),
+                ("slot_id", text(&acquired_slot_id)),
+                ("idempotency_key", text("k-tr-rel")),
+            ]),
+            "ann",
+            None,
+            "op-slot-tr-rel",
+        )
+        .expect("release_build_slot translation with idempotency_key");
+        assert_eq!(
+            string(&translated_rel, "slot_id"),
+            Some(acquired_slot_id.as_str())
+        );
+        assert_eq!(
+            string(&translated_rel, "idempotency_key"),
+            Some("k-tr-rel"),
+            "release_build_slot must forward idempotency_key: {translated_rel:?}"
+        );
+
+        // Advance clock by 3000 s, then call `renew_build_slot` with explicit `slot_id`,
+        // `idempotency_key`, and omitted `extend_seconds`: new expiry = (now + 3_000_000) + 1_800_000.
+        let later = now + 3_000_000;
+        guard
+            .server
+            .as_ref()
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .faults_mut()
+            .lease_clock_ms = Some(later);
+        let ren_args = J::obj(vec![
+            ("project_key", text(&ws_str)),
+            ("agent_name", text("ann")),
+            ("slot", text("build")),
+            ("slot_id", text(&acquired_slot_id)),
+            ("idempotency_key", text("k-mcp-ren-def")),
+        ]);
+        let ren = call(51, "op-slot-def-ren", "renew_build_slot", ren_args.clone());
+        assert_eq!(
+            ren.get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{ren:?}"
+        );
+        let ren_data = ren
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        let expected_ren_end = (later + 1_800_000).to_string();
+        assert_eq!(
+            string(ren_data, "expires_at_ms"),
+            Some(expected_ren_end.as_str()),
+            "renew_build_slot default extend_seconds must be 1800s: {ren:?}"
+        );
+
+        let log_after_ren = read_log(&root).len();
+        let ren_replay = call(57, "op-slot-def-ren-replay", "renew_build_slot", ren_args);
+        assert_eq!(
+            ren_replay
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "renew_build_slot replay must forward idempotency_key: {ren_replay:?}"
+        );
+        let ren_replay_data = ren_replay
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        assert_eq!(ren_replay_data.get("replayed"), Some(&J::Bool(true)));
+        assert_eq!(ren_replay_data.get("still_live"), Some(&J::Bool(true)));
+        assert_eq!(
+            string(ren_replay_data, "expires_at_ms"),
+            Some(expected_ren_end.as_str())
+        );
+        let ren_conflict = call(
+            58,
+            "op-slot-def-ren-conflict",
+            "renew_build_slot",
+            J::obj(vec![
+                ("project_key", text(&ws_str)),
+                ("agent_name", text("ann")),
+                ("slot", text("build")),
+                ("slot_id", text(&acquired_slot_id)),
+                ("extend_seconds", J::Int(2_400)),
+                ("idempotency_key", text("k-mcp-ren-def")),
+            ]),
+        );
+        let ren_conflict_err = ren_conflict
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("error"))
+            .unwrap_or_else(|| panic!("renew conflict must refuse: {ren_conflict:?}"));
+        assert_eq!(
+            string(ren_conflict_err, "code"),
+            Some("IDEMPOTENCY_CONFLICT"),
+            "{ren_conflict:?}"
+        );
+        assert_eq!(string(ren_conflict_err, "wrote"), Some("none"));
+        assert_eq!(
+            read_log(&root).len(),
+            log_after_ren,
+            "renew replay and conflict must append zero Witness records"
+        );
+
+        // Explicit non-default `extend_seconds: 2400` extends to `later + 2_400_000` (beyond
+        // the 1800 s default) and replays cleanly under its `idempotency_key`.
+        let ren_exp_args = J::obj(vec![
+            ("project_key", text(&ws_str)),
+            ("agent_name", text("ann")),
+            ("slot", text("build")),
+            ("slot_id", text(&acquired_slot_id)),
+            ("extend_seconds", J::Int(2_400)),
+            ("idempotency_key", text("k-mcp-ren-exp")),
+        ]);
+        let ren_exp = call(
+            59,
+            "op-slot-exp-ren",
+            "renew_build_slot",
+            ren_exp_args.clone(),
+        );
+        assert_eq!(
+            ren_exp
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "{ren_exp:?}"
+        );
+        let ren_exp_data = ren_exp
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        let expected_ren_exp_end = (later + 2_400_000).to_string();
+        assert_eq!(
+            string(ren_exp_data, "expires_at_ms"),
+            Some(expected_ren_exp_end.as_str()),
+            "renew_build_slot explicit extend_seconds=2400 must extend by 2400s: {ren_exp:?}"
+        );
+        let log_after_ren_exp = read_log(&root).len();
+        let ren_exp_replay = call(
+            60,
+            "op-slot-exp-ren-replay",
+            "renew_build_slot",
+            ren_exp_args,
+        );
+        assert_eq!(
+            ren_exp_replay
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("data"))
+                .and_then(|d| d.get("replayed")),
+            Some(&J::Bool(true)),
+            "{ren_exp_replay:?}"
+        );
+        assert_eq!(
+            ren_exp_replay
+                .get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("data"))
+                .and_then(|d| string(d, "expires_at_ms")),
+            Some(expected_ren_exp_end.as_str())
+        );
+        assert_eq!(read_log(&root).len(), log_after_ren_exp);
+
+        // `release_build_slot` with `idempotency_key`: replay with a fresh `op_id` must
+        // return `replayed: true, released: true` (not `LEASE_NOT_HELD`), and reusing the key
+        // with a different `slot_id` must fail closed with `IDEMPOTENCY_CONFLICT`.
+        let rel_args = J::obj(vec![
+            ("project_key", text(&ws_str)),
+            ("agent_name", text("ann")),
+            ("slot", text("build")),
+            ("slot_id", text(&acquired_slot_id)),
+            ("idempotency_key", text("k-mcp-rel")),
+        ]);
+        let rel = call(
+            52,
+            "op-slot-def-rel",
+            "release_build_slot",
+            rel_args.clone(),
+        );
+        assert_eq!(
+            rel.get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("data"))
+                .and_then(|d| d.get("released")),
+            Some(&J::Bool(true)),
+            "{rel:?}"
+        );
+        let log_after_rel = read_log(&root).len();
+        let rel_replay = call(61, "op-slot-def-rel-replay", "release_build_slot", rel_args);
+        assert_eq!(
+            rel_replay
+                .get("result")
+                .and_then(|r| r.get("isError"))
+                .and_then(J::as_bool),
+            Some(false),
+            "release_build_slot replay must forward idempotency_key: {rel_replay:?}"
+        );
+        let rel_replay_data = rel_replay
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("data"))
+            .unwrap();
+        assert_eq!(rel_replay_data.get("replayed"), Some(&J::Bool(true)));
+        assert_eq!(rel_replay_data.get("released"), Some(&J::Bool(true)));
+        assert_eq!(
+            string(rel_replay_data, "slot_id"),
+            Some(acquired_slot_id.as_str())
+        );
+        let rel_conflict = call(
+            62,
+            "op-slot-def-rel-conflict",
+            "release_build_slot",
+            J::obj(vec![
+                ("project_key", text(&ws_str)),
+                ("agent_name", text("ann")),
+                ("slot", text("build")),
+                ("slot_id", text("slot-999")),
+                ("idempotency_key", text("k-mcp-rel")),
+            ]),
+        );
+        let rel_conflict_err = rel_conflict
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|e| e.get("error"))
+            .unwrap_or_else(|| panic!("release conflict must refuse: {rel_conflict:?}"));
+        assert_eq!(
+            string(rel_conflict_err, "code"),
+            Some("IDEMPOTENCY_CONFLICT"),
+            "{rel_conflict:?}"
+        );
+        assert_eq!(string(rel_conflict_err, "wrote"), Some("none"));
+        assert_eq!(
+            read_log(&root).len(),
+            log_after_rel,
+            "release replay and conflict must append zero Witness records"
+        );
+
+        assert!(guard.server.take().unwrap().shutdown().unwrap());
+    }
+
+    #[test]
+    fn fos_lvb12_1_whois_over_mcp_matches_native_and_refuses_each_unhonourable_arg() {
+        let (root, ws, srv, ann_secret) = start_workspace_plane("lvb12-whois");
+        let bob_secret = FosUnixClient::new(srv.nerve_socket().to_owned())
+            .secret_of("bob")
+            .unwrap();
+        let now = 1_700_000_000_000_u64;
+        srv.state().lock().unwrap().faults_mut().lease_clock_ms = Some(now);
+        let ws_str = ws.to_str().unwrap().to_owned();
+        let other_ws = root.join("other-ws");
+        std::fs::create_dir_all(&other_ws).unwrap();
+        let other_ws_str = other_ws.to_str().unwrap().to_owned();
+
+        // Configure one build-slot pool, give `ann` a workspace lease with a private reason,
+        // a live build slot, and a hidden letter naming `carol` (who never registered).
+        {
+            let mut st = srv.state().lock().unwrap();
+            let head = st
+                .answer_at(
+                    now,
+                    "admin:sys",
+                    "op-w-cfg-get",
+                    "config.get",
+                    &J::obj(vec![]),
+                )
+                .get("data")
+                .and_then(|d| string(d, "authority_head"))
+                .unwrap()
+                .to_owned();
+            let cfg = st.answer_at(
+                now,
+                "admin:sys",
+                "op-w-cfg-set",
+                "config.commit",
+                &J::obj(vec![
+                    ("expected_head", text(&head)),
+                    ("changes", J::obj(vec![("slots.build", J::Int(2))])),
+                ]),
+            );
+            assert_eq!(cfg.get("ok"), Some(&J::Bool(true)), "{cfg:?}");
+        }
+        let sock = srv.mcp_socket().to_path_buf();
+        let mut guard = PlaneGuard {
+            root: root.clone(),
+            ws,
+            server: Some(srv),
+        };
+
+        let tool_req = |id: i64, op_id: &str, name: &str, arguments: J| {
+            J::obj(vec![
+                ("jsonrpc", text("2.0")),
+                ("id", J::Int(id)),
+                ("method", text("tools/call")),
+                (
+                    "params",
+                    J::obj(vec![
+                        ("name", text(name)),
+                        ("arguments", arguments),
+                        ("_meta", J::obj(vec![(OP_ID_KEY, text(op_id))])),
+                    ]),
+                ),
+            ])
+        };
+
+        let ann_lease = request_as(
+            &sock,
+            ("ann", &ann_secret, true),
+            &tool_req(
+                1,
+                "op-w-lease",
+                "fos_workspace_lease_acquire",
+                J::obj(vec![
+                    ("path", text("src/lib.rs")),
+                    ("reason", text("private-lease-reason-whois")),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            ann_lease.get("result").and_then(|r| r.get("isError")),
+            Some(&J::Bool(false)),
+            "{ann_lease:?}"
+        );
+        let ann_slot = request_as(
+            &sock,
+            ("ann", &ann_secret, true),
+            &tool_req(
+                2,
+                "op-w-slot",
+                "fos_slot_acquire",
+                J::obj(vec![("pool", text("build"))]),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            ann_slot.get("result").and_then(|r| r.get("isError")),
+            Some(&J::Bool(false)),
+            "{ann_slot:?}"
+        );
+        let ann_mail = request_as(
+            &sock,
+            ("ann", &ann_secret, true),
+            &tool_req(
+                3,
+                "op-w-mail",
+                "send_message",
+                J::obj(vec![
+                    ("to", J::Array(vec![text("carol")])),
+                    ("subject", text("hidden")),
+                    ("body_md", text("only-in-mail")),
+                ]),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            ann_mail.get("result").and_then(|r| r.get("isError")),
+            Some(&J::Bool(false)),
+            "{ann_mail:?}"
+        );
+
+        let log_before = read_log(&root).len();
+        let call = |id: i64, op_id: &str, name: &str, args: J| {
+            request_as(
+                &sock,
+                ("bob", &bob_secret, true),
+                &tool_req(id, op_id, name, args),
+            )
+            .unwrap()
+        };
+
+        // 1. Valid `whois` matches native `fos_agent_show` bit-for-bit and omits lease reason.
+        let via_whois = call(
+            10,
+            "op-whois-ok",
+            "whois",
+            J::obj(vec![
+                ("project_key", text(&ws_str)),
+                ("agent_name", text("ann")),
+                ("include_recent_commits", J::Bool(false)),
+                ("commit_limit", J::Null),
+                ("sender_token", J::Null),
+            ]),
+        );
+        let via_native = call(
+            10,
+            "op-whois-ok",
+            "fos_agent_show",
+            J::obj(vec![("name", text("ann"))]),
+        );
+        assert_eq!(
+            via_whois.get("result").and_then(|r| r.get("isError")),
+            Some(&J::Bool(false)),
+            "{via_whois:?}"
+        );
+        assert_eq!(via_whois, via_native);
+        let wire = via_whois.to_canonical_string();
+        assert!(wire.contains("src/lib.rs"), "{wire}");
+        assert!(wire.contains("\"pool\":\"build\""), "{wire}");
+        assert!(!wire.contains("private-lease-reason-whois"), "{wire}");
+        let shown = via_whois
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|env| env.get("data"))
+            .expect("what `whois` tells")
+            .to_canonical_string();
+        assert!(!shown.contains("\"reason\":"), "{shown}");
+
+        // 2. Unknown name vs hidden-letter-only name (`carol`): identical `AGENT_NOT_FOUND` bytes.
+        let nf_unknown = call(
+            11,
+            "op-whois-nf",
+            "whois",
+            J::obj(vec![("agent_name", text("nobody"))]),
+        );
+        let nf_hidden = call(
+            11,
+            "op-whois-nf",
+            "whois",
+            J::obj(vec![("agent_name", text("carol"))]),
+        );
+        assert_eq!(nf_unknown, nf_hidden);
+        let nf_env = nf_unknown
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .unwrap();
+        assert_eq!(
+            nf_unknown.get("result").and_then(|r| r.get("isError")),
+            Some(&J::Bool(true))
+        );
+        assert_eq!(
+            crate::reply::exit_code(nf_env),
+            crate::reply::Class::NotFound.exit_code()
+        );
+        assert_eq!(
+            nf_env.get("error").and_then(|e| string(e, "code")),
+            Some("AGENT_NOT_FOUND")
+        );
+
+        // 3. Every refused argument is refused by its exact legacy name over live `mcp.sock`.
+        let refused_cases: [(J, &str, &str); 9] = [
+            (
+                J::obj(vec![
+                    ("agent_name", text("ann")),
+                    ("include_recent_commits", J::Bool(true)),
+                ]),
+                "include_recent_commits",
+                "keeps no commits",
+            ),
+            (
+                J::obj(vec![
+                    ("agent_name", text("ann")),
+                    ("include_recent_commits", text("false")),
+                ]),
+                "include_recent_commits",
+                "keeps no commits",
+            ),
+            (
+                J::obj(vec![
+                    ("agent_name", text("ann")),
+                    ("commit_limit", J::Int(5)),
+                ]),
+                "commit_limit",
+                "keeps no commits",
+            ),
+            (
+                J::obj(vec![
+                    ("agent_name", text("ann")),
+                    ("commit_limit", J::Int(0)),
+                ]),
+                "commit_limit",
+                "keeps no commits",
+            ),
+            (
+                J::obj(vec![
+                    ("project_key", text(&other_ws_str)),
+                    ("agent_name", text("ann")),
+                ]),
+                "project_key",
+                "does not match the workspace served by this plane",
+            ),
+            (
+                J::obj(vec![
+                    ("agent_name", text("ann")),
+                    ("sender_token", text("tok")),
+                ]),
+                "sender_token",
+                "sender_token",
+            ),
+            (
+                J::obj(vec![
+                    ("agent_name", text("ann")),
+                    ("unknown_opt", J::Int(1)),
+                ]),
+                "unknown_opt",
+                "unknown_opt",
+            ),
+            (J::obj(vec![]), "agent_name", "missing `agent_name`"),
+            (
+                J::obj(vec![("agent_name", text("bad name"))]),
+                "agent_name",
+                "valid principal name",
+            ),
+        ];
+        for (idx, (args, want_arg, want_phrase)) in refused_cases.into_iter().enumerate() {
+            let rep = call(
+                (20 + idx) as i64,
+                &format!("op-whois-ref-{idx}"),
+                "whois",
+                args,
+            );
+            let res = rep.get("result").expect("result");
+            assert_eq!(res.get("isError"), Some(&J::Bool(true)), "{rep:?}");
+            let env = res.get("structuredContent").expect("structuredContent");
+            let err = env.get("error").expect("error");
+            assert_eq!(string(err, "code"), Some("INVALID_ARGUMENT"), "{rep:?}");
+            assert_eq!(string(err, "wrote"), Some("none"), "{rep:?}");
+            let msg = string(err, "message").unwrap();
+            assert!(
+                msg.contains(want_phrase),
+                "whois refusal for `{want_arg}` missing `{want_phrase}`: {msg}"
+            );
+            assert!(
+                !msg.contains(&ws_str) && !msg.contains(&other_ws_str),
+                "whois refusal leaked workspace path: {msg}"
+            );
+            let ev = err.get("evidence").expect("evidence");
+            assert_eq!(string(ev, "alias"), Some("whois"), "{rep:?}");
+            assert_eq!(string(ev, "target_method"), Some("agent.show"), "{rep:?}");
+            assert_eq!(string(ev, "argument"), Some(want_arg), "{rep:?}");
+        }
+
+        // 4. `dry_run: true` passes through to native `DRY_RUN_UNSUPPORTED`.
+        let dry = call(
+            40,
+            "op-whois-dry",
+            "whois",
+            J::obj(vec![
+                ("agent_name", text("ann")),
+                ("dry_run", J::Bool(true)),
+            ]),
+        );
+        assert_eq!(
+            dry.get("result")
+                .and_then(|r| r.get("structuredContent"))
+                .and_then(|e| e.get("error"))
+                .and_then(|e| string(e, "code")),
+            Some("DRY_RUN_UNSUPPORTED"),
+            "{dry:?}"
+        );
+
+        assert_eq!(
+            read_log(&root).len(),
+            log_before,
+            "whois calls must append zero Witness records"
         );
         assert!(guard.server.take().unwrap().shutdown().unwrap());
     }

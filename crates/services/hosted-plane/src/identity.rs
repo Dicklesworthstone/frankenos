@@ -9,11 +9,14 @@
 #![forbid(unsafe_code)]
 
 use crate::json::JsonValue;
-use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind};
+use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
 use depotd::blake3_hex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
+
+/// Default host identity used by the hosted plane when enrolling and replaying identity state.
+pub(crate) const HOSTED_IDENTITY_HOST_ID: &str = "frankenos-hosted";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrincipalKind {
@@ -362,73 +365,89 @@ fn parse_string_array(v: &JsonValue) -> Option<Vec<String>> {
     }
 }
 
-impl IdentityAuthority {
-    /// Open and deterministically replay authoritative identity state from `witness`.
-    /// If replay discovers corrupt or truncated authority records, marks the authority
-    /// unhealthy so every subsequent call fails closed (`§13.9`).
-    pub fn open(host_id: &str, expected_challenge: &str, witness: HostedWitness) -> Self {
-        let mut auth = Self {
-            host_id: host_id.to_string(),
-            expected_challenge: expected_challenge.to_string(),
+fn key_or_ancestor_revoked_in(keys: &BTreeMap<String, EnrolledKey>, key_id: &str) -> bool {
+    let mut cur = Some(key_id);
+    let max_hops = keys.len().saturating_add(1);
+    for _ in 0..max_hops {
+        let Some(kid) = cur else {
+            return false;
+        };
+        let Some(k) = keys.get(kid) else {
+            return true;
+        };
+        if k.revoked {
+            return true;
+        }
+        cur = k.delegator_key_id.as_deref();
+    }
+    true
+}
+
+fn collect_descendant_keys_in(
+    keys: &BTreeMap<String, EnrolledKey>,
+    root_key_id: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for (kid, key) in keys {
+        if kid == root_key_id {
+            continue;
+        }
+        let mut cur = key.delegator_key_id.as_deref();
+        let max_hops = keys.len();
+        for _ in 0..max_hops {
+            match cur {
+                Some(parent) if parent == root_key_id => {
+                    out.push(kid.clone());
+                    break;
+                }
+                Some(parent) => {
+                    cur = keys.get(parent).and_then(|p| p.delegator_key_id.as_deref());
+                }
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+/// Authoritative identity state replayed from a verified Witness log without I/O.
+pub(crate) struct IdentityReplay {
+    enrolled: bool,
+    consumed_enrollments: BTreeSet<String>,
+    auth_epoch: u64,
+    keys: BTreeMap<String, EnrolledKey>,
+    sessions: BTreeMap<String, AttributionRecord>,
+    next_op_seq: u64,
+}
+
+impl IdentityReplay {
+    pub(crate) fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub(crate) fn auth_epoch(&self) -> u64 {
+        self.auth_epoch
+    }
+
+    /// Deterministically replay authoritative identity state from verified Witness records.
+    pub(crate) fn from_records(
+        host_id: &str,
+        records: &[WitnessRecord],
+    ) -> Result<Self, IdentityError> {
+        let mut state = Self {
             enrolled: false,
             consumed_enrollments: BTreeSet::new(),
             auth_epoch: 1,
             keys: BTreeMap::new(),
             sessions: BTreeMap::new(),
-            witness,
             next_op_seq: 1,
-            authority_healthy: true,
-            unhealthy_reason: None,
         };
-        if let Err(err) = auth.replay_from_witness() {
-            auth.authority_healthy = false;
-            auth.unhealthy_reason = Some(err.to_string());
-        }
-        auth
-    }
-
-    /// Strict constructor returning `Err(IdentityError::AuthorityUnavailable)` immediately
-    /// if the Witness log cannot be replayed cleanly.
-    pub fn try_open(
-        host_id: &str,
-        expected_challenge: &str,
-        witness: HostedWitness,
-    ) -> Result<Self, IdentityError> {
-        let auth = Self::open(host_id, expected_challenge, witness);
-        auth.require_healthy()?;
-        Ok(auth)
-    }
-
-    /// Mark the authoritative identity owner unavailable (fail-closed control per `§13.9`).
-    pub fn set_authority_unavailable(&mut self, reason: &str) {
-        self.authority_healthy = false;
-        self.unhealthy_reason = Some(reason.to_string());
-    }
-
-    fn require_healthy(&self) -> Result<(), IdentityError> {
-        if !self.authority_healthy {
-            return Err(IdentityError::AuthorityUnavailable(
-                self.unhealthy_reason
-                    .clone()
-                    .unwrap_or_else(|| "authoritative identity owner unavailable".into()),
-            ));
-        }
-        Ok(())
-    }
-
-    fn require_settled(&self) -> Result<(), IdentityError> {
-        if let Some(reason) = self.witness.unsettled() {
-            return Err(IdentityError::AuthorityUnavailable(format!(
-                "the end of the log is not certain, so authority state may have changed: {reason}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn replay_from_witness(&mut self) -> Result<(), IdentityError> {
-        let records: Vec<_> = self.witness.records().to_vec();
         let mut last_seq = 0_u64;
-        for rec in &records {
+        for rec in records {
             if last_seq > 0 && rec.seq <= last_seq {
                 return Err(IdentityError::AuthorityUnavailable(format!(
                     "corrupt Witness replay: record seq {} is not after {}",
@@ -438,9 +457,9 @@ impl IdentityAuthority {
             last_seq = rec.seq;
             if let Some(num_str) = rec.op_id.strip_prefix("sec08-")
                 && let Ok(n) = num_str.parse::<u64>()
-                && n >= self.next_op_seq
+                && n >= state.next_op_seq
             {
-                self.next_op_seq = n.checked_add(1).ok_or_else(|| {
+                state.next_op_seq = n.checked_add(1).ok_or_else(|| {
                     IdentityError::AuthorityUnavailable("corrupt Witness op_seq overflow".into())
                 })?;
             }
@@ -493,16 +512,15 @@ impl IdentityAuthority {
                             })
                     };
                     let enrollment_id = req("enrollment_id")?;
-                    if self.enrolled || self.consumed_enrollments.contains(&enrollment_id) {
+                    if state.enrolled || state.consumed_enrollments.contains(&enrollment_id) {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness replay: duplicate first-authority enrollment `{enrollment_id}`"
                         )));
                     }
                     let record_host_id = req("host_id")?;
-                    if record_host_id != self.host_id {
+                    if record_host_id != host_id {
                         return Err(IdentityError::AuthorityUnavailable(format!(
-                            "cross-host Witness enrollment mismatch: expected `{}`, observed `{record_host_id}`",
-                            self.host_id
+                            "cross-host Witness enrollment mismatch: expected `{host_id}`, observed `{record_host_id}`"
                         )));
                     }
                     let login_key_id = req("login_key_id")?;
@@ -523,10 +541,10 @@ impl IdentityAuthority {
                         ));
                     }
                     let ep = req_epoch()?;
-                    self.auth_epoch = ep;
-                    self.consumed_enrollments.insert(enrollment_id);
-                    self.enrolled = true;
-                    self.keys.insert(
+                    state.auth_epoch = ep;
+                    state.consumed_enrollments.insert(enrollment_id);
+                    state.enrolled = true;
+                    state.keys.insert(
                         login_key_id.clone(),
                         EnrolledKey {
                             key_id: login_key_id,
@@ -540,7 +558,7 @@ impl IdentityAuthority {
                             auth_epoch: ep,
                         },
                     );
-                    self.keys.insert(
+                    state.keys.insert(
                         approval_key_id.clone(),
                         EnrolledKey {
                             key_id: approval_key_id,
@@ -554,7 +572,7 @@ impl IdentityAuthority {
                             auth_epoch: ep,
                         },
                     );
-                    self.keys.insert(
+                    state.keys.insert(
                         recovery_key_id.clone(),
                         EnrolledKey {
                             key_id: recovery_key_id,
@@ -570,7 +588,7 @@ impl IdentityAuthority {
                     );
                 }
                 "identity.register_delegated_key" => {
-                    if !self.enrolled {
+                    if !state.enrolled {
                         return Err(IdentityError::AuthorityUnavailable(
                             "corrupt Witness replay: delegated key before first-authority enrollment"
                                 .into(),
@@ -592,12 +610,15 @@ impl IdentityAuthority {
                     let principal_id = req("principal_id")?;
                     let pubkey_fp = req("pubkey_fp")?;
                     let delegator_key_id = req("delegator_key_id")?;
-                    let delegator = self.keys.get(&delegator_key_id).cloned().ok_or_else(|| {
-                        IdentityError::AuthorityUnavailable(format!(
-                            "corrupt Witness replay: unknown delegator key `{delegator_key_id}`"
-                        ))
-                    })?;
-                    if delegator.revoked || self.key_or_ancestor_revoked(&delegator_key_id) {
+                    let delegator =
+                        state.keys.get(&delegator_key_id).cloned().ok_or_else(|| {
+                            IdentityError::AuthorityUnavailable(format!(
+                                "corrupt Witness replay: unknown delegator key `{delegator_key_id}`"
+                            ))
+                        })?;
+                    if delegator.revoked
+                        || key_or_ancestor_revoked_in(&state.keys, &delegator_key_id)
+                    {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness replay: delegated key under revoked delegator `{delegator_key_id}`"
                         )));
@@ -613,8 +634,8 @@ impl IdentityAuthority {
                             rec.principal, delegator.principal_id
                         )));
                     }
-                    if self.keys.contains_key(&key_id)
-                        || self
+                    if state.keys.contains_key(&key_id)
+                        || state
                             .keys
                             .values()
                             .any(|k| k.pubkey_fingerprint == pubkey_fp)
@@ -640,13 +661,13 @@ impl IdentityAuthority {
                         )));
                     }
                     let ep = req_epoch()?;
-                    if ep != self.auth_epoch {
+                    if ep != state.auth_epoch {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness delegate record epoch mismatch: expected {}, got {ep}",
-                            self.auth_epoch
+                            state.auth_epoch
                         )));
                     }
-                    self.keys.insert(
+                    state.keys.insert(
                         key_id.clone(),
                         EnrolledKey {
                             key_id,
@@ -672,7 +693,7 @@ impl IdentityAuthority {
                                 "corrupt Witness revoke record missing `key_id`".into(),
                             )
                         })?;
-                    let existing = self.keys.get(key_id).ok_or_else(|| {
+                    let existing = state.keys.get(key_id).ok_or_else(|| {
                         IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness revoke record for unknown key `{key_id}`"
                         ))
@@ -687,7 +708,7 @@ impl IdentityAuthority {
                             "corrupt Witness revoke record: key `{key_id}` already revoked"
                         )));
                     }
-                    let descendants = self.collect_descendant_keys(key_id);
+                    let descendants = collect_descendant_keys_in(&state.keys, key_id);
                     if let Some(cascaded_val) = rec.payload.get("cascaded_keys") {
                         let cascaded = parse_string_array(cascaded_val).ok_or_else(|| {
                             IdentityError::AuthorityUnavailable(
@@ -703,7 +724,7 @@ impl IdentityAuthority {
                         }
                     }
                     let ep = req_epoch()?;
-                    let expected_next = self.auth_epoch.checked_add(1).ok_or_else(|| {
+                    let expected_next = state.auth_epoch.checked_add(1).ok_or_else(|| {
                         IdentityError::AuthorityUnavailable(
                             "corrupt Witness revoke record epoch overflow".into(),
                         )
@@ -713,15 +734,15 @@ impl IdentityAuthority {
                             "corrupt Witness revoke record epoch mismatch: expected {expected_next}, got {ep}"
                         )));
                     }
-                    if let Some(k) = self.keys.get_mut(key_id) {
+                    if let Some(k) = state.keys.get_mut(key_id) {
                         k.revoked = true;
                     }
                     for child in descendants {
-                        if let Some(ck) = self.keys.get_mut(&child) {
+                        if let Some(ck) = state.keys.get_mut(&child) {
                             ck.revoked = true;
                         }
                     }
-                    self.auth_epoch = ep;
+                    state.auth_epoch = ep;
                 }
                 "identity.authenticate" => {
                     let req = |k: &str| -> Result<String, IdentityError> {
@@ -755,12 +776,12 @@ impl IdentityAuthority {
                                     .into(),
                             )
                         })?;
-                    let key = self.keys.get(&key_id).ok_or_else(|| {
+                    let key = state.keys.get(&key_id).ok_or_else(|| {
                         IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness authenticate record for unknown key `{key_id}`"
                         ))
                     })?;
-                    if key.revoked || self.key_or_ancestor_revoked(&key_id) {
+                    if key.revoked || key_or_ancestor_revoked_in(&state.keys, &key_id) {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness authenticate record for revoked key `{key_id}`"
                         )));
@@ -780,13 +801,13 @@ impl IdentityAuthority {
                         )));
                     }
                     let ep = req_epoch()?;
-                    if ep != self.auth_epoch {
+                    if ep != state.auth_epoch {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness authenticate record epoch mismatch: expected {}, got {ep}",
-                            self.auth_epoch
+                            state.auth_epoch
                         )));
                     }
-                    if self.sessions.contains_key(&session_id) {
+                    if state.sessions.contains_key(&session_id) {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness replay: duplicate session_id `{session_id}`"
                         )));
@@ -803,7 +824,7 @@ impl IdentityAuthority {
                         model_identity: None,
                     };
                     check_attribution_completeness(&attr)?;
-                    self.sessions.insert(session_id, attr);
+                    state.sessions.insert(session_id, attr);
                 }
                 "identity.bind_delegated_session" => {
                     let req = |k: &str| -> Result<String, IdentityError> {
@@ -832,12 +853,12 @@ impl IdentityAuthority {
                                 "corrupt Witness bind record missing `delegator_chain`".into(),
                             )
                         })?;
-                    let key = self.keys.get(&key_id).ok_or_else(|| {
+                    let key = state.keys.get(&key_id).ok_or_else(|| {
                         IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness bind record for unknown key `{key_id}`"
                         ))
                     })?;
-                    if key.revoked || self.key_or_ancestor_revoked(&key_id) {
+                    if key.revoked || key_or_ancestor_revoked_in(&state.keys, &key_id) {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness bind record for revoked key `{key_id}`"
                         )));
@@ -856,13 +877,13 @@ impl IdentityAuthority {
                         )));
                     }
                     let ep = req_epoch()?;
-                    if ep != self.auth_epoch {
+                    if ep != state.auth_epoch {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness bind record epoch mismatch: expected {}, got {ep}",
-                            self.auth_epoch
+                            state.auth_epoch
                         )));
                     }
-                    if self.sessions.contains_key(&session_id) {
+                    if state.sessions.contains_key(&session_id) {
                         return Err(IdentityError::AuthorityUnavailable(format!(
                             "corrupt Witness replay: duplicate session_id `{session_id}`"
                         )));
@@ -894,10 +915,99 @@ impl IdentityAuthority {
                         }),
                     };
                     check_attribution_completeness(&attr)?;
-                    self.sessions.insert(session_id, attr);
+                    state.sessions.insert(session_id, attr);
                 }
                 _ => {}
             }
+        }
+        Ok(state)
+    }
+}
+
+impl IdentityAuthority {
+    /// Open and deterministically replay authoritative identity state from `witness`.
+    /// If replay discovers corrupt or truncated authority records, marks the authority
+    /// unhealthy so every subsequent call fails closed (`§13.9`).
+    pub fn open(host_id: &str, expected_challenge: &str, witness: HostedWitness) -> Self {
+        match IdentityReplay::from_records(host_id, witness.records()) {
+            Ok(replayed) => Self {
+                host_id: host_id.to_string(),
+                expected_challenge: expected_challenge.to_string(),
+                enrolled: replayed.enrolled,
+                consumed_enrollments: replayed.consumed_enrollments,
+                auth_epoch: replayed.auth_epoch,
+                keys: replayed.keys,
+                sessions: replayed.sessions,
+                witness,
+                next_op_seq: replayed.next_op_seq,
+                authority_healthy: true,
+                unhealthy_reason: None,
+            },
+            Err(err) => Self {
+                host_id: host_id.to_string(),
+                expected_challenge: expected_challenge.to_string(),
+                enrolled: false,
+                consumed_enrollments: BTreeSet::new(),
+                auth_epoch: 1,
+                keys: BTreeMap::new(),
+                sessions: BTreeMap::new(),
+                witness,
+                next_op_seq: 1,
+                authority_healthy: false,
+                unhealthy_reason: Some(err.to_string()),
+            },
+        }
+    }
+
+    /// Strict constructor returning `Err(IdentityError::AuthorityUnavailable)` immediately
+    /// if the Witness log cannot be replayed cleanly.
+    pub fn try_open(
+        host_id: &str,
+        expected_challenge: &str,
+        witness: HostedWitness,
+    ) -> Result<Self, IdentityError> {
+        let auth = Self::open(host_id, expected_challenge, witness);
+        auth.require_healthy()?;
+        Ok(auth)
+    }
+
+    /// Mark the authoritative identity owner unavailable (fail-closed control per `§13.9`).
+    pub fn set_authority_unavailable(&mut self, reason: &str) {
+        self.authority_healthy = false;
+        self.unhealthy_reason = Some(reason.to_string());
+    }
+
+    /// Why the identity store takes no change now, if the log tail is unsettled or replay failed.
+    pub(crate) fn unsettled(&self) -> Option<&str> {
+        if let Some(reason) = self.witness.unsettled() {
+            return Some(reason);
+        }
+        if !self.authority_healthy {
+            return Some(
+                self.unhealthy_reason
+                    .as_deref()
+                    .unwrap_or("authoritative identity owner unavailable"),
+            );
+        }
+        None
+    }
+
+    fn require_healthy(&self) -> Result<(), IdentityError> {
+        if !self.authority_healthy {
+            return Err(IdentityError::AuthorityUnavailable(
+                self.unhealthy_reason
+                    .clone()
+                    .unwrap_or_else(|| "authoritative identity owner unavailable".into()),
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_settled(&self) -> Result<(), IdentityError> {
+        if let Some(reason) = self.witness.unsettled() {
+            return Err(IdentityError::AuthorityUnavailable(format!(
+                "the end of the log is not certain, so authority state may have changed: {reason}"
+            )));
         }
         Ok(())
     }
@@ -934,48 +1044,11 @@ impl IdentityAuthority {
     }
 
     fn key_or_ancestor_revoked(&self, key_id: &str) -> bool {
-        let mut cur = Some(key_id);
-        let max_hops = self.keys.len().saturating_add(1);
-        for _ in 0..max_hops {
-            let Some(kid) = cur else {
-                return false;
-            };
-            let Some(k) = self.keys.get(kid) else {
-                return true;
-            };
-            if k.revoked {
-                return true;
-            }
-            cur = k.delegator_key_id.as_deref();
-        }
-        true
+        key_or_ancestor_revoked_in(&self.keys, key_id)
     }
 
     fn collect_descendant_keys(&self, root_key_id: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        for (kid, key) in &self.keys {
-            if kid == root_key_id {
-                continue;
-            }
-            let mut cur = key.delegator_key_id.as_deref();
-            let max_hops = self.keys.len();
-            for _ in 0..max_hops {
-                match cur {
-                    Some(parent) if parent == root_key_id => {
-                        out.push(kid.clone());
-                        break;
-                    }
-                    Some(parent) => {
-                        cur = self
-                            .keys
-                            .get(parent)
-                            .and_then(|p| p.delegator_key_id.as_deref());
-                    }
-                    None => break,
-                }
-            }
-        }
-        out
+        collect_descendant_keys_in(&self.keys, root_key_id)
     }
 
     fn append_audit_fields(

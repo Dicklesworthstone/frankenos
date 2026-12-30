@@ -750,24 +750,24 @@ pub const FOS_COMMANDS: &[FosCommandSpec] = &[
     ),
     fos_cmd!(
         "audit", Some("checkpoint"),
-        opts: &[],
+        opts: &[flag("--full")],
         pos: pos_exact(0),
         json: true, approval: false, dry_run: DryRunSupport::None, plane: true,
-        usage: "usage: fos audit checkpoint [--json]"
+        usage: "usage: fos audit checkpoint [--full] [--json]"
     ),
     fos_cmd!(
         "audit", Some("use-cert"),
-        opts: &[rep_val("--allow-sink")],
+        opts: &[rep_val("--allow-sink"), flag("--full")],
         pos: pos_exact(1),
         json: true, approval: false, dry_run: DryRunSupport::None, plane: true,
-        usage: "usage: fos audit use-cert <root_principal> [--allow-sink <url>]... [--json]"
+        usage: "usage: fos audit use-cert <root_principal> [--allow-sink <url>]... [--full] [--json]"
     ),
     fos_cmd!(
         "audit", Some("non-use-cert"),
-        opts: &[],
+        opts: &[flag("--full")],
         pos: pos_exact(2),
         json: true, approval: false, dry_run: DryRunSupport::None, plane: true,
-        usage: "usage: fos audit non-use-cert <root_principal> <protected_subtree> [--json]"
+        usage: "usage: fos audit non-use-cert <root_principal> <protected_subtree> [--full] [--json]"
     ),
     // Crash capture & vault
     fos_cmd!(
@@ -1530,17 +1530,6 @@ impl LineEditor {
     }
 }
 
-fn strip_outer_quotes(tok: &str) -> &str {
-    if tok.len() >= 2
-        && ((tok.starts_with('\'') && tok.ends_with('\''))
-            || (tok.starts_with('"') && tok.ends_with('"')))
-    {
-        &tok[1..tok.len() - 1]
-    } else {
-        tok
-    }
-}
-
 fn redact_embedded_auth_scheme(tok: &str) -> Option<String> {
     let lower = tok.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -1617,9 +1606,10 @@ fn redact_embedded_auth_scheme(tok: &str) -> Option<String> {
 
 /// Redact secret assignments (`TOKEN=...`, `SECRET=...`, `PASSWORD=...`, `PASSPHRASE=...`,
 /// `API_KEY=...`, including quoted values containing spaces and assignments glued to `;`, `|`,
-/// `&`, `(`, `)`), secret CLI flags, positional `fos secret`/`fos crash` credentials, embedded
-/// `Bearer`/`Authorization: Basic` headers, nested `$(...)` and `-c` sub-scripts, and any
-/// caller-provided protected values (longest-first) before persisting history to Atlas.
+/// `&`, `(`, `)`), secret CLI flags, every word that a `fos` command which takes a secret was
+/// given for one, here-strings and here-documents, embedded `Bearer`/`Authorization: Basic`
+/// headers, the same in nested `$(...)` and quoted scripts, and any caller-provided protected
+/// values (longest-first) before persisting history to Atlas.
 pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
     let out = redact_history_tokens(line, 0);
     let mut sorted_secrets: Vec<&str> = extra_secrets
@@ -1672,388 +1662,313 @@ pub fn redact_history_entry(line: &str, extra_secrets: &[&str]) -> String {
     redacted
 }
 
-fn is_shell_cmd_prefix_keyword(tok: &str) -> bool {
-    matches!(
-        tok,
-        "if" | "then"
-            | "elif"
-            | "else"
-            | "do"
-            | "while"
-            | "until"
-            | "!"
-            | "{"
-            | "time"
-            | "command"
-            | "builtin"
-            | "exec"
-    )
-}
+/// How deep scripts in scripts are read. What is deeper is left out as a whole.
+const MAX_NESTED_SCRIPTS: usize = 8;
 
-fn is_standalone_redir_op(tok: &str) -> bool {
-    matches!(
-        tok,
-        ">" | ">>" | "<" | "2>" | "2>>" | "1>" | "1>>" | "&>" | "&>>"
-    )
-}
-
-fn is_attached_redir_tok(tok: &str) -> bool {
-    tok == "2>&1"
-        || tok.starts_with('>')
-        || tok.starts_with('<')
-        || tok.starts_with("2>")
-        || tok.starts_with("1>")
-        || tok.starts_with("&>")
-}
-
-fn redact_cmd_substs_in_token(tok: &str, depth: usize) -> String {
-    if depth >= 8 || !tok.contains("$(") {
-        return tok.to_string();
+/// Where what was opened before `from` ends: behind its `closing` (a parenthesis or a double quote), or at the
+/// end of the text without one.
+fn end_of_open(text: &str, from: usize, closing: u8) -> (usize, bool) {
+    let bytes = text.as_bytes();
+    let mut open = vec![closing];
+    let mut i = from;
+    while let Some(&closing) = open.last()
+        && i < bytes.len()
+    {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                open.push(b')');
+                i += 1;
+            }
+            b if b == closing => {
+                open.pop();
+            }
+            b'"' => open.push(b'"'),
+            b'(' if closing == b')' => open.push(b')'),
+            b'\'' if closing == b')' => i = end_of_single_quote(text, i + 1).0 - 1,
+            _ => {}
+        }
+        i += 1;
     }
+    (i.min(bytes.len()), open.is_empty())
+}
+
+fn end_of_single_quote(text: &str, from: usize) -> (usize, bool) {
+    text.as_bytes()[from..]
+        .iter()
+        .position(|b| *b == b'\'')
+        .map_or((text.len(), false), |at| (from + at + 1, true))
+}
+
+/// Whether the command ends here, and not only a word. `>&`, `&>` and `>|` are redirections.
+fn ends_command(bytes: &[u8], at: usize) -> bool {
+    let before = at.checked_sub(1).map(|before| bytes[before]);
+    match bytes[at] {
+        b';' | b'(' | b')' | b'\n' => true,
+        b'|' => before != Some(b'>'),
+        b'&' => !matches!(before, Some(b'<' | b'>')) && bytes.get(at + 1) != Some(&b'>'),
+        _ => false,
+    }
+}
+
+/// The end of the word that begins at `from`. An unquoted redirection is a word of its own.
+fn end_of_word(line: &str, from: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'\'' => i = end_of_single_quote(line, i + 1).0 - 1,
+            b'"' => i = end_of_open(line, i + 1, b'"').0 - 1,
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                i = end_of_open(line, i + 2, b')').0 - 1;
+            }
+            b if b.is_ascii_whitespace() || ends_command(bytes, i) => return i,
+            b'&' if i > from && !matches!(bytes[i - 1], b'<' | b'>') => return i,
+            b'<' | b'>'
+                if !bytes[from..i]
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'<' | b'>' | b'&')) =>
+            {
+                return i;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// What a command gets for this word: without the quotes and the backslashes.
+fn plain_word(tok: &str) -> String {
+    let mut plain = String::with_capacity(tok.len());
+    let mut quote = None;
+    let mut chars = tok.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some('\''), _) => plain.push(c),
+            (_, '\\') => plain.extend(chars.next()),
+            (None, '\'' | '"') => quote = Some(c),
+            _ => plain.push(c),
+        }
+    }
+    plain
+}
+
+/// The word with each script in it read as one: what is in `$(…)` and what is in quotes, because the word can
+/// be one for `sh -c`, `ssh` or `env`.
+fn redact_scripts_in_word(tok: &str, depth: usize) -> String {
     let bytes = tok.as_bytes();
     let mut out = String::with_capacity(tok.len());
+    let mut copied = 0usize;
     let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            let ch = tok[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'\\' && i + 1 < bytes.len() {
-            let ch = tok[i + 1..].chars().next().unwrap_or('\0');
-            out.push('\\');
-            out.push(ch);
-            i += 1 + ch.len_utf8();
-            continue;
-        }
-        if b == b'\'' && !in_double {
-            in_single = true;
-            out.push('\'');
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_double = !in_double;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-            let inner_start = i + 2;
-            let mut j = inner_start;
-            let mut paren_depth = 1usize;
-            let mut q: Option<u8> = None;
-            while j < bytes.len() && paren_depth > 0 {
-                let c = bytes[j];
-                if let Some(qc) = q {
-                    if c == b'\\' && qc == b'"' && j + 1 < bytes.len() {
-                        let ch = tok[j + 1..].chars().next().unwrap_or('\0');
-                        j += 1 + ch.len_utf8();
-                        continue;
-                    }
-                    if c == qc {
-                        q = None;
-                    }
-                    j += 1;
-                } else if c == b'\\' && j + 1 < bytes.len() {
-                    let ch = tok[j + 1..].chars().next().unwrap_or('\0');
-                    j += 1 + ch.len_utf8();
-                } else if c == b'\'' || c == b'"' {
-                    q = Some(c);
-                    j += 1;
-                } else if c == b'(' {
-                    paren_depth += 1;
-                    j += 1;
-                } else if c == b')' {
-                    paren_depth -= 1;
-                    j += 1;
-                } else {
-                    let ch = tok[j..].chars().next().unwrap_or('\0');
-                    j += ch.len_utf8();
-                }
-            }
-            if paren_depth == 0 {
-                let inner = &tok[inner_start..j - 1];
-                out.push_str("$(");
-                out.push_str(&redact_history_tokens(inner, depth + 1));
-                out.push(')');
-                i = j;
+        let (from, (end, closed)) = match bytes[i] {
+            b'\\' => {
+                i += 2;
                 continue;
             }
-        }
-        let ch = tok[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
+            b'\'' => (i + 1, end_of_single_quote(tok, i + 1)),
+            b'"' => (i + 1, end_of_open(tok, i + 1, b'"')),
+            b'$' if bytes.get(i + 1) == Some(&b'(') => (i + 2, end_of_open(tok, i + 2, b')')),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let to = end - usize::from(closed);
+        out.push_str(&tok[copied..from]);
+        out.push_str(&redact_history_tokens(&tok[from..to], depth + 1));
+        copied = to;
+        i = end;
     }
+    out.push_str(&tok[copied..]);
     out
 }
 
-/// Whether this command reads a secret from its input.
-fn takes_secret(head: &[String]) -> bool {
-    let [first, second, third] = head else {
-        return false;
-    };
-    matches!(
-        (first.as_str(), second.as_str(), third.as_str()),
-        ("fos", "secret", "unlock" | "add" | "rotate")
-            | (
-                "fos",
-                "crash",
-                "unlock-vault" | "seal-core" | "open-harvest"
-            )
-            | ("fos", "service", "check-auth")
-            | ("fos", "identity", "password-login")
-    )
+/// Whether a variable, an option or a header of this name holds a secret. How long a token or a key lives
+/// (`--token-ttl`) is none.
+fn names_a_secret(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name.rsplit(['-', '_']).next() != Some("TTL")
+        && [
+            "SECRET",
+            "TOKEN",
+            "PASSWORD",
+            "PASSPHRASE",
+            "KEY",
+            "SESSION-MAC",
+            "SESSION_MAC",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
 }
 
+/// From which argument on the `fos` command of these two words is given a secret.
+fn first_secret_argument(group: &str, action: &str) -> Option<usize> {
+    match (group, action) {
+        ("secret", "unlock") | ("crash", "unlock-vault") => Some(0),
+        ("secret", "add" | "rotate")
+        | ("crash", "seal-core" | "open-harvest")
+        | ("service", "check-auth")
+        | ("identity", "password-login") => Some(1),
+        _ => None,
+    }
+}
+
+/// What is known of a command while its words are read from left to right.
+#[derive(Default)]
+struct CommandSoFar {
+    /// Its last word that is no option.
+    last: String,
+    /// From which argument on it is given a secret, once its name is known.
+    secret_from: Option<usize>,
+    arguments: usize,
+    options_ended: bool,
+    option_value_next: bool,
+    redirect_target_next: bool,
+    secret_next: bool,
+    after_auth_header: bool,
+}
+
+impl CommandSoFar {
+    /// Takes the next word, and says whether it is a secret by its place.
+    fn takes_as_secret(&mut self, word: &str) -> bool {
+        if self.option_value_next {
+            self.option_value_next = false;
+            return false;
+        }
+        if !self.options_ended {
+            if word == "--" {
+                self.options_ended = self.secret_from.is_some();
+                return false;
+            }
+            let (name, value) = word
+                .split_once('=')
+                .map_or((word, None), |(name, value)| (name, Some(value)));
+            match name {
+                "--json" | "--dry-run" | "--key" if value.is_none() => return false,
+                "--actor" | "--role" | "--expected-version" | "--require-approval"
+                | "--deadline" | "--clearance" => {
+                    self.option_value_next = value.is_none();
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if let Some(from) = self.secret_from {
+            self.arguments += 1;
+            return self.arguments > from;
+        }
+        if !word.starts_with('-') {
+            self.secret_from = first_secret_argument(&self.last, word);
+            word.clone_into(&mut self.last);
+        }
+        false
+    }
+
+    /// The word as it goes into the history when its place says nothing.
+    fn show(&mut self, tok: &str, word: &str, depth: usize) -> String {
+        let after_auth_header = std::mem::take(&mut self.after_auth_header);
+        if std::mem::take(&mut self.secret_next) && !word.starts_with("--") {
+            return REDACTED.to_string();
+        }
+        let shown = redact_scripts_in_word(tok, depth);
+        if let Some((name, _)) = shown.split_once('=') {
+            if names_a_secret(name) {
+                return format!("{name}={REDACTED}");
+            }
+        } else if ((word.starts_with("--") || word.ends_with(':')) && names_a_secret(word))
+            || word.eq_ignore_ascii_case("bearer")
+            || (after_auth_header && word.eq_ignore_ascii_case("basic"))
+        {
+            self.secret_next = true;
+        } else {
+            self.after_auth_header = word.to_ascii_lowercase().ends_with("authorization:");
+        }
+        redact_embedded_auth_scheme(&shown).unwrap_or(shown)
+    }
+}
+
+const REDACTED: &str = "[REDACTED]";
+
+/// In doubt a word is left out: a history entry that says too little gives nothing away.
 fn redact_history_tokens(line: &str, depth: usize) -> String {
+    if depth > MAX_NESTED_SCRIPTS {
+        return REDACTED.to_string();
+    }
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
-    let mut redact_next = false;
-    let mut cmd_head: Vec<String> = Vec::with_capacity(3);
-    let mut positional_after_subcmd = 0usize;
-    let mut skip_flag_value = false;
-    let mut skip_redir_target = false;
-    let mut saw_auth_header = false;
-    let mut redact_nested_script_next = false;
+    let mut command = CommandSoFar::default();
+    let mut here_document = false;
     // Where `out` has the words of an `echo` or a `printf`: of the running one from here on,
     // and of those before it in this pipeline.
     let mut says_from = None;
     let mut said: Vec<(usize, usize)> = Vec::new();
     while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace()
-            || matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')' | b'\n')
-        {
-            if matches!(bytes[i], b';' | b'|' | b'&' | b'(' | b')' | b'\n') {
-                redact_next = false;
-                cmd_head.clear();
-                positional_after_subcmd = 0;
-                skip_flag_value = false;
-                skip_redir_target = false;
-                saw_auth_header = false;
-                redact_nested_script_next = false;
-                let two = |at: Option<usize>| at.and_then(|at| bytes.get(at)) == Some(&b'|');
-                let pipe = bytes[i] == b'|' && !two(i.checked_sub(1)) && !two(Some(i + 1));
-                match says_from.take() {
-                    Some(from) if pipe => said.push((from, out.len())),
-                    _ if !pipe => said.clear(),
-                    _ => {}
-                }
+        if ends_command(bytes, i) {
+            command = CommandSoFar::default();
+            let two = |at: Option<usize>| at.and_then(|at| bytes.get(at)) == Some(&b'|');
+            let pipe = bytes[i] == b'|' && !two(i.checked_sub(1)) && !two(Some(i + 1));
+            match says_from.take() {
+                Some(from) if pipe => said.push((from, out.len())),
+                _ if !pipe => said.clear(),
+                _ => {}
             }
+        }
+        if ends_command(bytes, i) || bytes[i].is_ascii_whitespace() {
             out.push(bytes[i] as char);
+            if bytes[i] == b'\n' && here_document {
+                out.push_str(REDACTED);
+                return out;
+            }
             i += 1;
             continue;
         }
-        let tok_start = i;
-        let mut quote: Option<u8> = None;
-        let mut subst_depth = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = quote {
-                if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                    let ch = line[i + 1..].chars().next().unwrap_or('\0');
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-                if b == q {
-                    quote = None;
-                }
-                i += 1;
-            } else if subst_depth == 0
-                && (b.is_ascii_whitespace()
-                    || matches!(b, b';' | b'|' | b'&' | b'(' | b')' | b'\n'))
-            {
-                break;
-            } else if b == b'\\' && i + 1 < bytes.len() {
-                let ch = line[i + 1..].chars().next().unwrap_or('\0');
-                i += 1 + ch.len_utf8();
-            } else if b == b'\'' || b == b'"' {
-                quote = Some(b);
-                i += 1;
-            } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-                subst_depth += 1;
-                i += 2;
-            } else if b == b')' && subst_depth > 0 {
-                subst_depth -= 1;
-                i += 1;
+        let tok = &line[i..end_of_word(line, i)];
+        i += tok.len();
+
+        let after_fd = tok.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        if let Some(text) = after_fd.strip_prefix("<<<") {
+            out.push_str(&tok[..tok.len() - text.len()]);
+            if text.is_empty() {
+                command.secret_next = true;
             } else {
-                let ch = line[i..].chars().next().unwrap_or('\0');
-                i += ch.len_utf8();
+                out.push_str(REDACTED);
             }
-        }
-        let tok = &line[tok_start..i];
-        let unquoted = strip_outer_quotes(tok);
-
-        if redact_nested_script_next {
-            redact_nested_script_next = false;
-            if depth < 8 {
-                if tok.len() >= 2
-                    && ((tok.starts_with('\'') && tok.ends_with('\''))
-                        || (tok.starts_with('"') && tok.ends_with('"')))
-                {
-                    let q = &tok[..1];
-                    out.push_str(q);
-                    out.push_str(&redact_history_tokens(&tok[1..tok.len() - 1], depth + 1));
-                    out.push_str(q);
-                    continue;
-                }
-                out.push_str(&redact_history_tokens(tok, depth + 1));
-                continue;
-            }
-        }
-
-        // Skip redirection operators and targets so `>log fos secret unlock ...` still tracks `fos`.
-        if skip_redir_target {
-            skip_redir_target = false;
-            let scrubbed_subst = redact_cmd_substs_in_token(tok, depth);
-            out.push_str(&scrubbed_subst);
             continue;
         }
-        if tok == unquoted && is_standalone_redir_op(tok) {
-            skip_redir_target = true;
-            out.push_str(tok);
+        if after_fd.starts_with(['<', '>']) {
+            here_document |= after_fd.starts_with("<<");
+            command.redirect_target_next = tok.ends_with(['<', '>', '&', '|']) || after_fd == "<<-";
+            out.push_str(&redact_scripts_in_word(tok, depth));
             continue;
         }
-        if tok == unquoted && is_attached_redir_tok(tok) {
-            let scrubbed_subst = redact_cmd_substs_in_token(tok, depth);
-            out.push_str(&scrubbed_subst);
+        if std::mem::take(&mut command.redirect_target_next) {
+            out.push_str(&redact_scripts_in_word(tok, depth));
             continue;
         }
 
-        // Reset command-head tracking across shell prefix keywords (`if`, `then`, `do`, `!`, `{`, ...).
-        if cmd_head.is_empty() && tok == unquoted && is_shell_cmd_prefix_keyword(tok) {
-            out.push_str(tok);
-            continue;
-        }
-
-        // Track command head (`fos secret unlock|add|rotate`, `fos crash unlock-vault|seal-core`)
-        // while ignoring leading `VAR=VAL` assignments before the command word.
-        let is_leading_assignment = cmd_head.is_empty() && tok.contains('=');
-        let mut redact_positional_secret = false;
-        if !is_leading_assignment {
-            if skip_flag_value {
-                skip_flag_value = false;
-            } else if matches!(unquoted, "--json" | "--dry-run" | "--key")
-                || unquoted.starts_with("--actor=")
-                || unquoted.starts_with("--role=")
-                || unquoted.starts_with("--expected-version=")
-                || unquoted.starts_with("--require-approval=")
-                || unquoted.starts_with("--deadline=")
-                || unquoted.starts_with("--clearance=")
-            {
-                // Flag without separate value token; does not advance command head or positional index.
-            } else if matches!(
-                unquoted,
-                "--actor"
-                    | "--role"
-                    | "--expected-version"
-                    | "--require-approval"
-                    | "--deadline"
-                    | "--clearance"
-            ) {
-                skip_flag_value = true;
-            } else if cmd_head.len() < 3 {
-                if cmd_head
-                    .first()
-                    .is_some_and(|c| matches!(c.as_str(), "sh" | "bash" | "zsh" | "fos-sh"))
-                    && unquoted == "-c"
-                {
-                    redact_nested_script_next = true;
-                }
-                cmd_head.push(unquoted.to_string());
-                if cmd_head.len() == 1 && matches!(unquoted, "echo" | "printf") {
-                    says_from = Some(out.len() + tok.len());
-                }
-                if takes_secret(&cmd_head) {
-                    for (from, to) in said.drain(..).rev() {
-                        out.replace_range(from..to, " [REDACTED] ");
-                    }
-                }
-            } else {
-                let secret_pos = match (
-                    cmd_head[0].as_str(),
-                    cmd_head[1].as_str(),
-                    cmd_head[2].as_str(),
-                ) {
-                    ("fos", "secret", "unlock") | ("fos", "crash", "unlock-vault") => Some(0usize),
-                    ("fos", "secret", "add" | "rotate")
-                    | ("fos", "crash", "seal-core" | "open-harvest")
-                    | ("fos", "service", "check-auth")
-                    | ("fos", "identity", "password-login") => Some(1usize),
-                    _ => None,
-                };
-                if let Some(target_idx) = secret_pos {
-                    if positional_after_subcmd == target_idx {
-                        redact_positional_secret = true;
-                    }
-                    positional_after_subcmd += 1;
-                }
-            }
-        }
-
-        if redact_positional_secret {
-            redact_next = false;
-            saw_auth_header = false;
-            out.push_str("[REDACTED]");
-            continue;
-        }
-        if redact_next {
-            redact_next = false;
-            saw_auth_header = false;
-            if !unquoted.starts_with("--") {
-                out.push_str("[REDACTED]");
-                continue;
-            }
-        }
-        if let Some((k, _)) = tok.split_once('=') {
-            let ku = k.to_ascii_uppercase();
-            if !ku.contains("TTL")
-                && (ku.contains("SECRET")
-                    || ku.contains("TOKEN")
-                    || ku.contains("PASSWORD")
-                    || ku.contains("PASSPHRASE")
-                    || ku.contains("KEY")
-                    || ku.contains("SESSION-MAC")
-                    || ku.contains("SESSION_MAC"))
-            {
-                out.push_str(k);
-                out.push_str("=[REDACTED]");
-                continue;
-            }
+        let word = plain_word(tok);
+        let named_before = command.secret_from.is_some();
+        let shown = if command.takes_as_secret(&word) {
+            command.secret_next = false;
+            command.after_auth_header = false;
+            REDACTED.to_string()
         } else {
-            let ku = unquoted.to_ascii_uppercase();
-            let is_secret_flag = unquoted.starts_with("--")
-                && !ku.contains("TTL")
-                && (ku.contains("SECRET")
-                    || ku.contains("TOKEN")
-                    || ku.contains("PASSWORD")
-                    || ku.contains("PASSPHRASE")
-                    || ku.contains("KEY")
-                    || ku.contains("SESSION-MAC")
-                    || ku.contains("SESSION_MAC"));
-            if is_secret_flag
-                || unquoted.eq_ignore_ascii_case("bearer")
-                || (saw_auth_header && unquoted.eq_ignore_ascii_case("basic"))
-            {
-                redact_next = true;
-                saw_auth_header = false;
-            } else {
-                saw_auth_header = unquoted.to_ascii_lowercase().ends_with("authorization:");
+            command.show(tok, &word, depth)
+        };
+        if command.secret_from.is_some() && !named_before && says_from.is_none() {
+            // It reads its secret from what the commands before it in this pipeline say.
+            for (from, to) in said.drain(..).rev() {
+                out.replace_range(from..to, " [REDACTED] ");
             }
         }
-        let with_subst = redact_cmd_substs_in_token(tok, depth);
-        if let Some(scrubbed) = redact_embedded_auth_scheme(&with_subst) {
-            out.push_str(&scrubbed);
-        } else {
-            out.push_str(&with_subst);
+        out.push_str(&shown);
+        if says_from.is_none() && matches!(word.rsplit('/').next(), Some("echo" | "printf")) {
+            says_from = Some(out.len());
         }
     }
     out

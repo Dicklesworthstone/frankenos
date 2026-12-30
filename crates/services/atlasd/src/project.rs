@@ -34,6 +34,8 @@ pub enum ProjectError {
     Unknown { seq: i64, kind: String },
     /// The sequence counter reached its maximum and cannot advance.
     SequenceOverflow { last: i64 },
+    /// A record violates a subsystem state-machine rule.
+    Invalid { seq: i64, why: String },
 }
 
 impl fmt::Display for ProjectError {
@@ -44,6 +46,7 @@ impl fmt::Display for ProjectError {
             Self::Field { seq, name } => write!(f, "record {seq} has no usable `{name}`"),
             Self::Unknown { seq, kind } => write!(f, "record {seq} is of unknown kind `{kind}`"),
             Self::SequenceOverflow { last } => write!(f, "no sequence number follows {last}"),
+            Self::Invalid { seq, why } => write!(f, "record {seq} is invalid: {why}"),
         }
     }
 }

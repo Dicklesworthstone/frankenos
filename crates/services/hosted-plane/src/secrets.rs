@@ -15,19 +15,20 @@
 use crate::durable::{self, Failure};
 use crate::json::{JsonValue, parse_json};
 use crate::witness::{HostedWitness, PlaneError, ProfileJail, WitnessKind, WitnessRecord};
+use crate::workflow::{RegularReadError, read_regular_file};
 use depotd::blake3_hex;
 use fos_kernel_crypto::sha256::{ct_eq, wipe_bytes};
 use fos_kernel_crypto::{blake3 as kdf, chacha20poly1305 as aead};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// The sealed credential state, beside the vault's Witness log (`fos-k378y`).
 pub(crate) const CUSTODY_FILE: &str = "secrets-custody.sealed";
 /// The state after a change that is not finished (`fos-phl4l.2`).
-const PENDING_FILE: &str = "secrets-custody.pending";
+pub(crate) const PENDING_FILE: &str = "secrets-custody.pending";
 const CUSTODY_KDF_CONTEXT: &str = "FrankenOS hosted-plane SEC.05 sealed custody v1";
 /// Witness method that commits the profile's custody salt before the first seal.
 const CUSTODY_BIND: &str = "secret.custody_bind";
@@ -324,6 +325,7 @@ pub struct SecretsVault {
     unlocked_by: Option<String>,
     sealed_available: bool,
     seal_denial_reason: Option<SecretError>,
+    seal_denial_text: Option<String>,
     secrets: BTreeMap<String, SecretEntry>,
     refs: BTreeMap<String, CredentialRef>,
     tightened_egress_zones: BTreeSet<String>,
@@ -331,7 +333,9 @@ pub struct SecretsVault {
     next_audit_seq: u64,
     custody: Option<CustodyKey>,
     custody_cache: Result<CachedWitnessCustody, &'static str>,
+    disk_custody_unsettled: Option<String>,
     unfinished: Option<Unfinished>,
+    orphan_pending: Option<String>,
 }
 
 /// A change of the vault that is recorded, while its file is not in place yet
@@ -352,6 +356,11 @@ struct Restored {
     unfinished: bool,
 }
 
+struct RestoreFailure {
+    code: &'static str,
+    disk_unsettled: Option<String>,
+}
+
 impl SecretsVault {
     pub fn open(
         witness: HostedWitness,
@@ -360,10 +369,16 @@ impl SecretsVault {
         initial_boot: ObservedBootProfile,
     ) -> Self {
         let next_audit_seq = witness.head_seq().saturating_add(1);
-        let mut custody_cache = CachedWitnessCustody::default();
-        let custody_cache = custody_cache
-            .apply_all(witness.records())
-            .map(|()| custody_cache);
+        let custody_cache = CachedWitnessCustody::from_records(witness.records());
+        let log_dir = witness
+            .log_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let disk_custody_unsettled =
+            disk_verdict_unsettled(&inspect_custody_dir(log_dir, witness.records()));
+        let seal_denial_text = Self::check_seal(&seal_policy, &initial_boot)
+            .err()
+            .map(|e| e.to_string());
         Self {
             operator_passphrase_digest: operator_passphrase.map(|p| blake3_hex(p.as_bytes())),
             seal_policy,
@@ -371,6 +386,7 @@ impl SecretsVault {
             unlocked_by: None,
             sealed_available: false,
             seal_denial_reason: None,
+            seal_denial_text,
             secrets: BTreeMap::new(),
             refs: BTreeMap::new(),
             tightened_egress_zones: BTreeSet::new(),
@@ -378,7 +394,9 @@ impl SecretsVault {
             next_audit_seq,
             custody: None,
             custody_cache,
+            disk_custody_unsettled,
             unfinished: None,
+            orphan_pending: None,
         }
     }
 
@@ -463,29 +481,36 @@ impl SecretsVault {
         Ok(())
     }
 
-    fn evaluate_seal(&self) -> Result<(), SecretError> {
-        if !self.observed_boot.release_signed {
+    fn check_seal(
+        policy: &SimulatedSealPolicy,
+        boot: &ObservedBootProfile,
+    ) -> Result<(), SecretError> {
+        if !boot.release_signed {
             return Err(SecretError::UnsignedReleaseRefused);
         }
-        if self.observed_boot.release_profile != self.seal_policy.expected_release_profile {
+        if boot.release_profile != policy.expected_release_profile {
             return Err(SecretError::ReleaseProfileMismatch {
-                expected: self.seal_policy.expected_release_profile.clone(),
-                observed: self.observed_boot.release_profile.clone(),
+                expected: policy.expected_release_profile.clone(),
+                observed: boot.release_profile.clone(),
             });
         }
-        if self.observed_boot.host_config_digest != self.seal_policy.host_config_digest {
+        if boot.host_config_digest != policy.host_config_digest {
             return Err(SecretError::HostConfigDigestMismatch {
-                expected: self.seal_policy.host_config_digest.clone(),
-                observed: self.observed_boot.host_config_digest.clone(),
+                expected: policy.host_config_digest.clone(),
+                observed: boot.host_config_digest.clone(),
             });
         }
-        if self.observed_boot.rollback_counter < self.seal_policy.min_rollback_floor {
+        if boot.rollback_counter < policy.min_rollback_floor {
             return Err(SecretError::RollbackBelowFloor {
-                observed: self.observed_boot.rollback_counter,
-                floor: self.seal_policy.min_rollback_floor,
+                observed: boot.rollback_counter,
+                floor: policy.min_rollback_floor,
             });
         }
         Ok(())
+    }
+
+    fn evaluate_seal(&self) -> Result<(), SecretError> {
+        Self::check_seal(&self.seal_policy, &self.observed_boot)
     }
 
     /// Simulate rebooting into a new signed update, permitted rollback, or
@@ -496,6 +521,10 @@ impl SecretsVault {
         self.unlocked_by = None;
         self.sealed_available = false;
         self.seal_denial_reason = None;
+        self.seal_denial_text = self.evaluate_seal().err().map(|e| e.to_string());
+        if let Some(why) = disk_verdict_unsettled(&self.inspect_disk_custody()) {
+            self.disk_custody_unsettled = Some(why);
+        }
         self.custody = None;
         // Drop and zeroize in-memory secret material and ephemeral credential refs across reboot.
         self.secrets.clear();
@@ -544,8 +573,10 @@ impl SecretsVault {
             return Err(SecretError::PassphraseIsPublic);
         }
         // An unlock would open an empty vault with `old` and record that.
-        let never_sealed = matches!(witness_custody(self.witness.records()), Ok((_, None, _)));
-        if never_sealed && !self.custody_path().exists() {
+        if matches!(
+            self.inspect_disk_custody(),
+            CustodyDiskVerdict::InOrder { sealed: None, .. }
+        ) {
             return Err(SecretError::NothingSealed);
         }
         // Two records are written here, the unlock and the new passphrase. Whoever reads
@@ -581,17 +612,13 @@ impl SecretsVault {
             Ok(()) => {
                 let restored = match self.prepare_restore_custody(passphrase) {
                     Ok(restored) => restored,
-                    Err(reason) => {
+                    Err(failure) => {
+                        let detail = format!("custody_unavailable:{}", failure.code);
                         self.unlocked_by = None;
                         self.sealed_available = false;
-                        self.record_refusal(
-                            operator_id,
-                            "secret.unlock_denied",
-                            &format!("custody_unavailable:{reason}"),
-                        );
-                        return Err(SecretError::Witness(format!(
-                            "custody_unavailable:{reason}"
-                        )));
+                        self.disk_custody_unsettled = failure.disk_unsettled;
+                        self.record_refusal(operator_id, "secret.unlock_denied", &detail);
+                        return Err(SecretError::Witness(detail));
                     }
                 };
                 self.record_audit(
@@ -603,15 +630,24 @@ impl SecretsVault {
                     self.secrets = restored.secrets;
                     self.tightened_egress_zones = restored.tightened_egress_zones;
                     self.custody = Some(restored.custody);
+                    self.disk_custody_unsettled = None;
                     if restored.unfinished {
                         // The log took the record of this unlock, so its end is
                         // synced, and with it the record of the change.
                         self.must_finish();
+                    } else {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "`orphan_pending` keeps any removal failure, and the next request tries again"
+                        )]
+                        let _ = self.discard_orphan_pending();
                     }
                 }
                 self.unlocked_by = Some(operator_id.to_owned());
                 self.sealed_available = true;
                 self.seal_denial_reason = None;
+                self.seal_denial_text = None;
+                self.disk_custody_unsettled = None;
                 Ok(())
             }
             Err(err) => {
@@ -622,6 +658,7 @@ impl SecretsVault {
                 );
                 self.unlocked_by = Some(operator_id.to_owned());
                 self.sealed_available = false;
+                self.seal_denial_text = Some(err.to_string());
                 self.seal_denial_reason = Some(err.clone());
                 Err(err)
             }
@@ -1333,6 +1370,15 @@ impl SecretsVault {
         self.witness.log_path().with_file_name(PENDING_FILE)
     }
 
+    fn inspect_disk_custody(&self) -> CustodyDiskVerdict {
+        let log_dir = self
+            .witness
+            .log_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        inspect_custody_dir(log_dir, self.witness.records())
+    }
+
     /// Prepare to restore sealed credential state on an authorized unlock (`fos-k378y`)
     /// without mutating `self` until Witness audit succeeds.
     /// Refuses unless the state agrees with the Witness: no state for recorded
@@ -1344,32 +1390,65 @@ impl SecretsVault {
     ///
     /// A server that stopped after the record of a change left the state in the
     /// pending file (`fos-phl4l.2`). That file has to pass the same checks.
-    fn prepare_restore_custody(&self, passphrase: &str) -> Result<Option<Restored>, &'static str> {
+    fn prepare_restore_custody(
+        &self,
+        passphrase: &str,
+    ) -> Result<Option<Restored>, RestoreFailure> {
         if self.custody.is_some() {
             return Ok(None);
         }
-        let (expected, salt_digest, expected_zones) = witness_custody(self.witness.records())?;
-        let salt_digest = salt_digest.as_deref();
-        let nothing_recorded =
-            expected.is_empty() && salt_digest.is_none() && expected_zones.is_empty();
-        let (sealed, unfinished) = match self.read_sealed(&self.custody_path(), salt_digest) {
-            Ok(sealed) => (sealed, false),
-            Err("missing") if nothing_recorded => {
+        let verdict = self.inspect_disk_custody();
+        let verdict_unsettled = disk_verdict_unsettled(&verdict);
+        let (sealed, unfinished) = match verdict {
+            CustodyDiskVerdict::InOrder { sealed: None, .. } => {
+                let salt = os_random().map_err(|code| RestoreFailure {
+                    code,
+                    disk_unsettled: verdict_unsettled,
+                })?;
                 return Ok(Some(Restored {
                     secrets: BTreeMap::new(),
                     tightened_egress_zones: BTreeSet::new(),
-                    custody: CustodyKey::derive(passphrase, os_random()?, false),
+                    custody: CustodyKey::derive(passphrase, salt, false),
                     unfinished: false,
                 }));
             }
-            Err(why @ ("missing" | "stale")) => {
-                let pending = self.read_sealed(&self.pending_path(), salt_digest);
-                (pending.map_err(|_| why)?, true)
+            CustodyDiskVerdict::InOrder {
+                sealed: Some(sealed),
+                ..
+            } => (sealed, false),
+            CustodyDiskVerdict::PendingUnlock { sealed } => (sealed, true),
+            CustodyDiskVerdict::Failed { code, .. } => {
+                return Err(RestoreFailure {
+                    code,
+                    disk_unsettled: verdict_unsettled,
+                });
             }
-            Err(why) => return Err(why),
+            CustodyDiskVerdict::CouldNotCheck { .. } => {
+                return Err(RestoreFailure {
+                    code: "unreadable",
+                    disk_unsettled: verdict_unsettled,
+                });
+            }
         };
+        let (expected, _, expected_zones) =
+            witness_custody(self.witness.records()).map_err(|code| RestoreFailure {
+                code,
+                disk_unsettled: Some(format!("custody_unavailable:{code}")),
+            })?;
         let (secrets, tightened_egress_zones, custody) =
-            sealed.open(passphrase, &self.seal_policy)?;
+            sealed.open(passphrase, &self.seal_policy).map_err(|code| {
+                // AEAD failure (`"mismatched"`) cannot be distinguished from a wrong
+                // passphrase on valid bytes, so preserve the byte-level verdict.
+                let disk_unsettled = if code == "mismatched" {
+                    verdict_unsettled
+                } else {
+                    Some(format!("custody_unavailable:{code}"))
+                };
+                RestoreFailure {
+                    code,
+                    disk_unsettled,
+                }
+            })?;
         let agrees = secrets.len() == expected.len()
             && secrets.values().all(|e| {
                 expected.get(&e.secret_id)
@@ -1377,7 +1456,10 @@ impl SecretsVault {
             })
             && tightened_egress_zones == expected_zones;
         if !agrees {
-            return Err("lost_history");
+            return Err(RestoreFailure {
+                code: "lost_history",
+                disk_unsettled: Some("custody_unavailable:lost_history".into()),
+            });
         }
         Ok(Some(Restored {
             secrets,
@@ -1385,65 +1467,6 @@ impl SecretsVault {
             custody,
             unfinished,
         }))
-    }
-
-    /// Read a file with a sealed state. It belongs to this profile and to the last
-    /// change that the log knows, or it is refused.
-    fn read_sealed(
-        &self,
-        path: &Path,
-        salt_digest: Option<&str>,
-    ) -> Result<SealedCustody, &'static str> {
-        let records = self.witness.records();
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_file() => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err("missing"),
-            _ => return Err("unreadable"),
-        }
-        let raw = fs::read(path).map_err(|_| "unreadable")?;
-        let text = std::str::from_utf8(&raw).map_err(|_| "partial")?;
-        let sealed = parse_json(text).map_err(|_| "partial")?;
-        if text != sealed.to_canonical_string()
-            || !sealed.as_object().is_some_and(|o| o.len() == 7)
-            || sealed.get("schema").and_then(JsonValue::as_u64) != Some(1)
-        {
-            return Err("partial");
-        }
-        let bytes = |name: &str| sealed.get(name).and_then(JsonValue::as_str).and_then(unhex);
-        let (Some(salt), Some(nonce), Some(ciphertext), Some(tag)) = (
-            bytes("salt").and_then(|v| <[u8; 32]>::try_from(v).ok()),
-            bytes("nonce").and_then(|v| <[u8; aead::NONCE_LEN]>::try_from(v).ok()),
-            bytes("ciphertext"),
-            bytes("tag").and_then(|v| <[u8; aead::TAG_LEN]>::try_from(v).ok()),
-        ) else {
-            return Err("partial");
-        };
-        let seq = sealed
-            .get("witness_seq")
-            .and_then(JsonValue::as_u64)
-            .ok_or("partial")?;
-        let head = sealed
-            .get("witness_head")
-            .and_then(JsonValue::as_str)
-            .ok_or("partial")?;
-        if salt_digest != Some(blake3_hex(&salt).as_str())
-            || !records
-                .iter()
-                .any(|r| r.seq == seq && r.record_hash == head)
-        {
-            return Err("mismatched");
-        }
-        if records.iter().any(|r| r.seq > seq && custody_change(r)) {
-            return Err("stale");
-        }
-        Ok(SealedCustody {
-            salt,
-            nonce,
-            seq,
-            head: head.to_owned(),
-            ciphertext,
-            tag,
-        })
     }
 
     /// Commit the custody salt digest to the Witness before the profile's first
@@ -1533,8 +1556,47 @@ impl SecretsVault {
         let _ = self.finish_change();
     }
 
+    /// Remove an unneeded `secrets-custody.pending` after unlock confirmed that
+    /// nothing recorded in the log depends on it (`fos-phl4l.2`). If removal or
+    /// directory sync fails, record the error so custody stays unsettled and
+    /// `finish_change` retries on the next request. If the file disappears while
+    /// removal is unsettled, the directory must still be synced before settling.
+    fn discard_orphan_pending(&mut self) -> Result<(), SecretError> {
+        let pending = self.pending_path();
+        let done = match fs::symlink_metadata(&pending) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                if self.orphan_pending.is_some() {
+                    durable::sync_dir_of(&pending).map_err(Failure::Unsettled)
+                } else {
+                    Ok(())
+                }
+            }
+            Ok(meta) if meta.is_file() => durable::remove(&pending),
+            Ok(_) => Err(Failure::Unchanged(io::Error::other(
+                "pending custody path is not a regular file",
+            ))),
+            Err(e) => Err(Failure::Unchanged(e)),
+        };
+        match done {
+            Ok(()) => {
+                self.orphan_pending = None;
+                Ok(())
+            }
+            Err(failure) => {
+                let why = failure.to_string();
+                self.orphan_pending = Some(why);
+                Err(SecretError::Witness(format!(
+                    "removing unneeded pending custody file did not settle: {failure}"
+                )))
+            }
+        }
+    }
+
     /// Put the file of the last change in its place, if that is still to do.
     pub(crate) fn finish_change(&mut self) -> Result<(), SecretError> {
+        if self.orphan_pending.is_some() {
+            self.discard_orphan_pending()?;
+        }
         let (pending, sealed) = (self.pending_path(), self.custody_path());
         let Some(left) = &mut self.unfinished else {
             return Ok(());
@@ -1559,10 +1621,332 @@ impl SecretsVault {
     pub(crate) fn unfinished(&self) -> Option<&str> {
         self.unfinished.as_ref().map(|left| left.why.as_str())
     }
+
+    /// Why vault custody cannot take changes now, excluding a normal locked state.
+    pub(crate) fn custody_unsettled(&self) -> Option<&str> {
+        if let Some(left) = &self.unfinished {
+            return Some(left.why.as_str());
+        }
+        if let Some(why) = self.orphan_pending.as_deref() {
+            return Some(why);
+        }
+        if let Err(why) = &self.custody_cache {
+            return Some(*why);
+        }
+        if let Some(why) = self.disk_custody_unsettled.as_deref() {
+            return Some(why);
+        }
+        if let Some(why) = self.seal_denial_text.as_deref() {
+            return Some(why);
+        }
+        if self.seal_denial_reason.is_some() {
+            return Some("vault seal verification failed");
+        }
+        None
+    }
+}
+
+/// File type of a custody path observed without following symlinks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CustodyEntryKind {
+    Missing,
+    Regular,
+    Symlink,
+    Other,
+}
+
+/// Read-only filesystem interface for the shared byte-level custody check.
+pub(crate) trait CustodyReader {
+    fn stat_entry(&mut self, rel: &'static str) -> Result<CustodyEntryKind, io::Error>;
+    fn read_regular(&mut self, rel: &'static str) -> Result<Vec<u8>, RegularReadError>;
+}
+
+struct DirCustodyReader<'a>(&'a Path);
+
+impl CustodyReader for DirCustodyReader<'_> {
+    fn stat_entry(&mut self, rel: &'static str) -> Result<CustodyEntryKind, io::Error> {
+        match fs::symlink_metadata(self.0.join(rel)) {
+            Ok(meta) if meta.file_type().is_symlink() => Ok(CustodyEntryKind::Symlink),
+            Ok(meta) if meta.file_type().is_file() => Ok(CustodyEntryKind::Regular),
+            Ok(_) => Ok(CustodyEntryKind::Other),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(CustodyEntryKind::Missing),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn read_regular(&mut self, rel: &'static str) -> Result<Vec<u8>, RegularReadError> {
+        read_regular_file(&self.0.join(rel))
+    }
+}
+
+/// Byte-level verdict for `secrets-custody.sealed` and `secrets-custody.pending`
+/// against verified `secrets-witness.log` records, without a passphrase.
+pub(crate) enum CustodyDiskVerdict {
+    /// `secrets-custody.sealed` fits the log (or nothing is recorded and there is
+    /// no sealed file), and `secrets-custody.pending` is absent or a regular file
+    /// regardless of its permissions; the next unlock removes any unneeded pending file.
+    InOrder {
+        sealed: Option<SealedCustody>,
+        orphan_pending: bool,
+    },
+    /// `secrets-custody.sealed` is missing or older than the log while
+    /// `secrets-custody.pending` fits the log; unsettled until unlock finishes it.
+    PendingUnlock { sealed: SealedCustody },
+    /// Custody files or log replay failed from the start.
+    Failed {
+        code: &'static str,
+        detail: String,
+        missing_file: Option<&'static str>,
+    },
+    /// A file that had to be checked could not be read or stat'ed.
+    CouldNotCheck {
+        rel: &'static str,
+        permission_denied: bool,
+        err: String,
+    },
+}
+
+enum OneSealed {
+    Missing,
+    Fits(SealedCustody),
+    Stale,
+    Damaged {
+        code: &'static str,
+        detail: String,
+    },
+    Unreadable {
+        rel: &'static str,
+        permission_denied: bool,
+        err: String,
+    },
+}
+
+fn inspect_one_sealed<R: CustodyReader>(
+    rel: &'static str,
+    reader: &mut R,
+    records: &[WitnessRecord],
+    salt_digest: Option<&str>,
+) -> OneSealed {
+    match reader.stat_entry(rel) {
+        Ok(CustodyEntryKind::Missing) => return OneSealed::Missing,
+        Ok(CustodyEntryKind::Symlink) => {
+            return OneSealed::Damaged {
+                code: "unreadable",
+                detail: format!("{rel} symlink refused"),
+            };
+        }
+        Ok(CustodyEntryKind::Other) => {
+            return OneSealed::Damaged {
+                code: "unreadable",
+                detail: format!("{rel} is not a regular file"),
+            };
+        }
+        Err(e) => {
+            return OneSealed::Unreadable {
+                rel,
+                permission_denied: e.kind() == ErrorKind::PermissionDenied,
+                err: e.to_string(),
+            };
+        }
+        Ok(CustodyEntryKind::Regular) => {}
+    }
+    let raw = match reader.read_regular(rel) {
+        Ok(raw) => raw,
+        Err(RegularReadError::NotRegular(e)) => {
+            return OneSealed::Damaged {
+                code: "unreadable",
+                detail: format!("{rel} is not a regular file: {e}"),
+            };
+        }
+        Err(RegularReadError::Io(e)) if e.kind() == ErrorKind::NotFound => {
+            return OneSealed::Missing;
+        }
+        Err(RegularReadError::Io(e)) => {
+            return OneSealed::Unreadable {
+                rel,
+                permission_denied: e.kind() == ErrorKind::PermissionDenied,
+                err: e.to_string(),
+            };
+        }
+    };
+    match parse_sealed_custody(&raw, records, salt_digest) {
+        Ok(sealed) => OneSealed::Fits(sealed),
+        Err("stale") => OneSealed::Stale,
+        Err(code) => OneSealed::Damaged {
+            code,
+            detail: format!("{rel} custody envelope invalid ({code})"),
+        },
+    }
+}
+
+/// Judge `secrets-custody.sealed` and `secrets-custody.pending` against verified
+/// `secrets-witness.log` records on the bytes alone, without a passphrase.
+/// Both `SecretsVault` (on open and unlock) and offline `doctor` call this rule.
+pub(crate) fn inspect_custody_files<R: CustodyReader>(
+    records: &[WitnessRecord],
+    reader: &mut R,
+) -> CustodyDiskVerdict {
+    let pending_kind = match reader.stat_entry(PENDING_FILE) {
+        Ok(CustodyEntryKind::Symlink) => {
+            return CustodyDiskVerdict::Failed {
+                code: "unreadable",
+                detail: format!("{PENDING_FILE} symlink refused"),
+                missing_file: None,
+            };
+        }
+        Ok(CustodyEntryKind::Other) => {
+            return CustodyDiskVerdict::Failed {
+                code: "unreadable",
+                detail: format!("{PENDING_FILE} is not a regular file"),
+                missing_file: None,
+            };
+        }
+        Ok(kind) => Ok(kind),
+        Err(e) => Err(e),
+    };
+
+    let replay = match CachedWitnessCustody::from_records(records) {
+        Ok(state) => state,
+        Err(why) => {
+            return CustodyDiskVerdict::Failed {
+                code: why,
+                detail: format!("secrets-witness.log custody replay failed: {why}"),
+                missing_file: None,
+            };
+        }
+    };
+    let nothing_recorded = replay.is_empty();
+    let salt_digest = replay.salt_digest();
+
+    match inspect_one_sealed(CUSTODY_FILE, reader, records, salt_digest) {
+        OneSealed::Fits(sealed) => match pending_kind {
+            Ok(CustodyEntryKind::Missing) => CustodyDiskVerdict::InOrder {
+                sealed: Some(sealed),
+                orphan_pending: false,
+            },
+            Ok(CustodyEntryKind::Regular) => CustodyDiskVerdict::InOrder {
+                sealed: Some(sealed),
+                orphan_pending: true,
+            },
+            Err(e) => CustodyDiskVerdict::CouldNotCheck {
+                rel: PENDING_FILE,
+                permission_denied: e.kind() == ErrorKind::PermissionDenied,
+                err: e.to_string(),
+            },
+            Ok(CustodyEntryKind::Symlink | CustodyEntryKind::Other) => unreachable!(),
+        },
+        OneSealed::Missing if nothing_recorded => match pending_kind {
+            Ok(CustodyEntryKind::Missing) => CustodyDiskVerdict::InOrder {
+                sealed: None,
+                orphan_pending: false,
+            },
+            Ok(CustodyEntryKind::Regular) => CustodyDiskVerdict::InOrder {
+                sealed: None,
+                orphan_pending: true,
+            },
+            Err(e) => CustodyDiskVerdict::CouldNotCheck {
+                rel: PENDING_FILE,
+                permission_denied: e.kind() == ErrorKind::PermissionDenied,
+                err: e.to_string(),
+            },
+            Ok(CustodyEntryKind::Symlink | CustodyEntryKind::Other) => unreachable!(),
+        },
+        OneSealed::Damaged { code, detail } => CustodyDiskVerdict::Failed {
+            code,
+            detail,
+            missing_file: None,
+        },
+        OneSealed::Unreadable {
+            rel,
+            permission_denied,
+            err,
+        } => CustodyDiskVerdict::CouldNotCheck {
+            rel,
+            permission_denied,
+            err,
+        },
+        main @ (OneSealed::Missing | OneSealed::Stale) => {
+            let (main_code, main_detail, main_missing) = match main {
+                OneSealed::Missing => (
+                    "missing",
+                    format!(
+                        "{CUSTODY_FILE} missing while secrets-witness.log records sealed custody"
+                    ),
+                    Some(CUSTODY_FILE),
+                ),
+                OneSealed::Stale => (
+                    "stale",
+                    format!(
+                        "{CUSTODY_FILE} is stale behind a newer custody change in secrets-witness.log"
+                    ),
+                    None,
+                ),
+                _ => unreachable!(),
+            };
+            match pending_kind {
+                Err(e) => CustodyDiskVerdict::CouldNotCheck {
+                    rel: PENDING_FILE,
+                    permission_denied: e.kind() == ErrorKind::PermissionDenied,
+                    err: e.to_string(),
+                },
+                Ok(CustodyEntryKind::Missing) => CustodyDiskVerdict::Failed {
+                    code: main_code,
+                    detail: main_detail,
+                    missing_file: main_missing,
+                },
+                Ok(CustodyEntryKind::Regular) => {
+                    match inspect_one_sealed(PENDING_FILE, reader, records, salt_digest) {
+                        OneSealed::Fits(sealed) => CustodyDiskVerdict::PendingUnlock { sealed },
+                        OneSealed::Unreadable {
+                            rel,
+                            permission_denied,
+                            err,
+                        } => CustodyDiskVerdict::CouldNotCheck {
+                            rel,
+                            permission_denied,
+                            err,
+                        },
+                        OneSealed::Damaged {
+                            code: "unreadable",
+                            detail,
+                        } => CustodyDiskVerdict::Failed {
+                            code: "unreadable",
+                            detail,
+                            missing_file: None,
+                        },
+                        OneSealed::Missing | OneSealed::Stale | OneSealed::Damaged { .. } => {
+                            CustodyDiskVerdict::Failed {
+                                code: main_code,
+                                detail: main_detail,
+                                missing_file: main_missing,
+                            }
+                        }
+                    }
+                }
+                Ok(CustodyEntryKind::Symlink | CustodyEntryKind::Other) => unreachable!(),
+            }
+        }
+    }
+}
+
+fn inspect_custody_dir(dir: &Path, records: &[WitnessRecord]) -> CustodyDiskVerdict {
+    let mut reader = DirCustodyReader(dir);
+    inspect_custody_files(records, &mut reader)
+}
+
+fn disk_verdict_unsettled(verdict: &CustodyDiskVerdict) -> Option<String> {
+    match verdict {
+        CustodyDiskVerdict::InOrder { .. } => None,
+        CustodyDiskVerdict::PendingUnlock { .. } => {
+            Some("pending custody file awaits unlock to finish".into())
+        }
+        CustodyDiskVerdict::Failed { code, .. } => Some(format!("custody_unavailable:{code}")),
+        CustodyDiskVerdict::CouldNotCheck { .. } => Some("custody_unavailable:unreadable".into()),
+    }
 }
 
 /// The contents of a file with a sealed state.
-struct SealedCustody {
+pub(crate) struct SealedCustody {
     salt: [u8; 32],
     nonce: [u8; aead::NONCE_LEN],
     /// The record of the change that made this state.
@@ -1575,6 +1959,14 @@ struct SealedCustody {
 type OpenCustody = (BTreeMap<String, SecretEntry>, BTreeSet<String>, CustodyKey);
 
 impl SealedCustody {
+    pub(crate) fn witness_seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub(crate) fn ciphertext_len(&self) -> usize {
+        self.ciphertext.len()
+    }
+
     fn open(
         mut self,
         passphrase: &str,
@@ -1657,10 +2049,62 @@ impl CustodyKey {
 /// and whether it is revoked.
 type CustodyView = BTreeMap<String, (u64, usize, bool)>;
 
+/// Parse and validate a sealed custody file's raw bytes against the vault's
+/// verified Witness records and committed salt digest without decrypting.
+pub(crate) fn parse_sealed_custody(
+    raw: &[u8],
+    records: &[WitnessRecord],
+    salt_digest: Option<&str>,
+) -> Result<SealedCustody, &'static str> {
+    let text = std::str::from_utf8(raw).map_err(|_| "partial")?;
+    let sealed = parse_json(text).map_err(|_| "partial")?;
+    if text != sealed.to_canonical_string()
+        || !sealed.as_object().is_some_and(|o| o.len() == 7)
+        || sealed.get("schema").and_then(JsonValue::as_u64) != Some(1)
+    {
+        return Err("partial");
+    }
+    let bytes = |name: &str| sealed.get(name).and_then(JsonValue::as_str).and_then(unhex);
+    let (Some(salt), Some(nonce), Some(ciphertext), Some(tag)) = (
+        bytes("salt").and_then(|v| <[u8; 32]>::try_from(v).ok()),
+        bytes("nonce").and_then(|v| <[u8; aead::NONCE_LEN]>::try_from(v).ok()),
+        bytes("ciphertext"),
+        bytes("tag").and_then(|v| <[u8; aead::TAG_LEN]>::try_from(v).ok()),
+    ) else {
+        return Err("partial");
+    };
+    let seq = sealed
+        .get("witness_seq")
+        .and_then(JsonValue::as_u64)
+        .ok_or("partial")?;
+    let head = sealed
+        .get("witness_head")
+        .and_then(JsonValue::as_str)
+        .ok_or("partial")?;
+    if salt_digest != Some(blake3_hex(&salt).as_str())
+        || !records
+            .iter()
+            .any(|r| r.seq == seq && r.record_hash == head)
+    {
+        return Err("mismatched");
+    }
+    if records.iter().any(|r| r.seq > seq && custody_change(r)) {
+        return Err("stale");
+    }
+    Ok(SealedCustody {
+        salt,
+        nonce,
+        seq,
+        head: head.to_owned(),
+        ciphertext,
+        tag,
+    })
+}
+
 /// Incrementally tracked credential custody state derived from `secrets-witness.log`
 /// (`fos-zckc7.13`), sharing the exact record parser used by full-log replay.
 #[derive(Clone, Debug, Default)]
-struct CachedWitnessCustody {
+pub(crate) struct CachedWitnessCustody {
     view: CustodyView,
     salt_digest: Option<String>,
     tightened_zones: BTreeSet<String>,
@@ -1668,6 +2112,20 @@ struct CachedWitnessCustody {
 }
 
 impl CachedWitnessCustody {
+    pub(crate) fn from_records(records: &[WitnessRecord]) -> Result<Self, &'static str> {
+        let mut cache = Self::default();
+        cache.apply_all(records)?;
+        Ok(cache)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.view.is_empty() && self.salt_digest.is_none() && self.tightened_zones.is_empty()
+    }
+
+    pub(crate) fn salt_digest(&self) -> Option<&str> {
+        self.salt_digest.as_deref()
+    }
+
     fn apply_all(&mut self, records: &[WitnessRecord]) -> Result<(), &'static str> {
         for record in records {
             self.apply_record(record)?;
@@ -1773,8 +2231,7 @@ impl CachedWitnessCustody {
 fn witness_custody(
     records: &[WitnessRecord],
 ) -> Result<(CustodyView, Option<String>, BTreeSet<String>), &'static str> {
-    let mut cache = CachedWitnessCustody::default();
-    cache.apply_all(records)?;
+    let cache = CachedWitnessCustody::from_records(records)?;
     Ok((cache.view, cache.salt_digest, cache.tightened_zones))
 }
 
@@ -2581,7 +3038,8 @@ mod tests {
                 let fresh = last == 0 && main.name == "missing";
                 let expected = match main.refused(last).filter(|_| !fresh) {
                     None if main.name == "damaged" => Err("mismatched"),
-                    None => Ok(given.clone()),
+                    // The main file is the state, so the unlock removes the other one.
+                    None => Ok([main.bytes.cloned(), None]),
                     Some(why @ ("missing" | "stale")) => match pending.refused(last) {
                         None if pending.name == "damaged" => Err("mismatched"),
                         None => Ok([pending.bytes.cloned(), None]),
@@ -3082,5 +3540,184 @@ mod tests {
         assert_eq!(held(&unlocked(&root).unwrap()), state(5));
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(copy).unwrap();
+    }
+
+    /// Unified byte-level custody verdict on `SecretsVault::open`, `reseal`,
+    /// `set_observed_boot_profile`, and `discard_orphan_pending` directory sync.
+    #[test]
+    fn vault_byte_verdict_reseal_boot_profile_and_orphan_sync() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Initial bad boot profile sets `custody_unsettled` immediately on `open`.
+        let (root_boot, _) = profile("init-bad-boot");
+        let log = HostedWitness::open(&ProfileJail::open(&root_boot).unwrap(), LOG).unwrap();
+        let policy = SimulatedSealPolicy {
+            expected_release_profile: "release".into(),
+            min_rollback_floor: 2,
+            host_config_digest: "config".into(),
+        };
+        let bad_boot = ObservedBootProfile {
+            release_profile: "tampered".into(),
+            rollback_counter: 1,
+            host_config_digest: "config".into(),
+            release_signed: true,
+        };
+        let vault_bad = SecretsVault::open(log, Some(PASS), policy, bad_boot);
+        assert!(
+            vault_bad
+                .custody_unsettled()
+                .is_some_and(|why| why.contains("tampered")),
+            "initial bad boot profile must unsettle custody immediately: {:?}",
+            vault_bad.custody_unsettled()
+        );
+        fs::remove_dir_all(root_boot).unwrap();
+
+        // 2. Wrong old passphrase in `reseal` on good bytes (both InOrder and PendingUnlock)
+        //    must not change `custody_unsettled`, and `set_observed_boot_profile` must not
+        //    clear an existing damaged-file verdict.
+        let root = after("verdict-rules", 2);
+        let good_sealed = fs::read(root.join(CUSTODY_FILE)).unwrap();
+
+        // 2a. InOrder + regular mode-000 orphan pending: settled on open, wrong `reseal` old
+        //     passphrase keeps it settled, valid unlock removes the pending file.
+        let pend = root.join(PENDING_FILE);
+        fs::write(&pend, b"unneeded-orphan").unwrap();
+        fs::set_permissions(&pend, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut v_ok = started(&root, Some(PASS));
+        assert_eq!(v_ok.custody_unsettled(), None);
+        assert_eq!(
+            v_ok.reseal("operator", "WRONG_OLD", NEW_PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:mismatched".into()
+            ))
+        );
+        assert_eq!(
+            v_ok.custody_unsettled(),
+            None,
+            "wrong reseal old passphrase on good bytes must not unsettle vault"
+        );
+        v_ok.unlock_vault(&me(), PASS).unwrap();
+        assert_eq!(v_ok.custody_unsettled(), None);
+        assert!(!pend.exists());
+
+        // 2b. Non-regular pending (symlink & dir) beside valid sealed fails from the start.
+        symlink(root.join(CUSTODY_FILE), &pend).unwrap();
+        let mut v_sym = started(&root, Some(PASS));
+        assert_eq!(
+            v_sym.custody_unsettled(),
+            Some("custody_unavailable:unreadable")
+        );
+        assert_eq!(
+            v_sym.unlock_vault(&me(), PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:unreadable".into()
+            ))
+        );
+        fs::remove_file(&pend).unwrap();
+
+        fs::create_dir(&pend).unwrap();
+        let mut v_dir = started(&root, Some(PASS));
+        assert_eq!(
+            v_dir.custody_unsettled(),
+            Some("custody_unavailable:unreadable")
+        );
+        assert_eq!(
+            v_dir.unlock_vault(&me(), PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:unreadable".into()
+            ))
+        );
+        fs::remove_dir(&pend).unwrap();
+
+        // 2c. PendingUnlock (missing main + fitting pending): unsettled from open, wrong
+        //     `reseal` old passphrase preserves the PendingUnlock reason, valid unlock settles.
+        fs::remove_file(root.join(CUSTODY_FILE)).unwrap();
+        fs::write(&pend, &good_sealed).unwrap();
+        let mut v_pend = started(&root, Some(PASS));
+        assert_eq!(
+            v_pend.custody_unsettled(),
+            Some("pending custody file awaits unlock to finish")
+        );
+        assert_eq!(
+            v_pend.reseal("operator", "WRONG_OLD", NEW_PASS),
+            Err(SecretError::Witness(
+                "custody_unavailable:mismatched".into()
+            ))
+        );
+        assert_eq!(
+            v_pend.custody_unsettled(),
+            Some("pending custody file awaits unlock to finish")
+        );
+        v_pend.unlock_vault(&me(), PASS).unwrap();
+        assert_eq!(v_pend.custody_unsettled(), None);
+        assert!(!pend.exists());
+
+        // 2d. Damaged sealed file fails from the start, and `set_observed_boot_profile`
+        //     with a valid profile must NOT clear that failure.
+        fs::write(root.join(CUSTODY_FILE), b"{truncated").unwrap();
+        let mut v_dmg = started(&root, Some(PASS));
+        assert_eq!(
+            v_dmg.custody_unsettled(),
+            Some("custody_unavailable:partial")
+        );
+        v_dmg.set_observed_boot_profile(ObservedBootProfile {
+            release_profile: "release".into(),
+            rollback_counter: 1,
+            host_config_digest: "config".into(),
+            release_signed: true,
+        });
+        assert_eq!(
+            v_dmg.custody_unsettled(),
+            Some("custody_unavailable:partial"),
+            "set_observed_boot_profile must not clear damaged custody verdict"
+        );
+        fs::write(root.join(CUSTODY_FILE), &good_sealed).unwrap();
+        v_dmg.unlock_vault(&me(), PASS).unwrap();
+        assert_eq!(v_dmg.custody_unsettled(), None);
+        fs::remove_dir_all(root).unwrap();
+
+        // 3. Orphan pending disappearing after a pre-unlink failure still requires `SyncDir`
+        //    before the vault counts as settled.
+        let (root_orphan, _) = profile("orphan-gone-sync");
+        let pend_o = root_orphan.join(PENDING_FILE);
+        fs::write(&pend_o, b"orphan").unwrap();
+        let mut v_o = started(&root_orphan, Some(PASS));
+        assert_eq!(v_o.custody_unsettled(), None);
+        fail(&[Rename]);
+        v_o.unlock_vault(&me(), PASS).unwrap();
+        assert!(all_failed());
+        assert!(pend_o.is_file());
+        assert!(v_o.custody_unsettled().is_some());
+
+        // File disappears externally while removal is unsettled -> still needs `SyncDir`.
+        fs::remove_file(&pend_o).unwrap();
+        fail(&[SyncDir]);
+        assert!(v_o.finish_change().is_err());
+        assert!(all_failed());
+        assert!(v_o.custody_unsettled().is_some());
+
+        let syncs = Arc::new(AtomicUsize::new(0));
+        let seen_syncs = Arc::clone(&syncs);
+        let mut finished = Err(SecretError::VaultLocked);
+        watch(
+            move |step| {
+                if step == SyncDir {
+                    seen_syncs.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {
+                finished = v_o.finish_change();
+            },
+        );
+        finished.unwrap();
+        assert_eq!(
+            syncs.load(Ordering::Relaxed),
+            1,
+            "disappeared unsettled orphan pending must sync its directory once before clearing"
+        );
+        assert_eq!(v_o.custody_unsettled(), None);
+        fs::remove_dir_all(root_orphan).unwrap();
     }
 }

@@ -35,7 +35,8 @@ from typing import Any
 
 
 BEAD_RE = re.compile(r"^fos-[a-z0-9]+(?:\.[0-9]+)?$")
-TOKEN_RE = re.compile(r"svc:[A-Za-z0-9_.:-]+|fos-service-[0-9a-f]{64}")
+TOKEN_RE = re.compile(r"svc:[a-z0-9_.:-]+|fos-service-[0-9a-f]{64}", re.IGNORECASE)
+SESSION_RE = re.compile(r"fos-session-[0-9a-f]{64}", re.IGNORECASE)
 
 
 def as_nonneg_int(val: Any) -> int | None:
@@ -50,7 +51,21 @@ def as_nonneg_int(val: Any) -> int | None:
 
 
 def redact_cmd(cmd: str) -> str:
-    return TOKEN_RE.sub("<redacted-service-token>", cmd)
+    cmd = TOKEN_RE.sub("<redacted-service-token>", cmd)
+    return SESSION_RE.sub("<redacted-session-secret>", cmd)
+
+
+def redact_value(val: Any) -> Any:
+    """Recursively redact service tokens and session secrets in any report value."""
+    if isinstance(val, str):
+        return redact_cmd(val)
+    if isinstance(val, list):
+        return [redact_value(item) for item in val]
+    if isinstance(val, tuple):
+        return [redact_value(item) for item in val]
+    if isinstance(val, dict):
+        return {redact_value(k): redact_value(v) for k, v in val.items()}
+    return val
 
 
 def pid_exists(pid: int) -> bool:
@@ -129,9 +144,9 @@ class StepRunner:
     """Collects workflow steps and computes honest verdicts and exit codes."""
 
     def __init__(self, run_id: str, source_tree: str, target: str) -> None:
-        self.run_id = run_id
-        self.source_tree = source_tree
-        self.target = target
+        self.run_id = redact_cmd(run_id)
+        self.source_tree = redact_cmd(source_tree)
+        self.target = redact_cmd(target)
         self.steps: list[dict[str, Any]] = []
 
     def record_passed(
@@ -146,13 +161,13 @@ class StepRunner:
         self.steps.append(
             {
                 "step": len(self.steps) + 1,
-                "workflow": workflow,
-                "case": case,
+                "workflow": redact_cmd(workflow),
+                "case": redact_cmd(case),
                 "status": "passed",
                 "evidence_class": "Hosted",
                 "command": redact_cmd(command),
-                "expected": expected,
-                "observed": observed,
+                "expected": redact_value(expected),
+                "observed": redact_value(observed),
                 "first_divergence": None,
                 "elapsed_ms": elapsed_ms,
             }
@@ -171,14 +186,14 @@ class StepRunner:
         self.steps.append(
             {
                 "step": len(self.steps) + 1,
-                "workflow": workflow,
-                "case": case,
+                "workflow": redact_cmd(workflow),
+                "case": redact_cmd(case),
                 "status": "failed",
                 "evidence_class": "Hosted",
                 "command": redact_cmd(command),
-                "expected": expected,
-                "observed": observed,
-                "first_divergence": divergence,
+                "expected": redact_value(expected),
+                "observed": redact_value(observed),
+                "first_divergence": redact_cmd(divergence),
                 "elapsed_ms": elapsed_ms,
             }
         )
@@ -195,18 +210,19 @@ class StepRunner:
             raise ValueError(f"did-not-run step `{case}` must name a valid owner_bead, got {owner_bead!r}")
         if not reason.strip():
             raise ValueError(f"did-not-run step `{case}` must state a reason")
+        safe_reason = redact_cmd(reason)
         self.steps.append(
             {
                 "step": len(self.steps) + 1,
-                "workflow": workflow,
-                "case": case,
+                "workflow": redact_cmd(workflow),
+                "case": redact_cmd(case),
                 "status": "did-not-run",
                 "evidence_class": "Hosted",
                 "owner_bead": owner_bead,
                 "command": redact_cmd(command),
                 "expected": "implemented public fos command",
-                "observed": f"command does not exist ({reason})",
-                "first_divergence": f"missing command owned by {owner_bead}: {reason}",
+                "observed": f"command does not exist ({safe_reason})",
+                "first_divergence": f"missing command owned by {owner_bead}: {safe_reason}",
                 "elapsed_ms": 0,
             }
         )
@@ -245,10 +261,10 @@ class StepRunner:
             "target": self.target,
             "evidence_class": "Hosted",
             "embedding": "Hosted",
-            "inputs": inputs,
-            "replay_cmd": replay_cmd,
+            "inputs": redact_value(inputs),
+            "replay_cmd": redact_cmd(replay_cmd),
             "verdict": verdict,
-            "first_divergence": first_div,
+            "first_divergence": redact_value(first_div),
             "counts": self.counts(),
             "steps": self.steps,
         }
@@ -360,6 +376,30 @@ def run_fos(
     )
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     return proc.returncode, proc.stdout, proc.stderr, elapsed_ms
+
+
+def run_fos_as_a_person(fos_bin: Path, nerve_sock: Path, cmd: str) -> tuple[int, str]:
+    """The same at a terminal that no process of this test holds, as `--full` asks for."""
+    scripts = str(Path(__file__).resolve().parent)
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    from test_fos_plane_e2e import at_another_terminal
+
+    shown = at_another_terminal("", str(fos_bin.resolve()), "--nerve-sock", str(nerve_sock), "-c", cmd)
+    return int(shown["code"]), str(shown["seen"]).replace("\r\n", "\n")
+
+
+def agent_doctor_divergence(text: str, data: dict[str, Any]) -> str | None:
+    """What is wrong with the short report: it names the failed check and who can see more, and offers no repair."""
+    found = data.get("findings", [])
+    bad = [f for f in found if f.get("check_id") == "atlas_witness_agreement" and f.get("status") == "failed"]
+    if data.get("overall_status") != "failed" or not bad:
+        return f"the doctor of an agent missed atlas_witness_agreement: {data}"
+    if bad[0].get("repair_action") is not None or "fos doctor --full" not in str(bad[0].get("detail")):
+        return f"the doctor of an agent has to point to a person at a terminal: {bad[0]}"
+    if "doctor status=failed" not in text or "atlas_witness_agreement" not in text:
+        return f"the text for an agent does not match --json: {text!r}"
+    return None
 
 
 def run_wf4(runner: StepRunner, fos_bin: Path, plane_bin: Path) -> None:
@@ -825,14 +865,21 @@ def run_wf6(runner: StepRunner, fos_bin: Path, plane_bin: Path) -> None:
         atlas_path.write_bytes(corrupted_bytes)
 
         t0 = time.monotonic()
-        rc_dt, doc_txt, err_dt, _ = run_fos(fos_bin, sock, "fos doctor")
-        rc_dj, doc_js, err_dj, _ = run_fos(fos_bin, sock, "fos doctor --json")
+        rc_at, agent_txt, err_at, _ = run_fos(fos_bin, sock, "fos doctor")
+        rc_aj, agent_js, err_aj, _ = run_fos(fos_bin, sock, "fos doctor --json")
+        rc_dt, doc_txt = run_fos_as_a_person(fos_bin, sock, "fos doctor --full")
+        rc_dj, doc_js = run_fos_as_a_person(fos_bin, sock, "fos doctor --full --json")
         elapsed = int((time.monotonic() - t0) * 1000)
         div = None
         repair_offered: str | None = None
         invariant_named: str | None = None
-        if rc_dt != 13 or rc_dj != 13:
-            div = f"fos doctor expected exit 13 (findings): text_rc={rc_dt} json_rc={rc_dj} err={err_dt!r} {err_dj!r}"
+        if [rc_at, rc_aj, rc_dt, rc_dj] != [13] * 4:
+            div = (
+                f"fos doctor expected exit 13 (findings): agent={rc_at},{rc_aj} person={rc_dt},{rc_dj} "
+                f"err={err_at!r} {err_aj!r} {doc_txt!r} {doc_js!r}"
+            )
+        elif div_agent := agent_doctor_divergence(agent_txt, json.loads(agent_js)["data"]):
+            div = div_agent
         else:
             ddata = json.loads(doc_js)["data"]
             findings = ddata.get("findings", [])
@@ -866,7 +913,7 @@ def run_wf6(runner: StepRunner, fos_bin: Path, plane_bin: Path) -> None:
             runner.record_failed(
                 "WF-6",
                 "wf6:doctor-names-fault-and-offers-repair",
-                "fos doctor && fos doctor --json",
+                "fos doctor && fos doctor --json && fos doctor --full && fos doctor --full --json",
                 {"status": "failed", "check": "atlas_witness_agreement", "writes": 0, "repair_offered": True},
                 {"repair_offered": repair_offered, "invariant": invariant_named},
                 div,
@@ -876,7 +923,7 @@ def run_wf6(runner: StepRunner, fos_bin: Path, plane_bin: Path) -> None:
             runner.record_passed(
                 "WF-6",
                 "wf6:doctor-names-fault-and-offers-repair",
-                "fos doctor && fos doctor --json",
+                "fos doctor && fos doctor --json && fos doctor --full && fos doctor --full --json",
                 {"status": "failed", "check": "atlas_witness_agreement", "writes": 0, "repair_offered": True},
                 {"invariant": invariant_named, "repair_action": repair_offered, "writes": 0},
                 elapsed,
@@ -986,10 +1033,101 @@ def run_self_test() -> int:
     r4.record_failed("WF-4", "c", "fos atlas", 1, 0, "mismatch", 3)
     assert r4.verdict_and_exit() == ("failed", 1)
 
-    # 6. Secret token redaction.
+    # 6. Secret token and session secret redaction across every StepRunner field (`fos-efmqq.1`).
+    svc_tok = f"fos-service-{'0f' * 32}"
+    sess_tok = f"fos-session-{'a5' * 32}"
+    svc_tok_2 = f"fos-service-{'1e' * 32}"
+    sess_tok_2 = f"fos-session-{'b6' * 32}"
+    svc_tok_3 = f"fos-service-{'2d' * 32}"
+    sess_tok_3 = f"fos-session-{'c7' * 32}"
     assert "<redacted-service-token>" in redact_cmd("echo svc:worker:r1:g1:deadbeef | fos service check-auth worker")
     assert "deadbeef" not in redact_cmd("echo svc:worker:r1:g1:deadbeef | fos service check-auth worker")
-    assert redact_cmd(f"echo fos-service-{'0f' * 32} | cat") == "echo <redacted-service-token> | cat"
+    assert redact_cmd(f"echo {svc_tok} | cat") == "echo <redacted-service-token> | cat"
+    assert redact_cmd(f"echo {sess_tok} | cat") == "echo <redacted-session-secret> | cat"
+
+    r5 = StepRunner(f"u5-{sess_tok_3}", f"src/{svc_tok_3}", f"target/{sess_tok_2}")
+    r5.record_passed(
+        f"WF-4-{svc_tok}",
+        f"p-{sess_tok}",
+        f"echo {svc_tok} | fos service check-auth worker",
+        {"expected_tok": svc_tok_2, "plain_num": 1},
+        {"observed_list": [sess_tok_2, "plain-ok"], sess_tok: "nested-val"},
+        1,
+    )
+    r5.record_failed(
+        f"WF-6-{sess_tok_2}",
+        f"f-{svc_tok_2}",
+        f"echo {sess_tok} | fos situation",
+        f"want {svc_tok_3}",
+        {"stderr": f"got {sess_tok_3} and svc:worker:r2:g2:feedface"},
+        f"divergence saw {sess_tok_2} and {svc_tok_2}",
+        2,
+    )
+    r5.record_did_not_run(
+        "WF-6",
+        "d",
+        "echo svc:worker:r1:g1:cafebabe | fos doctor --fix",
+        "fos-1uovb",
+        f"not built for {sess_tok_3} / {svc_tok_3}",
+    )
+    r5.record_passed(
+        "WF-4",
+        "tuple-case",
+        "fos situation",
+        (svc_tok_2, ("plain-tuple", sess_tok_2)),
+        ("ok",),
+        1,
+    )
+    report5, code5 = r5.report(
+        inputs={"plain": "keep-me", "secret_val": sess_tok_2, svc_tok_2: "key-secret"},
+        replay_cmd=f"python3 test_wf_e2e.py --tok {svc_tok_3} --sess {sess_tok_3}",
+    )
+    assert code5 == 1
+    wire5 = json.dumps(report5)
+    for leaked in (
+        svc_tok,
+        sess_tok,
+        svc_tok_2,
+        sess_tok_2,
+        svc_tok_3,
+        sess_tok_3,
+        "cafebabe",
+        "feedface",
+    ):
+        assert leaked not in wire5, f"StepRunner report leaked secret {leaked!r}: {wire5}"
+    assert "<redacted-service-token>" in wire5 and "<redacted-session-secret>" in wire5
+    # Positive controls: non-secret values stay intact and nested tuples redact cleanly.
+    assert report5["inputs"]["plain"] == "keep-me"
+    assert report5["steps"][0]["expected"]["plain_num"] == 1
+    assert "plain-ok" in report5["steps"][0]["observed"]["observed_list"]
+    assert "plain-tuple" in wire5
+    assert report5["steps"][-1]["expected"] == [
+        "<redacted-service-token>",
+        ["plain-tuple", "<redacted-session-secret>"],
+    ]
+
+    # Uppercase/mixed-case hex tokens must also be redacted.
+    upper_svc = f"fos-service-{'0F' * 32}"
+    upper_sess = f"fos-session-{'A5' * 32}"
+    assert redact_cmd(f"echo {upper_svc} {upper_sess}") == (
+        "echo <redacted-service-token> <redacted-session-secret>"
+    )
+
+    # `did-not-run`-only run with secrets in `reason` must redact `first_divergence` and tuples.
+    r6 = StepRunner("u6", "src", "target")
+    r6.record_did_not_run(
+        "WF-6",
+        "only-dnr",
+        "fos x",
+        "fos-1uovb",
+        f"blocked by {sess_tok_3} and {svc_tok_3}",
+    )
+    rep6, code6 = r6.report({"pair": (svc_tok_3, "keep-tuple")}, "replay")
+    assert code6 == 2 and rep6["verdict"] == "did-not-run"
+    assert sess_tok_3 not in rep6["first_divergence"] and svc_tok_3 not in rep6["first_divergence"]
+    assert "<redacted-session-secret>" in rep6["first_divergence"]
+    assert "<redacted-service-token>" in rep6["first_divergence"]
+    assert rep6["inputs"]["pair"] == ["<redacted-service-token>", "keep-tuple"]
 
     print(json.dumps({"self_test": "passed", "cases": 6}))
     return 0

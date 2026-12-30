@@ -388,7 +388,11 @@ fn agt01_e2e_harness_passes_all_23_cases() {
     let scratch = std::env::var_os("BIG_SCRATCH")
         .filter(|base| !base.is_empty())
         .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("agt01-long-path-".repeat(7));
+        .join(format!(
+            "{}{}",
+            "agt01-long-path-".repeat(7),
+            std::process::id()
+        ));
     std::fs::create_dir_all(&scratch).expect("create long AGT.01 scratch path");
     let output = Command::new("python3")
         .args(["-IB", "scripts/test_agt01_e2e.py", "--emit-rows", "--bin"])
@@ -428,4 +432,5 @@ fn agt01_e2e_harness_passes_all_23_cases() {
         "AGT.01 E2E summary did not report 23/23 clean passes:\n{stdout}"
     );
     verify_wave9_nervec_regressions(&root, Path::new(nervec_bin), &scratch);
+    std::fs::remove_dir_all(scratch).expect("remove the folder of this run");
 }

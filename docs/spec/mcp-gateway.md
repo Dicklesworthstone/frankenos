@@ -168,7 +168,15 @@ arguments, effect class, approvals, operation log and envelope.
     `mark_message_read` -> `mail.mark_read`, `search_messages` -> `mail.search`,
     `file_reservation_paths` -> `lease.acquire`, `renew_file_reservations` ->
     `lease.renew`, `release_file_reservations` -> `lease.release`,
-    `check_file_reservation_conflicts` -> `lease.check`) translate arguments
+    `force_release_file_reservation` -> `lease.revoke`,
+    `check_file_reservation_conflicts` -> `lease.check`,
+    `acquire_build_slot` -> `slot.acquire`, `renew_build_slot` -> `slot.renew`,
+    `release_build_slot` -> `slot.release`,
+    `request_contact` -> `mail.contact.request`,
+    `respond_contact` -> `mail.contact.respond`,
+    `set_contact_policy` -> `mail.contact.policy`,
+    `list_contacts` -> `mail.contact.list`, `whois` -> `agent.show`) translate
+    arguments
     with identical meaning (`to`
     single-recipient valid principal list -> `recipient`, `body_md` -> `body`,
     `paths` single relative path or subtree `dir` / `dir/**` / `dir/**/*` ->
@@ -220,13 +228,36 @@ arguments, effect class, approvals, operation log and envelope.
       `include_body_md: true` the hits have no bodies.
     * `check_file_reservation_conflicts` takes the `paths` of `lease.check`, each
       read by the rule for `file_reservation_paths`.
+    * `set_contact_policy`, `request_contact`, `respond_contact`, and
+      `list_contacts` map onto `mail.contact.policy`, `mail.contact.request`,
+      `mail.contact.respond`, and `mail.contact.list`. Caller identity comes
+      from the channel session (`agent_name`, `from_agent` on
+      `request_contact`, `to_agent` on `respond_contact` must match the caller
+      or be omitted), `project_key`/`to_project`/`from_project` must match the
+      served workspace, `register_if_missing` accepts only `false`/`null`,
+      cross-project targets (`project:...` or `#`), `ttl_seconds`, `program`,
+      `model`, and `task_description` are refused by name, and `list_contacts`
+      enforces canonical decimal `u64` cursors matching `mail.contact.list`.
+    * `whois` maps onto `agent.show` (`agent_name` -> `name`). `project_key`
+      must match the workspace served by this plane if supplied;
+      `include_recent_commits: false` (or null/omitted) is accepted, while
+      `include_recent_commits: true` and any non-null `commit_limit` are refused
+      by name because this plane keeps no commits. `agent.show` returns only
+      public profile fields that `atlas.query` already shows to the same caller
+      (`name`, `live`, newest session `session_id`/`alias`/`zone_id`/`posture`,
+      and bounded 50-row lists with `shown`/`total` for live leases without
+      `reason` and the build slots it takes up). `live` says that the session
+      has neither ended nor expired; a clock set back before its start changes
+      nothing. A person's session on `oper.sock` is never told, also when it has
+      the name of an agent. Names without an agent's session get
+      `AGENT_NOT_FOUND`, all alike.
   * `fos_catalogue_invoke` treats `arguments: null` as `{}` for both native
     methods and compatibility aliases, and returns `INVALID_ARGUMENT` for any
     other non-object `arguments` (including for non-live aliases). An invalid
     `op_id` (`""` or failing `reply::is_name`) returns `INVALID_ARGUMENT` and is
     never echoed in `_meta["fos/op_id"]`.
   * Aliases whose target Nerve method does not exist yet on the hosted plane
-    (`session.start`, `lease.revoke`, `slot.*`, `mail.contact.*`, `agent.show`)
+    (`session.start`)
     judge invalid `op_id`, non-object `arguments`, and illegal `claim_posture`
     through the native checks first, and otherwise refuse with `isError: true`,
     `COMPAT_ALIAS_UNSUPPORTED` (`class: "unsupported"`, exit code `15`), naming
@@ -260,7 +291,8 @@ call itself.
 **A channel without a session** gets only the bound workspace's
 R0 situation report under `hosted.observer`. Without a workspace it gets
 no tools and no resources. Serve the validated `fos.workspace@3` core descriptor from
-`nervec`, accepting only the channel-local handle `bound`. Project the
+`nervec`, accepting only the channel-local handle `bound`. Without a handle,
+or with `null`, the call means the same workspace. Project the
 declared fields and encode wide counters as decimal strings. Neither the
 workspace path nor private lease and budget records belong in this report.
 Check the grant again on invocation, including when using a hosted method

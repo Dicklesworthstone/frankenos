@@ -127,7 +127,11 @@ fn refuse_unhonourable_compat_key(alias: &str, target: &str, key: &str) -> Compa
         ),
         "sender_name" => "`sender_name` does not match this channel's principal: the sender of every message comes from the channel session and cannot be chosen (plan §23.7)".to_owned(),
         "agent_name" => "`agent_name` does not match this channel's principal: caller identity comes from the channel session and cannot be chosen (plan §23.7)".to_owned(),
-        "project_key" => "`project_key` does not match the workspace served by this plane".to_owned(),
+        "from_agent" if target == "mail.contact.request" => "`from_agent` does not match this channel's principal: caller identity comes from the channel session and cannot be chosen (plan §23.7)".to_owned(),
+        "to_agent" if target == "mail.contact.respond" => "`to_agent` does not match this channel's principal: caller identity comes from the channel session and cannot be chosen (plan §23.7)".to_owned(),
+        "project_key" | "to_project" | "from_project" => format!(
+            "`{key}` does not match the workspace served by this plane"
+        ),
         "cc" | "bcc" => format!(
             "`{key}` with recipients is not supported on `{alias}`: `{target}` delivers to one recipient per call; send a separate message per recipient"
         ),
@@ -145,7 +149,8 @@ fn refuse_unhonourable_compat_key(alias: &str, target: &str, key: &str) -> Compa
         | "unread_only"
         | "ack_overdue_only"
         | "explain"
-        | "position_now" => format!(
+        | "position_now"
+        | "register_if_missing" => format!(
             "`{key}` other than `false` is not supported by `{target}` and cannot be honoured on `{alias}`"
         ),
         "mark_read" => format!(
@@ -169,6 +174,12 @@ fn refuse_unhonourable_compat_key(alias: &str, target: &str, key: &str) -> Compa
         "reason" if target == "lease.acquire" => format!(
             "`reason` is not supported by `lease.acquire` on `{alias}` (use `fos_workspace_lease_acquire` for a workspace lease with a reason)"
         ),
+        "include_recent_commits" if target == "agent.show" => format!(
+            "`include_recent_commits` other than `false` is not supported on `{alias}`: this plane keeps no commits"
+        ),
+        "commit_limit" if target == "agent.show" => format!(
+            "`commit_limit` is not supported on `{alias}`: this plane keeps no commits"
+        ),
         _ => format!(
             "{shown} is not supported on `{alias}` (target `{target}`); check the native tool schema"
         ),
@@ -190,9 +201,10 @@ fn check_compat_identity(
     }
 }
 
-fn check_compat_project_key(
+fn check_compat_project_key_named(
     alias: &str,
     target: &str,
+    key: &str,
     val: Option<&JsonValue>,
     workspace_root: Option<&Path>,
 ) -> Result<(), CompatArgError> {
@@ -214,7 +226,61 @@ fn check_compat_project_key(
     if matches {
         Ok(())
     } else {
-        Err(refuse_unhonourable_compat_key(alias, target, "project_key"))
+        Err(refuse_unhonourable_compat_key(alias, target, key))
+    }
+}
+
+fn check_compat_project_key(
+    alias: &str,
+    target: &str,
+    val: Option<&JsonValue>,
+    workspace_root: Option<&Path>,
+) -> Result<(), CompatArgError> {
+    check_compat_project_key_named(alias, target, "project_key", val, workspace_root)
+}
+
+fn compat_contact_peer<'a>(
+    alias: &str,
+    target: &str,
+    key: &str,
+    val: Option<&'a JsonValue>,
+) -> Result<&'a str, CompatArgError> {
+    match val {
+        None | Some(JsonValue::Null) => Err(refuse_compat_arg(
+            alias,
+            target,
+            key,
+            format!("missing `{key}` (must name a local principal)"),
+        )),
+        Some(JsonValue::Str(peer)) => {
+            if peer.contains('#') || peer.starts_with("project:") {
+                return Err(refuse_compat_arg(
+                    alias,
+                    target,
+                    key,
+                    format!(
+                        "`{key}` cross-project target is not supported; name a local principal in this project"
+                    ),
+                ));
+            }
+            if peer.is_empty() || !crate::reply::is_name(peer) {
+                return Err(refuse_compat_arg(
+                    alias,
+                    target,
+                    key,
+                    format!(
+                        "`{key}` must be a valid principal name (1..=256 visible ASCII characters, no spaces)"
+                    ),
+                ));
+            }
+            Ok(peer.as_str())
+        }
+        Some(_) => Err(refuse_compat_arg(
+            alias,
+            target,
+            key,
+            format!("`{key}` must be a principal name string"),
+        )),
     }
 }
 
@@ -369,6 +435,25 @@ fn compat_seconds_as_ms(
         ));
     };
     Ok(JsonValue::str_val(ms.to_string()))
+}
+
+fn compat_slot_pool(
+    alias: &str,
+    target: &str,
+    given: Option<&JsonValue>,
+) -> Result<String, CompatArgError> {
+    let refuse = |why: String| Err(refuse_compat_arg(alias, target, "slot", why));
+    let Some(pool) = given.and_then(JsonValue::as_str) else {
+        return refuse(
+            "missing or non-string `slot` (must name a configured build-slot pool)".into(),
+        );
+    };
+    if !crate::config::is_valid_slot_pool_name(pool) {
+        return refuse(
+            "`slot` must be 1..=64 ASCII `[a-z0-9_-]` characters starting with `[a-z0-9]`".into(),
+        );
+    }
+    Ok(pool.to_owned())
 }
 
 /// A legacy search query as the plain text that `mail.search` looks for. One word means nearly the
@@ -853,6 +938,120 @@ pub(crate) fn translate_compat_args(
                 out.insert("ttl_ms".into(), ttl);
             }
         }
+        Method::LeaseRevoke => {
+            check_allowed(&[
+                "project_key",
+                "agent_name",
+                "path",
+                "paths",
+                "file_reservation_id",
+                "lease_id",
+                "approval_op_id",
+                "idempotency_key",
+                "note",
+                "notify_previous",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            check_compat_null_only(alias, target_name, "note", obj.get("note"))?;
+            match obj.get("notify_previous") {
+                None | Some(JsonValue::Null | JsonValue::Bool(true)) => {}
+                Some(JsonValue::Bool(false)) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "notify_previous",
+                        "`notify_previous: false` is not supported: the former holder is always told when its lease was revoked".into(),
+                    ));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "notify_previous",
+                        "`notify_previous` must be `true` or null".into(),
+                    ));
+                }
+            }
+            let raw_path = obj.get("path").filter(|v| **v != JsonValue::Null);
+            let raw_paths = obj.get("paths").filter(|v| **v != JsonValue::Null);
+            let path = match (raw_path, raw_paths) {
+                (Some(_), Some(_)) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "paths",
+                        "cannot pass both `path` and `paths`".into(),
+                    ));
+                }
+                (Some(p), None) => compat_path(alias, target_name, p)?,
+                (None, Some(ps)) => one_compat_path(alias, target_name, Some(ps))?,
+                (None, None) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "path",
+                        "`force_release_file_reservation` requires `path` (or single-element `paths`) and `file_reservation_id`/`lease_id`".into(),
+                    ));
+                }
+            };
+            out.insert("path".into(), JsonValue::str_val(path));
+            let raw_res_id = obj
+                .get("file_reservation_id")
+                .filter(|v| **v != JsonValue::Null);
+            let raw_lease_id = obj.get("lease_id").filter(|v| **v != JsonValue::Null);
+            let lease_id = match (raw_res_id, raw_lease_id) {
+                (Some(_), Some(_)) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "lease_id",
+                        "cannot pass both `file_reservation_id` and `lease_id`".into(),
+                    ));
+                }
+                (Some(JsonValue::Str(id)), None) | (None, Some(JsonValue::Str(id)))
+                    if !id.is_empty() =>
+                {
+                    id.clone()
+                }
+                (Some(_), None) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "file_reservation_id",
+                        "`file_reservation_id` must be a non-empty FrankenOS lease id string (such as `lease-1`)".into(),
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "lease_id",
+                        "`lease_id` must be a non-empty string".into(),
+                    ));
+                }
+                (None, None) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "file_reservation_id",
+                        "`force_release_file_reservation` requires `file_reservation_id` (or `lease_id`)".into(),
+                    ));
+                }
+            };
+            out.insert("lease_id".into(), JsonValue::str_val(lease_id));
+            for key in ["approval_op_id", "idempotency_key"] {
+                if let Some(val) = obj.get(key).filter(|v| **v != JsonValue::Null) {
+                    out.insert(key.into(), val.clone());
+                }
+            }
+        }
         Method::LeaseCheck => {
             check_allowed(&["project_key", "agent_name", "paths"])?;
             check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
@@ -959,25 +1158,287 @@ pub(crate) fn translate_compat_args(
                     ));
                 }
             }
-            let cursor = match obj.get("cursor") {
-                None | Some(JsonValue::Null) => None,
-                Some(JsonValue::Str(token)) => Some(token.parse::<u64>().ok()),
-                Some(token) => Some(token.as_u64()),
-            };
-            match cursor {
-                None => {}
-                Some(Some(before)) => {
-                    out.insert(
-                        "before_cursor".into(),
-                        JsonValue::str_val(before.to_string()),
-                    );
+            if let Some(cursor) = obj.get("cursor").filter(|v| **v != JsonValue::Null) {
+                out.insert("before_cursor".into(), cursor.clone());
+            }
+        }
+        Method::MailContactPolicy => {
+            check_allowed(&[
+                "project_key",
+                "agent_name",
+                "policy",
+                "sender_token",
+                "idempotency_key",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            check_compat_null_only(alias, target_name, "sender_token", obj.get("sender_token"))?;
+            for key in ["policy", "idempotency_key"] {
+                if let Some(val) = obj.get(key).filter(|v| **v != JsonValue::Null) {
+                    out.insert(key.into(), val.clone());
                 }
-                Some(None) => {
+            }
+        }
+        Method::MailContactRequest => {
+            check_allowed(&[
+                "project_key",
+                "from_agent",
+                "to_agent",
+                "to_project",
+                "reason",
+                "ttl_seconds",
+                "register_if_missing",
+                "program",
+                "model",
+                "task_description",
+                "sender_token",
+                "idempotency_key",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_project_key_named(
+                alias,
+                target_name,
+                "to_project",
+                obj.get("to_project"),
+                workspace_root,
+            )?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "from_agent",
+                obj.get("from_agent"),
+                caller_principal,
+            )?;
+            check_compat_false_flag(
+                alias,
+                target_name,
+                "register_if_missing",
+                obj.get("register_if_missing"),
+            )?;
+            for key in [
+                "ttl_seconds",
+                "program",
+                "model",
+                "task_description",
+                "sender_token",
+            ] {
+                check_compat_null_only(alias, target_name, key, obj.get(key))?;
+            }
+            let to = compat_contact_peer(alias, target_name, "to_agent", obj.get("to_agent"))?;
+            out.insert("to".into(), JsonValue::str_val(to));
+            for key in ["reason", "idempotency_key"] {
+                if let Some(val) = obj.get(key).filter(|v| **v != JsonValue::Null) {
+                    out.insert(key.into(), val.clone());
+                }
+            }
+        }
+        Method::MailContactRespond => {
+            check_allowed(&[
+                "project_key",
+                "to_agent",
+                "from_agent",
+                "from_project",
+                "accept",
+                "ttl_seconds",
+                "sender_token",
+                "idempotency_key",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_project_key_named(
+                alias,
+                target_name,
+                "from_project",
+                obj.get("from_project"),
+                workspace_root,
+            )?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "to_agent",
+                obj.get("to_agent"),
+                caller_principal,
+            )?;
+            for key in ["ttl_seconds", "sender_token"] {
+                check_compat_null_only(alias, target_name, key, obj.get(key))?;
+            }
+            let from =
+                compat_contact_peer(alias, target_name, "from_agent", obj.get("from_agent"))?;
+            out.insert("from".into(), JsonValue::str_val(from));
+            for key in ["accept", "idempotency_key"] {
+                if let Some(val) = obj.get(key).filter(|v| **v != JsonValue::Null) {
+                    out.insert(key.into(), val.clone());
+                }
+            }
+        }
+        Method::MailContactList => {
+            check_allowed(&[
+                "project_key",
+                "agent_name",
+                "cursor",
+                "limit",
+                "sender_token",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            check_compat_null_only(alias, target_name, "sender_token", obj.get("sender_token"))?;
+            for key in ["cursor", "limit"] {
+                if let Some(val) = obj.get(key).filter(|v| **v != JsonValue::Null) {
+                    out.insert(key.into(), val.clone());
+                }
+            }
+        }
+        Method::SlotAcquire => {
+            check_allowed(&[
+                "project_key",
+                "agent_name",
+                "slot",
+                "ttl_seconds",
+                "exclusive",
+                "idempotency_key",
+                "sender_token",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            check_compat_null_only(alias, target_name, "sender_token", obj.get("sender_token"))?;
+            match obj.get("exclusive") {
+                None | Some(JsonValue::Null | JsonValue::Bool(true)) => {}
+                Some(JsonValue::Bool(false)) => {
                     return Err(refuse_compat_arg(
                         alias,
                         target_name,
-                        "cursor",
-                        "`cursor` must be the `next_cursor` of an earlier answer".into(),
+                        "exclusive",
+                        "`exclusive: false` (shared build slot) is not supported: `slot.acquire` grants exclusive counted slots only".into(),
+                    ));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "exclusive",
+                        "`exclusive` must be `true` (shared build slots are not supported)".into(),
+                    ));
+                }
+            }
+            let pool = compat_slot_pool(alias, target_name, obj.get("slot"))?;
+            out.insert("pool".into(), JsonValue::str_val(pool));
+            let ttl = compat_seconds_as_ms(
+                alias,
+                target_name,
+                "ttl_seconds",
+                obj.get("ttl_seconds"),
+                DEFAULT_COMPAT_LEASE_TTL_SECONDS,
+            )?;
+            out.insert("ttl_ms".into(), ttl);
+            if let Some(idem) = obj
+                .get("idempotency_key")
+                .filter(|v| **v != JsonValue::Null)
+            {
+                out.insert("idempotency_key".into(), idem.clone());
+            }
+        }
+        Method::SlotRenew | Method::SlotRelease => {
+            let renews = target == Method::SlotRenew;
+            check_allowed(if renews {
+                &[
+                    "project_key",
+                    "agent_name",
+                    "slot",
+                    "extend_seconds",
+                    "slot_id",
+                    "idempotency_key",
+                    "sender_token",
+                ]
+            } else {
+                &[
+                    "project_key",
+                    "agent_name",
+                    "slot",
+                    "slot_id",
+                    "idempotency_key",
+                    "sender_token",
+                ]
+            })?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_identity(
+                alias,
+                target_name,
+                "agent_name",
+                obj.get("agent_name"),
+                caller_principal,
+            )?;
+            check_compat_null_only(alias, target_name, "sender_token", obj.get("sender_token"))?;
+            let pool = compat_slot_pool(alias, target_name, obj.get("slot"))?;
+            out.insert("pool".into(), JsonValue::str_val(pool));
+            if renews {
+                let ttl = compat_seconds_as_ms(
+                    alias,
+                    target_name,
+                    "extend_seconds",
+                    obj.get("extend_seconds"),
+                    DEFAULT_COMPAT_LEASE_EXTEND_SECONDS,
+                )?;
+                out.insert("ttl_ms".into(), ttl);
+            }
+            for key in ["slot_id", "idempotency_key"] {
+                if let Some(val) = obj.get(key).filter(|v| **v != JsonValue::Null) {
+                    out.insert(key.into(), val.clone());
+                }
+            }
+        }
+        Method::AgentShow => {
+            check_allowed(&[
+                "project_key",
+                "agent_name",
+                "include_recent_commits",
+                "commit_limit",
+                "sender_token",
+            ])?;
+            check_compat_project_key(alias, target_name, obj.get("project_key"), workspace_root)?;
+            check_compat_false_flag(
+                alias,
+                target_name,
+                "include_recent_commits",
+                obj.get("include_recent_commits"),
+            )?;
+            for key in ["commit_limit", "sender_token"] {
+                check_compat_null_only(alias, target_name, key, obj.get(key))?;
+            }
+            match obj.get("agent_name") {
+                None | Some(JsonValue::Null) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "agent_name",
+                        "missing `agent_name` (must name a principal)".into(),
+                    ));
+                }
+                Some(JsonValue::Str(name)) if !name.is_empty() && crate::reply::is_name(name) => {
+                    out.insert("name".into(), JsonValue::str_val(name));
+                }
+                Some(_) => {
+                    return Err(refuse_compat_arg(
+                        alias,
+                        target_name,
+                        "agent_name",
+                        "`agent_name` must be a valid principal name (1..=256 visible ASCII characters, no spaces)".into(),
                     ));
                 }
             }
@@ -1324,7 +1785,8 @@ fn with_partial_progress(
     total: usize,
     view_only: bool,
 ) -> PlaneError {
-    let uncertain = matches!(err, PlaneError::OutcomeUnknown(_));
+    // A save of the view that is in doubt leaves no doubt about the records.
+    let uncertain = !view_only && matches!(err, PlaneError::OutcomeUnknown(_));
     if written == 0 && !uncertain {
         return err;
     }
@@ -2929,8 +3391,8 @@ where
             .map_err(|e| with_partial_progress(e, written, total_to_write, true))?;
     } else if let Some(ref jail) = ctx.existing_jail {
         let torn_tail = witness_has_torn_tail(jail)?;
-        let stale_view = ctx.atlas.applied_seq > 0
-            && HostedAtlas::saved_seq(jail, "atlas.view") != Some(ctx.atlas.applied_seq);
+        let stale_view =
+            ctx.atlas.applied_seq > 0 && !ctx.atlas.matches_saved_view(jail, "atlas.view");
         if torn_tail || stale_view {
             if torn_tail {
                 drop(HostedWitness::open(jail, "witness.log")?);
@@ -7702,6 +8164,51 @@ mod tests {
             CheckStatus::Passed,
             "doctor must pass after second run writes atlas.view: {atlas_check_after:?}"
         );
+
+        // Part C: the new view is in place, but its directory entry may not be durable. That
+        // leaves no doubt about the records. A clean run tells which sync belongs to the view.
+        let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = std::rc::Rc::clone(&steps);
+        let prof_clean = root.join("view-clean");
+        settle_tests::watch(
+            move |step| seen.borrow_mut().push(step),
+            || {
+                import_mail_archive(&prof_clean, &archive, &ImportOptions::default())
+                    .expect("clean import");
+            },
+        );
+        let steps = steps.take();
+        let view = steps
+            .iter()
+            .position(|step| *step == DiskStep::View)
+            .expect("an import saves the view");
+        let syncs_before = steps[..view]
+            .iter()
+            .filter(|step| **step == DiskStep::SyncDir)
+            .count();
+
+        let prof_unsure = root.join("view-unsure");
+        settle_tests::fail_after(syncs_before, &[DiskStep::SyncDir]);
+        let unsure = import_mail_archive(&prof_unsure, &archive, &ImportOptions::default())
+            .expect_err("the sync behind the view's rename must fail");
+        assert!(settle_tests::all_failed());
+        let unsure_msg = unsure.to_string();
+        assert!(
+            matches!(unsure, PlaneError::OutcomeUnknown(_))
+                && unsure_msg.contains(
+                    "10 of 10 records were written to witness.log (atlas.view update failed)"
+                )
+                && !unsure_msg.contains("may have been written"),
+            "a view in doubt must not put the records in doubt, got: {unsure_msg}"
+        );
+        let again = import_mail_archive(&prof_unsure, &archive, &ImportOptions::default()).unwrap();
+        assert_eq!(again.get("new").and_then(JsonValue::as_u64), Some(0));
+        assert_eq!(
+            again.get("already_there").and_then(JsonValue::as_u64),
+            Some(10)
+        );
+        let jail = ProfileJail::open_existing(&prof_unsure).unwrap();
+        assert_eq!(HostedAtlas::saved_seq(&jail, "atlas.view"), Some(10));
     }
 
     #[test]
@@ -8859,17 +9366,17 @@ mod tests {
             ("file_reservation_paths", "lease.acquire", true),
             ("renew_file_reservations", "lease.renew", true),
             ("release_file_reservations", "lease.release", true),
-            ("force_release_file_reservation", "lease.revoke", false),
+            ("force_release_file_reservation", "lease.revoke", true),
             ("check_file_reservation_conflicts", "lease.check", true),
-            ("acquire_build_slot", "slot.acquire", false),
-            ("renew_build_slot", "slot.renew", false),
-            ("release_build_slot", "slot.release", false),
-            ("request_contact", "mail.contact.request", false),
-            ("respond_contact", "mail.contact.respond", false),
-            ("set_contact_policy", "mail.contact.policy", false),
-            ("list_contacts", "mail.contact.list", false),
+            ("acquire_build_slot", "slot.acquire", true),
+            ("renew_build_slot", "slot.renew", true),
+            ("release_build_slot", "slot.release", true),
+            ("request_contact", "mail.contact.request", true),
+            ("respond_contact", "mail.contact.respond", true),
+            ("set_contact_policy", "mail.contact.policy", true),
+            ("list_contacts", "mail.contact.list", true),
             ("search_messages", "mail.search", true),
-            ("whois", "agent.show", false),
+            ("whois", "agent.show", true),
         ];
 
         let expected_pairs: Vec<(&str, &str)> = HANDWRITTEN_COMPAT_ALIASES
@@ -9021,8 +9528,6 @@ mod tests {
             (search, "offset", r#"{"query":"a","offset":20}"#),
             (search, "ranking", r#"{"query":"a","ranking":"relevance"}"#),
             (search, "explain", r#"{"query":"a","explain":true}"#),
-            (search, "cursor", r#"{"query":"a","cursor":"next"}"#),
-            (search, "cursor", r#"{"query":"a","cursor":-1}"#),
             (
                 search,
                 "include_body_md",
@@ -12206,5 +12711,795 @@ mod tests {
             srv_returned_promptly,
             "HostedServer::start stood still holding server.lock in wait_for_stores while importer held stores.lock and then collided on server.lock in reverse order (import_res={import_res:?})"
         );
+    }
+
+    /// `fos-lvb12`: verify all 4 legacy contact compatibility aliases translate repeat-only
+    /// legacy arguments cleanly and refuse every unhonourable argument by argument name
+    /// (never silently dropping TTLs, cross-project targets, foreign principals, or auto-contact).
+    #[test]
+    fn fos_lvb12_contact_compat_aliases_translate_and_refuse_unhonourable_args_by_name() {
+        let (root, _) = profile("lvb12-contact-compat");
+        let _cleanup = CleanupDir(root.clone());
+        let ws = root.join("ws");
+        let other = root.join("other-ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let ws_s = ws.to_str().unwrap();
+        let other_s = other.to_str().unwrap();
+
+        // 1. Happy-path translations for all 4 aliases.
+        let req_ok = translate_compat_args(
+            "request_contact",
+            Method::MailContactRequest,
+            &JsonValue::obj(vec![
+                ("project_key", JsonValue::str_val(ws_s)),
+                ("from_agent", JsonValue::str_val("alice")),
+                ("to_agent", JsonValue::str_val("bob")),
+                ("to_project", JsonValue::str_val(ws_s)),
+                ("reason", JsonValue::str_val("sync")),
+                ("ttl_seconds", JsonValue::Null),
+                ("register_if_missing", JsonValue::Bool(false)),
+                ("program", JsonValue::Null),
+                ("model", JsonValue::Null),
+                ("task_description", JsonValue::Null),
+                ("sender_token", JsonValue::Null),
+                ("idempotency_key", JsonValue::str_val("k-1")),
+            ]),
+            "alice",
+            Some(&ws),
+            "op-1",
+        )
+        .unwrap();
+        assert_eq!(
+            req_ok,
+            JsonValue::obj(vec![
+                ("to", JsonValue::str_val("bob")),
+                ("reason", JsonValue::str_val("sync")),
+                ("idempotency_key", JsonValue::str_val("k-1")),
+            ])
+        );
+
+        let resp_ok = translate_compat_args(
+            "respond_contact",
+            Method::MailContactRespond,
+            &JsonValue::obj(vec![
+                ("project_key", JsonValue::str_val(ws_s)),
+                ("to_agent", JsonValue::str_val("bob")),
+                ("from_agent", JsonValue::str_val("alice")),
+                ("from_project", JsonValue::str_val(ws_s)),
+                ("accept", JsonValue::Bool(true)),
+                ("ttl_seconds", JsonValue::Null),
+                ("sender_token", JsonValue::Null),
+            ]),
+            "bob",
+            Some(&ws),
+            "op-2",
+        )
+        .unwrap();
+        assert_eq!(
+            resp_ok,
+            JsonValue::obj(vec![
+                ("from", JsonValue::str_val("alice")),
+                ("accept", JsonValue::Bool(true)),
+            ])
+        );
+
+        let pol_ok = translate_compat_args(
+            "set_contact_policy",
+            Method::MailContactPolicy,
+            &JsonValue::obj(vec![
+                ("project_key", JsonValue::str_val(ws_s)),
+                ("agent_name", JsonValue::str_val("bob")),
+                ("policy", JsonValue::str_val("contacts_only")),
+                ("sender_token", JsonValue::Null),
+            ]),
+            "bob",
+            Some(&ws),
+            "op-3",
+        )
+        .unwrap();
+        assert_eq!(
+            pol_ok,
+            JsonValue::obj(vec![("policy", JsonValue::str_val("contacts_only"))])
+        );
+
+        let list_ok = translate_compat_args(
+            "list_contacts",
+            Method::MailContactList,
+            &JsonValue::obj(vec![
+                ("project_key", JsonValue::str_val(ws_s)),
+                ("agent_name", JsonValue::str_val("bob")),
+                ("cursor", JsonValue::str_val("4")),
+                ("limit", JsonValue::Int(20)),
+                ("sender_token", JsonValue::Null),
+            ]),
+            "bob",
+            Some(&ws),
+            "op-4",
+        )
+        .unwrap();
+        assert_eq!(
+            list_ok,
+            JsonValue::obj(vec![
+                ("cursor", JsonValue::str_val("4")),
+                ("limit", JsonValue::Int(20)),
+            ])
+        );
+
+        // 2. Every unhonourable argument is refused by its exact argument name.
+        let cases: [(&str, Method, &str, JsonValue, &str); 21] = [
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("from_agent", JsonValue::str_val("eve")),
+                    ("to_agent", JsonValue::str_val("bob")),
+                ]),
+                "from_agent",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("project_key", JsonValue::str_val(other_s)),
+                    ("to_agent", JsonValue::str_val("bob")),
+                ]),
+                "project_key",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("bob")),
+                    ("to_project", JsonValue::str_val(other_s)),
+                ]),
+                "to_project",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![("to_agent", JsonValue::str_val("project:other#bob"))]),
+                "to_agent",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![("to_agent", JsonValue::str_val("other#bob"))]),
+                "to_agent",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("bob")),
+                    ("ttl_seconds", JsonValue::Int(3600)),
+                ]),
+                "ttl_seconds",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("bob")),
+                    ("register_if_missing", JsonValue::Bool(true)),
+                ]),
+                "register_if_missing",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("bob")),
+                    ("program", JsonValue::str_val("codex")),
+                ]),
+                "program",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("bob")),
+                    ("model", JsonValue::str_val("m1")),
+                ]),
+                "model",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("bob")),
+                    ("task_description", JsonValue::str_val("work")),
+                ]),
+                "task_description",
+            ),
+            (
+                "respond_contact",
+                Method::MailContactRespond,
+                "bob",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("eve")),
+                    ("from_agent", JsonValue::str_val("alice")),
+                    ("accept", JsonValue::Bool(true)),
+                ]),
+                "to_agent",
+            ),
+            (
+                "respond_contact",
+                Method::MailContactRespond,
+                "bob",
+                JsonValue::obj(vec![
+                    ("from_agent", JsonValue::str_val("project:other#alice")),
+                    ("accept", JsonValue::Bool(true)),
+                ]),
+                "from_agent",
+            ),
+            (
+                "respond_contact",
+                Method::MailContactRespond,
+                "bob",
+                JsonValue::obj(vec![
+                    ("from_agent", JsonValue::str_val("alice")),
+                    ("from_project", JsonValue::str_val(other_s)),
+                    ("accept", JsonValue::Bool(true)),
+                ]),
+                "from_project",
+            ),
+            (
+                "respond_contact",
+                Method::MailContactRespond,
+                "bob",
+                JsonValue::obj(vec![
+                    ("from_agent", JsonValue::str_val("alice")),
+                    ("accept", JsonValue::Bool(true)),
+                    ("ttl_seconds", JsonValue::Int(600)),
+                ]),
+                "ttl_seconds",
+            ),
+            (
+                "set_contact_policy",
+                Method::MailContactPolicy,
+                "bob",
+                JsonValue::obj(vec![
+                    ("agent_name", JsonValue::str_val("eve")),
+                    ("policy", JsonValue::str_val("open")),
+                ]),
+                "agent_name",
+            ),
+            (
+                "list_contacts",
+                Method::MailContactList,
+                "bob",
+                JsonValue::obj(vec![("agent_name", JsonValue::str_val("eve"))]),
+                "agent_name",
+            ),
+            (
+                "send_message",
+                Method::MailSend,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to", JsonValue::Array(vec![JsonValue::str_val("bob")])),
+                    ("body_md", JsonValue::str_val("hi")),
+                    ("auto_contact_if_blocked", JsonValue::Bool(true)),
+                ]),
+                "auto_contact_if_blocked",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("bob")),
+                    ("sender_token", JsonValue::str_val("tok")),
+                ]),
+                "sender_token",
+            ),
+            (
+                "respond_contact",
+                Method::MailContactRespond,
+                "bob",
+                JsonValue::obj(vec![
+                    ("from_agent", JsonValue::str_val("alice")),
+                    ("accept", JsonValue::Bool(true)),
+                    ("sender_token", JsonValue::str_val("tok")),
+                ]),
+                "sender_token",
+            ),
+            (
+                "set_contact_policy",
+                Method::MailContactPolicy,
+                "bob",
+                JsonValue::obj(vec![
+                    ("policy", JsonValue::str_val("open")),
+                    ("sender_token", JsonValue::str_val("tok")),
+                ]),
+                "sender_token",
+            ),
+            (
+                "list_contacts",
+                Method::MailContactList,
+                "bob",
+                JsonValue::obj(vec![("sender_token", JsonValue::str_val("tok"))]),
+                "sender_token",
+            ),
+        ];
+
+        for (alias, target, caller, args, want_arg) in cases {
+            let Err(err) = translate_compat_args(alias, target, &args, caller, Some(&ws), "op-err")
+            else {
+                panic!("{alias} must refuse `{want_arg}`");
+            };
+            assert_eq!(
+                err.argument.as_deref(),
+                Some(want_arg),
+                "{alias} refused wrong arg: {err:?}"
+            );
+        }
+
+        // 3. `list_contacts` and `search_messages` hand `cursor` on
+        //    verbatim without a second parser, so native `Method::*.contract().arguments`
+        //    accepts canonical `"0"` / `"17"` and refuses non-canonical or non-string cursors
+        //    with the exact same error as the native method.
+        for canonical_cur in ["0", "17"] {
+            let ok_list = translate_compat_args(
+                "list_contacts",
+                Method::MailContactList,
+                &JsonValue::obj(vec![("cursor", JsonValue::str_val(canonical_cur))]),
+                "bob",
+                Some(&ws),
+                "op-cur-ok",
+            )
+            .unwrap();
+            assert_eq!(
+                ok_list.get("cursor").and_then(JsonValue::as_str),
+                Some(canonical_cur)
+            );
+            assert!(Method::MailContactList.contract().arguments(&ok_list).is_ok());
+
+            let ok_search = translate_compat_args(
+                "search_messages",
+                Method::MailSearch,
+                &JsonValue::obj(vec![
+                    ("query", JsonValue::str_val("needle")),
+                    ("cursor", JsonValue::str_val(canonical_cur)),
+                ]),
+                "bob",
+                Some(&ws),
+                "op-cur-ok-s",
+            )
+            .unwrap();
+            assert_eq!(
+                ok_search.get("before_cursor").and_then(JsonValue::as_str),
+                Some(canonical_cur)
+            );
+            assert!(Method::MailSearch.contract().arguments(&ok_search).is_ok());
+        }
+        for bad_cur in [
+            JsonValue::str_val("01"),
+            JsonValue::str_val("+1"),
+            JsonValue::str_val("00"),
+            JsonValue::str_val("-1"),
+            JsonValue::str_val("next"),
+            JsonValue::str_val("not-a-number"),
+            JsonValue::Int(4),
+            JsonValue::Int(-1),
+        ] {
+            let fwd_list = translate_compat_args(
+                "list_contacts",
+                Method::MailContactList,
+                &JsonValue::obj(vec![("cursor", bad_cur.clone())]),
+                "bob",
+                Some(&ws),
+                "op-cur-bad",
+            )
+            .expect("list_contacts must hand cursor on verbatim");
+            assert_eq!(fwd_list.get("cursor"), Some(&bad_cur));
+            let err_list = Method::MailContactList
+                .contract()
+                .arguments(&fwd_list)
+                .unwrap_err();
+            let err_list_native = Method::MailContactList
+                .contract()
+                .arguments(&JsonValue::obj(vec![("cursor", bad_cur.clone())]))
+                .unwrap_err();
+            assert_eq!(
+                err_list, err_list_native,
+                "list_contacts cursor `{bad_cur:?}` refusal must match native"
+            );
+
+            let fwd_search = translate_compat_args(
+                "search_messages",
+                Method::MailSearch,
+                &JsonValue::obj(vec![
+                    ("query", JsonValue::str_val("needle")),
+                    ("cursor", bad_cur.clone()),
+                ]),
+                "bob",
+                Some(&ws),
+                "op-cur-bad-s",
+            )
+            .expect("search_messages must hand cursor on verbatim as before_cursor");
+            assert_eq!(fwd_search.get("before_cursor"), Some(&bad_cur));
+            let err_search = Method::MailSearch
+                .contract()
+                .arguments(&fwd_search)
+                .unwrap_err();
+            let err_search_native = Method::MailSearch
+                .contract()
+                .arguments(&JsonValue::obj(vec![
+                    ("query", JsonValue::str_val("needle")),
+                    ("before_cursor", bad_cur.clone()),
+                ]))
+                .unwrap_err();
+            assert_eq!(
+                err_search, err_search_native,
+                "search_messages cursor `{bad_cur:?}` refusal must match native"
+            );
+        }
+
+        // 4. Repeat-only contact arguments state what is wrong
+        //    (another caller / another project / only `false`), never falling into
+        //    the misleading `"is not supported on"` default arm.
+        let wording_cases: [(&str, Method, &str, JsonValue, &str); 5] = [
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("from_agent", JsonValue::str_val("eve")),
+                    ("to_agent", JsonValue::str_val("bob")),
+                ]),
+                "does not match this channel's principal",
+            ),
+            (
+                "respond_contact",
+                Method::MailContactRespond,
+                "bob",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("eve")),
+                    ("from_agent", JsonValue::str_val("alice")),
+                    ("accept", JsonValue::Bool(true)),
+                ]),
+                "does not match this channel's principal",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("bob")),
+                    ("to_project", JsonValue::str_val(other_s)),
+                ]),
+                "does not match the workspace served by this plane",
+            ),
+            (
+                "respond_contact",
+                Method::MailContactRespond,
+                "bob",
+                JsonValue::obj(vec![
+                    ("from_agent", JsonValue::str_val("alice")),
+                    ("from_project", JsonValue::str_val(other_s)),
+                    ("accept", JsonValue::Bool(true)),
+                ]),
+                "does not match the workspace served by this plane",
+            ),
+            (
+                "request_contact",
+                Method::MailContactRequest,
+                "alice",
+                JsonValue::obj(vec![
+                    ("to_agent", JsonValue::str_val("bob")),
+                    ("register_if_missing", JsonValue::Bool(true)),
+                ]),
+                "other than `false`",
+            ),
+        ];
+        for (alias, target, caller, args, expected_phrase) in wording_cases {
+            let err =
+                translate_compat_args(alias, target, &args, caller, Some(&ws), "op-wording")
+                    .unwrap_err();
+            assert!(
+                err.message.contains(expected_phrase),
+                "{alias} expected `{expected_phrase}` in `{}`",
+                err.message
+            );
+            assert!(
+                !err.message.contains("is not supported on"),
+                "{alias} fell into misleading default refusal: `{}`",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn fos_lvb12_1_whois_compat_arg_translation_and_refusals() {
+        let dir = crate::witness::short_test_dir("whois-compat");
+        let ws = dir.join("ws");
+        let other = dir.join("other");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let ws_s = ws.to_str().unwrap();
+        let other_s = other.to_str().unwrap();
+
+        // 1. Accepted calls: querying another principal (`bob`) as `alice`, with matching
+        //    `project_key`, `include_recent_commits: false`, and null optional fields.
+        let ok_full = translate_compat_args(
+            "whois",
+            Method::AgentShow,
+            &JsonValue::obj(vec![
+                ("project_key", JsonValue::str_val(ws_s)),
+                ("agent_name", JsonValue::str_val("bob")),
+                ("include_recent_commits", JsonValue::Bool(false)),
+                ("commit_limit", JsonValue::Null),
+                ("sender_token", JsonValue::Null),
+            ]),
+            "alice",
+            Some(&ws),
+            "op-whois-1",
+        )
+        .unwrap();
+        assert_eq!(
+            ok_full,
+            JsonValue::obj(vec![("name", JsonValue::str_val("bob"))])
+        );
+
+        let ok_minimal = translate_compat_args(
+            "whois",
+            Method::AgentShow,
+            &JsonValue::obj(vec![("agent_name", JsonValue::str_val("bob"))]),
+            "alice",
+            None,
+            "op-whois-2",
+        )
+        .unwrap();
+        assert_eq!(
+            ok_minimal,
+            JsonValue::obj(vec![("name", JsonValue::str_val("bob"))])
+        );
+
+        // 2. Every unhonourable or invalid argument is refused by its exact legacy name.
+        let refused: [(JsonValue, &str, &str); 10] = [
+            (
+                JsonValue::obj(vec![
+                    ("agent_name", JsonValue::str_val("bob")),
+                    ("include_recent_commits", JsonValue::Bool(true)),
+                ]),
+                "include_recent_commits",
+                "keeps no commits",
+            ),
+            (
+                JsonValue::obj(vec![
+                    ("agent_name", JsonValue::str_val("bob")),
+                    ("include_recent_commits", JsonValue::str_val("false")),
+                ]),
+                "include_recent_commits",
+                "keeps no commits",
+            ),
+            (
+                JsonValue::obj(vec![
+                    ("agent_name", JsonValue::str_val("bob")),
+                    ("commit_limit", JsonValue::Int(5)),
+                ]),
+                "commit_limit",
+                "keeps no commits",
+            ),
+            (
+                JsonValue::obj(vec![
+                    ("agent_name", JsonValue::str_val("bob")),
+                    ("commit_limit", JsonValue::Int(0)),
+                ]),
+                "commit_limit",
+                "keeps no commits",
+            ),
+            (
+                JsonValue::obj(vec![
+                    ("project_key", JsonValue::str_val(other_s)),
+                    ("agent_name", JsonValue::str_val("bob")),
+                ]),
+                "project_key",
+                "does not match the workspace served by this plane",
+            ),
+            (
+                JsonValue::obj(vec![
+                    ("agent_name", JsonValue::str_val("bob")),
+                    ("sender_token", JsonValue::str_val("tok")),
+                ]),
+                "sender_token",
+                "sender_token",
+            ),
+            (
+                JsonValue::obj(vec![
+                    ("agent_name", JsonValue::str_val("bob")),
+                    ("bogus_flag", JsonValue::Bool(true)),
+                ]),
+                "bogus_flag",
+                "bogus_flag",
+            ),
+            (JsonValue::obj(vec![]), "agent_name", "missing `agent_name`"),
+            (
+                JsonValue::obj(vec![("agent_name", JsonValue::str_val("has space"))]),
+                "agent_name",
+                "valid principal name",
+            ),
+            (
+                JsonValue::obj(vec![("agent_name", JsonValue::Int(7))]),
+                "agent_name",
+                "valid principal name",
+            ),
+        ];
+        for (args, want_arg, want_phrase) in refused {
+            let err = translate_compat_args(
+                "whois",
+                Method::AgentShow,
+                &args,
+                "alice",
+                Some(&ws),
+                "op-e",
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.argument.as_deref(),
+                Some(want_arg),
+                "whois refused wrong arg for {args:?}: {err:?}"
+            );
+            assert!(
+                err.message.contains(want_phrase),
+                "whois refusal for `{want_arg}` missing `{want_phrase}`: {}",
+                err.message
+            );
+        }
+
+        // 3. Passing `project_key` when the plane has no bound workspace refuses `project_key`
+        //    without disclosing paths.
+        let unbound_err = translate_compat_args(
+            "whois",
+            Method::AgentShow,
+            &JsonValue::obj(vec![
+                ("project_key", JsonValue::str_val(ws_s)),
+                ("agent_name", JsonValue::str_val("bob")),
+            ]),
+            "alice",
+            None,
+            "op-unbound",
+        )
+        .unwrap_err();
+        assert_eq!(unbound_err.argument.as_deref(), Some("project_key"));
+        assert!(
+            !unbound_err.message.contains(ws_s),
+            "{}",
+            unbound_err.message
+        );
+    }
+
+    #[test]
+    fn empty_write_rerun_heals_same_seq_tampered_view_and_keeps_valid_legacy_view() {
+        use crate::doctor::{CheckStatus, diagnose_profile_readonly};
+        use crate::json::parse_json;
+
+        let (root, _) = profile("rerun-heal-same-seq");
+        let _cleanup = CleanupDir(root.clone());
+        let archive = root.join("archive");
+        let prof = root.join("plane");
+        write_letter(
+            &archive,
+            "p",
+            ("2026", "12"),
+            "2026-12-10T01-00-00Z__one__1.md",
+            &format_letter(
+                1,
+                "Alice",
+                &["Bob", "Carol"],
+                &[],
+                &[],
+                "hello",
+                "2026-12-10T01:00:00.000000Z",
+                Some("t1"),
+                None,
+                "p",
+                "body one\n",
+            ),
+        );
+
+        let r1 = import_mail_archive(&prof, &archive, &ImportOptions::default()).unwrap();
+        assert_eq!(r1.get("new").and_then(JsonValue::as_u64), Some(2));
+        let jail = ProfileJail::open_existing(&prof).unwrap();
+        let log_path = prof.join("witness.log");
+        let view_path = prof.join("atlas.view");
+        let log_bytes = fs::read(&log_path).unwrap();
+        let canonical_view = fs::read_to_string(&view_path).unwrap();
+        let canonical_doc = parse_json(&canonical_view).unwrap();
+        assert!(canonical_doc.get("slots").is_none());
+        assert!(canonical_doc.get("contact_policies").is_none());
+        assert!(canonical_doc.get("contact_links").is_none());
+        let view_meta_1 = fs::metadata(&view_path).unwrap();
+
+        // A healthy empty-write re-run must leave the valid seven-field `atlas.view`
+        // untouched on disk (same inode, mtime, and bytes) and keep `witness.log` unchanged.
+        let r2 = import_mail_archive(&prof, &archive, &ImportOptions::default()).unwrap();
+        assert_eq!(r2.get("new").and_then(JsonValue::as_u64), Some(0));
+        assert_eq!(r2.get("already_there").and_then(JsonValue::as_u64), Some(2));
+        let view_meta_2 = fs::metadata(&view_path).unwrap();
+        assert_eq!(
+            (
+                view_meta_2.ino(),
+                view_meta_2.mtime(),
+                view_meta_2.mtime_nsec(),
+                fs::read_to_string(&view_path).unwrap(),
+            ),
+            (
+                view_meta_1.ino(),
+                view_meta_1.mtime(),
+                view_meta_1.mtime_nsec(),
+                canonical_view.clone(),
+            ),
+            "healthy empty-write re-run must not rewrite valid seven-field atlas.view"
+        );
+        assert_eq!(fs::read(&log_path).unwrap(), log_bytes);
+
+        // Two tampered `atlas.view` files that both keep `applied_seq: 2` and the original
+        // `cut_digest`: (a) injecting empty `"slots": []` and (b) emptying `"mail": []`.
+        // Empty-write re-runs must repair both back to the canonical view without touching
+        // `witness.log`, restoring doctor agreement.
+        type Damage = fn(&mut BTreeMap<String, JsonValue>);
+        let cases: [(&str, Damage); 2] = [
+            ("extra-empty-slots", |m| {
+                m.insert("slots".into(), JsonValue::Array(Vec::new()));
+            }),
+            ("tampered-mail-rows", |m| {
+                m.insert("mail".into(), JsonValue::Array(Vec::new()));
+            }),
+        ];
+        for (label, mutate) in cases {
+            let mut tampered = canonical_doc.clone();
+            if let JsonValue::Object(ref mut m) = tampered {
+                mutate(m);
+            }
+            fs::write(&view_path, format!("{}\n", tampered.to_canonical_string())).unwrap();
+            assert_eq!(
+                HostedAtlas::saved_seq(&jail, "atlas.view"),
+                Some(2),
+                "{label}: applied_seq must stay 2 so seq-only check would miss it"
+            );
+            let doc_before = diagnose_profile_readonly(&prof, false).unwrap();
+            assert!(
+                doc_before.findings.iter().any(|f| {
+                    f.check_id == "atlas_witness_agreement" && f.status == CheckStatus::Failed
+                }),
+                "{label}: doctor must flag tampered atlas.view before heal"
+            );
+
+            let heal = import_mail_archive(&prof, &archive, &ImportOptions::default()).unwrap();
+            assert_eq!(heal.get("new").and_then(JsonValue::as_u64), Some(0));
+            assert_eq!(
+                heal.get("already_there").and_then(JsonValue::as_u64),
+                Some(2)
+            );
+            assert_eq!(
+                fs::read(&log_path).unwrap(),
+                log_bytes,
+                "{label}: healing atlas.view must not touch witness.log"
+            );
+            assert_eq!(
+                fs::read_to_string(&view_path).unwrap(),
+                canonical_view,
+                "{label}: empty-write re-run must restore canonical seven-field atlas.view"
+            );
+            let doc_after = diagnose_profile_readonly(&prof, false).unwrap();
+            assert!(
+                doc_after.findings.iter().any(|f| {
+                    f.check_id == "atlas_witness_agreement" && f.status == CheckStatus::Passed
+                }),
+                "{label}: doctor must pass after healing atlas.view"
+            );
+        }
     }
 }

@@ -54,10 +54,12 @@ ready again. It is written only if the effect was refused and the log shows that
   its name is free afterwards, and for every report there, because it shows the work of everybody
   (`PERMISSION_DENIED`). These rules count a session until 24 hours after its end time, when no
   approval that it asked for can still be open. Introducing a session on `oper.sock` and ending it
-  are open to every process. Such a session can hold its name for ten minutes. Its vote is refused. The
+  are open to every process. Such a session can hold its name for ten minutes. Its vote is refused, and so is the repetition of an
+  earlier vote under its operation id, because the receipt tells where the log ends. The
   refusal says whether there is such a request and until when, as `approval.status` does for every
   agent, and whether the nonce, the digest and the text of the vote belong to it. None of these answers
-  tells where the log ends (`meta.anchor` is `Unknown`) or where it is damaged. A person is refused too under a program that opens a terminal of its own, such as `sudo`
+  tells where the log ends (`meta.anchor` is `Unknown`, and the position of a session that begins or
+  ends counts only what an agent of that name sees) or where it is damaged. A person is refused too under a program that opens a terminal of its own, such as `sudo`
   with `use_pty`, and where the system hides the processes of other users (`hidepid`).
 - What that does not prove: every process of one user can open both sockets and read that user's
   files. An agent that wants to deceive can detach a process from its own terminal, open another one
@@ -97,6 +99,11 @@ ready again. It is written only if the effect was refused and the log shows that
   - `config.rollback`: the revision, the head of the settings, and each key that would change.
   - `service.stop`, `service.fault`, `service.restart` and `service.token`: the region and the
     generation of the running instance.
+  - `lease.revoke`: `path`, `lease_id`, `fence_token` and `holder` of the live lease, omitting the
+    lease's `reason` (`fos-rf41`). If the lease has ended or another lease stands on `path` by the
+    time of the call, the call is refused and the approval ends nothing. A renewal of that same
+    lease between the vote and the call does not save it, because `lease_id` and `fence_token` stay
+    the same.
   - `secret.issue-ref`: its arguments, who sends them, and the session that the client has now
     (`fos-zckc7.19`). Another agent that gets the client's name later gets no reference.
   - Other methods: their arguments and who sends them. A secret is replaced by `not shown`, so the
@@ -114,9 +121,11 @@ ready again. It is written only if the effect was refused and the log shows that
     secrets, `crash.unlock-vault`, `workspace.epoch.advance` and `workspace.idem.compact`. Locking
     the crash vault needs none, because it only protects.
   - `approval(others)`: a call on what the caller owns needs none. An agent may promote, discard and
-    undo its own work, stop a service or judge a trial that it started, and read the live token of
-    such a service. With `force` it needs an approval, because `force` overrides others. Reports
-    with a `clearance` above `public` need one as well: a caller cannot clear itself.
+    undo its own work, revoke its own live lease, stop a service or judge a trial that it started,
+    and read the live token of such a service. Revoking another agent's lease requires a person's
+    vote for that exact lease and fence token. With `force` it needs an approval, because `force`
+    overrides others. Reports with a `clearance` above `public` need one as well: a caller cannot
+    clear itself.
   - `approval(vote)`: the vote itself. `approval(never)`: the method refuses everybody.
   - `session(…)`: the session is enough. `mail.send` is R2 and has this clause.
 - `hosted-plane workspace-init` and `workspace-serve` need no approval: they start a profile and its
@@ -143,8 +152,9 @@ ready again. It is written only if the effect was refused and the log shows that
 - `OP_ID_CONFLICT`: a challenge under an operation id that is taken. It shows that somebody has used
   the id, so choose ids that nobody can guess.
 - `WRONG_CHANNEL`: `approval.vote` on the agent sockets (`nerve.sock`/`mcp.sock`), or a method
-  outside the operator socket's eight methods (`approval.list`, `approval.status`, `approval.vote`,
-  `atlas.query`, `atlas.rebuild`, `plane.doctor`, `session.end`, `session.register`) on `oper.sock`.
+  outside the operator socket's eleven methods (`approval.list`, `approval.status`,
+  `approval.vote`, `atlas.query`, `atlas.rebuild`, `audit.cert.non-use`, `audit.cert.use`,
+  `audit.checkpoint`, `plane.doctor`, `session.end`, `session.register`) on `oper.sock`.
 - `TERMINAL_REQUIRED` and `NOT_DECIDED`, from the shell: nobody could be asked, or the answer was
   neither `approve` nor `deny`. The request stays open.
 - `ApprovalError::ChallengeExpired` / `UnknownChallenge`.
