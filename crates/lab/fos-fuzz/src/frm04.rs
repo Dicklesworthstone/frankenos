@@ -1420,6 +1420,19 @@ pub enum HeapSlip {
     OpensEarly,
     /// The own cache is changed without its lock.
     Unlocked,
+    /// Everybody counts as the one who changes the volume.
+    Everybody,
+    /// Whoever changes the volume counts as somebody else as soon as the step has begun, as a
+    /// thread would that is known by its processor and moves to another one.
+    Moves,
+    /// Whoever changes the volume is refused what the kept block has room for.
+    RefusesStep,
+    /// A step of the volume never ends.
+    StepStays,
+    /// Something that a step has asked for is still there after it.
+    Outlives,
+    /// The kept block does not go back to the pool.
+    KeepsBlock,
 }
 
 /// What memory the machine has.
@@ -1437,6 +1450,9 @@ pub enum HeapMemory {
     /// The first block alone. Two pages in a row are free but for an object in the cache of the
     /// second caller. They do as with [`Self::OneAddress`].
     OneRow,
+    /// As [`Self::OneBlock`], with a few pages in the pool and a block that is kept for the volume
+    /// (`fos-hs0yo.2`). One caller at a time changes that, and the others take what they can get.
+    Kept,
 }
 
 impl HeapMemory {
@@ -1445,7 +1461,7 @@ impl HeapMemory {
         match self {
             Self::OneAddress => Some(6),
             Self::OneRow => Some(2),
-            Self::Plenty | Self::Holes | Self::OneBlock => None,
+            Self::Plenty | Self::Holes | Self::OneBlock | Self::Kept => None,
         }
     }
 }
@@ -1492,6 +1508,12 @@ pub struct HeapReport {
     pub swapped: usize,
     /// The refusals while the pool had pages all the time, but too few of them in a row.
     pub scattered: usize,
+    /// The steps of the volume, and how often others were refused something during one.
+    pub steps: [usize; 2],
+    /// What the kept block served: small requests, and those of whole pages.
+    pub kept: [usize; 2],
+    /// The most of its pages that were out at once.
+    pub most_kept: usize,
     pub first_divergence: Option<String>,
 }
 
@@ -1517,6 +1539,9 @@ impl HeapReport {
         self.stopped += one.stopped;
         self.swapped += one.swapped;
         self.scattered += one.scattered;
+        sum(&mut self.steps, one.steps);
+        sum(&mut self.kept, one.kept);
+        self.most_kept = self.most_kept.max(one.most_kept);
         self.first_divergence = one.first_divergence;
     }
 }
@@ -1532,6 +1557,8 @@ enum Holder {
         used: bool,
     },
     Heap,
+    /// The heap keeps it for the volume.
+    Kept,
     /// A processor has taken it by itself.
     Single(usize),
 }
@@ -1567,6 +1594,9 @@ struct HeapWorld {
     /// The pages that the pool can give, and since which event it can.
     pooled: BTreeMap<usize, u64>,
     blocks: Vec<HeapBlock>,
+    /// The block that is kept for the volume, and the caller that changes the volume now.
+    kept: Option<HeapBlock>,
+    in_step: Option<usize>,
     live: BTreeMap<usize, Living>,
     /// The number of the last event.
     now: u64,
@@ -1657,6 +1687,41 @@ impl HeapWorld {
         self.blocks = blocks;
     }
 
+    /// `cpu` has the heap's lock and leaves it with this block kept for the volume.
+    fn see_kept(&mut self, cpu: usize, kept: Option<HeapBlock>) {
+        if kept == self.kept {
+            return;
+        }
+        self.now += 1;
+        let before = std::mem::replace(&mut self.kept, kept);
+        for page in kept.into_iter().flat_map(HeapBlock::addresses) {
+            let right =
+                |was| matches!(was, Holder::Moving { cpu: who, clean: true, .. } if who == cpu);
+            self.turn(page, right, Holder::Kept, "is kept");
+        }
+        for page in before.into_iter().flat_map(HeapBlock::addresses) {
+            let in_use = self.is_in_use(page);
+            self.insist(!in_use, || {
+                format!("{page:#x} leaves the kept block in use")
+            });
+            let moving = Holder::Moving {
+                cpu,
+                clean: false,
+                used: true,
+            };
+            self.turn(
+                page,
+                |was| was == Holder::Kept,
+                moving,
+                "leaves the kept block",
+            );
+        }
+    }
+
+    fn is_kept(&self, at: usize) -> bool {
+        self.pages.get(&(at / PAGE as usize * PAGE as usize)) == Some(&Holder::Kept)
+    }
+
     fn begin(&mut self, cpu: usize, most: usize) {
         self.now += 1;
         let began = self.now;
@@ -1668,7 +1733,10 @@ impl HeapWorld {
         self.now += 1;
         self.calls.remove(&cpu);
         let (size, end) = (layout.size(), at + layout.size());
-        let inside = pages_of(at, size).all(|page| self.pages.get(&page) == Some(&Holder::Heap));
+        // Whoever changes the volume gets pages of the kept block, and nobody else does.
+        let in_step = self.in_step == Some(cpu);
+        let holder = if in_step { Holder::Kept } else { Holder::Heap };
+        let inside = pages_of(at, size).all(|page| self.pages.get(&page) == Some(&holder));
         let over = |&(&other, living): &(&usize, &Living)| other + living.size > at;
         let over: Vec<(usize, Living)> = (self.live.range(..end).rev())
             .take_while(over)
@@ -1676,7 +1744,7 @@ impl HeapWorld {
             .collect();
         let alone = over.iter().all(|(_, living)| living.leaves.is_some());
         self.insist(inside && alone && at.is_multiple_of(layout.align()), || {
-            format!("{at:#x} {layout:?}: inside the heap {inside}, alone {alone}")
+            format!("{at:#x} {layout:?}: inside {holder:?} {inside}, alone {alone}")
         });
         for (other, _) in over {
             self.live.remove(&other);
@@ -1687,6 +1755,11 @@ impl HeapWorld {
             leaves: None,
         };
         self.live.insert(at, living);
+        self.report.allocations += 1;
+        if in_step {
+            self.report.kept[usize::from(class_of(layout).is_none())] += 1;
+            return;
+        }
         for page in pages_of(at, size) {
             self.quiet.remove(&page);
             match class_of(layout) {
@@ -1700,7 +1773,6 @@ impl HeapWorld {
                 None => drop(self.slabs.remove(&page)),
             }
         }
-        self.report.allocations += 1;
     }
 
     /// `cpu` begins to give this back. The result is the caller that got it.
@@ -1749,6 +1821,11 @@ impl HeapWorld {
         let Some(HeapCall { began, .. }) = self.calls.remove(&cpu) else {
             return;
         };
+        let in_step = self.in_step == Some(cpu);
+        self.insist(!in_step, || {
+            format!("{layout:?} is refused in a step of the volume")
+        });
+        self.report.steps[1] += usize::from(self.in_step.is_some());
         let (pages, pooled) = (
             layout.size().div_ceil(PAGE as usize),
             self.longest_pooled_run(began),
@@ -2024,15 +2101,23 @@ impl<'a> LabHeap<'a> {
     fn get(&self, layout: Layout) -> Option<usize> {
         let class = class_of(layout);
         let pages = layout.size().div_ceil(PAGE as usize);
-        let most = if class.is_some() { 1 } else { pages };
+        let in_step = self.is_in_step();
+        let most = match class {
+            _ if in_step => 0,
+            Some(_) => 1,
+            None => pages,
+        };
         self.world(|world| world.begin(self.cpu, most));
-        let about = class.map(|class| About {
+        // In a step of the volume no cache serves it, and the heap's lock is enough.
+        let about = class.filter(|_| !in_step).map(|class| About {
             class,
             comes_back: false,
         });
         let got = self.call(about, || {
             if self.slip == HeapSlip::OpensEarly {
                 Early(self).allocate(layout)
+            } else if in_step && self.slip == HeapSlip::RefusesStep {
+                self.with(|_| None)
             } else {
                 self.allocate(layout)
             }
@@ -2054,7 +2139,8 @@ impl<'a> LabHeap<'a> {
     /// Give memory back to the heap.
     fn put(&self, (at, layout): (usize, Layout)) {
         let by = self.world(|world| world.see_leaving(self.cpu, at));
-        let about = class_of(layout).map(|class| About {
+        let is_kept = self.world(|world| world.is_kept(at));
+        let about = class_of(layout).filter(|_| !is_kept).map(|class| About {
             class,
             comes_back: true,
         });
@@ -2095,6 +2181,67 @@ impl<'a> LabHeap<'a> {
             self.put(offered);
         }
     }
+
+    fn is_in_step(&self) -> bool {
+        self.world(|world| world.in_step == Some(self.cpu))
+    }
+
+    /// A step of the volume. The caller has the volume's lock, and `own` is what it had before.
+    ///
+    /// When it asks for something it has at most five things: one of up to eight pages, and others of
+    /// up to two. With the large one at least 48 pages of the kept block are free in at most six
+    /// gaps, and nothing larger than two pages comes. Without it 54 are free, and one of the gaps
+    /// has nine. So the next thing fits, however the others lie. It does so with a further small
+    /// thing in the way, too, which is what [`HeapSlip::Outlives`] leaves there.
+    fn change_volume(&self, own: &mut Vec<(usize, Layout)>, rng: &mut u64) {
+        const MOST_THINGS: usize = 6;
+        let page = PAGE as usize;
+        let is_large = |&(_, layout): &(usize, Layout)| layout.size() > 2 * page;
+        self.with_kept(|| {
+            let is_first = self.world(|world| {
+                world.in_step = Some(self.cpu);
+                world.report.steps[0] += 1;
+                world.report.steps[0] == 1
+            });
+            let mut things = Vec::new();
+            for _ in 0..2 * MOST_THINGS {
+                let word = splitmix64(rng);
+                let (what, size) = (word % 8, (word >> 8) as usize);
+                if what == 0 && !own.is_empty() {
+                    // Something from before the step goes back where it came from.
+                    self.put(own.swap_remove(size % own.len()));
+                } else if things.len() == MOST_THINGS || what < 3 && !things.is_empty() {
+                    self.put(things.swap_remove(size % things.len()));
+                } else {
+                    let most = match what {
+                        3 if !things.iter().any(is_large) => 8 * page,
+                        3 | 4 => 2 * page,
+                        _ => 512,
+                    };
+                    let align = 1 << ((word >> 40) % 13);
+                    let layout = Layout::from_size_align(1 + size % most, align);
+                    let layout = layout.expect("a page at most");
+                    let got = if (word >> 48).is_multiple_of(4) {
+                        self.with_kept(|| self.get(layout))
+                    } else {
+                        self.get(layout)
+                    };
+                    things.extend(got.map(|at| (at, layout)));
+                }
+            }
+            if is_first && self.slip == HeapSlip::Outlives {
+                let small = things.iter().position(|thing| !is_large(thing));
+                own.extend(small.map(|at| things.swap_remove(at)));
+            }
+            for thing in things {
+                self.put(thing);
+            }
+            self.world(|world| world.in_step = None);
+        });
+        if self.slip == HeapSlip::StepStays {
+            self.with(|heap| heap.begin_step(self.marks(), self.who()));
+        }
+    }
 }
 
 /// A caller that lets the caches open again before it looks for the last time.
@@ -2132,6 +2279,10 @@ impl HeapHome for Early<'_, '_> {
 
     fn zero(&self, block: HeapBlock) -> bool {
         self.0.zero(block)
+    }
+
+    fn who(&self) -> usize {
+        self.0.who()
     }
 }
 
@@ -2180,8 +2331,11 @@ impl HeapHome for LabHeap<'_> {
         self.holds.set(true);
         self.hook.yield_at("heap_under_lock");
         let done = op(&mut heap);
-        let blocks = heap.blocks().collect();
-        self.world(|world| world.see_blocks(self.cpu, blocks));
+        let (blocks, kept) = (heap.blocks().collect(), heap.kept());
+        self.world(|world| {
+            world.see_blocks(self.cpu, blocks);
+            world.see_kept(self.cpu, kept);
+        });
         self.holds.set(false);
         done
     }
@@ -2227,6 +2381,10 @@ impl HeapHome for LabHeap<'_> {
             unused
         });
         if unused && self.slip == HeapSlip::Lost {
+            return;
+        }
+        // Where a block is kept, no other one is whole.
+        if block.pages == u64::MAX && self.slip == HeapSlip::KeepsBlock {
             return;
         }
         self.world(|world| {
@@ -2275,6 +2433,15 @@ impl HeapHome for LabHeap<'_> {
         if let (Some(before), Some(now)) = (before, there()) {
             let is_swapped = now.base != before.base;
             self.world(|world| world.report.swapped += usize::from(is_swapped));
+        }
+    }
+
+    /// Each caller is a thread of its own, also if two of them share a processor.
+    fn who(&self) -> usize {
+        match self.slip {
+            HeapSlip::Everybody => 0,
+            HeapSlip::Moves if self.is_in_step() => usize::MAX / 2,
+            _ => self.cpu,
         }
     }
 }
@@ -2343,6 +2510,33 @@ fn use_heap(home: &LabHeap<'_>, plenty: bool, outer: &IrqSpinMutex<u64>, mut rng
     }
     home.empty_basket();
     give_page(home, single.pop());
+}
+
+/// What one caller does where a block is kept for the volume. It takes all the memory that it can
+/// get and gives some of it back. Now and then it changes the volume, for which it needs the lock.
+fn use_beside_volume(home: &LabHeap<'_>, volume: &IrqSpinMutex<u64>, mut rng: u64) {
+    let mut own = Vec::new();
+    for _ in 0..HEAP_STEPS {
+        let word = splitmix64(&mut rng);
+        let (what, size) = (word % 8, (word >> 8) as usize);
+        match what {
+            0 | 1 => {
+                let held = volume.lock(home.cpu, home.mask, home.hook);
+                home.change_volume(&mut own, &mut rng);
+                drop(held);
+            }
+            2 if !own.is_empty() => home.put(own.swap_remove(size % own.len())),
+            _ => {
+                let most = if what < 5 { 4 * PAGE as usize } else { 2048 };
+                let layout = Layout::from_size_align(1 + size % most, 8);
+                let layout = layout.expect("a small alignment");
+                own.extend(home.get(layout).map(|at| (at, layout)));
+            }
+        }
+    }
+    for thing in own {
+        home.put(thing);
+    }
 }
 
 /// A caller does so many steps with small objects, and after so many it changes its mind about how
@@ -2613,6 +2807,10 @@ fn heap_ranges(memory: HeapMemory, seed: u64) -> Vec<core::ops::Range<u64>> {
             return core::iter::once(BLOCK..2 * BLOCK).collect();
         }
         HeapMemory::OneAddress => return vec![BLOCK..2 * BLOCK, 3 * BLOCK..5 * BLOCK],
+        HeapMemory::Kept => {
+            let few = 5 * BLOCK..5 * BLOCK + 6 * PAGE;
+            return vec![BLOCK..2 * BLOCK, 3 * BLOCK..4 * BLOCK, few];
+        }
         HeapMemory::Holes => {}
     }
     let mut rng = seed ^ 0x7E47;
@@ -2684,9 +2882,10 @@ fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
             slip => slip,
         };
         let last = LabHeap::new(&place, (0, NO_CACHE), &masks[0], &NoopYield, last_slip);
+        let has_kept = how.memory != HeapMemory::Kept || last.keep_block();
         // So many pages of the first block are for the callers.
         let left = match how.memory {
-            HeapMemory::OneBlock => {
+            HeapMemory::OneBlock | HeapMemory::Kept => {
                 let mut word = seed ^ 0x7E4A;
                 Some(8 + splitmix64(&mut word) as usize % 17)
             }
@@ -2703,7 +2902,7 @@ fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
             }
             _ => Some(PairThings::default()),
         };
-        let is_ready = things.is_some();
+        let is_ready = has_kept && things.is_some();
         let things = Mutex::new(things.unwrap_or_default());
         let outer = IrqSpinMutex::new(0x7E48, 0);
         let parts = how.memory.parts();
@@ -2733,6 +2932,7 @@ fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
                     home.do_part(memory, seed / parts.pow(cpu as u32) % parts, &things);
                 }
                 (HeapMemory::OneBlock, None) => use_objects(&home, rng),
+                (HeapMemory::Kept, None) => use_beside_volume(&home, &outer, rng),
                 (memory, None) => use_heap(&home, memory == HeapMemory::Plenty, &outer, rng),
             }
             hook.finish()
@@ -2745,6 +2945,7 @@ fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
             .chain(full))
         .for_each(|thing| last.put(thing));
         let marked = place.marks.count();
+        let kept = last.with(|heap| heap.kept_use());
         let finished = last.finish();
         let stopped = turns.into_inner().expect("turns").stopped;
         report = last.world(|world| {
@@ -2753,6 +2954,8 @@ fn heap_seed(seed: u64, how: HeapCampaign) -> HeapReport {
             if let Err(stop) = &run {
                 world.insist(false, || format!("the lab stopped: {stop:?}"));
             }
+            world.report.most_kept = kept.most;
+            world.insist(kept.missed == 0, || format!("{kept:?}"));
             world.insist(finished.is_ok(), || format!("{finished:?}"));
             world.insist(marked == 0, || format!("{marked} objects are still marked"));
             let away = (world.pages.iter())

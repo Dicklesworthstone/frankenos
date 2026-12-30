@@ -1007,6 +1007,17 @@ impl HeapBlock {
             .filter(move |page| self.pages >> page & 1 != 0)
             .map(move |page| self.base + page * HEAP_PAGE)
     }
+
+    /// Whether a page is in both of them. Both bases are those of pages.
+    fn meets(self, other: Self) -> bool {
+        let (low, high) = if self.base <= other.base {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let pages = (high.base - low.base) / HEAP_PAGE;
+        pages < HEAP_BLOCK_PAGES && low.pages >> pages & high.pages != 0
+    }
 }
 
 /// Why the kernel's heap has no memory for a request.
@@ -1081,6 +1092,13 @@ struct BlockMarks {
 pub struct HeapMarks {
     /// The heap has ended, or its books are wrong. It never changes back.
     closed: AtomicBool,
+    /// Where the block lies that is kept for the volume, and 0 if there is none (`fos-hs0yo.2`). It
+    /// comes before anybody has an address in it, and stays until nobody has one.
+    kept: AtomicUsize,
+    /// One more than the number of whoever makes a step of the volume, and 0 if nobody does. It
+    /// changes only under the heap's lock. But only its user finds its own number here, and that is
+    /// the one that wrote it. So a look without the lock is enough to learn whether one is the user.
+    user: AtomicUsize,
     blocks: [BlockMarks; HEAP_BLOCKS],
 }
 
@@ -1088,6 +1106,8 @@ impl HeapMarks {
     pub const fn new() -> Self {
         Self {
             closed: AtomicBool::new(false),
+            kept: AtomicUsize::new(0),
+            user: AtomicUsize::new(0),
             blocks: [const {
                 BlockMarks {
                     base: AtomicUsize::new(0),
@@ -1107,6 +1127,18 @@ impl HeapMarks {
     /// object out of its cache.
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this address lies in the block that is kept for the volume.
+    fn keeps(&self, address: usize) -> bool {
+        let base = self.kept.load(Ordering::Relaxed);
+        base != 0 && address.wrapping_sub(base) < HEAP_BLOCK_BYTES
+    }
+
+    /// Whether somebody makes a step of the volume, and `is_me` says that it is the caller.
+    fn is_user(&self, is_me: impl FnOnce(usize) -> bool) -> bool {
+        let user = self.user.load(Ordering::Relaxed);
+        user.checked_sub(1).is_some_and(is_me)
     }
 
     /// The word and the bit in it for the 16 bytes at `spot`.
@@ -1277,13 +1309,50 @@ struct HeapPages {
     /// For a page that is a slab, the generation of its token.
     tags: [u32; HEAP_BLOCK_PAGES],
     generation: u32,
+    /// For the first page of a whole run, how many pages the run has.
+    whole: [u8; HEAP_BLOCK_PAGES],
 }
 
 impl HeapPages {
+    const fn none() -> Self {
+        Self {
+            block: HeapBlock { base: 0, pages: 0 },
+            busy: 0,
+            tags: [0; HEAP_BLOCK_PAGES],
+            generation: 0,
+            whole: [0; HEAP_BLOCK_PAGES],
+        }
+    }
+
     /// `run` pages in a row from the first one on.
     fn mask(run: usize) -> Option<u64> {
         let unused = HEAP_BLOCK_PAGES.checked_sub(run)?;
         (run != 0).then(|| u64::MAX >> unused)
+    }
+
+    /// Which page of the block lies at `address`.
+    fn page_at(&self, address: usize) -> Option<usize> {
+        let page = address.checked_sub(self.block.base)? / HEAP_PAGE;
+        (page < HEAP_BLOCK_PAGES && self.block.pages >> page & 1 != 0).then_some(page)
+    }
+
+    /// `run` whole pages for one request. The result is the first of them.
+    fn take_run(&mut self, run: usize) -> Option<usize> {
+        let first = self.take(run)?;
+        self.whole[first] = run as u8;
+        Some(first)
+    }
+
+    /// `run` whole pages come back.
+    fn release_run(&mut self, address: usize, run: usize) -> Result<(), MmError> {
+        let page = self.page_at(address).ok_or(MmError::InvalidHandle)?;
+        if self.address(page) != address || usize::from(self.whole[page]) != run {
+            return Err(MmError::InvalidHandle);
+        }
+        let mask = Self::mask(run).ok_or(MmError::InvalidHandle)?;
+        self.whole[page] = 0;
+        self.busy &= !(mask << page);
+        Ok(())
     }
 
     fn take(&mut self, run: usize) -> Option<usize> {
@@ -1351,21 +1420,13 @@ impl FrameSource for HeapPages {
 /// A place in the heap's table, with the books of its block.
 struct HeapPart {
     pages: HeapPages,
-    /// For the first page of a whole run, how many pages the run has.
-    whole: [u8; HEAP_BLOCK_PAGES],
     slabs: KernelSlabHeap<1>,
 }
 
 impl HeapPart {
     const fn empty() -> Self {
         Self {
-            pages: HeapPages {
-                block: HeapBlock { base: 0, pages: 0 },
-                busy: 0,
-                tags: [0; HEAP_BLOCK_PAGES],
-                generation: 0,
-            },
-            whole: [0; HEAP_BLOCK_PAGES],
+            pages: HeapPages::none(),
             slabs: KernelSlabHeap::single_cpu(),
         }
     }
@@ -1376,13 +1437,8 @@ impl HeapPart {
 
     /// Whether it has a block in which nothing lives. The magazines may still hold slots of it.
     fn is_idle(&self) -> bool {
-        self.has_block() && self.slabs.live_objects() == 0 && self.whole.iter().all(|&run| run == 0)
-    }
-
-    /// Which page of its block lies at `address`.
-    fn page_at(&self, address: usize) -> Option<usize> {
-        let page = address.checked_sub(self.pages.block.base)? / HEAP_PAGE;
-        (page < HEAP_BLOCK_PAGES && self.pages.block.pages >> page & 1 != 0).then_some(page)
+        let has_run = self.pages.whole.iter().any(|&run| run != 0);
+        self.has_block() && self.slabs.live_objects() == 0 && !has_run
     }
 
     /// How far into the block an object lies.
@@ -1409,15 +1465,14 @@ impl HeapPart {
         let size = layout.size().max(layout.align());
         if size > SLAB_CLASSES[SLAB_CLASS_COUNT - 1] {
             let run = layout.size().div_ceil(HEAP_PAGE);
-            let first = match self.pages.take(run) {
+            let first = match self.pages.take_run(run) {
                 Some(first) => first,
                 None => {
                     // Slabs of which only the magazines hold slots can lie in the way.
                     self.slabs.drain_magazines(&mut self.pages)?;
-                    self.pages.take(run).ok_or(MmError::OutOfMemory)?
+                    self.pages.take_run(run).ok_or(MmError::OutOfMemory)?
                 }
             };
-            self.whole[first] = run as u8;
             return Ok(first * HEAP_PAGE);
         }
         // Keep a matching cached slot even under pressure. Reclaiming its
@@ -1430,18 +1485,6 @@ impl HeapPart {
         }
         let object = self.slabs.alloc(0, size, &mut self.pages, budget)?;
         self.offset(object)
-    }
-
-    /// `run` whole pages come back.
-    fn release_run(&mut self, address: usize, run: usize) -> Result<(), MmError> {
-        let page = self.page_at(address).ok_or(MmError::InvalidHandle)?;
-        if self.pages.address(page) != address || usize::from(self.whole[page]) != run {
-            return Err(MmError::InvalidHandle);
-        }
-        let mask = HeapPages::mask(run).ok_or(MmError::InvalidHandle)?;
-        self.whole[page] = 0;
-        self.pages.busy &= !(mask << page);
-        Ok(())
     }
 
     /// An object of this class comes back.
@@ -1486,7 +1529,19 @@ impl HeapPart {
     }
 }
 
+/// What the pages that are kept for the volume have been good for (`fos-hs0yo.2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeptUse {
+    /// The most of them that were out at once.
+    pub most: usize,
+    /// The requests of a step that they could not serve.
+    pub missed: usize,
+    /// The most of them that were still out when a step ended. The next step misses these.
+    pub stayed: usize,
+}
+
 /// The kernel's heap: up to [`HEAP_BLOCKS`] blocks of pages (`fos-7pojb`, `docs/spec/memory.md`).
+/// One further block can be kept for the volume (`fos-hs0yo.2`).
 ///
 /// It keeps the books and never touches the memory that it gives out. [`HeapHome`] adds what
 /// lies around it: the lock, the marks, the caches, the pool and the memory. The marks and the
@@ -1502,6 +1557,9 @@ pub struct KernelHeap {
     caches_closed: bool,
     /// How many callers want all caches closed. None opens before the last of them is done.
     gathers: usize,
+    /// The block that is kept for the volume. It serves whole pages only.
+    kept: HeapPages,
+    kept_use: KeptUse,
 }
 
 impl KernelHeap {
@@ -1516,6 +1574,12 @@ impl KernelHeap {
             caches_used: 0,
             caches_closed: true,
             gathers: 0,
+            kept: HeapPages::none(),
+            kept_use: KeptUse {
+                most: 0,
+                missed: 0,
+                stayed: 0,
+            },
         }
     }
 
@@ -1546,14 +1610,16 @@ impl KernelHeap {
         marks.set_block(place, block);
     }
 
-    /// Whether these are pages, and none of them is in the table already.
+    /// Whether these are pages, and none of them is the heap's already. This compares whole blocks,
+    /// because a kernel thread has no stack to spare here. With a loop over the pages of `block`, too,
+    /// the compiler kept values of every place there.
     fn is_new(&self, block: HeapBlock) -> bool {
+        let mut known = (self.parts.iter().map(|part| &part.pages)).chain([&self.kept]);
         block.base != 0
             && block.pages != 0
             && block.base.is_multiple_of(HEAP_PAGE)
             && block.base.checked_add(HEAP_BLOCK_BYTES).is_some()
-            && (block.addresses())
-                .all(|page| self.parts.iter().all(|part| part.page_at(page).is_none()))
+            && !known.any(|pages| pages.block.meets(block))
     }
 
     /// Serve a request from the blocks that are there.
@@ -1690,8 +1756,9 @@ impl KernelHeap {
             return self.take_object(marks, class, spot);
         }
         let run = layout.size().div_ceil(HEAP_PAGE);
-        let place = (self.parts.iter()).position(|part| part.page_at(address).is_some());
-        let Some(place) = place.filter(|&at| self.parts[at].release_run(address, run).is_ok())
+        let place = (self.parts.iter()).position(|part| part.pages.page_at(address).is_some());
+        let Some(place) =
+            place.filter(|&at| self.parts[at].pages.release_run(address, run).is_ok())
         else {
             marks.close();
             return None;
@@ -1812,6 +1879,97 @@ impl KernelHeap {
         self.gathers -= 1;
     }
 
+    /// Keep this block for the volume from now on. False if it is not a whole one, or if there is one
+    /// already. The second result is `block` if it did not stay.
+    fn keep(&mut self, marks: &HeapMarks, block: HeapBlock) -> (bool, Option<HeapBlock>) {
+        if !self.is_new(block) {
+            // As in `allocate_with`: somebody else has pages of the heap.
+            marks.close();
+            return (false, None);
+        }
+        let fits = !marks.is_closed()
+            && self.parts[0].has_block()
+            && self.kept.block.pages == 0
+            && block.pages == u64::MAX;
+        if !fits {
+            return (false, Some(block));
+        }
+        self.kept.block = block;
+        marks.kept.store(block.base, Ordering::Relaxed);
+        (true, None)
+    }
+
+    /// `who` begins a step of the volume. False if somebody makes one already, or if no block is
+    /// kept.
+    pub fn begin_step(&mut self, marks: &HeapMarks, who: usize) -> bool {
+        let begins = self.kept.block.pages != 0 && !marks.is_user(|_| true);
+        if begins {
+            marks.user.store(who + 1, Ordering::Relaxed);
+        }
+        begins
+    }
+
+    /// `who` ends the step that it has begun. What it asked for has to be back. The heap ends if the
+    /// step is somebody else's, or if there is none.
+    pub fn end_step(&mut self, marks: &HeapMarks, who: usize) {
+        if !marks.is_user(|user| user == who) {
+            return marks.close();
+        }
+        let left = self.kept.busy.count_ones() as usize;
+        self.kept_use.stayed = self.kept_use.stayed.max(left);
+        marks.user.store(0, Ordering::Relaxed);
+    }
+
+    /// Serve a request of whoever makes the step, with whole pages. `None` if the kept block has too
+    /// few of them in a row.
+    fn allocate_kept(&mut self, marks: &HeapMarks, layout: core::alloc::Layout) -> Option<usize> {
+        if marks.is_closed() {
+            return None;
+        }
+        let run = layout.size().div_ceil(HEAP_PAGE);
+        let fits = layout.align() <= HEAP_PAGE;
+        let Some(first) = fits.then(|| self.kept.take_run(run)).flatten() else {
+            self.kept_use.missed += 1;
+            return None;
+        };
+        let out = self.kept.busy.count_ones() as usize;
+        self.kept_use.most = self.kept_use.most.max(out);
+        Some(self.kept.address(first))
+    }
+
+    /// Take back what [`Self::allocate_kept`] has given for this layout.
+    fn release_kept(&mut self, marks: &HeapMarks, address: usize, layout: core::alloc::Layout) {
+        let run = layout.size().div_ceil(HEAP_PAGE);
+        if self.kept.release_run(address, run).is_err() {
+            marks.close();
+        }
+    }
+
+    /// The block that is kept for the volume, if there is one.
+    pub fn kept(&self) -> Option<HeapBlock> {
+        (self.kept.block.pages != 0).then_some(self.kept.block)
+    }
+
+    pub fn kept_use(&self) -> KeptUse {
+        self.kept_use
+    }
+
+    /// After [`Self::finish`]: the kept block leaves. A page that outlived its step is an error, and
+    /// so is a request that the block could not serve: with a full heap it would have failed.
+    fn finish_kept(&mut self, marks: &HeapMarks) -> Result<Option<HeapBlock>, &'static str> {
+        if marks.is_user(|_| true) || self.kept.busy != 0 || self.kept_use.stayed != 0 {
+            return Err("reason=heap_kept");
+        }
+        if self.kept_use.missed != 0 {
+            return Err("reason=heap_kept_small");
+        }
+        let block = self.kept();
+        self.kept.block.pages = 0;
+        marks.kept.store(0, Ordering::Relaxed);
+        Ok(block)
+    }
+
+    /// The blocks that serve everybody.
     pub fn blocks(&self) -> impl Iterator<Item = HeapBlock> {
         let there = self.parts.iter().filter(|part| part.has_block());
         there.map(|part| part.pages.block)
@@ -1882,8 +2040,58 @@ pub trait HeapHome {
     /// ([`HeapMarks::take_back`]). The simulator lets others go on there.
     fn between_looks(&self, _place: usize) {}
 
+    /// A number for whoever calls. It has to stay the same while the caller makes a step
+    /// ([`Self::with_kept`]), and nobody else may have it meanwhile.
+    fn who(&self) -> usize;
+
+    /// Take a whole block out of the pool and keep it for the volume until [`Self::finish`]. False
+    /// if the pool has none, or if there is one already.
+    fn keep_block(&self) -> bool {
+        let block = self.take_block(HEAP_BLOCK_PAGES);
+        let Some(block) = block.filter(|&block| self.zero(block)) else {
+            return false;
+        };
+        let (is_kept, left) = self.with(|heap| heap.keep(self.marks(), block));
+        if let Some(left) = left {
+            self.give_block(left);
+        }
+        is_kept
+    }
+
+    /// Run a step of the volume (`fos-hs0yo.2`): what the caller asks for meanwhile comes from the
+    /// kept block, and has to be back at the end. A step within a step belongs to that one.
+    ///
+    /// Only one caller at a time makes a step, so the callers need a lock around it. A second one
+    /// gets its memory like everybody else.
+    fn with_kept<T>(&self, step: impl FnOnce() -> T) -> T {
+        let begins = self.begin_kept();
+        let done = step();
+        if begins {
+            self.end_kept();
+        }
+        done
+    }
+
+    /// The beginning of [`Self::with_kept`], for a caller that cannot hand over its step. False if
+    /// the caller makes one already, if somebody else does, or if there is nothing to take from.
+    /// Only after true does [`Self::end_kept`] follow.
+    fn begin_kept(&self) -> bool {
+        let (who, marks) = (self.who(), self.marks());
+        !marks.is_user(|user| user == who) && self.with(|heap| heap.begin_step(marks, who))
+    }
+
+    /// See [`Self::begin_kept`].
+    fn end_kept(&self) {
+        self.with(|heap| heap.end_step(self.marks(), self.who()));
+    }
+
     fn allocate(&self, layout: core::alloc::Layout) -> Option<usize> {
         let (class, marks) = (small_class(layout), self.marks());
+        if marks.is_user(|user| user == self.who())
+            && let Some(address) = self.with(|heap| heap.allocate_kept(marks, layout))
+        {
+            return Some(address);
+        }
         // The own cache alone.
         let cached = class
             .filter(|_| !marks.is_closed())
@@ -1980,6 +2188,9 @@ pub trait HeapHome {
 
     fn release(&self, address: usize, layout: core::alloc::Layout) {
         let marks = self.marks();
+        if marks.keeps(address) {
+            return self.with(|heap| heap.release_kept(marks, address, layout));
+        }
         let left = match small_class(layout) {
             Some(class) => match marks.take_back(address, class, |place| self.between_looks(place))
             {
@@ -2026,12 +2237,16 @@ pub trait HeapHome {
         self.with_empty_caches(|| self.give_empty());
     }
 
-    /// See [`KernelHeap::finish`].
+    /// See [`KernelHeap::finish`]. After that the kept block goes back to the pool, too.
     fn finish(&self) -> Result<bool, &'static str> {
-        self.with_empty_caches(|| {
+        let used = self.with_empty_caches(|| {
             self.give_empty();
             self.with(|heap| heap.finish(self.marks()))
-        })
+        })?;
+        if let Some(kept) = self.with(|heap| heap.finish_kept(self.marks()))? {
+            self.give_back(kept);
+        }
+        Ok(used)
     }
 }
 

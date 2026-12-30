@@ -4350,7 +4350,11 @@ fn nuc19_read_only_virtio_disk_denies_writes_before_any_request() {
 fn nuc19_blockd_backend_refusals_fail_closed() {
     check_allocation_cuts();
     // Whatever a backend's refusal says, blockd completes it as a media
-    // error, or as gone, with no bytes: never as success.
+    // error, or as gone, with no bytes: never as success. Only a driver that had
+    // no memory for the request is not a fault of the disk.
+    let guard = |error| ProbeError::Ring(RingIoError::Guard(error)).status();
+    assert_eq!(guard(GuardError::OutOfMemory), BlockStatus::NoMemory);
+    assert_eq!(guard(GuardError::UsedOverlong), BlockStatus::MediaError);
     let mut alloc = AllocBudget::unlimited();
     for (lie, want) in [
         (BlockStatus::Ok, BlockStatus::MediaError),
@@ -4358,6 +4362,7 @@ fn nuc19_blockd_backend_refusals_fail_closed() {
         (BlockStatus::Denied, BlockStatus::MediaError),
         (BlockStatus::OutOfRange, BlockStatus::MediaError),
         (BlockStatus::DeviceGone, BlockStatus::DeviceGone),
+        (BlockStatus::NoMemory, BlockStatus::NoMemory),
     ] {
         let mut blockd = BlockDeviceRuntime::with_backend(1, 1, Liar(lie), 1).unwrap();
         let rights = VOL_RIGHT_READ | VOL_RIGHT_WRITE | VOL_RIGHT_FLUSH;

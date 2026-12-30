@@ -1552,8 +1552,8 @@ impl fos_frame_api::mm::HeapHome for BspHeap {
         // `prepare_heap` has checked all of them. The first block is Frame's
         // loan, and `start` has checked its arithmetic. The pool has given any
         // other to this heap alone. No allocation lives in a block that the
-        // heap's table does not hold, nor in the first before its publication
-        // and after a successful drain.
+        // heap neither holds in its table nor keeps for the volume, nor in the
+        // first before its publication and after a successful drain.
         #[allow(unsafe_code)]
         unsafe {
             for page in block.addresses() {
@@ -1564,6 +1564,14 @@ impl fos_frame_api::mm::HeapHome for BspHeap {
             (block.addresses())
                 .all(|page| (0..WORDS).all(|word| words(page).add(word).read_volatile() == 0))
         }
+    }
+
+    /// The processor. Only the boot processor changes the volume, after the last run of the
+    /// scheduler's threads, and no handler of an interrupt asks for memory. So nobody else has this
+    /// number during a step. Step 8 of `fos-gmu0o.3.12` runs Linux programs on every processor. From
+    /// then on the number has to be the thread's.
+    fn who(&self) -> usize {
+        threads::cpu()
     }
 }
 
@@ -3095,7 +3103,7 @@ fn enter_nucleus(
 ) -> Result<(), &'static str> {
     use fos_boot::nucleus::{CONSOLE_POLLS, DISK_POLLS, HEAP_PAGES, NET_POLLS};
     use fos_frame_api::mm::{HeapBlock, HeapBudget, HeapHome};
-    let (result, slab, remaining) = frames.with_heap(|base, pages| {
+    let (slab, remaining) = frames.with_heap(|base, pages| {
         let base = usize::try_from(base).map_err(|_| "reason=heap_range")?;
         let scrub = || {
             let first = HeapBlock {
@@ -3106,6 +3114,14 @@ fn enter_nucleus(
                 .zero(first)
                 .then_some(())
                 .ok_or("reason=heap_scrub")
+        };
+        // The heap ends whatever came of the boot, but the reason is what went wrong first. After
+        // any failure these pages stay on loan: something in them can be alive, and after a failed
+        // run its programs can still have others.
+        let end = |result: Result<(), &'static str>| {
+            let slab = BSP_HEAP.finish().and_then(|slab| scrub().map(|()| slab));
+            result?;
+            Ok((slab?, pages))
         };
         BSP_HEAP.with(|heap| {
             let marks = BSP_HEAP.marks();
@@ -3130,11 +3146,7 @@ fn enter_nucleus(
         });
         let spaces = match ran {
             Ok(spaces) => spaces,
-            Err(reason) => {
-                let slab = BSP_HEAP.finish()?;
-                scrub()?;
-                return Ok((Err(reason), slab, pages));
-            }
+            Err(reason) => return end(Err(reason)),
         };
         // The first native read of the claimed disk needs the heap; Frame
         // prints what it read once this call returns. It rereads the sealed
@@ -3188,17 +3200,27 @@ fn enter_nucleus(
             None if selection.is_some() => Err("reason=raw_disk"),
             None => Ok((None, None, None, None, None)),
         };
+        // The volume gets pages that no program can take (`fos-hs0yo.2`). Without them its files
+        // could lose bytes, so the boot ends then.
+        let check = check.and_then(|mut parts| {
+            if let Some(data) = &mut parts.3 {
+                if !BSP_HEAP.keep_block() {
+                    return Err("reason=heap_kept_block");
+                }
+                data.use_pages(fos_boot::nucleus::KeptPages {
+                    begin: || BSP_HEAP.begin_kept(),
+                    end: || BSP_HEAP.end_kept(),
+                });
+            }
+            Ok(parts)
+        });
         // `fos-n2tl3`: `/sbin/init` from the verified slot, or its pin of a
         // Linux program on the data volume (`fos-a5chj`), present only under
         // the dev root's grant. It lives on the heap until the programs are
         // done.
         let (sealed, slot_os_release, slot_summary, data_partition, trial_commit) = match check {
             Ok(parts) => parts,
-            Err(reason) => {
-                let slab = BSP_HEAP.finish()?;
-                scrub()?;
-                return Ok((Err(reason), slab, pages));
-            }
+            Err(reason) => return end(Err(reason)),
         };
         // Then the gateway, by one ARP exchange on the claimed network
         // function; Frame prints the answer once this call returns.
@@ -3343,6 +3365,8 @@ fn enter_nucleus(
                     datagrams: fos_boot::nucleus::DatagramSockets::default(),
                 })
             } else {
+                // Its cache is on the heap, which ends below.
+                drop(data_partition);
                 let _ = trial_commit;
                 None
             };
@@ -3396,12 +3420,12 @@ fn enter_nucleus(
         drop(defective);
         drop(slot_os_release);
         drop(sealed);
-        let slab = BSP_HEAP.finish()?;
-        scrub()?;
-        Ok((result, slab, pages))
+        let kept = BSP_HEAP.with(|heap| heap.kept().map(|block| (block, heap.kept_use())));
+        if let Some((block, done)) = kept {
+            report_kept(cfg.attempt(), block, done)?;
+        }
+        end(result)
     })?;
-    // After a failed run its programs may still have pages. The boot ends then, with its reason.
-    result?;
     let reclaimed = frames
         .available()
         .checked_sub(remaining)
@@ -3432,6 +3456,40 @@ fn report_route(
     };
     let mut line = MarkerBuf::new();
     fos_boot::nucleus::write_route_line(&mut line, arch, attempt, event)?;
+    print(line.as_str());
+    Ok(())
+}
+
+/// Print what the pages that are kept for the volume have been good for (`fos-hs0yo.2`). If they
+/// were too few or some did not come back, the heap's end fails right after it.
+#[cfg(target_os = "uefi")]
+#[inline(never)]
+fn report_kept(
+    attempt: &str,
+    block: fos_frame_api::mm::HeapBlock,
+    done: fos_frame_api::mm::KeptUse,
+) -> Result<(), &'static str> {
+    use core::fmt::Write;
+    #[cfg(target_arch = "aarch64")]
+    use fos_frame_aarch64::{hw::pl011_write_str as print, markers::MarkerBuf};
+    #[cfg(target_arch = "x86_64")]
+    use fos_frame_x86_64::{hw::com1_write_str as print, markers::MarkerBuf};
+
+    let arch = if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    };
+    let mut line = MarkerBuf::new();
+    writeln!(
+        line,
+        "FOS_HEAP:kept arch={arch} attempt={attempt} pages={} most={} missed={} stayed={}",
+        block.pages.count_ones(),
+        done.most,
+        done.missed,
+        done.stayed,
+    )
+    .map_err(|_| "reason=heap_marker")?;
     print(line.as_str());
     Ok(())
 }

@@ -340,6 +340,83 @@ fn fos_gmu0o_20_lab_mistakes_in_the_heaps_caches_are_noticed() {
     assert!(missed.is_empty(), "{missed:?}");
 }
 
+/// Whoever changes the volume gets every page that it asks for, whatever the others have taken. Its
+/// pages come from the kept block, nobody else gets one of these, and at the end all are back.
+#[test]
+fn fos_hs0yo_2_lab_a_step_of_the_volume_always_gets_its_pages() {
+    // Two of the callers can be threads of one processor. Only one of them makes the step then.
+    let places: [&[usize]; 4] = [&OWN_CACHES[..2], &[0, 0], &OWN_CACHES[..3], &[0, 0, 1, 2]];
+    let mut reports = Vec::new();
+    for homes in places {
+        let how = HeapCampaign {
+            homes,
+            memory: HeapMemory::Kept,
+            slip: HeapSlip::None,
+        };
+        let report = run_heap_campaign(OBJECT_SEEDS, how);
+        println!("{homes:?}: {report:?}");
+        reports.push((homes, report));
+    }
+    for (homes, report) in reports {
+        assert_eq!(report.first_divergence, None);
+        assert_eq!(report.seeds, OBJECT_SEEDS.end);
+        // Memory was short: others were refused something while a step went on.
+        assert!(
+            report.steps.iter().all(|&count| count > 0),
+            "{homes:?}: {report:?}"
+        );
+        assert!(
+            report.kept.iter().all(|&count| count > 0) && report.most_kept > 8,
+            "{homes:?}: {report:?}"
+        );
+    }
+}
+
+/// Each mistake is found with some of the seeds that pass without it in the test before.
+#[test]
+fn fos_hs0yo_2_lab_mistakes_around_the_kept_block_are_noticed() {
+    // A caller gets a small object from another place than it should, and so with other locks.
+    const LOCKS: &str = "takes the locks";
+    // Whoever makes the step gets nothing of the kept block, or somebody else gets some of it.
+    const NOT_KEPT: &str = "inside Kept false";
+    const REFUSED: &str = "in a step of the volume";
+    const FOREIGN: &str = "inside Heap false";
+    let cases: [(HeapSlip, &[&str]); 6] = [
+        (HeapSlip::Everybody, &[LOCKS, FOREIGN]),
+        (HeapSlip::Moves, &[LOCKS, NOT_KEPT, REFUSED]),
+        (HeapSlip::RefusesStep, &[REFUSED]),
+        // At the latest the end finds a step that goes on.
+        (
+            HeapSlip::StepStays,
+            &[LOCKS, NOT_KEPT, REFUSED, FOREIGN, "heap_kept"],
+        ),
+        (HeapSlip::Outlives, &["heap_kept"]),
+        (HeapSlip::KeepsBlock, &["is missing"]),
+    ];
+    let mut missed = Vec::new();
+    for (slip, what) in cases {
+        let how = HeapCampaign {
+            homes: &OWN_CACHES[..3],
+            memory: HeapMemory::Kept,
+            slip,
+        };
+        let found: Vec<String> = OBJECT_SEEDS
+            .filter_map(|seed| run_heap_campaign(seed..seed + 1, how).first_divergence)
+            .collect();
+        println!(
+            "{slip:?}: {} of {}, first {:?}",
+            found.len(),
+            OBJECT_SEEDS.end,
+            found.first()
+        );
+        let expected = |found: &String| what.iter().any(|what| found.contains(what));
+        if found.is_empty() || !found.iter().all(expected) {
+            missed.push((slip, found));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
 const MIB: u64 = 1 << 20;
 
 /// A pool with so many pages below 512 MiB.

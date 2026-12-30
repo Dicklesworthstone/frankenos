@@ -253,6 +253,18 @@ pub enum ProbeError {
     FramesPoisoned,
 }
 
+impl ProbeError {
+    /// What `blockd` hears of a request to the disk that ended like this.
+    pub const fn status(self) -> BlockStatus {
+        match self {
+            Self::FramesPoisoned | Self::Timeout => BlockStatus::DeviceGone,
+            Self::ReadOnly => BlockStatus::Denied,
+            Self::Ring(RingIoError::Guard(GuardError::OutOfMemory)) => BlockStatus::NoMemory,
+            _ => BlockStatus::MediaError,
+        }
+    }
+}
+
 impl From<PciError> for ProbeError {
     fn from(e: PciError) -> Self {
         Self::Transport(e)
@@ -886,15 +898,8 @@ impl<R: Regs, M: RingMemory> VirtioBlkBackend<R, M> {
     }
 
     fn refused(&mut self, e: ProbeError) -> BlockStatus {
-        match e {
-            ProbeError::FramesPoisoned => {
-                self.poisoned = true;
-                BlockStatus::DeviceGone
-            }
-            ProbeError::Timeout => BlockStatus::DeviceGone,
-            ProbeError::ReadOnly => BlockStatus::Denied,
-            _ => BlockStatus::MediaError,
-        }
+        self.poisoned |= e == ProbeError::FramesPoisoned;
+        e.status()
     }
 
     /// The first sector of each session for `blocks` blocks from `abs_lba`.

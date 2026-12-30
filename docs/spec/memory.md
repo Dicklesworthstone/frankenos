@@ -230,6 +230,67 @@ whole pages under the heap's lock, as before.
 makes no claim about time. Pools for each NUMA node, larger groups of pages,
 remapping and the charge of slab bytes to regions come later.
 
+### Pages kept for the volume (`fos-hs0yo.2`)
+
+A write to a file stays in memory until somebody syncs the file. The last
+`close` and the end of a program write it back, and nobody can do that again
+later. So a program that fills the kernel's memory must not cost another one its
+bytes. The heap keeps 64 pages in a row for this, the *kept block*.
+
+* **When there is one.** The kernel takes the block from the pool when it has mounted
+  a data volume and before it runs the programs of the slot. If the pool has none,
+  the boot ends with `reason=heap_kept_block`. A guest without such a volume has no
+  kept block. Its pages have left the pool by the time the kernel counts what the
+  programs can have. `trim` leaves the block alone. `finish` zeroes it and gives it
+  back.
+* **Who gets a page of it.** One user at a time, for one step. A step is one loan of
+  the disk: one look at the volume, one change of it, or one record of the audit
+  log, with all that the disk's driver asks for meanwhile. The kernel lends the disk
+  to a program's calls in a single function, and the step begins and ends there. So
+  a new operation cannot be forgotten. A step within a step belongs to it. Nobody
+  else gets a page of the block, however short memory is.
+* **First, not last.** While the step runs, each of its requests gets whole pages of
+  the kept block, a small one too. So the block serves at most 64 requests at a
+  time. The heap's blocks and caches are asked only if the kept block cannot serve
+  one. So a step takes the same way with a full heap and with an empty one, and each
+  ordinary run tests it.
+* **How many are enough.** The heap counts the most pages that were out at once,
+  and the requests that the block could not serve. After such a request a boot that
+  went well otherwise fails at the end with `reason=heap_kept_small`, also if the heap
+  had enough memory that time. So a new buffer that no longer fits is found with
+  memory to spare. The kernel prints both numbers in the line `FOS_HEAP:kept`.
+* **What may lie there.** Only what is gone when the step ends. A page that is still
+  out then would be missing in the next one. The heap counts these pages, and a boot
+  that went well otherwise fails at the end with `reason=heap_kept`. What the kernel
+  remembers of the disk lives longer, so none of it lies there. The copies of blocks
+  and the list for the [way back](trap-and-user.md) of a change are taken at the
+  mount, before there is a kept block, and used again and again. The first block of
+  the kept program is taken between two steps, from the ordinary heap.
+* **What lies outside of the step.** A change of the volume asks the program's policy
+  before it and settles with it afterwards. That needs no memory, because each table
+  of the policy has room for one more entry than it holds. The start of the program
+  makes that room. A call that leaves an effect open for longer, such as the
+  beginning of a connection, first makes room for its own entry and one more. Either
+  can be refused, before it has done anything.
+* **Releasing.** The address says that a page belongs to the kept block, because the
+  block does not move from the mount to the end. A release ends the heap if no such
+  page is out, or if it names another number of pages. That is all it compares. As
+  with the objects above, a wrong release is not noticed if somebody has got the same
+  page anew by then.
+* **Lock.** The map of the block's pages lies behind the heap's lock. The block
+  needs no lock of its own, and nobody waits for it.
+* **Who the user is.** Loaded programs run on the boot processor, and no other
+  thread runs there meanwhile. So today the user is that processor. A step waits for
+  the disk without giving it up. When Linux programs run on every processor (step 8 of
+  `fos-gmu0o.3.12`), the user is the thread that holds the volume's lock, on
+  whichever processor it runs. The lock then makes the others wait. Without it a
+  second user is refused, and its step uses the ordinary heap. Whoever ends a step
+  that is not its own ends the heap.
+
+A disk that refuses a write is another matter. Then the step fails as before, and
+the audit log says which bytes are lost
+([trap-and-user.md](trap-and-user.md)).
+
 ## Objects and transitions
 
 1. **Frame range ledger (`FrameRange`, `BootFrames`, `TypedFramePool`).**
@@ -295,6 +356,7 @@ remapping and the charge of slab bytes to regions come later.
 7. **Caches of pages (`fos-gmu0o.20`):** The real `BootFrames` on two to four virtual CPUs. They take and return single pages, pages above an address and blocks, map pages and put them into quarantine, and count what is free. There are large pools, where the caches do most of the work, and small ones, which run short all the time. A model knows who has each page. For each call it knows the least number of pages that were certainly free at any moment of it. The model accepts no page that somebody has already, no refusal if that number was above zero, and no count that leaves out a page that was free throughout or has more than were free at its beginning and came back since. In a race of its own one processor gives a page back while another one does the same, gives back the block to which it belongs, or puts it into quarantine, and only one of them may succeed. At each switch the lab reads from the locks which CPU holds them. It accepts nothing, the own cache, the pool, or the pool with one cache beneath it. In a quiet pool it does each kind of call from each state of the caches and compares the locks taken with a table: the own cache alone if that can serve the call, and the pool's lock once if not. Planted defects must be found: a refill that leaves its pages in the pool too, a return that loses one, a refusal without a visit to the caches, a visit that leaves the caches open, a count without the caches, a page that goes into a cache while it is in another one, a release that reads the bits of `lent` and writes them back in a second step, and a mask that does not hold.
 8. **Caches of objects (`fos-gmu0o.20`):** Scenario 5 runs with the caches. In addition two to four callers use the real `KernelHeap` and its real caches with only one block, most of which is in use. By turns each of them wants many small objects of every size class and only a few, and now and then some whole pages. They also give back what others got. Two callers can be threads of one CPU, so that one goes on between two steps of the other, and one can be on a CPU without a cache. The model knows who has each object, and since when nothing has been in a page of the heap. In a page in which somebody has had an object all the time it also knows since when each place has been free. It accepts no overlap. It counts what was certainly free during the whole call, one object for each empty page and the free places of its class in the others. It accepts no refusal of a small object if that is more than the other requests under way can have taken. It judges the refusal of whole pages if no other request is under way at its end. It accepts no refusal at all if the pool could have given a group with enough pages in a row during the whole call, and none before the pool was asked twice. Pages on their way between heap and pool do not count as free. For each call it compares the locks with the rule: the own cache alone if that can serve the call, and otherwise the heap's lock once with the own cache beneath it. Only a call that needs the pool goes on after that. At the end no object is marked as in use, `finish` empties the caches, and then every page is back. A caller does not change its CPU within a call here. Planted defects must be found: an object that moves to the stack of another class, one that lies in a stack twice, one that is lost when half a stack goes back, a refusal after a visit to the own cache alone, and a cache that is changed without its lock. A unit test covers an object that comes back twice.
 9. **Two calls of the heap in every gap (`fos-gmu0o.20`):** The real heap, caches and pool as in scenario 8. One caller stops once, before each of its steps in turn, while another one does all that it wants or gets as far as a lock that the first one holds. In the first setting two blocks of the heap have one address, and the pool has a whole block. The calls are a release, an allocation of an object, of three pages and of a whole block, `trim`, and the exchange of one of the two blocks for another. This is for a release that puts the address and the pages of a block together from two looks. The test insists that between the two a block with another address took the place at which a release was looking. In the second setting two pages in a row are free but for an object in a cache. The calls are an allocation of these pages and one of an object. A planted defect must be found there: caches that open again before the last try. Random schedules hardly ever show it.
+10. **Pages kept for the volume (`fos-hs0yo.2`):** The real heap, caches and pool as in scenario 8, with a pool that gives the kept block and only six pages more. Two to four callers, two of them threads of one CPU in some runs, take what they can get. By turns one of them makes a step under the volume's lock: it asks for objects and runs, up to eight pages at once and six things at a time, gives them back, and gives back what it had before the step. The model accepts no refusal within a step, no page of the kept block for anybody else, and no other page for the step. It insists that others were refused something while a step went on. The user is the caller here, not its CPU. Planted defects must be found: every caller has the same number, a user that changes its number within a step, a request of a step that is refused while the block has room, a step that never ends, a page that outlives its step, and a kept block that does not come back. Here nobody gives back what another caller got, and each request of a step fits. Unit tests cover a request that does not fit, a wrong release, and a step that somebody else ends.
 
 ## Open questions
 

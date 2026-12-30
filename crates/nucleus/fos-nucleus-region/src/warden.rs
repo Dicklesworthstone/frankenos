@@ -1316,6 +1316,25 @@ impl WardenEngine {
         receiver.retired += (seen - receiver.dispatches.len()) as u64;
     }
 
+    /// Make room for the records of `effects` more: the decision, permit, intent and receipt of
+    /// each, and what `receiver` sees of it. As many can then be let go without any memory.
+    /// [`Self::retire_settled`] keeps the room. Whoever must not be refused an effect for want of
+    /// memory asks for it while there is some (`fos-hs0yo.2`).
+    pub fn try_reserve_effects(
+        &mut self,
+        receiver: &mut IndependentReceiver,
+        effects: usize,
+        budget: &mut AllocBudget,
+    ) -> Result<(), WardenError> {
+        self.decisions
+            .try_reserve_exact(effects, budget)
+            .and_then(|()| self.permits.try_reserve_exact(effects, budget))
+            .and_then(|()| self.intents.try_reserve_exact(effects, budget))
+            .and_then(|()| self.receipts.try_reserve_exact(effects, budget))
+            .and_then(|()| receiver.dispatches.try_reserve_exact(effects, budget))
+            .map_err(|_| WardenError::OutOfMemory)
+    }
+
     /// Capture an immutable snapshot of current policy inputs for pure decision replay (`fos-vtzj`).
     pub fn capture_snapshot(
         &self,

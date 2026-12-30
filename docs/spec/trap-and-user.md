@@ -193,7 +193,10 @@ Frame enter it. The contract is `LoadedImage`:
   goes by the inode, and `e2fsck` puts the kind right. Once a read or write has
   failed, or the disk contradicts a copy, the copies are dropped and all eight
   sectors are written from then on: after a failed flush a disk may go on
-  returning bytes that it has not stored and never will.
+  returning bytes that it has not stored and never will. One refusal raises no
+  such doubt: that of a single sector of the tables which the disk then still
+  shows as it was. And a change leaves out a sector even then if the disk has
+  failed on it itself and shows what the change wants there.
 * What a program does to the volume, to the network and against the policy goes
   into an audit log (`fos-2yv79`): the blocks of the WITNESS partition after
   its genesis record, or four blocks of the data partition on a disk without
@@ -296,9 +299,66 @@ Frame enter it. The contract is `LoadedImage`:
 * A descriptor names an open file, and `dup`, `dup2`, `dup3` and `F_DUPFD`
   give the same file another number, so they share its position and its
   contents. Closing the last number writes back what was not synced and
-  reports a failure to. So do `exit` and `exit_group`, and before a call that
-  takes a path every open file is written back, so the call finds what was
-  written. A closed file leaves every epoll set.
+  reports a failure to. The end of a process writes it back as well, whether it
+  ends by `exit` or `exit_group`, a signal, a fault, or for want of memory. No
+  call is left to report a failure then, so only the audit log has it. When the
+  first process ends in one of these ways, or the kernel cannot go on with it,
+  the files of all others are written back too.
+  Before a call that takes a path every open file is written back, so the call
+  finds what was written. A closed file leaves every epoll set.
+* A program that fills the kernel's memory does not cost another one the bytes
+  of its files (`fos-hs0yo.2`). The volume and its audit log have pages of their
+  own ([memory.md](memory.md)), and the policy has its room from before. So a
+  full heap refuses no write-back. The disk, its audit log and the policy can.
+  So can a volume that has no blocks, no inode or no place for the name left, and
+  one whose free blocks would leave the file in too many pieces.
+* A call for which the kernel has no memory answers `ENOMEM`, also if it was the
+  disk's driver that had none, and `ERR:NOMEM` to a native program. The audit log
+  has no `policy_deny` for such a call. It has one, with the target `no_memory`,
+  for a process that is ended for want of memory. `EIO` says that something is
+  wrong with the disk or the log.
+* A change of the volume that fails is taken back (`fos-hs0yo.2`), also if all of
+  it was done and only the disk's driver did not end well. Bytes that need new
+  blocks go into ones that nobody has. The bitmaps, the inodes, the free counts
+  and the names are written one sector at a time, and the kernel notes what each
+  of these sectors said before. If the change fails, they get that back, the last
+  one first. A write that has failed is among them, because it may have reached
+  the disk, unless the disk reports an error and still shows that sector as it
+  was. So a refused change leaves no inode and no block marked that no file has,
+  and the next try begins with the old tables.
+* That frees the place again on which the disk has failed. The kernel remembers
+  such places until the next boot: where a write was refused, or the disk then did
+  not hold what was written, or a read was refused in the middle of a change. It
+  has room for 16 stretches of the disk, and places that touch are one stretch. A
+  change that needs a free inode, or free blocks in a row, takes these only if no
+  others will do. So a bad block or inode that no file has costs one call after a
+  boot, as long as the disk still shows there what it said before. A change meets
+  one of them again if nothing else is free, or if there are more than 16
+  stretches. A bad sector that a file or a directory has fails each change that
+  has to write to it, also that of a new name: a directory looks for no other
+  place for that.
+* If the disk refuses the way back, the kernel keeps what is left of it, and no
+  other change of the files begins before that is done, also if no file had
+  anything in the sector that it waits for. Each change tries the way back first,
+  and so does each Linux call that takes a path, and `fsync`, `fdatasync`, `sync`
+  and `syncfs`. As long as the disk refuses it, a change gets the error of the
+  way back. The tables that a reader finds are those from before the change, so no
+  file is opened with a block that it is about to lose. Only what the disk can no
+  longer read stays hidden until then. One such sector hides all the inodes of its
+  block, and one of the superblock or the group descriptors hides the volume. The
+  audit log goes on. The kernel tries for the last time when the last program has
+  ended.
+* If the disk refuses that as well, or the power goes before, the change may have
+  been done in part. Each name leads to what it had or to what it was to get.
+  Blocks and inodes can stay marked that no file has, and the counts of what is
+  free and of a file's names can be wrong. But nothing that a file has is free,
+  and nothing has two owners. A sector that the disk can no longer read stays so
+  after a boot, and what it hid stays hidden: no change writes to a sector of the
+  tables that it cannot read first.
+* Contents have no way back. A file that is written in place can keep some of the
+  new bytes, and zeros where the new contents were shorter. One that is cut stays
+  cut if only the clearing of what lies past its new end has failed, and if a cut
+  is taken back after that clearing, the bytes there are zeros.
 * What the disk refuses stays in the heap while a number names the file, so
   the next `fsync` tries again (`fos-9xdjs.1`). One that returns 0 has put the
   bytes and their audit record on the disk. Bytes that are given up leave
@@ -309,6 +369,11 @@ Frame enter it. The contract is `LoadedImage`:
   0. A run that can write neither the bytes nor these records has failed, with
   `reason=loaded_unsaved`. `fsync` on a directory syncs the new files in it;
   every other change to a directory is on the disk before its call returns.
+* `fsync`, `fdatasync`, `syncfs` and `sync` first take back what is left of a
+  change that has failed (`fos-hs0yo.2`). A power cut could otherwise cost the
+  file they were asked about, although every program still finds it. While the
+  disk refuses that, the first three answer with the error. `sync` has none to
+  give.
 * `open` honours the access modes and `O_CREAT`, `O_EXCL`, `O_TRUNC`,
   `O_APPEND`, `O_NONBLOCK`, `O_CLOEXEC`, `O_DIRECTORY`, `O_NOFOLLOW`,
   `O_NOCTTY`, `O_NOATIME`, `O_LARGEFILE`, `O_SYNC`, `O_DSYNC` and `O_PATH`

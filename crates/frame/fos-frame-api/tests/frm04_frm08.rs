@@ -9,9 +9,9 @@ use std::cell::{Cell, RefCell};
 use fos_frame_api::Provenance;
 use fos_frame_api::mm::{
     FrameCensusOracle, FrameKind, FrameSource, GRANULE_4K, GRANULE_16K, HEAP_BLOCK_PAGES,
-    HEAP_BLOCKS, HeapBlock, HeapBudget, HeapCache, HeapHome, HeapMarks, HeapRefusal, KernelHeap,
-    KernelSlabHeap, MemoryRangeKind, MmError, MmOracleFault, PhysicalRange, SLAB_CLASSES,
-    TypedFramePool, cache_room,
+    HEAP_BLOCKS, HeapBlock, HeapBudget, HeapCache, HeapHome, HeapMarks, HeapRefusal, KeptUse,
+    KernelHeap, KernelSlabHeap, MemoryRangeKind, MmError, MmOracleFault, PhysicalRange,
+    SLAB_CLASSES, TypedFramePool, cache_room,
 };
 use fos_frame_api::time::{
     BOOT_DELAYS_NS, BROADCAST_VECTOR, CalibrationSample, ClockSource, CpuTimerCaps, DeadlineRun,
@@ -603,6 +603,147 @@ impl HeapHome for Home {
         assert!(self.has_no_lock());
         self.clean.get()
     }
+
+    fn who(&self) -> usize {
+        self.cpu.get()
+    }
+}
+
+/// `fos-hs0yo.2`: Whoever makes a step of the volume gets whole pages of the block that is kept for
+/// it, and nobody else does.
+#[test]
+fn fos_hs0yo_2_the_kept_block_serves_one_caller_at_a_time() {
+    let (small, full) = (layout(24, 8), pages(HEAP_BLOCK_PAGES));
+    let kept = |page: usize| HEAP_AT + BLOCK + page * PAGE;
+
+    // Only a whole block will do. Without one a step is nothing special.
+    let gap = HeapBlock {
+        base: kept(0),
+        pages: u64::MAX - 1,
+    };
+    let home = Home::new(vec![gap]);
+    assert!(!home.keep_block());
+    assert_eq!(home.with_kept(|| home.allocate(small)), Some(HEAP_AT));
+    assert_eq!(home.pool(), [gap]);
+    assert_eq!(home.with(|heap| heap.kept_use()), KeptUse::default());
+
+    // One is enough, and it stays when the empty ones go.
+    let home = Home::with_blocks(2);
+    assert!(home.keep_block() && !home.keep_block());
+    home.trim();
+    assert_eq!(home.pool(), [block(2)]);
+    let get = |layout| home.allocate(layout).unwrap();
+    let before = get(small);
+    let others = home.with_kept(|| {
+        let (one, eight) = (get(small), get(pages(8)));
+        assert_eq!([one, eight], [kept(0), kept(1)]);
+        // Another processor gets nothing of it, and cannot begin a step now.
+        home.cpu.set(1);
+        let others = [get(small), home.with_kept(|| get(pages(1)))];
+        assert!(others.iter().all(|&at| at < kept(0)));
+        home.cpu.set(0);
+        // The end of a step within this one is not the end of this one.
+        let inner = home.with_kept(|| get(small));
+        assert_eq!((inner, get(small)), (kept(9), kept(10)));
+        // What was there before goes back where it came from.
+        home.release(before, small);
+        for (at, layout) in [(one, small), (eight, pages(8)), (inner, small)] {
+            home.release(at, layout);
+        }
+        home.release(kept(10), small);
+        // All of it.
+        let all = get(full);
+        assert_eq!(all, kept(0));
+        home.release(all, full);
+        others
+    });
+    let used = KeptUse {
+        most: HEAP_BLOCK_PAGES,
+        missed: 0,
+        stayed: 0,
+    };
+    assert_eq!(home.with(|heap| heap.kept_use()), used);
+    // After the step it is as before.
+    let after = get(small);
+    assert!(after < kept(0));
+    home.release(others[1], pages(1));
+    for at in [others[0], after] {
+        home.release(at, small);
+    }
+    assert_eq!(home.finish(), Ok(true));
+    assert_eq!(home.pool(), [block(1), block(2)]);
+}
+
+/// `fos-hs0yo.2`: A page that outlives its step would be missing in the next one. So the heap does
+/// not end well, even if the page comes back later. Neither does it after a request that the block
+/// could not serve. A wrong release ends it at once, and so does the wrong end of a step.
+#[test]
+fn fos_hs0yo_2_a_page_that_outlives_its_step_is_an_error() {
+    let (small, full) = (layout(24, 8), pages(HEAP_BLOCK_PAGES));
+    let kept = HEAP_AT + BLOCK;
+    let home = || {
+        let home = Home::with_blocks(1);
+        assert!(home.keep_block());
+        home
+    };
+    for comes_back in [false, true] {
+        let home = home();
+        let at = home.with_kept(|| home.allocate(small)).unwrap();
+        assert_eq!(at, kept);
+        if comes_back {
+            home.release(at, small);
+        }
+        assert_eq!(home.finish(), Err("reason=heap_kept"));
+        assert_eq!(home.pool(), []);
+    }
+    // So is a step that never ends.
+    let endless = home();
+    assert!(endless.with(|heap| heap.begin_step(endless.marks(), 0)));
+    assert_eq!(endless.finish(), Err("reason=heap_kept"));
+
+    // What the block cannot serve comes from where everything else does, an object and a run.
+    for (first, second) in [(full, small), (small, full)] {
+        let home = home();
+        home.with_kept(|| {
+            let [one, other] = [first, second].map(|layout| home.allocate(layout).unwrap());
+            assert!(one == kept && other < kept);
+            home.release(other, second);
+            home.release(one, first);
+        });
+        let used = home.with(|heap| heap.kept_use());
+        assert_eq!((used.missed, used.stayed), (1, 0));
+        assert_eq!(home.finish(), Err("reason=heap_kept_small"));
+    }
+
+    // A step ends by who has begun it. Here somebody else does that, and then nobody makes one.
+    for in_step in [true, false] {
+        let home = home();
+        let ends = || {
+            home.cpu.set(1);
+            assert!(!in_step || !home.begin_kept());
+            home.end_kept();
+            assert!(home.marks.is_closed());
+            home.cpu.set(0);
+        };
+        if in_step {
+            home.with_kept(ends);
+        } else {
+            ends();
+        }
+        assert_eq!(home.finish(), Err("reason=heap_leak"));
+    }
+
+    // A page that nobody has, too many of them, and the middle of one.
+    for (at, layout) in [(kept + PAGE, small), (kept, pages(2)), (kept + 8, small)] {
+        let home = home();
+        home.with_kept(|| {
+            assert_eq!(home.allocate(small), Some(kept));
+            home.release(at, layout);
+            assert!(home.marks.is_closed());
+            assert_eq!(home.allocate(small), None);
+        });
+        assert_eq!(home.finish(), Err("reason=heap_leak"));
+    }
 }
 
 /// `fos-7pojb`: One block after the other up to the limit, and back in several orders.
@@ -826,6 +967,7 @@ fn fos_7pojb_dirty_pages_and_wrong_books_stay_out_of_circulation() {
         (usize::MAX - BLOCK + 1, 1),
         (HEAP_AT, 1 << 63),
         (HEAP_AT - PAGE, 0b10),
+        (HEAP_AT + BLOCK - PAGE, 0b11),
     ] {
         let home = Home::with_blocks(0);
         assert!(home.allocate(full).is_some());
@@ -833,6 +975,17 @@ fn fos_7pojb_dirty_pages_and_wrong_books_stay_out_of_circulation() {
         let taken = home.with(|heap| heap.allocate_with(&home.marks, block, small));
         assert_eq!(taken, (Err(HeapRefusal::Denied), None));
         assert_eq!(home.allocate(small), None);
+    }
+    // It may cover the same addresses as the first block does, if no page is in both.
+    for (base, pages, at) in [
+        (HEAP_AT - PAGE, 0b1, HEAP_AT - PAGE),
+        (HEAP_AT + BLOCK - PAGE, 0b10, HEAP_AT + BLOCK),
+    ] {
+        let home = Home::with_blocks(0);
+        assert!(home.allocate(full).is_some());
+        let block = HeapBlock { base, pages };
+        let taken = home.with(|heap| heap.allocate_with(&home.marks, block, small));
+        assert_eq!(taken, (Ok(at), None));
     }
 
     let home = Home::with_blocks(1);

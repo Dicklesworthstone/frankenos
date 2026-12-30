@@ -39,11 +39,18 @@ pub trait BlockBackend<const N: usize> {
     fn read_blocks(&mut self, abs_lba: u64, dst: &mut [[u8; N]]) -> Result<(), BlockStatus>;
     /// Write `src` from `abs_lba`. `Ok` means the blocks are durable.
     fn write_blocks(&mut self, abs_lba: u64, src: &[[u8; N]]) -> Result<(), BlockStatus>;
-    /// Whether the blocks that a read returns are durable, so that writing the
-    /// same bytes to them again would change nothing. After a failed write a
+    /// Whether what a read of this block returns is durable, so that writing the
+    /// same bytes to it again would change nothing. After a failed write a
     /// device can go on returning bytes that it never stores, so a backend
     /// says yes only if it knows.
-    fn reads_are_durable(&self) -> bool {
+    fn reads_are_durable(&self, _abs_lba: u64) -> bool {
+        false
+    }
+    /// The device has refused these blocks, or does not hold what was written to
+    /// them. Whoever needs a free place is to take them last.
+    fn pass_over(&mut self, _blocks: core::ops::Range<u64>) {}
+    /// Whether one of these blocks was passed over lately.
+    fn has_failed(&self, _blocks: core::ops::Range<u64>) -> bool {
         false
     }
 }
@@ -140,6 +147,8 @@ pub enum BlockStatus {
     Cancelled = 4,
     Throttled = 5,
     DeviceGone = 6,
+    /// The driver had no memory for the request. The disk itself has not failed.
+    NoMemory = 7,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1346,10 +1355,11 @@ impl<const N: usize, B: BlockBackend<N>> BlockDeviceRuntime<N, B> {
 }
 
 /// A backend refusal as `blockd` reports it: a device that is gone stays
-/// gone, and anything else is a media error at the request's first block.
+/// gone, a driver without memory says nothing about the disk, and anything else
+/// is a media error at the request's first block.
 fn device_status(status: BlockStatus) -> BlockStatus {
     match status {
-        BlockStatus::DeviceGone => BlockStatus::DeviceGone,
+        BlockStatus::DeviceGone | BlockStatus::NoMemory => status,
         _ => BlockStatus::MediaError,
     }
 }
