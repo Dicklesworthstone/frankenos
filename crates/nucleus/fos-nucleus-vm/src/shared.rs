@@ -417,8 +417,8 @@ pub enum Resolved {
         committed: bool,
     },
     Event(FaultEvent),
-    /// Another CPU is just forking the space or copying the page. Nothing has
-    /// changed. The caller lets others run and tries again.
+    /// The space stands still for a fork, or another CPU is just copying the page.
+    /// Nothing has changed. The caller lets others run and tries again.
     Parked,
 }
 
@@ -429,6 +429,19 @@ pub struct Copied {
     /// Why it ended before the last byte: an address that the program cannot use that
     /// way either, or [`Resolved::Parked`].
     pub stopped: Option<Resolved>,
+}
+
+/// A space that stands still for a fork. Whoever has this gives it back with
+/// [`VmCore::let_go`], also after a refusal, or the space never changes or ends again.
+/// Only [`VmCore::hold_still`] makes one, and there is no second one for the same space.
+#[derive(Debug)]
+#[must_use = "the space stands still until `let_go`"]
+pub struct Still(SpaceKey);
+
+impl Still {
+    pub const fn space(&self) -> SpaceKey {
+        self.0
+    }
 }
 
 /// What a fork has made.
@@ -499,7 +512,7 @@ const CLOSING: u64 = 3;
 const MAPPING: u64 = 1;
 /// One of anything else in the 14 bits after that. In a region: a space or an
 /// object that it is home to, or a call that has a page on its account and has
-/// not used it yet. In a space: an unmap, an area that is being made, a fork, a page
+/// not used it yet. In a space: an unmap, an area that is being made, a [`Still`], a page
 /// that is being copied, a part of a discard, or a step of the end. In an object: a step
 /// of the end.
 const HOLD: u64 = 1 << 16;
@@ -1403,8 +1416,8 @@ struct SpaceCell<T> {
     /// How many areas there are, with the whole space. Whoever changes this has the locks of the
     /// root slots that the area reaches.
     areas: AtomicU64,
-    /// A fork is running. Then the mappings stay as they are, and so do the pages
-    /// of the private objects. Whoever wants to change them looks here under the
+    /// There is a [`Still`] of this space. Then the mappings stay as they are, and so do
+    /// the pages of the private objects. Whoever wants to change them looks here under the
     /// lock of a root slot.
     forking: AtomicBool,
     /// The first one is for the root slot in which the space begins.
@@ -1804,8 +1817,8 @@ impl<H: Hardware> VmCore<H> {
         Ok(root_slot(addr).min(slots.end - 1).max(slots.start))
     }
 
-    /// `Busy` while a fork needs the mappings as they are. The caller has the
-    /// lock of a root slot, which the fork takes once after it has said so.
+    /// `Busy` while the space stands still. Whoever wants to change something there has the
+    /// lock of a root slot, and [`Self::fork`] takes each of them after the mark.
     fn no_fork(&self, space: SpaceKey) -> Result<(), VmError> {
         let forking = self.space(space)?.forking.load(SeqCst);
         if forking { Err(VmError::Busy) } else { Ok(()) }
@@ -3291,7 +3304,7 @@ impl<H: Hardware> VmCore<H> {
     /// Take back the pages that a program has in private memory there. The area needs
     /// `UNMAP`. The next access finds zeros, and when this returns no CPU reaches an old
     /// page. The answer is how many bytes are done, from the start on. If these are not
-    /// all, another CPU is forking the space or has the next page away, and the caller lets
+    /// all, the space stands still or another CPU has the next page away, and the caller lets
     /// others run and goes on from there. An error can come after some pages.
     pub fn discard<M: IrqMask>(
         &self,
@@ -3325,7 +3338,7 @@ impl<H: Hardware> VmCore<H> {
     /// index reach. The answer is how far that is, and the object with its first page
     /// there if it has any. Then all of them are marked, so nobody else gets at them, and
     /// this call holds the space and the object. If this comes no further than `from`,
-    /// another CPU is forking the space or has the page away.
+    /// the space stands still or another CPU has the page away.
     fn mark<M: IrqMask>(
         &self,
         at: At<'_, M>,
@@ -3694,7 +3707,7 @@ impl<H: Hardware> VmCore<H> {
     /// tables that have nothing left, and flushes. If the root slot has no table any more, the
     /// records of up to [`RECORDS_IN_A_STEP`] of its mappings go too. This asks for no memory.
     ///
-    /// `Busy` at once while a program is inside or a fork needs the space, and also if another CPU
+    /// `Busy` at once while a program is inside or the space stands still, and also if another CPU
     /// is still removing something there. The space stays closed then, so no program comes in any
     /// more, and the caller calls again. Any CPU can go on where another one has stopped. This waits
     /// for no program.
@@ -3869,34 +3882,57 @@ impl<H: Hardware> VmCore<H> {
         enter(&self.hardware, space.place(), &is_open)
     }
 
+    /// Let the mappings of a space and its private pages stay as they are, until
+    /// [`Self::let_go`]. A call that is under way still comes to its end, and
+    /// [`Self::fork`] waits for that. `Busy` if somebody else has the space like this.
+    pub fn hold_still<M: IrqMask>(&self, at: At<'_, M>, space: SpaceKey) -> Result<Still, VmError> {
+        let cell = self.space(space)?;
+        let seen = cell.word.read();
+        if !seen.is(space.0) || seen.state() != LIVE {
+            return Err(VmError::Stale);
+        }
+        // Whoever comes too late does not get counted, or `fork` would wait for it.
+        self.no_fork(space)?;
+        at.hook.yield_at("vm_still");
+        // Counted first: then the space keeps its place, so the mark is not that of the next one.
+        cell.word.join(space.0, HOLD, MAX_HOLDS, false)?;
+        at.hook.yield_at("vm_still");
+        if cell.forking.swap(true, SeqCst) {
+            cell.word.leave(HOLD);
+            return Err(VmError::Busy);
+        }
+        Ok(Still(space))
+    }
+
+    /// The opposite of [`Self::hold_still`], on the core that gave the [`Still`]. It does not fail there,
+    /// because the space keeps its place until now.
+    pub fn let_go<M: IrqMask>(&self, at: At<'_, M>, still: Still) -> Result<(), VmError> {
+        let cell = self.space(still.0)?;
+        cell.forking.store(false, SeqCst);
+        at.hook.yield_at("vm_still");
+        cell.word.leave(HOLD);
+        Ok(())
+    }
+
     /// Make a space with the same areas, mappings and contents. `region` is its
     /// home and has its mappings. A private object gets a second one with the same
     /// home, and the two share their frames until one of them writes. `Busy` while
-    /// another call changes a mapping or copies a page of the space.
+    /// a call that began before the space stood still changes a mapping or copies a
+    /// page there. The space stands still after this too, whatever the answer is.
     pub fn fork<M: IrqMask>(
         &self,
         at: At<'_, M>,
-        space: SpaceKey,
+        still: &mut Still,
         region: RegionKey,
         alloc: &mut AllocBudget,
     ) -> Result<Forked, VmError> {
-        let cell = self.space(space)?;
-        cell.word.join(space.0, HOLD, MAX_HOLDS, false)?;
-        let forked = if cell.forking.swap(true, SeqCst) {
-            Err(VmError::Busy)
-        } else {
-            let mut made = None;
-            let done = self.fork_marked(at, space, region, &mut made, alloc);
-            let forked = match (made, done) {
-                (Some(forked), Ok(())) => Ok(forked),
-                (Some(forked), Err(error)) => self.take_back(at, forked).and(Err(error)),
-                (None, done) => done.and(Err(VmError::Stale)),
-            };
-            cell.forking.store(false, SeqCst);
-            forked
-        };
-        cell.word.leave(HOLD);
-        forked
+        let mut made = None;
+        let done = self.fork_marked(at, still.0, region, &mut made, alloc);
+        match (made, done) {
+            (Some(forked), Ok(())) => Ok(forked),
+            (Some(forked), Err(error)) => self.take_back(at, forked).and(Err(error)),
+            (None, done) => done.and(Err(VmError::Stale)),
+        }
     }
 
     /// `made` gets the new space as soon as there is one, also if the rest is refused.
@@ -3952,8 +3988,8 @@ impl<H: Hardware> VmCore<H> {
         Ok(())
     }
 
-    /// Every area and every mapping of a space that is marked as forking. When this returns,
-    /// no CPU has a translation of a private page there, and none gets one.
+    /// Every area and every mapping of a space that stands still. When this returns, no CPU
+    /// has a translation of a private page there, and none gets one before [`Self::let_go`].
     fn freeze<M: IrqMask>(
         &self,
         at: At<'_, M>,
@@ -3962,8 +3998,8 @@ impl<H: Hardware> VmCore<H> {
         alloc: &mut AllocBudget,
     ) -> Result<(Vec<Area>, Vec<Mapping>), VmError> {
         let (first, last) = roots_of((facts.start, facts.end));
-        // A call that saw no fork has left its lock when this has had it, and later
-        // ones see the fork. So what is counted here stays as it is.
+        // A call that saw no mark has left its lock when this has had it, and later
+        // ones see the mark. So what is counted here stays as it is.
         let (mut most, mut most_areas) = (0, 0);
         for slot in first..=last {
             let roots = self.lock(at, space, (slot, slot), false)?;
@@ -3996,7 +4032,7 @@ impl<H: Hardware> VmCore<H> {
                 }
             }
         }
-        // One hold is that of the fork.
+        // One hold is that of the `Still`.
         if self.space(space)?.word.read().holds() != 1 {
             return Err(VmError::Busy);
         }
@@ -4068,8 +4104,8 @@ impl<H: Hardware> VmCore<H> {
         Ok(())
     }
 
-    /// A private object for `owner` with the frames of `source`, whose space is
-    /// marked as forking.
+    /// A private object for `owner` with the frames of `source`, whose space
+    /// stands still.
     fn fork_object<M: IrqMask>(
         &self,
         at: At<'_, M>,
@@ -4389,7 +4425,7 @@ impl<H: Hardware> VmCore<H> {
         } = self;
         let cell = spaces.get_mut(place).ok_or("a space is missing")?;
         if cell.forking.load(SeqCst) {
-            return Err("a space is half forked");
+            return Err("a space still stands still");
         }
         census_areas(cell)?;
         let seen = cell.word.read();

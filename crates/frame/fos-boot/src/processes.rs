@@ -486,6 +486,15 @@ impl<R: Runner> Processes<R> {
 
 /// Calls of the core.
 impl<R: Runner> Processes<R> {
+    /// Who calls the core.
+    fn here(&self) -> At<'_, R::Mask> {
+        At {
+            cpu: self.runner.cpu(),
+            mask: self.runner.mask(),
+            hook: self.runner.hook(),
+        }
+    }
+
     /// Call the core, and again while something else is under way there. `None` if there is no memory for
     /// it, or no room in a table of the core.
     fn ask<T>(
@@ -498,12 +507,7 @@ impl<R: Runner> Processes<R> {
     ) -> Result<Option<T>, &'static str> {
         let mut turns = 0;
         loop {
-            let at = At {
-                cpu: self.runner.cpu(),
-                mask: self.runner.mask(),
-                hook: self.runner.hook(),
-            };
-            match call(&self.core, at, &mut self.runner.budget()) {
+            match call(&self.core, self.here(), &mut self.runner.budget()) {
                 Ok(done) => return Ok(Some(done)),
                 Err(VmError::Busy) => self.wait(&mut turns)?,
                 Err(VmError::NoMemory | VmError::Limit) => return Ok(None),
@@ -752,15 +756,23 @@ impl<R: Runner> Processes<R> {
         let Some(copy) = self.place(gives_up, |all| &mut all.memories, MEMORIES)? else {
             return Ok(None);
         };
+        let hold = |core: &VmCore<R::Hardware>, at: At<'_, _>, _: &mut AllocBudget| {
+            core.hold_still(at, space)
+        };
+        let Some(mut still) = self.ask(&mut { hold })? else {
+            return Ok(None);
+        };
         let fork = |core: &VmCore<R::Hardware>, at: At<'_, _>, alloc: &mut AllocBudget| {
-            core.fork(at, space, region, alloc)
+            core.fork(at, &mut still, region, alloc)
         };
         let forked = if gives_up {
-            self.insist(fork)?
+            self.insist(fork)
         } else {
-            self.ask(&mut { fork })?
+            self.ask(&mut { fork })
         };
-        let Some(forked) = forked else {
+        // First this, whatever the answer is, or the first memory never changes or ends again.
+        self.core.let_go(self.here(), still).map_err(|_| RULE)?;
+        let Some(forked) = forked? else {
             return Ok(None);
         };
         let Memory {

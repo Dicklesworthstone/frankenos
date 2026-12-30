@@ -9,7 +9,7 @@ use fos_fuzz::each;
 use fos_fuzz::nuc05::{
     AREA_PARTS, Campaign, END_PARTS, FORK_PARTS, LOAD_PARTS, PARTS, Slip, crowded_region,
     discards_across_borders, ends_in_steps, full_region, large_program, parts_of_mappings,
-    refused_seals, rights_of_areas, run, small_core,
+    refused_seals, rights_of_areas, run, small_core, still_space,
 };
 use fos_nucleus_vm::VmError;
 
@@ -169,7 +169,8 @@ fn fos_i2be_lab_any_two_operations_agree_with_the_reference() {
 
 /// Every pair of operations in a space that has forked, or in the space and its child, with one CPU
 /// stopped before each of its steps in turn: forks, writes that copy a page, and what takes the page
-/// or the mapping away meanwhile.
+/// or the mapping away meanwhile. One of the stops lies between a fork and the moment when its space is let go,
+/// and in some cases the other CPU stops there, so a call that began before the fork goes on.
 #[test]
 fn fos_gmu0o_3_3_lab_a_fork_has_the_contents_of_one_moment() {
     let total = every_stop(Campaign::Forks);
@@ -177,6 +178,25 @@ fn fos_gmu0o_3_3_lab_a_fork_has_the_contents_of_one_moment() {
     reached(&total, &classes);
     reached(&total, &["unmap", "protect", "space destroyed", "slice"]);
     reached(&total, &["discard", "discard that waits"]);
+    reached(
+        &total,
+        &[
+            "call on a space that stands still",
+            "space that was closed before its fork",
+            "fork of an empty space",
+            "call from before a fork goes on",
+        ],
+    );
+}
+
+/// Nothing changes in a space from the moment it is held still until it is let go. The count is that of the
+/// calls that had to wait: nine before the fork, nine after it, the end of a region, and three ends of a space.
+#[test]
+fn fos_gmu0o_3_12_lab_nothing_changes_in_a_space_that_stands_still() {
+    let outcome = still_space().unwrap();
+    assert_eq!(outcome.fault, None);
+    let waits = outcome.tally.get("call on a space that stands still");
+    assert_eq!(waits, Some(&22));
 }
 
 /// Every pair of operations around a program that is loaded, sealed and run, and copies between the kernel
@@ -212,6 +232,7 @@ fn fos_ovzy_lab_any_two_operations_on_areas_agree_with_the_reference() {
     reached(&total, &["discard", "fork", "page copied", "busy"]);
     reached(&total, &["region closed", "space destroyed"]);
     reached(&total, &["fault without a mapping", "access"]);
+    reached(&total, &["call from before a fork goes on"]);
 }
 
 /// Every pair of ends in a space whose program and memory hang from one leaf table. One CPU stops before each of

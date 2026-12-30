@@ -384,6 +384,7 @@ ISOLATED = {
                 "fos_gmu0o_3_3_lab_a_discard_goes_on_behind_every_border",
                 "fos_gmu0o_3_3_lab_parts_of_a_mapping_come_together_again",
                 "fos_gmu0o_3_3_lab_a_fork_has_the_contents_of_one_moment",
+                "fos_gmu0o_3_12_lab_nothing_changes_in_a_space_that_stands_still",
                 "fos_gmu0o_3_3_lab_a_program_is_what_was_loaded_and_nobody_changes_it",
                 "fos_ovzy_lab_cpus_that_share_areas_agree_with_the_reference",
                 "fos_ovzy_lab_any_two_operations_on_areas_agree_with_the_reference",

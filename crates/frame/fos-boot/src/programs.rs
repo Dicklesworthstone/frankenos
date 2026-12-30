@@ -660,17 +660,26 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
     /// just now. The lab has that happen.
     fn insist<T>(
         &self,
+        call: impl FnMut(At<'_, P::Mask>, &mut AllocBudget) -> Result<T, VmError>,
+    ) -> Result<T, VmError> {
+        let got = self.repeat(&[VmError::Busy, VmError::NoMemory], call);
+        self.kernel.stamp();
+        got
+    }
+
+    /// Call again as long as the answer is one of `errors`, but not without end. This is no stamp, because
+    /// a call that is refused again and again gets nothing done.
+    fn repeat<T>(
+        &self,
+        errors: &[VmError],
         mut call: impl FnMut(At<'_, P::Mask>, &mut AllocBudget) -> Result<T, VmError>,
     ) -> Result<T, VmError> {
         let now = || self.kernel.platform.now_ns();
         let end = now().saturating_add(R::PATIENCE_NS);
         loop {
             match call(self.at(), &mut self.kernel.platform.budget()) {
-                Err(VmError::Busy | VmError::NoMemory) if now() <= end => self.kernel.pause(),
-                other => {
-                    self.kernel.stamp();
-                    return other;
-                }
+                Err(error) if errors.contains(&error) && now() <= end => self.kernel.pause(),
+                other => return other,
             }
         }
     }
@@ -723,7 +732,16 @@ impl<R: Runner, P: Platform> Actor<'_, R, P> {
     fn fork(&self, space: SpaceKey) -> (SpaceKey, RegionKey, ObjectKey) {
         let core = &self.play.core;
         let region = self.must(core.region_create(u64::MAX));
-        let forked = self.must(self.insist(|at, alloc| core.fork(at, space, region, alloc)));
+        let forked = self.must(self.insist(|at, _| {
+            let mut still = core.hold_still(at, space)?;
+            // It stays still only for the calls that were there before. Without memory it is let go before the
+            // next try, because a program of this space can be the one who gives some back.
+            let fork =
+                |at: At<'_, _>, alloc: &mut AllocBudget| core.fork(at, &mut still, region, alloc);
+            let forked = self.repeat(&[VmError::Busy], fork);
+            core.let_go(self.at(), still)?;
+            forked
+        }));
         match forked.objects.as_slice() {
             [(_, copy)] => (forked.space, region, *copy),
             _ => self.stop("fork with other objects"),
