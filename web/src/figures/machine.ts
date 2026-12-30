@@ -54,7 +54,7 @@ export default async function machine(root: HTMLElement) {
   function draw(now: number) {
     frame = 0;
     const drift = playing && !reduced;
-    if (drift) sway += Math.min(50, now - last);
+    if (drift) sway += Math.min(50, Math.max(0, now - last));
     last = now;
     if (!w) return;
     const moving = w.draw(now, sway);
@@ -195,7 +195,7 @@ export default async function machine(root: HTMLElement) {
     new ResizeObserver(resize).observe(stage);
     resize();
     // The cells rise into place before the still picture gives way.
-    for (let i = 1; i <= 40; i++) w.draw(last + i * 50, 0);
+    for (let i = 1; i <= 40; i++) w.draw(last - 2000 + i * 50, 0);
     label(w);
     root.dataset.live = "";
     // Browsers take the graphics card back from pages they put aside. The still picture covers for it.

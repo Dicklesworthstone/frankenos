@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { ask, type KernelOp, type Step } from "./client/engine";
 import { start } from "./client/wasi";
 import { BUDGET, Machine } from "./driver";
-import { findIn, resolveFileIn } from "./serve";
+import { findIn, resolveFileIn, serve } from "./serve";
+import worker from "../worker.js";
 import { records } from "./session";
 import { treemap } from "./treemap";
 
@@ -232,6 +233,61 @@ test("the checker accepts each correct step and rejects each damaged one", async
   await expect(ask(await replyMod(enc.encode("null")), "ping")).rejects.toThrow();
   const utf8Ok = await ask<{ s: string }>(await replyMod(enc.encode('{"ok":true,"s":"€"}')), "ping");
   expect(utf8Ok.s).toBe("€");
+
+  // P3-4 regression: multi-iovec fd_read must return after filling the first non-empty iovec
+  // without issuing a second blocking io.read() for subsequent iovecs.
+  const readvMod = await WebAssembly.compile(
+    new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...sec(1, [2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+      ...sec(2, [
+        2,
+        ...str("wasi_snapshot_preview1"), ...str("fd_read"), 0x00, 0,
+        ...str("wasi_snapshot_preview1"), ...str("fd_write"), 0x00, 0,
+      ]),
+      ...sec(3, [1, 1]),
+      ...sec(5, [1, 0x00, 1]),
+      ...sec(7, [2, ...str("memory"), 0x02, 0, ...str("_start"), 0x00, 2]),
+      ...sec(10, (() => {
+        const body = [
+          0,
+          // iov[0] = (ptr=64, len=4), iov[1] = (ptr=80, len=4) at offset 0
+          ...i32(0), ...i32(64), 0x36, 0x02, 0,
+          ...i32(4), ...i32(4), 0x36, 0x02, 0,
+          ...i32(8), ...i32(80), 0x36, 0x02, 0,
+          ...i32(12), ...i32(4), 0x36, 0x02, 0,
+          // fd_read(0, 0, 2, 16) -> write errno at byte 20
+          ...i32(20), ...i32(0), ...i32(0), ...i32(2), ...i32(16), 0x10, 0, 0x3a, 0x00, 0,
+          // fd_write(1, iov=[(ptr=16, len=5), (ptr=64, len=4)], 2, 24)
+          ...i32(32), ...i32(16), 0x36, 0x02, 0,
+          ...i32(36), ...i32(5), 0x36, 0x02, 0,
+          ...i32(40), ...i32(64), 0x36, 0x02, 0,
+          ...i32(44), ...i32(4), 0x36, 0x02, 0,
+          ...i32(1), ...i32(32), ...i32(2), ...i32(24), 0x10, 1, 0x1a,
+          0x0b,
+        ];
+        return [1, ...leb(body.length), ...body];
+      })()),
+    ]),
+  );
+  let readCalls = 0;
+  const readvOut: number[] = [];
+  const readvRes = await start(readvMod, {
+    read(into) {
+      readCalls++;
+      if (readCalls > 1) throw new Error("fd_read must not call io.read again after filling iov[0]");
+      const data = enc.encode("abcd");
+      into.set(data.subarray(0, into.length));
+      return Math.min(data.length, into.length);
+    },
+    write(_to, bytes) {
+      readvOut.push(...bytes);
+    },
+  });
+  expect(readvRes.code).toBe(0);
+  expect(readCalls).toBe(1);
+  // First 4 bytes = u32 nread (4), byte 4 = errno (0), bytes 5..9 = "abcd"
+  expect(readvOut).toEqual([4, 0, 0, 0, 0, 97, 98, 99, 100]);
 });
 
 describe("Warden", () => {
@@ -310,7 +366,7 @@ test("the lease interface compiles to all of its surfaces, and a bad one is expl
   expect(bad.diagnostics.length).toBeGreaterThan(0);
 });
 
-test("the map of the code gives each crate its share of the space, with no overlaps", () => {
+test("the map of the code gives each crate its share of the space, with no overlaps", async () => {
   const weights = [95, 48, 43, 23, 22, 18, 9, 4, 1, 0.3];
   const rects = treemap(weights, { x: 0, y: 0, w: 1000, h: 430 });
   const total = weights.reduce((a, b) => a + b, 0);
@@ -345,6 +401,32 @@ test("the map of the code gives each crate its share of the space, with no overl
     expect(findIn(outDir, "/index.html%00.png")).toBeUndefined();
     expect(findIn(outDir, "/escape.txt")).toBeUndefined();
     expect(findIn(outDir, "/dir-index")).toBeUndefined();
+
+    // P3-10 regression: serve() binds loopback-only, omits wildcard CORS, and 308-redirects bare directories.
+    const srv = serve(0, outDir);
+    try {
+      expect(srv.hostname).toBe("127.0.0.1");
+      const base = `http://127.0.0.1:${srv.port}`;
+      const dirRes = await fetch(`${base}/sub?q=1`, { redirect: "manual" });
+      expect(dirRes.status).toBe(308);
+      expect(dirRes.headers.get("location")).toBe(`${base}/sub/?q=1`);
+      const okRes = await fetch(`${base}/sub/`);
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get("access-control-allow-origin")).toBeNull();
+      expect(await okRes.text()).toBe("sub");
+    } finally {
+      srv.stop(true);
+    }
+
+    // P3-10 regression: worker.js must not resolve Object.prototype keys like .toString as Content-Type.
+    const protoRes = await worker.fetch(new Request("https://franken-os.com/assets/foo.toString"), {
+      ASSETS: { fetch: async () => new Response("ok", { headers: { "Content-Type": "text/plain" } }) },
+    });
+    expect(protoRes.headers.get("Content-Type")).toBe("text/plain");
+    const wasmRes = await worker.fetch(new Request("https://franken-os.com/assets/app.wasm"), {
+      ASSETS: { fetch: async () => new Response("ok", { headers: { "Content-Type": "application/octet-stream" } }) },
+    });
+    expect(wasmRes.headers.get("Content-Type")).toBe("application/wasm");
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }

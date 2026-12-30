@@ -23,7 +23,8 @@ export default {
     // Everything under /assets/ may be kept for a year, and without this that would go for its absence
     // too: a visitor who came while a new version was going out would keep the hole.
     if (!found.ok && found.status !== 304) response.headers.set("Cache-Control", "no-store");
-    const type = TYPES[url.pathname.split(".").pop()];
+    const ext = url.pathname.split(".").pop();
+    const type = ext && Object.hasOwn(TYPES, ext) ? TYPES[ext] : undefined;
     if (type && found.ok) response.headers.set("Content-Type", type);
     return response;
   },

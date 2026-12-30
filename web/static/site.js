@@ -432,8 +432,9 @@ if (article) {
     card = undefined;
   };
   const show = async (link) => {
-    cards ??= fetch(new URL("definitions.json", location.origin + location.pathname))
-      .then((r) => (r.ok ? r.json() : {}))
+    const base = location.pathname.endsWith("/") ? location.pathname : `${location.pathname}/`;
+    cards ??= fetch(new URL("definitions.json", location.origin + base))
+      .then((r) => (r.ok ? r.json() : Promise.reject(Error(r.statusText))))
       .catch(() => {
         cards = undefined;
         return {};

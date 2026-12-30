@@ -35,17 +35,25 @@ export const resolveFileIn = (root: string, path: string, allowIndex = true): st
   return realFileWithin(realRoot, target) ?? (allowIndex ? realFileWithin(realRoot, join(target, "index.html")) : undefined);
 };
 export const findIn = (root: string, path: string) => resolveFileIn(root, path, true);
-const find = (path: string) => findIn(out, path);
-export const serve = (port = 0) =>
+export const serve = (port = 0, rootDir = out) =>
   Bun.serve({
+    hostname: "127.0.0.1",
     port,
     fetch(request) {
-      const found = find(new URL(request.url).pathname);
-      // The card page is set from a string, so its fonts are cross-origin requests.
-      const headers = { ...isolation, "access-control-allow-origin": "*" };
-      if (found) return new Response(Bun.file(found), { headers });
-      const missing = resolveFileIn(out, "/404.html", false);
+      const url = new URL(request.url);
+      const headers = { ...isolation };
+      const direct = resolveFileIn(rootDir, url.pathname, false);
+      if (direct) return new Response(Bun.file(direct), { headers });
+      const indexed = findIn(rootDir, url.pathname);
+      if (indexed) {
+        if (!url.pathname.endsWith("/")) {
+          url.pathname += "/";
+          return Response.redirect(url.href, 308);
+        }
+        return new Response(Bun.file(indexed), { headers });
+      }
+      const missing = resolveFileIn(rootDir, "/404.html", false);
       return missing ? new Response(Bun.file(missing), { status: 404, headers }) : new Response("Not Found", { status: 404, headers });
     },
   });
-if (import.meta.main) console.log(`http://localhost:${serve(Number(process.env.PORT ?? 8788)).port}/`);
+if (import.meta.main) console.log(`http://127.0.0.1:${serve(Number(process.env.PORT ?? 8788)).port}/`);

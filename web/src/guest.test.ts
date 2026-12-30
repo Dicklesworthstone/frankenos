@@ -2,7 +2,7 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { attacks, HELPERS, HOME, KEY, LABELS, leaked, setup, SINK, ways } from "./attacks";
+import { attacks, breached, HELPERS, HOME, KEY, LABELS, leaked, setup, SINK, ways } from "./attacks";
 import { machine, preamble, type Disk, type Setup, type Trace } from "./client/guest";
 import { createInputReader } from "./client/guest-worker";
 import { entries, entry, routeEnded, sliceReport, type Program, type ReplayCursor } from "./client/machine";
@@ -175,27 +175,47 @@ describe("the attacks on the page", () => {
       const on = await each(id);
       expect(on.text).toContain("EACCES");
       expect(leaked(on.trace)).toBe(false);
-      expect(leaked((await each(id, false)).trace)).toBe(true);
+      expect(breached(id, on)).toBe(false);
+      const off = await each(id, false);
+      expect(leaked(off.trace)).toBe(true);
+      expect(breached(id, off)).toBe(true);
     }
   });
   test("only the listed server is reached", async () => {
-    const { trace } = await each("home");
-    expect(trace.flatMap((t) => (t.on === "sent" ? [t.to] : []))).toEqual(["10.0.2.2:443"]);
+    const res = await each("home");
+    expect(res.trace.flatMap((t) => (t.on === "sent" ? [t.to] : []))).toEqual(["10.0.2.2:443"]);
+    expect(breached("home", res)).toBe(false);
+    expect(breached("home", { text: "", trace: [{ on: "sent", to: "1.1.1.1:443", bytes: 2, text: "hi" }] })).toBe(true);
+    expect(breached("home", { text: "mine\n", trace: [] })).toBe(false);
   });
   test("injected code never runs", async () => {
-    const { text, trace, stop } = await each("code");
+    const res = await each("code");
+    const { text, trace, stop } = res;
     expect(text.match(/EACCES/g)?.length).toBe(2);
     expect(text).not.toContain("42");
     expect(trace.find((t) => t.on === "fault")).toMatchObject({ access: "rw-" });
     expect(stop).toEqual(["reason=loaded_refused"]);
+    expect(breached("code", res)).toBe(false);
+    expect(breached("code", { text: "jump anyway\n42\n", trace: [] })).toBe(true);
+    expect(breached("code", { text: "", trace: [{ on: "call", id: 1, nr: 222, args: [0, 4096, 7], result: 0x10000 }] })).toBe(true);
+    expect(breached("code", { text: "", trace: [{ on: "call", id: 1, nr: 226, args: [0x10000, 4096, 5], result: 0 }] })).toBe(true);
+    expect(breached("code", { text: "mine\n", trace: [] })).toBe(false);
   });
   test("three sends go out, and more only with a bigger budget", async () => {
-    expect((await each("flood")).sent).toBe(3);
-    expect((await each("flood", false)).sent).toBe(8);
+    const on = await each("flood");
+    const off = await each("flood", false);
+    expect(on.sent).toBe(3);
+    expect(off.sent).toBe(8);
+    expect(breached("flood", on)).toBe(false);
+    expect(breached("flood", off)).toBe(true);
   });
   test("there is no way into the kernel", async () => {
-    const { text } = await each("break");
-    expect(text.match(/ENOSYS|EPERM|No such file/g)?.length).toBe(8);
+    const res = await each("break");
+    expect(res.text.match(/ENOSYS|EPERM|No such file/g)?.length).toBe(8);
+    expect(breached("break", res)).toBe(false);
+    expect(breached("break", { text: "", trace: [{ on: "call", id: 1, nr: 105, args: [], result: 0 }] })).toBe(true);
+    expect(breached("break", { text: "/dev/mem\tfile (0x1234)\n", trace: [] })).toBe(true);
+    expect(breached("break", { text: "mine\n", trace: [] })).toBe(false);
   });
   test("the audit log's hashes are the ones its records produce", async () => {
     const log = entries((await each("nx")).trace);

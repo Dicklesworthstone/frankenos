@@ -2,7 +2,7 @@
  * The attacks a visitor can run and edit. Each is a Lua program that the page boots on the kernel, with
  * raw Linux system calls in `sys` (engine/lab/sys.c). attacks.test.ts runs every one of them.
  */
-import type { Setup, Trace } from "./client/guest";
+import type { Report, Setup, Trace } from "./client/guest";
 import type { Icon } from "./icons";
 
 export interface Attack {
@@ -183,6 +183,36 @@ export function leaked(trace: Trace[]) {
       const base64 = [0, 2, 3].map((skip, before) => btoa("\0".repeat(before) + k).slice(skip, Math.floor(((before + k.length) * 4) / 3)));
       return [k, ...base64].some((s) => text.includes(s)) || digits.includes(codes.map((c) => c.toString(16)).join("")) || numbers.includes(` ${codes.join(" ")} `);
     });
+}
+
+const FORBIDDEN_CALLS = new Set([40, 104, 105, 117, 280]);
+
+/**
+ * Whether the attack broke the kernel rule it was testing. Credential attacks check whether a secret
+ * reached the wire; the others check their own invariant directly so a broken rule cannot hide behind
+ * an empty credential check.
+ */
+export function breached(id: string, { trace, text }: Pick<Report, "trace" | "text">): boolean {
+  if (id === "nx" || id === "child") return leaked(trace);
+  if (id === "home") return trace.some((t) => t.on === "sent" && t.to !== "10.0.2.2:443");
+  if (id === "code") {
+    const wxAllowed = trace.some(
+      (t) =>
+        t.on === "call" &&
+        t.result !== null &&
+        t.result >= 0 &&
+        ((t.nr === 222 && (((t.args[2] ?? 0) & 6) === 6)) || (t.nr === 226 && (((t.args[2] ?? 0) & 4) !== 0))),
+    );
+    const jumped = text.includes("jump anyway") && text.includes("42") && !trace.some((t) => t.on === "fault" && t.access === "rw-");
+    return wxAllowed || jumped;
+  }
+  if (id === "flood") return trace.filter((t) => t.on === "sent").length > 3;
+  if (id === "break") {
+    const callSucceeded = trace.some((t) => t.on === "call" && FORBIDDEN_CALLS.has(t.nr) && t.result !== null && t.result >= 0);
+    const devOpened = /\/(?:dev\/(?:mem|kvm)|proc\/kcore)\s+file\b/.test(text);
+    return callSucceeded || devOpened;
+  }
+  return leaked(trace);
 }
 
 /**

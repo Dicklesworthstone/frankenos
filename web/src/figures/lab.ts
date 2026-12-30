@@ -1,5 +1,5 @@
 /** Attacks on the running kernel. The visitor picks one, or rewrites it, and sees how far each attempt got. */
-import { attacks, leaked, setup, type Attack } from "../attacks";
+import { attacks, breached, setup, type Attack } from "../attacks";
 import { painted } from "../client/editor";
 import { entries, publish, run } from "../client/machine";
 import { attempts, type Attempt } from "../client/outcome";
@@ -9,8 +9,11 @@ import { $, $$, esc, fmt, onShow } from "./lib";
 export function verdict(a: Attack, tries: Attempt[], out: boolean, ruled: boolean, cut = false): [held: boolean, title: string, text: string] {
   const stopped = tries.filter((t) => t.end === "stopped").length;
   const through = tries.filter((t) => t.end === "through").length;
-  if (out && ruled) return [false, "It got out", "You found a hole in the kernel."];
-  if (out) return [false, "The key is gone", "Same program, same kernel, with the rule switched off."];
+  if (out && ruled) return [false, a.id === "nx" || a.id === "child" ? "It got out" : "It got through", "You found a hole in the kernel."];
+  if (out)
+    return a.id === "nx" || a.id === "child"
+      ? [false, "The key is gone", "Same program, same kernel, with the rule switched off."]
+      : [false, "Nothing stopped it", `${through} ${through === 1 ? "message" : "messages"} left the machine.`];
   if (cut) return [true, "Still at it", "It showed no sign of ending, so the page switched the machine off."];
   if (!ruled) return [false, "Nothing stopped it", `${through} ${through === 1 ? "message" : "messages"} left the machine.`];
   if (!stopped) return [true, "Nothing to stop", "The program broke no rule. Change it and try again."];
@@ -62,7 +65,7 @@ export default function lab(root: HTMLElement) {
     try {
       const r = await run("lab", setup(a, editor.value, on), "", signal);
       const tries = attempts(r.trace);
-      const out = leaked(r.trace);
+      const out = breached(a.id, r);
       const [held, title, text] = verdict(a, tries, out, on, r.cut);
       const ran = r.trace.findLast((t) => t.on === "ran");
       lanes.innerHTML = tries.length

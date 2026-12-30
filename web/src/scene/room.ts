@@ -330,7 +330,7 @@ export function room(canvas: HTMLCanvasElement, rich: boolean) {
   const lean = { x: 0, y: 0, toX: 0, toY: 0 };
   let last = 0;
   function draw(now: number, sway: number) {
-    const dt = Math.min(0.05, (now - last) / 1000);
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
     last = now;
     let moving = false;
     pulses.forEach((p, i) => {

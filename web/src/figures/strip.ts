@@ -1,5 +1,5 @@
 /** Under the opening: the six attacks, run on the kernel once the page has settled. */
-import { attacks, leaked, setup } from "../attacks";
+import { attacks, breached, setup } from "../attacks";
 import { prepare, run, whole } from "../client/machine";
 import { $, $$, fmt, onShow, reduced, sleep } from "./lib";
 
@@ -16,11 +16,12 @@ export default function strip(root: HTMLElement) {
       const r = whole(await run("lab", setup(a)));
       ran += r.trace.findLast((t) => t.on === "ran")?.count ?? 0;
       ms += r.ms;
-      if (leaked(r.trace)) out++;
-      chip.dataset.state = leaked(r.trace) ? "lost" : "held";
+      const gotOut = breached(a.id, r);
+      if (gotOut) out++;
+      chip.dataset.state = gotOut ? "lost" : "held";
       if (!reduced) await sleep(150);
     }
-    say.innerHTML = `Just now this tab booted the kernel <b>${attacks.length}</b> times and attacked it. <b>${fmt(ran)}</b> instructions, <b>${Math.round(ms)}</b> ms, and <b>${out}</b> keys got out.`;
+    say.innerHTML = `Just now this tab booted the kernel <b>${attacks.length}</b> times and attacked it. <b>${fmt(ran)}</b> instructions, <b>${Math.round(ms)}</b> ms, and <b>${out}</b> ${out === 1 ? "attack" : "attacks"} got through.`;
   }
   let begun = false;
   onShow(root, (shown) => {

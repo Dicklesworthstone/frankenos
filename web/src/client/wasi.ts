@@ -95,7 +95,7 @@ export async function start(module: WebAssembly.Module, io: Io): Promise<{ code:
           throw new RangeError(`WASI io.read returned invalid count ${got} for ${target.length}-byte buffer`);
         }
         n += got;
-        if (got < target.length || n === MAX_U32) break;
+        if (n > 0 || got === 0) break;
       }
       if (!hasRoom(total, 4)) return FAULT;
       view().setUint32(total >>> 0, n, true);

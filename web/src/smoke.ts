@@ -6,19 +6,18 @@
  *   bun run smoke rig lab               some of the checks
  */
 import assert from "node:assert/strict";
-import { chromium, type Page } from "playwright-core";
+import { chromium, type Browser, type Page } from "playwright-core";
 import { gpu } from "./art";
 import { serve } from "./serve";
 
 const asked = process.argv.slice(2);
 const live = asked[0]?.startsWith("http") ? asked.shift() : undefined;
-const server = live ? undefined : serve();
-const base = (live ?? `http://localhost:${server!.port}`).replace(/\/$/, "");
-const chrome = process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: "chrome" };
-const browser = await chromium.launch({ ...chrome, args: gpu });
+let server: ReturnType<typeof serve> | undefined;
+let base = "";
+let browser!: Browser;
 const problems: string[] = [];
 
-async function visit(path: string, phone = false, from = browser) {
+async function visit(path: string, phone = false, from = browser, allow404 = false) {
   const context = await from.newContext(
     phone
       ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 }
@@ -27,7 +26,14 @@ async function visit(path: string, phone = false, from = browser) {
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
   page.on("pageerror", (e) => problems.push(`${path}: ${e.message}`));
-  page.on("console", (m) => m.type() === "error" && !/404|WebGL context/.test(m.text()) && problems.push(`${path}: ${m.text()}`));
+  page.on(
+    "console",
+    (m) =>
+      m.type() === "error" &&
+      !/WebGL context/.test(m.text()) &&
+      !(allow404 && /\b404\b/.test(m.text())) &&
+      problems.push(`${path}: ${m.text()}`),
+  );
   await page.goto(base + path);
   return page;
 }
@@ -382,7 +388,7 @@ const checks: Record<string, () => Promise<void>> = {
   },
   async renewal() {
     // A new version goes out while the page is open: a part it has yet to load is gone, and "/" is another page.
-    const page = await visit("/");
+    const page = await visit("/", false, browser, true);
     await page.waitForSelector('[data-fig="machine"][data-ready]');
     await page.route("**/assets/proof-*.js", (r) => r.fulfill({ status: 404 }), { times: 1 });
     await page.route(`${base}/`, (r) => (r.request().resourceType() === "fetch" ? r.fulfill({ body: "another version" }) : r.continue()));
@@ -391,7 +397,7 @@ const checks: Record<string, () => Promise<void>> = {
     assert.equal(await page.locator(".failed").count(), 0);
     // The same goes for what the figures fetch themselves: a disk, the kernel, the script that runs it.
     for (const file of ["sqlite-*.bin", "fos-guest-*.wasm", "guest-worker-*.js"]) {
-      const old = await visit("/plan/");
+      const old = await visit("/plan/", false, browser, true);
       await old.route(`**/assets/${file}`, (r) => r.fulfill({ status: 404 }), { times: 1 });
       await old.route(`${base}/`, (r) => (r.request().resourceType() === "fetch" ? r.fulfill({ body: "another version" }) : r.continue()));
       await old.goto(`${base}/#run`, { waitUntil: "commit" });
@@ -403,7 +409,7 @@ const checks: Record<string, () => Promise<void>> = {
       await old.context().close();
     }
     // With no new version, the figure says that it didn't load, and the page stays.
-    const other = await visit("/");
+    const other = await visit("/", false, browser, true);
     await other.route("**/assets/proof-*.js", (r) => r.fulfill({ status: 404 }));
     await other.locator('[data-fig="proof"]').scrollIntoViewIfNeeded();
     await other.waitForSelector('[data-fig="proof"] .failed');
@@ -436,6 +442,17 @@ const checks: Record<string, () => Promise<void>> = {
     await menu.waitForFunction(() => Math.abs(document.querySelector("#status")!.getBoundingClientRect().top) < 200);
   },
 };
+
+const unknown = asked.filter((name) => !Object.hasOwn(checks, name));
+if (unknown.length) {
+  console.error(`Unknown smoke check(s): ${unknown.join(", ")}. Available: ${Object.keys(checks).join(", ")}`);
+  process.exit(2);
+}
+
+const chrome = process.env.CHROME ? { executablePath: process.env.CHROME } : { channel: "chrome" };
+server = live ? undefined : serve();
+base = (live ?? `http://127.0.0.1:${server!.port}`).replace(/\/$/, "");
+browser = await chromium.launch({ ...chrome, args: gpu });
 
 let failed = 0;
 const chosen = Object.entries(checks).filter(([name]) => !asked.length || asked.includes(name));

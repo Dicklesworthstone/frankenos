@@ -294,7 +294,7 @@ export function world(canvas: HTMLCanvasElement, count: number, rich: boolean) {
   let last = 0;
   /** Draws one frame. `sway` is the time the camera drifts by. Says whether anything is still moving. */
   function draw(now: number, sway: number) {
-    const dt = Math.min(0.05, (now - last) / 1000);
+    const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
     last = now;
     let moving = false;
     units.forEach((u, i) => {

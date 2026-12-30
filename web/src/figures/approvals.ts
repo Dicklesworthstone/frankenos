@@ -23,10 +23,10 @@ const LISTED = 40;
 export default function approvals(root: HTMLElement) {
   const log = $(root, "[data-log]");
   const empty = log.innerHTML;
-  const audit = { failing: false };
   let acts: Act[] = [];
   let rows: Row[] = [];
   let queue = Promise.resolve();
+  const settling = new Set<number>();
 
   const branch = seg(root, "ref", () => {});
   const commit = seg(root, "commit", () => {});
@@ -40,14 +40,14 @@ export default function approvals(root: HTMLElement) {
       return a.degraded
         ? ["you", "Log failing", "The log is losing records."]
         : ["you", "Log recovered", "Records are being kept again."];
-    if (a.do === "settle") return ["ok", "Looked up", `The remote has ${what(a)}, so the record now says confirmed.`];
     if (r.refused) {
       const why: Record<string, string> = {
-        ScopeSubstitutionDenied: `No grant or approval covers ${what(a)}.`,
+        ScopeSubstitutionDenied: a.do === "push" ? `No grant or approval covers ${what(a)}.` : esc(r.refused),
         AuditDegraded: "While the log is losing records, nothing that needs one may go out.",
       };
       return ["bad", "Refused", why[r.refused] ?? esc(r.refused)];
     }
+    if (a.do === "settle") return ["ok", "Looked up", `The remote has ${what(a)}, so the record now says confirmed.`];
     if (r.existing !== undefined)
       return r.receipt === "Unknown"
         ? ["hold", "Not sent again", `This push of ${what(a)} is already on record as unknown.`]
@@ -62,7 +62,11 @@ export default function approvals(root: HTMLElement) {
     if (!a || !r) return {};
     if (a.do === "approve") return { decide: ["you", "you said yes to one push"] };
     if (a.do === "audit") return { write: a.degraded ? ["bad", "the log is failing"] : ["ok", "the log is back"] };
-    if (a.do === "settle") return { receipt: ["ok", "found, and confirmed"] };
+    if (a.do === "settle") {
+      if (r.refused === "AuditDegraded") return { write: ["bad", "can’t be recorded"] };
+      if (r.refused) return { receipt: ["bad", r.refused] };
+      return { receipt: ["ok", "found, and confirmed"] };
+    }
     const ask: [string, string] = ["ok", `${a.ref} at ${COMMITS[a.commit]}`];
     if (r.refused === "AuditDegraded") return { ask, write: ["bad", "can’t be recorded"] };
     if (r.refused) return { ask, decide: ["bad", "no grant, no approval"] };
@@ -104,41 +108,56 @@ export default function approvals(root: HTMLElement) {
       .reverse()
       .join("");
   }
+  const isAuditFailing = () => {
+    const lastAudit = acts.findLast((a) => a.do === "audit");
+    return Boolean(lastAudit && lastAudit.do === "audit" && lastAudit.degraded);
+  };
   /** Adds steps one after another, so quick clicks keep their order. None is ever left out: the grant's count depends on all of them. */
-  const step = (next: Act[], fresh: boolean) => {
+  const step = (build: () => Act[], fresh: boolean) => {
     const work = queue.then(async () => {
+      const next = build();
+      if (!next.length) return;
       const all = fresh ? next : [...acts, ...next];
       const r = await call<{ steps: Row[] }>("warden", { uses: USES, steps: all });
+      if (fresh) settling.clear();
       acts = all;
       rows = r.steps;
       paint();
     });
     // One that fails doesn't take the later ones with it.
-    queue = work.catch(() => {});
+    queue = work.catch((error) => {
+      console.error(error);
+    });
     return work;
   };
-  const add = (...next: Act[]) => step(next, false);
-  const begin = (...next: Act[]) => step(next, true);
+  const add = (...next: Act[]) => step(() => next, false);
+  const addAfterHeal = (...next: Act[]) =>
+    step(() => (isAuditFailing() ? [{ do: "audit", degraded: false }, ...next] : next), false);
+  const begin = (...next: Act[]) => step(() => next, true);
   const push = (ref: string, c: number, lost = false): Act => ({ do: "push", ref, commit: c, key: c * 10 + (ref === "main" ? 1 : 2), lost });
-  const heal = (): Act[] => {
-    if (!audit.failing) return [];
-    audit.failing = false;
-    return [{ do: "audit", degraded: false }];
-  };
 
-  $(root, '[data-do="push"]').addEventListener("click", () =>
-    add(...heal(), push(branch.value, Number(commit.value), network.value === "yes")),
-  );
-  $(root, '[data-do="approve"]').addEventListener("click", () =>
-    add(...heal(), { do: "approve", ref: branch.value, commit: Number(commit.value) }),
-  );
+  $(root, '[data-do="push"]').addEventListener("click", () => {
+    void addAfterHeal(push(branch.value, Number(commit.value), network.value === "yes")).catch(() => {});
+  });
+  $(root, '[data-do="approve"]').addEventListener("click", () => {
+    void addAfterHeal({ do: "approve", ref: branch.value, commit: Number(commit.value) }).catch(() => {});
+  });
   log.addEventListener("click", (event) => {
     const button = (event.target as Element).closest<HTMLButtonElement>("[data-look]");
-    if (!button) return;
+    if (!button || button.disabled) return;
     const intent = Number(button.dataset.look);
+    if (settling.has(intent) || acts.some((x) => x.do === "settle" && x.intent === intent)) return;
     const at = rows.findIndex((r) => r.intent === intent);
     const a = acts[at];
-    if (a?.do === "push") add({ do: "settle", intent, ref: a.ref, commit: a.commit });
+    if (a?.do !== "push") return;
+    button.disabled = true;
+    settling.add(intent);
+    void step(
+      () => (acts.some((x) => x.do === "settle" && x.intent === intent) ? [] : [{ do: "settle", intent, ref: a.ref, commit: a.commit }]),
+      false,
+    )
+      .catch(() => {})
+      .finally(() => settling.delete(intent));
   });
   const set = (ref: string, c: string, lost: string) => {
     branch.set(ref);
@@ -147,22 +166,26 @@ export default function approvals(root: HTMLElement) {
   };
   for (const b of $$<HTMLButtonElement>(root, "[data-play]"))
     b.addEventListener("click", () => {
-      audit.failing = false;
+      let work: Promise<void>;
       switch (b.dataset.play) {
         case "main":
           set("main", "1", "no");
-          return begin(push("main", 1));
+          work = begin(push("main", 1));
+          break;
         case "swap":
           set("main", "2", "no");
-          return begin({ do: "approve", ref: "main", commit: 1 }, push("main", 2), push("main", 1));
+          work = begin({ do: "approve", ref: "main", commit: 1 }, push("main", 2), push("main", 1));
+          break;
         case "lost":
           set("staging", "1", "yes");
-          return begin(push("staging", 1, true), push("staging", 1, true));
+          work = begin(push("staging", 1, true), push("staging", 1, true));
+          break;
         default:
           set("staging", "1", "no");
-          audit.failing = true;
-          return begin({ do: "audit", degraded: true }, push("staging", 1));
+          work = begin({ do: "audit", degraded: true }, push("staging", 1));
+          break;
       }
+      void work.catch(() => {});
     });
 
   // Opens with one push that the grant covers and one that it doesn't.
