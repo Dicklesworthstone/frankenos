@@ -57,14 +57,18 @@ def unique(pairs):
     return dict(pairs)
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
 def metadata(manifest, target=None, features=None, no_defaults=False):
     options = ["metadata", "--format-version", "1"]
     if target:
         options.extend(["--filter-platform", target])
     raw = run_cargo(manifest, options, features, no_defaults)
     try:
-        return json.loads(raw, object_pairs_hook=unique)
-    except json.JSONDecodeError as exc:
+        return json.loads(raw, object_pairs_hook=unique, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ValueError("invalid Cargo metadata") from exc
 
 
@@ -322,6 +326,7 @@ def _walk_normal_and_build_graph(packages, nodes, root, normal_pkg_ids=()):
     tokio_paths = []
     external_crates = []
     git_revisions = {}
+    untrusted_git_sources = []
     graph_packages = []
 
     while queue:
@@ -348,9 +353,20 @@ def _walk_normal_and_build_graph(packages, nodes, root, normal_pkg_ids=()):
             external_crates.append(dict(package=name, version=pkg["version"], route=route))
             if raw_source.startswith("git+"):
                 url, _, rev = raw_source.partition("#")
-                proj = url.partition("?")[0].rstrip("/").rpartition("/")[2].removesuffix(".git")
+                clean_url = url.removeprefix("git+").partition("?")[0].rstrip("/").removesuffix(".git")
+                proj = clean_url.rpartition("/")[2]
                 require(bool(proj and rev))
                 git_revisions.setdefault(proj, set()).add(rev)
+                if clean_url.lower() != f"https://github.com/dicklesworthstone/{proj.lower()}":
+                    untrusted_git_sources.append(
+                        dict(
+                            package=name,
+                            version=pkg["version"],
+                            project=proj,
+                            source_sha256=digest(raw_source.encode()),
+                            route=route,
+                        )
+                    )
         if pkg.get("links"):
             build_hashes = []
             for target in custom_build_targets:
@@ -409,6 +425,7 @@ def _walk_normal_and_build_graph(packages, nodes, root, normal_pkg_ids=()):
         tokio_paths=sorted(tokio_paths, key=lambda r: r["route"]),
         external_crates=sorted(external_crates, key=lambda r: (r["package"], r["version"], r["route"])),
         git_revisions={k: sorted(v) for k, v in sorted(git_revisions.items())},
+        untrusted_git_sources=sorted(untrusted_git_sources, key=lambda r: (r["route"], r["project"])),
         graph_packages=sorted(
             graph_packages,
             key=lambda r: (r["package"], r["version"], r["source"], r["route"], r["features"]),
@@ -486,6 +503,7 @@ def resolve_target_closure(manifest_path, package, target, features="", no_defau
         "tokio_paths": build_audit["tokio_paths"],
         "external_crates": build_audit["external_crates"],
         "git_revisions": build_audit["git_revisions"],
+        "untrusted_git_sources": build_audit["untrusted_git_sources"],
         "graph_packages": [
             [r["package"], r["version"], r["source"], r["features"], r["route"]]
             for r in build_audit["graph_packages"]

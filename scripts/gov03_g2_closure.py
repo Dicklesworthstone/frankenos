@@ -245,7 +245,7 @@ def plan_gap(
 
 
 def _load_constellation_admissions(lock_path: Path) -> tuple[dict[str, str], dict[str, Any]] | tuple[None, None]:
-    if not lock_path.is_file():
+    if lock_path.is_symlink() or not lock_path.is_file():
         return None, None
     try:
         data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
@@ -405,6 +405,16 @@ def evaluate_target_policy(
             conflict=conflict,
         )
 
+    for bad_git in audit.get("untrusted_git_sources", []):
+        err(
+            "UntrustedGitSource",
+            f"{cid} ({target}) resolves {bad_git['package']!r} from untrusted git repository for project {bad_git['project']!r}",
+            bad_git["route"],
+            project=bad_git["project"],
+            package=bad_git["package"],
+            source_sha256=bad_git["source_sha256"],
+        )
+
     for project, revs in sorted(audit.get("git_revisions", {}).items()):
         expected_rev = admitted_commits.get(project)
         if not expected_rev or revs != [expected_rev]:
@@ -484,14 +494,15 @@ def check_g2_closures(
         manifest = Path(spec["manifest"])
         if not manifest.is_absolute():
             manifest = workspace_root / manifest
-        if not manifest.is_file():
-            unavailable_reasons.append(f"{cid}: missing manifest {spec['manifest']}")
-            consumer_reports[cid] = {"status": "unavailable", "reason": "missing manifest"}
+        if manifest.is_symlink() or not manifest.is_file():
+            unavailable_reasons.append(f"{cid}: missing or symlinked manifest {spec['manifest']}")
+            consumer_reports[cid] = {"status": "unavailable", "reason": "missing or symlinked manifest"}
             continue
         lock_file = manifest.parent / "Cargo.lock"
-        if not lock_file.is_file() and not (workspace_root / "Cargo.lock").is_file():
-            unavailable_reasons.append(f"{cid}: missing Cargo.lock")
-            consumer_reports[cid] = {"status": "unavailable", "reason": "missing Cargo.lock"}
+        root_lock = workspace_root / "Cargo.lock"
+        if lock_file.is_symlink() or (not lock_file.is_file() and (root_lock.is_symlink() or not root_lock.is_file())):
+            unavailable_reasons.append(f"{cid}: missing or symlinked Cargo.lock")
+            consumer_reports[cid] = {"status": "unavailable", "reason": "missing or symlinked Cargo.lock"}
             continue
 
         targets = list(spec.get("targets", ()))
@@ -1057,6 +1068,65 @@ class Gov03G2UnitTests(unittest.TestCase):
         # Loaders MUST NEVER admit Cargo links, even with an audited singleton hash.
         self.assertEqual([e["code"] for e in evaluate_target_policy(loader_spec, closure_ok, {})], ["NativeLibraryLink"])
 
+        # Untrusted git repository origin MUST fail with UntrustedGitSource even if revision matches admitted_commit.
+        spoofed_git = {
+            **closure_ok,
+            "build_audit": {
+                **base_audit,
+                "native_links": [],
+                "git_revisions": {"frankensqlite": ["cc14415eca53e100e6b66348020397706d486112"]},
+                "untrusted_git_sources": [
+                    {
+                        "package": "fsqlite",
+                        "version": "0.1.0",
+                        "project": "frankensqlite",
+                        "source_sha256": "e" * 64,
+                        "route": ["atlasd", "fsqlite"],
+                    }
+                ],
+            },
+        }
+        self.assertEqual(
+            [
+                e["code"]
+                for e in evaluate_target_policy(
+                    svc_spec,
+                    spoofed_git,
+                    {"frankensqlite": "cc14415eca53e100e6b66348020397706d486112"},
+                )
+            ],
+            ["UntrustedGitSource"],
+        )
+
+        # Symlinked constellation.lock, Cargo.toml, or Cargo.lock MUST fail closed as did-not-run.
+        sym_lock = self.at / "sym_constellation.lock"
+        sym_lock.symlink_to(ROOT / "constellation.lock")
+        self.assertEqual(
+            check_g2_closures(ROOT, constellation_lock=sym_lock, consumers=G2_CONSUMERS[:1])["status"],
+            "did-not-run",
+        )
+        sym_ws = self.at / "sym-consumer-ws"
+        sym_ws.mkdir()
+        shutil.copy2(ROOT / "constellation.lock", sym_ws / "constellation.lock")
+        (sym_ws / "svc").mkdir()
+        (sym_ws / "svc" / "Cargo.toml").symlink_to(ROOT / "crates" / "tools" / "fos-utils" / "Cargo.toml")
+        (sym_ws / "svc" / "Cargo.lock").symlink_to(ROOT / "crates" / "tools" / "fos-utils" / "Cargo.lock")
+        self.assertEqual(
+            check_g2_closures(
+                sym_ws,
+                consumers=(
+                    {
+                        "id": "svc",
+                        "manifest": "svc/Cargo.toml",
+                        "package": "fos-utils",
+                        "surface": "shipped-tool",
+                        "targets": LINUX_MUSL_TARGETS,
+                    },
+                ),
+            )["status"],
+            "did-not-run",
+        )
+
     def test_redaction_strips_canary_and_workspace_paths(self) -> None:
         canary = "SECRET_CANARY_991122"
         raw = f"error at {ROOT}/crates/frame/fos-boot token={canary}"
@@ -1519,12 +1589,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         baseline = None
         if args.baseline is not None:
-            if not args.baseline.is_file():
-                print(json.dumps({"status": "did-not-run", "reason": f"missing baseline {args.baseline}"}))
+            if args.baseline.is_symlink() or not args.baseline.is_file():
+                print(json.dumps({"status": "did-not-run", "reason": f"missing or symlinked baseline {args.baseline}"}))
                 return 2
+            def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                out: dict[str, Any] = {}
+                for k, v in pairs:
+                    if k in out:
+                        raise ValueError(f"duplicate JSON key {k!r}")
+                    out[k] = v
+                return out
+            def _reject_const(tok: str) -> Any:
+                raise ValueError(f"non-finite JSON constant {tok!r}")
             try:
-                baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+                baseline = json.loads(
+                    args.baseline.read_text(encoding="utf-8"),
+                    object_pairs_hook=_unique_pairs,
+                    parse_constant=_reject_const,
+                )
+            except (OSError, ValueError, RecursionError) as exc:
                 print(json.dumps({"status": "did-not-run", "reason": f"invalid baseline {args.baseline}: {exc}"}))
                 return 2
         report = check_g2_closures(

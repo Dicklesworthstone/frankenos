@@ -469,6 +469,21 @@ def evaluate_image_closures(
     }
 
 
+def _loads_strict_json(raw: str) -> Any:
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-finite JSON constant {token!r}")
+
+    return json.loads(raw, object_pairs_hook=_unique, parse_constant=_reject_constant)
+
+
 def check_workspace_image(
     workspace_root: Path,
     *,
@@ -522,7 +537,7 @@ def check_workspace_image(
                 "first_divergence": "image:MissingImageManifest",
             }
         try:
-            manifest_data = json.loads(image_manifest.read_text(encoding="utf-8"))
+            manifest_data = _loads_strict_json(image_manifest.read_text(encoding="utf-8"))
             if not isinstance(manifest_data, dict):
                 raise ValueError("image manifest must be a JSON object")
             raw_members = manifest_data.get("members")
@@ -590,21 +605,30 @@ def check_workspace_image(
         mpath = workspace_resolved / manifest_rel
         for tgt in targets:
             arch = _arch_bucket(tgt)
-            if not mpath.is_file():
+            if mpath.is_symlink() or not mpath.is_file():
                 per_arch.setdefault(arch, []).append(
                     {
                         "member_id": mid,
                         "target": tgt,
                         "closure": None,
-                        "error": f"missing manifest {manifest_rel}",
+                        "error": f"missing or symlinked manifest {manifest_rel}",
+                    }
+                )
+                continue
+            lock_file = _locate_workspace_lock(mpath, workspace_resolved)
+            if lock_file is None or lock_file.is_symlink():
+                per_arch.setdefault(arch, []).append(
+                    {
+                        "member_id": mid,
+                        "target": tgt,
+                        "closure": None,
+                        "error": f"missing or symlinked Cargo.lock within workspace for {manifest_rel}",
                     }
                 )
                 continue
             try:
                 closure = ci.resolve_target_closure(mpath, pkg, tgt)
-                lock_file = _locate_workspace_lock(mpath)
-                if lock_file is not None:
-                    lock_snapshots.append((lock_file, closure["lock_sha256"], arch, mid, tgt))
+                lock_snapshots.append((lock_file, closure["lock_sha256"], arch, mid, tgt))
                 per_arch.setdefault(arch, []).append(
                     {
                         "member_id": mid,
@@ -643,13 +667,18 @@ def check_workspace_image(
     )
 
 
-def _locate_workspace_lock(manifest_path: Path) -> Path | None:
+def _locate_workspace_lock(manifest_path: Path, workspace_root: Path | None = None) -> Path | None:
     cur = manifest_path.resolve().parent
+    bound = workspace_root.resolve() if workspace_root is not None else None
     for _ in range(12):
+        if bound is not None and cur != bound and bound not in cur.parents:
+            return None
         candidate = cur / "Cargo.lock"
+        if candidate.is_symlink():
+            return candidate
         if candidate.is_file():
             return candidate
-        if cur.parent == cur:
+        if cur == bound or cur.parent == cur:
             break
         cur = cur.parent
     return None
@@ -1419,6 +1448,28 @@ class Gov03G3ImageCheckUnitTests(unittest.TestCase):
             sym_rep = check_workspace_image(f_ok, image_manifest=sym_manifest)
             self.assertEqual(sym_rep["status"], "did-not-run", sym_rep)
             self.assertEqual(sym_rep["first_divergence"], "image:MissingImageManifest", sym_rep)
+
+            # Duplicate JSON keys and NaN in image manifest fail closed.
+            for fname, raw_json in (
+                ("dup_key.json", '{"members":[],"members":[]}'),
+                ("nan_manifest.json", '{"members":NaN}'),
+            ):
+                p = td_path / fname
+                p.write_text(raw_json, encoding="utf-8")
+                bad_j = check_workspace_image(f_ok, image_manifest=p)
+                self.assertEqual(bad_j["status"], "did-not-run", (fname, bad_j))
+                self.assertEqual(bad_j["first_divergence"], "image:MalformedImageManifest", (fname, bad_j))
+
+            # _locate_workspace_lock must NEVER escape workspace_root to an ancestor Cargo.lock,
+            # and symlinked member Cargo.lock must be refused.
+            outer_ws = td_path / "outer_with_lock"
+            inner_ws = outer_ws / "inner_no_lock"
+            (inner_ws / "pkg").mkdir(parents=True)
+            (outer_ws / "Cargo.lock").write_text("version = 4\n", encoding="utf-8")
+            (inner_ws / "pkg" / "Cargo.toml").write_text('[package]\nname = "p"\nversion = "0.1.0"\n', encoding="utf-8")
+            self.assertIsNone(_locate_workspace_lock(inner_ws / "pkg" / "Cargo.toml", inner_ws))
+            (inner_ws / "pkg" / "Cargo.lock").symlink_to(outer_ws / "Cargo.lock")
+            self.assertTrue(_locate_workspace_lock(inner_ws / "pkg" / "Cargo.toml", inner_ws).is_symlink())
 
     def test_matched_cargo_fixtures_control_and_both_notes_defects(self) -> None:
         base_dir = os.getenv("BIG_SCRATCH") or None
