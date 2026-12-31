@@ -2906,7 +2906,7 @@ fn fos_gmu0o_3_11_others_do_not_hold_up_a_cleanup() {
         },
     ] {
         assert_eq!(
-            mgr.clean_region(&mut ledger, ends, &mut bad_place, 8, &mut budget),
+            mgr.clean_region(&mut ledger, ends, &mut bad_place, usize::MAX, &mut budget),
             Ok(Cleanup::Retired)
         );
     }
@@ -2933,8 +2933,8 @@ fn fos_gmu0o_3_11_others_do_not_hold_up_a_cleanup() {
         before_census.retired_objects + 1
     );
 
-    // Derived handle carrying Rights::REVOKE on an active revocation cell must be able
-    // to resume whole-object drain after quiesce_consumer_dma.
+    // Whoever could begin to revoke the object through a cell must be able to end it, once the
+    // device has finished.
     let h_orig = mgr
         .create_object(
             &mut ledger,
@@ -2977,6 +2977,50 @@ fn fos_gmu0o_3_11_others_do_not_hold_up_a_cleanup() {
         mgr.revoke_whole_object(&mut ledger, table, h_der_rev, 8, &mut budget),
         Ok(RevokeOutcome::Retired)
     );
+
+    // But not if a revoker took that cell, or one above it, before the object or after it.
+    for (cell_first, above) in [(true, false), (true, true), (false, false), (false, true)] {
+        let object = new(&mut mgr, &mut ledger, other);
+        let rights = Rights::DEFAULT_REHOMEABLE;
+        let options = DeriveOptions { unmaps: false };
+        let mut derive = |mgr: &mut ObjectManager, from| {
+            mgr.derive_revocable(&mut ledger, table, from, rights, options, &mut budget)
+                .unwrap()
+        };
+        let (upper, upper_revoker) = derive(&mut mgr, object);
+        let (lower, lower_revoker) = derive(&mut mgr, upper);
+        let revoker = if above { upper_revoker } else { lower_revoker };
+        let used = ConsumerSpec {
+            handle: object,
+            ..spec
+        };
+        let device = mgr
+            .register_consumer(&mut ledger, used, &mut budget)
+            .unwrap();
+        if cell_first {
+            mgr.revoke_cell(&mut ledger, table, revoker, 8, &mut budget)
+                .unwrap();
+        }
+        let mut end = |mgr: &mut ObjectManager, ledger: &mut SimpleRegionLedger, handle| {
+            mgr.revoke_whole_object(ledger, table, handle, 8, &mut budget)
+        };
+        let draining = Ok(RevokeOutcome::Draining);
+        assert_eq!(end(&mut mgr, &mut ledger, object), draining);
+        if !cell_first {
+            assert_eq!(end(&mut mgr, &mut ledger, lower), draining);
+            let budget = &mut AllocBudget::unlimited();
+            mgr.revoke_cell(&mut ledger, table, revoker, 8, budget)
+                .unwrap();
+        }
+        // The upper handle stays good if only the lower cell was revoked.
+        let refused = Err(ObjectError::Revoked);
+        assert_eq!(end(&mut mgr, &mut ledger, lower), refused);
+        let expect = if above { refused } else { draining };
+        assert_eq!(end(&mut mgr, &mut ledger, upper), expect);
+        mgr.quiesce_consumer_dma(device).unwrap();
+        let retired = Ok(RevokeOutcome::Retired);
+        assert_eq!(end(&mut mgr, &mut ledger, object), retired);
+    }
 }
 
 /// `fos-gmu0o.3.11`: a region cleaned in slices ends like one that is cleaned at once. A slice

@@ -1458,6 +1458,9 @@ pub struct RevocationCell {
     pub unmaps: bool,
     pub depth: usize,
     pub state: CellDrainState,
+    /// A revoker revoked this cell or one above it. If the cell only ended with its object, this
+    /// stays `false`, and a handle through it can go on with the end of the object.
+    pub revoked: bool,
     pub retired_signal_sticky: bool,
     pub active_consumers: usize,
 }
@@ -2338,6 +2341,7 @@ impl ObjectManager {
             unmaps: options.unmaps,
             depth: next_chain.len(),
             state: CellDrainState::Active,
+            revoked: false,
             retired_signal_sticky: false,
             active_consumers: 0,
         };
@@ -2663,8 +2667,9 @@ impl ObjectManager {
     }
 
     /// Tier-1 whole-object revocation via an authorized handle carrying `Rights::REVOKE` (`fos-heu`).
-    /// Idempotent for direct holders with `Rights::REVOKE` so bounded consumer drain can resume
-    /// after `RevokeOutcome::Draining` (e.g., after `quiesce_consumer_dma`).
+    /// Idempotent for holders with `Rights::REVOKE`, so bounded consumer drain can resume after
+    /// `RevokeOutcome::Draining` (e.g., after `quiesce_consumer_dma`). A handle through a cell that
+    /// was revoked on its own cannot resume it.
     pub fn revoke_whole_object<A: RegionAccounting>(
         &mut self,
         accounting: &mut A,
@@ -2684,9 +2689,8 @@ impl ObjectManager {
             && obj.kind != ObjectKind::Revoker
             && entry.object_generation.0.checked_add(1) == Some(obj.generation.0)
             && entry.revocation_chain.as_slice().iter().all(|&cid| {
-                self.cells
-                    .get(cid)
-                    .is_some_and(|cell| cell.state == CellDrainState::Active)
+                // The first call has fenced all cells of the object, so their state says nothing.
+                self.cells.get(cid).is_some_and(|cell| !cell.revoked)
             })
             && entry.rights.contains(Rights::REVOKE)
         {
@@ -2857,15 +2861,10 @@ impl ObjectManager {
         // descendant revokers retire cleanly once their consumers drain (§7.2).
         let cell_count = self.cells.len();
         for cid in 0..cell_count {
-            if self.cell_is_or_descends_from(cid, cell_id)
-                && let Some(cell) = self.cells.get_mut(cid)
-                && cell.state == CellDrainState::Active
-            {
-                if cell.active_consumers == 0 {
-                    cell.state = CellDrainState::Retired;
-                    cell.retired_signal_sticky = true;
-                } else {
-                    cell.state = CellDrainState::Draining;
+            if self.cell_is_or_descends_from(cid, cell_id) {
+                self.fence_cell(cid);
+                if let Some(cell) = self.cells.get_mut(cid) {
+                    cell.revoked = true;
                 }
             }
         }
