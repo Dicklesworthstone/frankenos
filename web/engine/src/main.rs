@@ -15,6 +15,9 @@ mod ast;
 #[path = "../../../crates/tools/nervec/src/codegen.rs"]
 mod codegen;
 #[allow(dead_code)]
+#[path = "../../../crates/tools/nervec/src/contract_kit.rs"]
+mod contract_kit;
+#[allow(dead_code)]
 #[path = "../../../crates/tools/nervec/src/json.rs"]
 mod json;
 #[allow(dead_code)]

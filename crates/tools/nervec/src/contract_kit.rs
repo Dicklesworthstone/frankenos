@@ -5,16 +5,24 @@
 //! Unix-domain socket) dry-run + lost-live-reply + single-key idempotency retry matrix.
 #![forbid(unsafe_code)]
 
-use crate::hosted::{LabFault, LabTransport, start_lease_sample};
 use crate::json::{JsonValue, decode_strict_u64, parse_json};
 use crate::parser::{MAX_SOURCE_BYTES, parse_and_validate_bytes};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
+use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
+
+// The website's engine includes this file too, and WebAssembly has no Unix sockets. So what only the
+// retry matrix needs is for Unix.
+#[cfg(unix)]
+use crate::hosted::{LabFault, LabTransport, start_lease_sample};
+#[cfg(unix)]
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::net::UnixStream,
+    sync::atomic::Ordering,
+    time::Duration,
+};
 
 fn jstr(s: &str) -> JsonValue {
     JsonValue::Str(s.to_string())
@@ -1668,6 +1676,7 @@ pub fn run_contract_kit(nerve_dir: &Path) -> Result<ContractKitReport, String> {
 // `fos-hvi`: Cross-transport dry-run + lost live reply + single-key retry
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryMatrixReport {
     pub dry_run_mutations: usize,
@@ -1681,6 +1690,7 @@ pub struct RetryMatrixReport {
     pub envelopes_validated: usize,
 }
 
+#[cfg(unix)]
 fn send_line_expect_reply(sock_path: &Path, line: &str) -> Result<JsonValue, String> {
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("connect {} failed: {e}", sock_path.display()))?;
@@ -1710,6 +1720,7 @@ fn send_line_expect_reply(sock_path: &Path, line: &str) -> Result<JsonValue, Str
 /// 3. Recover by status only, then independently check duplicate suppression.
 /// 4. Same key with mismatched arguments -> `IDEMPOTENCY_CONFLICT` (exit 4), still 1 mutation!
 /// 5. Narrower-grant `show` -> `Withheld` (zero foreign canary leaked), cleared `show` -> D.3 wrapper!
+#[cfg(unix)]
 pub fn run_cross_transport_retry_matrix(sock_path: &Path) -> Result<RetryMatrixReport, String> {
     if sock_path.exists() {
         return Err(format!(

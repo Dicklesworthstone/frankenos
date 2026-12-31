@@ -3,7 +3,7 @@
 //!
 //! Every observation is typed `Hosted` and never claims native kernel enforcement.
 
-use crate::codegen::duration_ms;
+use crate::codegen::{INTERFACE_MAJOR, duration_ms};
 use crate::contract_kit::{class_exit, reply_exit};
 use crate::json::{JsonValue, decode_strict_u64, parse_json};
 use crate::sha256::sha256_hex;
@@ -119,8 +119,6 @@ struct OperationKey {
 
 const DEFAULT_SESSION: &str = "ses_g1_01";
 const DEFAULT_EPOCH: u64 = 1;
-/// The one interface that this sample serves.
-pub(crate) const INTERFACE_MAJOR: &str = "fos.lease@1";
 const DEFAULT_CHALLENGE_TTL_MS: u64 = 60_000;
 
 /// Constant-time byte equality for MACs, approval tokens, and shared secrets.

@@ -766,10 +766,14 @@ fn mcp_tool_name(iface: &InterfaceDef, svc_name: &str, m: &MethodDef) -> String 
     }
 }
 
+/// The one interface that `nervec hosted-sample` serves. It is here and not in `hosted`, because the
+/// website's engine includes this file and has no Unix sockets.
+pub(crate) const INTERFACE_MAJOR: &str = "fos.lease@1";
+
 /// Whether `nervec hosted-sample` serves this interface. Only that server knows the test controls
 /// in the call context and the `status` call. A plane refuses them or takes no notice.
 fn served_by_the_sample(iface: &InterfaceDef) -> bool {
-    format!("{}@{}", iface.name, iface.major) == crate::hosted::INTERFACE_MAJOR
+    format!("{}@{}", iface.name, iface.major) == INTERFACE_MAJOR
 }
 
 fn generate_ipc_client_module(iface: &InterfaceDef) -> String {
