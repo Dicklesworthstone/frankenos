@@ -62,8 +62,8 @@ path = "scripts/check_lab07.py"
 disposition = "scheduled"
 owner = "LAB.07"
 cadence_days = 7
-last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
-last_pass_date = "2026-12-29"
+last_pass_commit = "afc8a0999f6f672a46357c068a2e9820f9d2c3ca"
+last_pass_date = "2026-12-31"
 reason = "LAB.07 G1 readiness library exercised by scheduled scripts/test_lab07_e2e.py."
 
 [[scripts]]
@@ -71,8 +71,8 @@ path = "scripts/check_lab08.py"
 disposition = "scheduled"
 owner = "LAB.08"
 cadence_days = 7
-last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
-last_pass_date = "2026-12-29"
+last_pass_commit = "afc8a0999f6f672a46357c068a2e9820f9d2c3ca"
+last_pass_date = "2026-12-31"
 reason = "LAB.08 G1 readiness library exercised by scheduled scripts/test_lab08_e2e.py."
 
 [[scripts]]
@@ -113,8 +113,8 @@ path = "scripts/check_rel07.py"
 disposition = "scheduled"
 owner = "REL.07"
 cadence_days = 14
-last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
-last_pass_date = "2026-12-29"
+last_pass_commit = "c710340ee755a5858a4d2765725e2166565002ed"
+last_pass_date = "2026-12-30"
 reason = "REL.07 G3 qualification library exercised by scheduled scripts/test_rel07_e2e.py."
 
 [[scripts]]
@@ -476,8 +476,8 @@ path = "scripts/test_gov02_g1_placement.py"
 disposition = "scheduled"
 owner = "GOV.02"
 cadence_days = 14
-last_pass_commit = "55c71a51fad12c219b2b066e2c66be5d74a75e5e"
-last_pass_date = "2026-12-20"
+last_pass_commit = "afc8a0999f6f672a46357c068a2e9820f9d2c3ca"
+last_pass_date = "2026-12-31"
 reason = "Placement controls, and a look at the live workspace; scheduled bi-weekly. The workspace has forbidden edges until fos-gmu0o.3 is done. Then `--live-may-fail` goes."
 runs = ["--live-may-fail --bin {bin:crates/tools/registry-check:registry-check}"]
 
@@ -509,8 +509,8 @@ path = "scripts/test_gov05_e2e.py"
 disposition = "scheduled"
 owner = "GOV.05"
 cadence_days = 14
-last_pass_commit = "8f15167183ca1c41116c6735ef075295fdc06b00"
-last_pass_date = "2026-12-20"
+last_pass_commit = "afc8a0999f6f672a46357c068a2e9820f9d2c3ca"
+last_pass_date = "2026-12-31"
 reason = "Full gate-transition isolated-target RCH drill; scheduled bi-weekly."
 
 [[scripts]]
@@ -653,8 +653,8 @@ path = "scripts/test_lab07_e2e.py"
 disposition = "scheduled"
 owner = "LAB.07"
 cadence_days = 7
-last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
-last_pass_date = "2026-12-29"
+last_pass_commit = "afc8a0999f6f672a46357c068a2e9820f9d2c3ca"
+last_pass_date = "2026-12-31"
 reason = "LAB.07 G1 readiness conformance suite (3.9s); scheduled weekly."
 
 [[scripts]]
@@ -662,8 +662,8 @@ path = "scripts/test_lab08_e2e.py"
 disposition = "scheduled"
 owner = "LAB.08"
 cadence_days = 7
-last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
-last_pass_date = "2026-12-29"
+last_pass_commit = "afc8a0999f6f672a46357c068a2e9820f9d2c3ca"
+last_pass_date = "2026-12-31"
 reason = "LAB.08 G1 readiness fixture suite; scheduled weekly."
 
 [[scripts]]
@@ -699,8 +699,8 @@ path = "scripts/test_lab10_g1_e2e.py"
 disposition = "scheduled"
 owner = "LAB.10"
 cadence_days = 7
-last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
-last_pass_date = "2026-12-29"
+last_pass_commit = "7cbccb492be1ee3e9e6c4cabfaafc9c3c8e9d23e"
+last_pass_date = "2026-12-30"
 reason = "Bounded G1 model checker + M7 Lean kernel proof (18.6s); scheduled weekly beside TLC lane."
 
 [[scripts]]
@@ -929,8 +929,8 @@ path = "scripts/test_rel07_e2e.py"
 disposition = "scheduled"
 owner = "REL.07"
 cadence_days = 14
-last_pass_commit = "3816f7079ea4560a5a6c3a00628ee3e657bb4029"
-last_pass_date = "2026-12-29"
+last_pass_commit = "c710340ee755a5858a4d2765725e2166565002ed"
+last_pass_date = "2026-12-30"
 reason = "REL.07 G3 qualification table verifier; scheduled bi-weekly."
 
 [[scripts]]
